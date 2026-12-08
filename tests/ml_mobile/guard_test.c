@@ -72,6 +72,21 @@ static void check_blocks(const ampk_tier *t) {
     }
 }
 
+/* Zero-length calls with pointers right at a PROT_NONE guard page must touch zero bytes and return +0 / OK. */
+static void check_zero_len(const ampk_tier *t) {
+    void *guard = hx_guarded(0);
+    if (guard == 0) {
+        fail("allocation", 0);
+        return;
+    }
+    if (t->quant_a8_32((const float *)guard, 0, (uint8_t *)guard) != AMPK_OK) fail("quant k=0", 0);
+    if (ampk_f32_bits(t->dot_q8_0((const uint8_t *)guard, (const uint8_t *)guard, 0)) != 0u) fail("dot_q8_0 nb=0", 0);
+    if (ampk_f32_bits(t->dot_q4_0((const uint8_t *)guard, (const uint8_t *)guard, 0)) != 0u) fail("dot_q4_0 nb=0", 0);
+    if (ampk_f32_bits(t->dot_f32((const float *)guard, (const float *)guard, 0)) != 0u) fail("dot_f32 n=0", 0);
+    if (hx_guarded(~(size_t)0) != 0) fail("wrap", 0);
+    if (hx_guarded_lead(~(size_t)0) != 0) fail("wrap_lead", 0);
+}
+
 int hx_main(int argc, char **argv) {
     if (argc > 1 && argv[1][0] == '-') {
         volatile float *x = hx_guarded(4);
@@ -90,6 +105,7 @@ int hx_main(int argc, char **argv) {
         hx_puts(2, "[FAIL] guard: unknown or unavailable tier\n");
         return 2;
     }
+    check_zero_len(t);
     check_dots(t);
     check_blocks(t);
     if (g_bad != 0) return 1;

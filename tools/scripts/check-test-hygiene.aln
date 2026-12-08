@@ -169,33 +169,106 @@
 (def- mlm-firsts ((rows (list (list str)))) -> (list str)
   (if (null rows) nil (cons (car (car rows)) (mlm-firsts (cdr rows)))))
 
-;; The double-quoted strings of `text` from `pos` on, in order (the scanned sources hold no escaped quotes).
+;; Advance past the closing quote of a double-quoted string starting at i (just after the opening "), skipping
+;; backslash escapes; returns the index of the closing " or -1 when unterminated.
+(def- mlm-str-end ((text str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte text i) 92) (mlm-str-end text (fx+ i 2) n))
+    ((fx= (byte text i) 34) i)
+    (t (mlm-str-end text (fx+ i 1) n))))
+
+;; True for the reader's delimiter bytes (xa-std-is-delim): whitespace, " ' ( ) , ; and backquote.
+(def- mlm-delim-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 34) (fx= c 39) (fx= c 40) (fx= c 41) (fx= c 44) (fx= c 59) (fx= c 96)))
+
+;; Index of the first delimiter at or after i: the end of a bare atom. An atom may hold | and \ (the reader opens
+;; |...| only at a token start, so 'a|b is one symbol), and #\ before a delimiter is the atom #\ (so #\" starts a string).
+(def- mlm-atom-end ((text str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (mlm-delim-p (byte text i))) i (mlm-atom-end text (fx+ i 1) n)))
+
+;; True when byte i starts a bare atom the scanners must skip whole: not a delimiter, string, |symbol| or the @ of ,@.
+(def- mlm-atom-start-p ((text str) (i i64)) -> bool
+  (let ((c (byte text i)))
+    (and (not (mlm-delim-p c)) (not (fx= c 124)) (not (and (fx= c 64) (fx> i 0) (fx= (byte text (fx- i 1)) 44))))))
+
+;; Advance past the closing "|" of a |...| escaped symbol starting at i (just after the opening "|"), skipping
+;; backslash escapes; returns the index of the closing "|" or -1 when unterminated.
+(def- mlm-bar-end ((text str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte text i) 92) (mlm-bar-end text (fx+ i 2) n))
+    ((fx= (byte text i) 124) i)
+    (t (mlm-bar-end text (fx+ i 1) n))))
+
+;; The double-quoted strings of `text` from `pos` on, in order, respecting backslash escapes (\" and \\)
+;; and skipping ; comments, |...| symbols and #\x character literals so none can invert string parity.
 (def- mlm-quoted ((text str) (pos i64) (acc (list str))) -> (list str)
-  (let ((q1 (string-find text "\"" pos)))
-    (if (fx< q1 0)
-      (reverse acc)
-      (let ((q2 (string-find text "\"" (fx+ q1 1))))
-        (if (fx< q2 0) (reverse acc) (mlm-quoted text (fx+ q2 1) (cons (sub text (fx+ q1 1) q2) acc)))))))
+  (let ((n (len text)))
+    (mlm-quoted-scan text pos n acc)))
 
-;; The (start . end) of one top-level definition: from `head` to the next blank line; (-1 . -1) when absent.
-(def- mlm-def-span ((text str) (head str)) -> (pair i64 i64)
-  (let ((at (string-find text head 0)))
-    (if (fx< at 0)
-      (cons -1 -1)
-      (let ((end (string-find text "\n\n" at))) (cons at (if (fx< end 0) (len text) end))))))
+;; Scan text from i for double-quoted strings, skipping ; comments, |...| symbols, #\x chars and string escapes.
+(def- mlm-quoted-scan ((text str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((fx= (byte text i) 59)
+     (let ((nl (string-find text "\n" i))) (if (fx< nl 0) (reverse acc) (mlm-quoted-scan text (fx+ nl 1) n acc))))
+    ((fx= (byte text i) 124)
+     (let ((e (mlm-bar-end text (fx+ i 1) n))) (if (fx< e 0) (reverse acc) (mlm-quoted-scan text (fx+ e 1) n acc))))
+    ((mlm-atom-start-p text i) (mlm-quoted-scan text (mlm-atom-end text (fx+ i 1) n) n acc))
+    ((fx= (byte text i) 34)
+     (let ((e (mlm-str-end text (fx+ i 1) n)))
+       (if (fx< e 0) (reverse acc) (mlm-quoted-scan text (fx+ e 1) n (cons (sub text (fx+ i 1) e) acc)))))
+    (t (mlm-quoted-scan text (fx+ i 1) n acc))))
 
-;; The quoted strings of one top-level definition, its ; comments stripped first so commented-out entries never
-;; count (nil when absent).
+;; Index just past the balanced closing ")" of the form starting with "(" at i (comments already stripped),
+;; respecting strings with escapes, |...| symbols and #\x character literals; returns n if unbalanced.
+(def- mlm-form-end ((code str) (i i64) (n i64) (depth i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((c (byte code i)))
+      (cond
+        ((fx= c 34)
+         (let ((e (mlm-str-end code (fx+ i 1) n))) (if (fx< e 0) n (mlm-form-end code (fx+ e 1) n depth))))
+        ((fx= c 124)
+         (let ((e (mlm-bar-end code (fx+ i 1) n))) (if (fx< e 0) n (mlm-form-end code (fx+ e 1) n depth))))
+        ((mlm-atom-start-p code i) (mlm-form-end code (mlm-atom-end code (fx+ i 1) n) n depth))
+        ((fx= c 40) (mlm-form-end code (fx+ i 1) n (fx+ depth 1)))
+        ((fx= c 41) (if (fx<= depth 1) (fx+ i 1) (mlm-form-end code (fx+ i 1) n (fx- depth 1))))
+        (t (mlm-form-end code (fx+ i 1) n depth))))))
+
+;; Find `head` at depth 0 outside strings and |...| symbols in comment-stripped code; -1 when absent.
+(def- mlm-find-top ((code str) (head str) (i i64) (n i64) (depth i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((and (fx= depth 0) (fx<= (fx+ i (len head)) n) (equal (sub code i (fx+ i (len head))) head)) i)
+    ((fx= (byte code i) 34)
+     (let ((e (mlm-str-end code (fx+ i 1) n))) (if (fx< e 0) -1 (mlm-find-top code head (fx+ e 1) n depth))))
+    ((fx= (byte code i) 124)
+     (let ((e (mlm-bar-end code (fx+ i 1) n))) (if (fx< e 0) -1 (mlm-find-top code head (fx+ e 1) n depth))))
+    ((mlm-atom-start-p code i) (mlm-find-top code head (mlm-atom-end code (fx+ i 1) n) n depth))
+    ((fx= (byte code i) 40) (mlm-find-top code head (fx+ i 1) n (fx+ depth 1)))
+    ((fx= (byte code i) 41) (mlm-find-top code head (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0)))
+    (t (mlm-find-top code head (fx+ i 1) n depth))))
+
+;; The (start . end) of one top-level definition in comment-stripped code, using balanced parentheses so
+;; comments, strings, internal blank lines and adjacent definitions never mis-slice it; (-1 . -1) when absent.
+(def- mlm-def-span ((code str) (head str)) -> (pair i64 i64)
+  (let* ((n (len code))
+         (at (mlm-find-top code head 0 n 0)))
+    (if (fx< at 0) (cons -1 -1) (cons at (mlm-form-end code at n 0)))))
+
+;; The quoted strings of one top-level definition, comments stripped first so commented-out entries never count.
 (def- mlm-def-strings ((text str) (head str)) -> (list str)
-  (let ((sp (mlm-def-span text head)))
-    (if (fx< (car sp) 0)
-      nil
-      (let ((body (sub text (car sp) (cdr sp)))) (mlm-quoted (mlm-strip body 0 (len body) nil nil 0) 0 nil)))))
+  (let* ((code (mlm-strip text 0 (len text) nil nil 0))
+         (sp (mlm-def-span code head)))
+    (if (fx< (car sp) 0) nil (mlm-quoted (sub code (car sp) (cdr sp)) 0 nil))))
 
-;; The text without one top-level definition.
+;; The comment-stripped text without one top-level definition.
 (def- mlm-without ((text str) (head str)) -> str
-  (let ((sp (mlm-def-span text head)))
-    (if (fx< (car sp) 0) text (cat (sub text 0 (car sp)) (sub text (cdr sp) (len text))))))
+  (let* ((code (mlm-strip text 0 (len text) nil nil 0))
+         (sp (mlm-def-span code head)))
+    (if (fx< (car sp) 0) code (cat (sub code 0 (car sp)) (sub code (cdr sp) (len code))))))
 
 ;; The (suite . script) pairs of the runner's suite-script definition.
 (def- mlm-script-pairs ((xs (list str))) -> (list (pair str str))
@@ -209,14 +282,38 @@
      (cons (car xs) (mlm-tree-paths (cdr xs))))
     (t (mlm-tree-paths (cdr xs)))))
 
-;; The lib/ml_mobile paths of the `(import ml_mobile.X` forms in text from `pos` on.
-(def- mlm-imports ((text str) (pos i64) (acc (list str))) -> (list str)
-  (let ((at (string-find text "(import ml_mobile." pos)))
-    (if (fx< at 0)
-      acc
-      (let* ((start (fx+ at (len "(import ml_mobile.")))
-             (sp (string-find text " " start)))
-        (if (fx< sp 0) acc (mlm-imports text sp (cons (cat "lib/ml_mobile/" (sub text start sp) ".aln") acc)))))))
+;; Index of the first whitespace or closing paren at or after i.
+(def- mlm-mod-end ((text str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((c (byte text i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 41)) i (mlm-mod-end text (fx+ i 1) n)))))
+
+;; Replace every "." in a dotted module name with "/" for its file path.
+(def- mlm-dots-to-slashes ((name str)) -> str
+  (string-join (s/split-char name ".") "/"))
+
+;; The lib/ml_mobile paths of `(import ml_mobile.X ...)` forms in comment-stripped code, skipping string literals.
+(def- mlm-imports ((code str) (pos i64) (acc (list str))) -> (list str)
+  (let ((n (len code)) (pfx "(import ml_mobile."))
+    (mlm-imports-scan code pfx pos n acc)))
+
+;; Scan comment-stripped code outside strings, |...| symbols and #\x chars for `(import ml_mobile.<mod>` forms.
+(def- mlm-imports-scan ((code str) (pfx str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) acc)
+    ((fx= (byte code i) 34)
+     (let ((e (mlm-str-end code (fx+ i 1) n))) (if (fx< e 0) acc (mlm-imports-scan code pfx (fx+ e 1) n acc))))
+    ((fx= (byte code i) 124)
+     (let ((e (mlm-bar-end code (fx+ i 1) n))) (if (fx< e 0) acc (mlm-imports-scan code pfx (fx+ e 1) n acc))))
+    ((mlm-atom-start-p code i) (mlm-imports-scan code pfx (mlm-atom-end code (fx+ i 1) n) n acc))
+    ((and (fx<= (fx+ i (len pfx)) n) (equal (sub code i (fx+ i (len pfx))) pfx))
+     (let* ((start (fx+ i (len pfx)))
+            (end (mlm-mod-end code start n)))
+       (if (fx> end start)
+         (mlm-imports-scan code pfx end n (cons (cat "lib/ml_mobile/" (mlm-dots-to-slashes (sub code start end)) ".aln") acc))
+         (mlm-imports-scan code pfx (fx+ i 1) n acc))))
+    (t (mlm-imports-scan code pfx (fx+ i 1) n acc))))
 
 ;; C text with // and /* */ comments removed (string and character literals kept), so a commented-out include
 ;; never counts as wiring.
@@ -241,15 +338,21 @@
          (mlm-strip-c text (fx+ e 2) n 0 (cons " " (cons (sub text from i) acc)) (fx+ e 2)))))
     (t (mlm-strip-c text (fx+ i 1) n 0 acc from))))
 
-;; The tests/ml_mobile headers that the given C files include with quotes (comments stripped first).
+;; The tests/ml_mobile headers that the given C files include with quotes (recursively across .c and .h).
 (def- mlm-headers ((root str) (cs (list str)) (acc (list str))) -> (list str) !fs-ro
+  (mlm-headers-walk root cs (map) acc))
+
+;; Worklist walk of quoted C/header includes under tests/ml_mobile/, tracking visited files to prevent cycles.
+(def- mlm-headers-walk ((root str) (work (list str)) (seen (map str bool)) (acc (list str))) -> (list str) !fs-ro
   (cond
-    ((null cs) acc)
-    ((and (s/ends-with (car cs) ".c") (sh/file-p (sh/path-join root (car cs))))
-     (let* ((raw (read-file (sh/path-join root (car cs))))
-            (code (mlm-strip-c raw 0 (len raw) 0 nil 0)))
-       (mlm-headers root (cdr cs) (append (mlm-existing root (mlm-includes code 0 nil)) acc))))
-    (t (mlm-headers root (cdr cs) acc))))
+    ((null work) acc)
+    ((has seen (car work)) (mlm-headers-walk root (cdr work) seen acc))
+    ((and (or (s/ends-with (car work) ".c") (s/ends-with (car work) ".h")) (sh/file-p (sh/path-join root (car work))))
+     (let* ((raw (read-file (sh/path-join root (car work))))
+            (code (mlm-strip-c raw 0 (len raw) 0 nil 0))
+            (found (mlm-existing root (mlm-includes-lines (s/split-lines code) nil))))
+       (mlm-headers-walk root (append found (cdr work)) (put seen (car work) t) (append found acc))))
+    (t (mlm-headers-walk root (cdr work) (put seen (car work) t) acc))))
 
 ;; The paths that exist under root (includes found through -I elsewhere are not this tree's files).
 (def- mlm-existing ((root str) (ps (list str))) -> (list str) !fs-ro
@@ -258,14 +361,27 @@
     ((sh/file-p (sh/path-join root (car ps))) (cons (car ps) (mlm-existing root (cdr ps))))
     (t (mlm-existing root (cdr ps)))))
 
-;; The quoted #include targets of one C source, as tests/ml_mobile/ paths.
-(def- mlm-includes ((text str) (pos i64) (acc (list str))) -> (list str)
-  (let ((at (string-find text "#include \"" pos)))
-    (if (fx< at 0)
-      acc
-      (let* ((start (fx+ at 10))
-             (q (string-find text "\"" start)))
-        (if (fx< q 0) acc (mlm-includes text q (cons (cat "tests/ml_mobile/" (sub text start q)) acc)))))))
+;; Parse a line-start `#include "..."` directive (allowing spaces after # and include) into a tests/ml_mobile/ path,
+;; or nil when the line is not a quoted include directive (never matches inside string literals).
+(def- mlm-line-include ((ln str)) -> (? str)
+  (let ((t1 (s/trim ln)))
+    (if (not (s/starts-with t1 "#"))
+      nil
+      (let ((rest (s/trim (sub t1 1 (len t1)))))
+        (if (not (s/starts-with rest "include"))
+          nil
+          (let ((after (s/trim (sub rest 7 (len rest)))))
+            (if (not (s/starts-with after "\""))
+              nil
+              (let ((q (string-find after "\"" 1)))
+                (if (fx<= q 1) nil (cat "tests/ml_mobile/" (sub after 1 q)))))))))))
+
+;; Collect quoted #include targets from comment-stripped C source lines.
+(def- mlm-includes-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    acc
+    (let ((inc (mlm-line-include (car lines))))
+      (mlm-includes-lines (cdr lines) (if (null inc) acc (cons inc acc))))))
 
 ;; Every file a script suite uses: its own path, the tree paths of its suite-inputs table (the only place a
 ;; suite may name them), the modules it imports and the headers its tabled C files include.
@@ -282,7 +398,7 @@
     ((s/contains (car xs) "/") (mlm-group-keys (cdr xs)))
     (t (cons (car xs) (mlm-group-keys (cdr xs))))))
 
-;; The text with every ; comment removed (quoted strings, with backslash escapes, are kept as they are).
+;; The text with every ; comment removed (quoted strings, |...| symbols and #\x chars are kept as they are).
 (def- mlm-strip ((text str) (i i64) (n i64) (in-str bool) (acc (list str)) (from i64)) -> str
   (cond
     ((fx>= i n) (string-join (reverse (cons (sub text from n) acc)) ""))
@@ -293,6 +409,12 @@
          ((fx= c 34) (mlm-strip text (fx+ i 1) n nil acc from))
          (t (mlm-strip text (fx+ i 1) n t acc from)))))
     ((fx= (byte text i) 34) (mlm-strip text (fx+ i 1) n t acc from))
+    ((fx= (byte text i) 124)
+     (let ((e (mlm-bar-end text (fx+ i 1) n)))
+       (if (fx< e 0)
+         (string-join (reverse (cons (sub text from n) acc)) "")
+         (mlm-strip text (fx+ e 1) n nil acc from))))
+    ((mlm-atom-start-p text i) (mlm-strip text (mlm-atom-end text (fx+ i 1) n) n nil acc from))
     ((fx= (byte text i) 59)
      (let ((nl (string-find text "\n" i)))
        (if (fx< nl 0)
@@ -419,6 +541,35 @@
               (mlm-script-structure root (cdr (car ps))))
          (mlm-scripts-listed root rows (cdr ps)))))
 
+;; In-memory self-checks for the ml_mobile scanner primitives: escaped quotes and |...| symbols cannot invert
+;; string parity or hide comments, comments and blank lines cannot mis-slice top-level definitions, bare and
+;; nested imports resolve without matching string or |...| decoys, and C #include parsing ignores string literals.
+(def- mlm-self-check () -> i64 !io
+  (let* ((q-ok (equal (mlm-tree-paths (mlm-quoted "(f \"\\\"\" \"tests/ml_mobile/x.c\")" 0 nil))
+                      (list "tests/ml_mobile/x.c")))
+         (bar-raw "'|\"| '|;| '|a\\|\"b| \"tests/ml_mobile/x.c\"")
+         (bar-q-ok (equal (mlm-tree-paths (mlm-quoted (mlm-strip bar-raw 0 (len bar-raw) nil nil 0) 0 nil))
+                          (list "tests/ml_mobile/x.c")))
+         (mid-raw "'a|b \"tests/ml_mobile/x.c\" 'b| '(#\\\"tests/ml_mobile/y.c\")")
+         (mid-ok (equal (mlm-tree-paths (mlm-quoted (mlm-strip mid-raw 0 (len mid-raw) nil nil 0) 0 nil))
+                        (list "tests/ml_mobile/x.c" "tests/ml_mobile/y.c")))
+         (mid-imp-raw "(list 'a|b 'c| \"x|\" \"(import ml_mobile.orphan)\" (import ml_mobile.real))")
+         (mid-imp-ok (equal (mlm-imports (mlm-strip mid-imp-raw 0 (len mid-imp-raw) nil nil 0) 0 nil)
+                            (list "lib/ml_mobile/real.aln")))
+         (span-src ";; (def- suite-ids decoy)\n(def- suite-ids ()\n\n  (list \"a\" \"b\"))\n(def- next () \"c\")\n")
+         (span-ok (equal (mlm-def-strings span-src "(def- suite-ids") (list "a" "b")))
+         (imp-src "(let ((s \"(import ml_mobile.decoy )\")) (import ml_mobile.sub.mod))")
+         (imp-ok (equal (mlm-imports imp-src 0 nil) (list "lib/ml_mobile/sub/mod.aln")))
+         (bar-imp-raw "'|(import ml_mobile.orphan)| '|\"| \"(import ml_mobile.decoy)\" (import ml_mobile.real)")
+         (bar-imp-ok (equal (mlm-imports (mlm-strip bar-imp-raw 0 (len bar-imp-raw) nil nil 0) 0 nil)
+                            (list "lib/ml_mobile/real.aln")))
+         (inc-src "const char *s = \"#include \\\"fake.h\\\"\";\n#  include   \"real.h\"\n")
+         (inc-ok (equal (mlm-includes-lines (s/split-lines (mlm-strip-c inc-src 0 (len inc-src) 0 nil 0)) nil)
+                        (list "tests/ml_mobile/real.h"))))
+    (if (and q-ok bar-q-ok mid-ok mid-imp-ok span-ok imp-ok bar-imp-ok inc-ok)
+      0
+      (mlm-fail "internal ml_mobile scanner self-check failed"))))
+
 ;; The ml_mobile manifest audit (design Section 10.2): every file under tests/ml_mobile/ and lib/ml_mobile/
 ;; (recursively) appears exactly once; no entry is stale or outside those trees; the suites: registry equals
 ;; the runner's suite-ids definition; each suite a row names really uses the file (script suites quote,
@@ -437,12 +588,13 @@
              (runner (read-file (sh/path-join root "tests/ml_mobile/run_ml_mobile_tests.aln")))
              (runner-ids (mlm-def-strings runner "(def- suite-ids"))
              (scripts (mlm-script-pairs (mlm-def-strings runner "(def- suite-script"))))
-        (fx+ (fx+ (if (null reg-ids) (mlm-fail "the first entry must be the suites: registry line") 0)
-                  (if (equal reg-ids runner-ids) 0
-                    (mlm-fail (cat "the suites: registry must equal the runner's suite-ids: " (string-join runner-ids " ")))))
-             (fx+ (fx+ (mlm-check-rows root files (map) reg)
-                       (mlm-missing inventory (mlm-set (mlm-firsts files) (map)) "file missing from the manifest: "))
-                  (fx+ (mlm-rows-use root files scripts) (mlm-scripts-listed root files scripts))))))))
+        (fx+ (mlm-self-check)
+             (fx+ (fx+ (if (null reg-ids) (mlm-fail "the first entry must be the suites: registry line") 0)
+                       (if (equal reg-ids runner-ids) 0
+                         (mlm-fail (cat "the suites: registry must equal the runner's suite-ids: " (string-join runner-ids " ")))))
+                  (fx+ (fx+ (mlm-check-rows root files (map) reg)
+                            (mlm-missing inventory (mlm-set (mlm-firsts files) (map)) "file missing from the manifest: "))
+                       (fx+ (mlm-rows-use root files scripts) (mlm-scripts-listed root files scripts)))))))))
 
 ;; Run only the ml_mobile manifest audit (the domain runner's manifest suite calls this).
 (def- run-mlm-only () -> i64 (!io !fs-ro)
