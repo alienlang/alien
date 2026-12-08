@@ -2,7 +2,8 @@
 ;; Impls over the option `(? a)`, `(pvec a)` and a generic newtype resolve from the static type as compiled code
 ;; does, in alien-eval too: direct calls, an inherited default whose body calls on the receiver, `pack-dyn` and a
 ;; constrained generic at those types; a blanket `pack-dyn` at `(P3 UserId any)` and in-scope or supertrait-implied
-;; constraints of a constrained generic body are accepted.
+;; constraints of a constrained generic body are accepted. Constrained generics over `(? b)`, `(Id b)` and `(? (Id a))`
+;; parameters run at `(? i64)`, `(? UserId)`, `(Id i64)` and `(? (Id i64))`, their `pack-dyn`s included.
 (newtype UserId i64)
 (newtype (Id a) i64)
 (newtype (P3 a b) i64)
@@ -22,9 +23,15 @@
 (def (cg (a W)) ((x a)) -> i64 (w2 x))
 (def (ce (a U)) ((xs (list a))) -> i64 (+ (w xs) (via (pack-dyn W xs))))
 (def (cw a :where (W (list a))) ((xs (list a))) -> i64 (via (pack-dyn W xs)))
+(def (cf (b W)) ((x (? b))) -> i64 (+ (w x) (via (pack-dyn W x))))
+(def (cid (b W)) ((x (Id b))) -> i64 (+ (w x) (via (pack-dyn W x))))
+(def (ck (a W)) ((z (? (Id a)))) -> i64 (+ (w z) (via (pack-dyn W z))))
+(def (cq (b W)) ((x (? b)) (y b)) -> i64 (+ (w x) (w y) (via (pack-dyn W y))))
 (def main ()
   (let (((o (? i64)) 5) ((n (? i64)) nil) ((ou (? UserId)) (make-userid 2))
-        ((p (pvec i64)) (pvec-push (pvec-empty) 3)) ((i (Id i64)) (make-id 4)) ((r (P3 UserId any)) (make-p3 6)))
+        ((p (pvec i64)) (pvec-push (pvec-empty) 3)) ((i (Id i64)) (make-id 4)) ((r (P3 UserId any)) (make-p3 6))
+        ((zi (? (Id i64))) (make-id 4)) ((zn (? (Id i64))) nil))
     (list (w o) (w n) (w2 o) (w2 n) (via (pack-dyn W o)) (via (pack-dyn W n)) (w ou) (via (pack-dyn W ou))
           (w p) (via (pack-dyn W p)) (w i) (w2 i) (via (pack-dyn W i)) (w r) (via (pack-dyn W r))
-          (cg o) (cg i) (ce (list 1 2)) (cw (list 1 2 3)))))
+          (cg o) (cg i) (ce (list 1 2)) (cw (list 1 2 3))
+          (cf o) (cf n) (cf ou) (cid i) (ck zi) (ck zn) (cq o 1))))
