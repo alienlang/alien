@@ -616,7 +616,7 @@
        "(def xa-cli-main () !io\n"
        "  (let ((k \"0123456789abcdef0123456789abcdef\") (n \"0123456789ab\"))\n"
        "    (progn (print (f/x25519-base-raw k)) (print (f/ed-base-encode5 (f/x25519-clamp-scalar k)))\n"
-       "           (print (c/x25519 k k)) (print (c/chacha20-poly1305-seal k n k k))\n"
+       "           (print (c/x25519 k k)) (print (c/chacha20-poly1305-seal-span k n k k 0 (len k)))\n"
        "           (print (c/poly1305-mac k k)) (print (c/chacha-qr-probe 1 2 3 4)) (print (hp/ghash-mul-probe 1 2 3 4 5 6 7 8))\n"
        "           (print (kem-fo-probe k k k k)) (print (dn/make-hint 1 2 95232)) (print (dsa/dsa-reject-probe k))\n"
        "           (print (dsa/dsa-fused-probe k)) (print (dsa/dsa-w-high-probe k))\n"
