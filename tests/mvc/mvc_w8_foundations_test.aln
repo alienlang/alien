@@ -877,7 +877,35 @@
     (chk "r2 StreamPrune prunes expired sids with zero live mints, keeping unexpired ones"
       (and (eq t-b 'quiesced) (eq r-k 'refused) (eq r-x 'ok)))
     (ms/stream-broker-stop b)
+    (test-r2-dead-reg-and-prune-grants)
     (test-r2-orphan-tick)))
+
+;; Verify LsRegister refuses an already-dead registering PID immediately (never inserts an orphaned 'active record),
+;; and StreamPrune forwarded by the broker purges expired live grants immediately without waiting for lane-tick.
+(def- test-r2-dead-reg-and-prune-grants () -> bool (!io !actors !fs-ro !try)
+  (let* ((b (ms/stream-broker-start 4 16))
+         (_e (must "r2 dead/prune enable" (msl/stream-broker-enable-live-ns! b (msl/stream-broker-opts-live-default))))
+         (lane (let ((l (ms/stream-broker-live-lane b))) (if (null l) (error "FAIL: r2 dead/prune no lane") l)))
+         ((dead (pid ms/StreamReply)) (spawn (lambda () -> bool t) nil))
+         (_wait-dead (sleep-ms 100))
+         (ch-dead (r2-ch "z"))
+         (_send-dead (send lane (ms/LsRegister 1 ch-dead (r2-rec "sid-dead" 1) dead)))
+         (p-dead (msl/stream-live-probe lane ch-dead 1 (dl2)))
+         (ch-g (r2-ch "g"))
+         (rg (msl/stream-live-register lane 1 ch-g (r2-rec "sid-g" 1) (dl2)))
+         (gg (must "r2 grant" (ms/stream-grant-make (tok 99) 7 1 "sid-g" ch-g 0 1700000100 10)))
+         (mg (msl/stream-grant-mint-live lane gg "t1" 0 1700000100 2 (dl2)))
+         (i-pre (ms/stream-broker-info lane ch-g 0))
+         (_pr (ms/stream-broker-prune b 1700000500))
+         (_sync (ms/stream-broker-info b "plain" 0))
+         (i-post (ms/stream-broker-info lane ch-g 0)))
+    (chk "r2 dead-pid LsRegister refused immediately" (gone-p p-dead))
+    (chk "r2 live grant minted before StreamPrune"
+      (and (eq rg 'ok) mg (not (null i-pre)) (fx= (ms/streaminfo-grants i-pre) 1)))
+    (chk "r2 StreamPrune purges expired live grants immediately"
+      (and (not (null i-post)) (fx= (ms/streaminfo-grants i-post) 0)))
+    (ms/stream-broker-stop b)
+    t))
 
 ;; A2-M1 tick path: within one lane tick an orphaned 'active record (its session exited without LsTombstone) is
 ;; retired and pruned, while the record of a live owner stays 'active.
