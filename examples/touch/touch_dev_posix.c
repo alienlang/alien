@@ -1387,6 +1387,133 @@ static int push_hub_main(unsigned port, int argc, char **argv) {
     return push_hub(port, watch, key_in, key_out);
 }
 
+/* Loopback-only HTTP DevTools server: `devtools-http PORT HTML_FILE JSON_FILE`.
+ * Serves GET /, GET /api/snapshot (re-read atomically), POST /api/scrub?turn=N (0..63),
+ * and exits cleanly on stdin 'Q' or EOF. */
+static uint8_t *read_small_file(const char *path, size_t max_bytes, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0 || (size_t)sz > max_bytes || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1U);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0U;
+    fclose(f);
+    if (got != (size_t)sz) { free(buf); return NULL; }
+    buf[got] = 0;
+    *out_len = got;
+    return buf;
+}
+
+static void http_send_all(int fd, const char *status, const char *ctype,
+                          const uint8_t *body, size_t body_len) {
+    char hdr[384];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                     "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+                     status, ctype, body_len);
+    if (n <= 0 || (size_t)n >= sizeof(hdr)) return;
+    size_t off = 0;
+    while (off < (size_t)n) {
+        ssize_t w = send(fd, hdr + off, (size_t)n - off, 0);
+        if (w <= 0) return;
+        off += (size_t)w;
+    }
+    off = 0;
+    while (off < body_len) {
+        ssize_t w = send(fd, body + off, body_len - off, 0);
+        if (w <= 0) return;
+        off += (size_t)w;
+    }
+}
+
+static void handle_devtools_client(int cfd, const char *html_path, const char *json_path) {
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char req[1024];
+    ssize_t got = recv(cfd, req, sizeof(req) - 1U, 0);
+    if (got <= 0) return;
+    req[got] = '\0';
+    if (strncmp(req, "GET / ", 6) == 0 || strncmp(req, "GET /index.html ", 16) == 0) {
+        size_t len = 0;
+        uint8_t *b = read_small_file(html_path, 4U * 1024U * 1024U, &len);
+        if (!b) {
+            const char *e = "not found\n";
+            http_send_all(cfd, "404 Not Found", "text/plain", (const uint8_t *)e, strlen(e));
+        } else {
+            http_send_all(cfd, "200 OK", "text/html; charset=utf-8", b, len);
+            free(b);
+        }
+    } else if (strncmp(req, "GET /api/snapshot ", 18) == 0) {
+        size_t len = 0;
+        uint8_t *b = read_small_file(json_path, 4U * 1024U * 1024U, &len);
+        if (!b) {
+            const char *e = "{}\n";
+            http_send_all(cfd, "200 OK", "application/json", (const uint8_t *)e, strlen(e));
+        } else {
+            http_send_all(cfd, "200 OK", "application/json", b, len);
+            free(b);
+        }
+    } else if (strncmp(req, "POST /api/scrub?turn=", 21) == 0) {
+        const char *p = req + 21;
+        char *ep = NULL;
+        unsigned long turn = strtoul(p, &ep, 10);
+        if (ep == p || (*ep != ' ' && *ep != '&' && *ep != '\r' && *ep != '\n') || turn >= 64UL) {
+            const char *e = "{\"error\":\"invalid turn\"}\n";
+            http_send_all(cfd, "400 Bad Request", "application/json", (const uint8_t *)e, strlen(e));
+        } else {
+            printf("SCRUB %lu\n", turn);
+            fflush(stdout);
+            char ok[64];
+            int k = snprintf(ok, sizeof(ok), "{\"scrubbed\":%lu}\n", turn);
+            if (k > 0) http_send_all(cfd, "200 OK", "application/json", (const uint8_t *)ok, (size_t)k);
+        }
+    } else {
+        const char *e = "not found\n";
+        http_send_all(cfd, "404 Not Found", "text/plain", (const uint8_t *)e, strlen(e));
+    }
+}
+
+static int devtools_http(unsigned port, const char *html_path, const char *json_path) {
+    int listener = loopback(port, true);
+    if (listener < 0) { perror("mobile dev: devtools-http bind loopback"); return 1; }
+    struct sockaddr_in addr;
+    socklen_t size = sizeof(addr);
+    if (getsockname(listener, (struct sockaddr *)&addr, &size) != 0) {
+        close(listener);
+        return 1;
+    }
+    printf("LISTEN %u\n", (unsigned)ntohs(addr.sin_port));
+    fflush(stdout);
+    for (;;) {
+        struct pollfd fds[2];
+        fds[0].fd = STDIN_FILENO; fds[0].events = POLLIN; fds[0].revents = 0;
+        fds[1].fd = listener;     fds[1].events = POLLIN; fds[1].revents = 0;
+        int ready = poll(fds, 2, -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            char c = 0;
+            ssize_t r = read(STDIN_FILENO, &c, 1);
+            if (r <= 0 || c == 'Q') break;
+        }
+        if (fds[1].revents & POLLIN) {
+            int cfd = accept(listener, NULL, NULL);
+            if (cfd >= 0) {
+                handle_devtools_client(cfd, html_path, json_path);
+                close(cfd);
+            }
+        }
+    }
+    close(listener);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     char *end;
@@ -1397,6 +1524,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc == 4 && strcmp(argv[1], "bridge") == 0) return bridge((unsigned)port, argv[3]);
     if (argc == 5 && port && strcmp(argv[1], "host") == 0) return headless((unsigned)port, argv[3], argv[4]);
+    if (argc == 5 && strcmp(argv[1], "devtools-http") == 0) return devtools_http((unsigned)port, argv[3], argv[4]);
     if (strcmp(argv[1], "push-hub") == 0) return push_hub_main((unsigned)port, argc, argv);
     return 2;
 }
