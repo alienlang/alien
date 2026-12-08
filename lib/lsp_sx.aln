@@ -356,7 +356,7 @@
     (if (fx> depth 256)
       ps
       (match x
-        ((SList _ _ ks) (fb-kids ks cx name (fb-here x ks (if (null ks) "" (sx-sym (car ks))) (length ks) cx name ps nil) depth nil))
+        ((SList _ _ ks) (fb-kids ks cx name (fb-here x ks (if (null ks) "" (sx-sym (car ks))) (length ks) cx name ps) depth nil))
         ((SVec _ _ ks) (fb-kids ks cx name ps depth nil))
         ((SQuote _ _ _ y)
          (let* ((b (fb-split ps (fx- (sx-start y) 1) nil))
@@ -364,12 +364,82 @@
            (append (car b) (append (fb-node y cx name (car i) (fx+ depth 1)) (cdr i)))))
         (_ ps))))
 
-  ;; The pairs with the binder list node x introduces at each offset (head and kid count computed once per node).
-  (def- fb-here ((x Sx) (ks (list Sx)) (head str) (n i64) (cx (fn (str) bool)) (name str) (ps (list (pair i64 LB)))
-                 (acc (list (pair i64 LB)))) -> (list (pair i64 LB))
-    (if (null ps)
-      (reverse acc)
-      (fb-here x ks head n cx name (cdr ps) (cons (cons (car (car ps)) (binder-here x ks head n cx name (car (car ps)) (cdr (car ps)))) acc))))
+  ;; The pairs with the binder list node x (kids ks, head symbol head, n kids) introduces at each offset, as binder-here
+  ;; finds it: the parameter, binding or clause list is scanned once per node and merged with the sorted pairs, so a
+  ;; wide let, match or parameter list stays linear; the pairs come back unchanged when nothing there binds name.
+  (def- fb-here ((x Sx) (ks (list Sx)) (head str) (n i64) (cx (fn (str) bool)) (name str) (ps (list (pair i64 LB))))
+    -> (list (pair i64 LB))
+    (cond
+      ((and (fx>= n 3) (or (equal head "def") (equal head "def-") (equal head "defun") (equal head "defun-local")
+                           (equal head "defmacro")))
+       (let ((pl (car (cdr (cdr ks))))) (fb-set ps (sx-start pl) 0 -1 (params-bind (sx-kids pl) name x "parameter" (lb-none)) nil)))
+      ((and (fx>= n 2) (equal head "lambda"))
+       (let ((pl (car (cdr ks)))) (fb-set ps (sx-start pl) 0 -1 (params-bind (sx-kids pl) name x "parameter" (lb-none)) nil)))
+      ((and (fx>= n 2) (or (equal head "let") (equal head "let*") (equal head "par-let")))
+       (let* ((bs (car (cdr ks)))
+              (seq (equal head "let*"))
+              (rms (let-ms (sx-kids bs) name x nil)))
+         (if (null rms) ps (fb-let (reverse rms) (sx-end bs) seq (if seq (lb-none) (cdr (car rms))) ps nil))))
+      ((and (fx>= n 3) (or (equal head "bind") (equal head "mv-let")))
+       (let ((vs (car (cdr ks))))
+         (fb-set ps (sx-end (car (cdr (cdr ks)))) (sx-start vs) (sx-end vs)
+           (params-bind (sx-kids vs) name x "multiple-value binding" (lb-none)) nil)))
+      ((and (fx>= n 3) (equal head "match")) (fb-match (cdr (cdr ks)) cx name ps nil))
+      (t ps)))
+
+  ;; The pairs with binder lb (when found) at the offsets from from on or inside [a, b]; acc is reversed.
+  (def- fb-set ((ps (list (pair i64 LB))) (from i64) (a i64) (b i64) (lb LB) (acc (list (pair i64 LB)))) -> (list (pair i64 LB))
+    (cond
+      ((or (null ps) (not (lb-found lb))) (rev-onto acc ps))
+      ((or (fx>= (car (car ps)) from) (and (fx>= (car (car ps)) a) (fx<= (car (car ps)) b)))
+       (fb-set (cdr ps) from a b lb (cons (cons (car (car ps)) lb) acc)))
+      (t (fb-set (cdr ps) from a b lb (cons (car ps) acc)))))
+
+  ;; (binding end . binder) of every let binding named name, last binding first.
+  (def- let-ms ((xs (list Sx)) (name str) (scope Sx) (acc (list (pair i64 LB)))) -> (list (pair i64 LB))
+    (if (null xs)
+      acc
+      (let-ms (cdr xs) name scope
+        (match (if (and (sx-list-p (car xs)) (not (null (sx-kids (car xs))))) (binder-node (car (sx-kids (car xs)))) (r/None))
+          ((r/Some nd)
+           (if (equal (sx-sym nd) name)
+             (cons (cons (sx-end (car xs)) (make-lb t (sx-start nd) (sx-end nd) (sx-start scope) (sx-end scope) "let binding")) acc)
+             acc))
+          (_ acc)))))
+
+  ;; The pairs with the let bindings ms (in order, from let-ms) applied as let-bind does: an offset inside a binder name
+  ;; takes it, else prev when visible (let*: the last binding ended at or before the offset; let and par-let: the last
+  ;; binding, once the binding list ending at bend is behind), else its own binder.
+  (def- fb-let ((ms (list (pair i64 LB))) (bend i64) (seq bool) (prev LB) (ps (list (pair i64 LB))) (acc (list (pair i64 LB))))
+    -> (list (pair i64 LB))
+    (cond
+      ((null ps) (reverse acc))
+      ((and (not (null ms)) (if seq (fx<= (car (car ms)) (car (car ps))) (fx< (lb-e (cdr (car ms))) (car (car ps)))))
+       (fb-let (cdr ms) bend seq (if seq (cdr (car ms)) prev) ps acc))
+      (t (let ((o (car (car ps))))
+           (fb-let ms bend seq prev (cdr ps)
+             (cons (cons o (cond ((and (not seq) (fx>= o bend)) prev)
+                                 ((and (not (null ms)) (fx>= o (lb-s (cdr (car ms)))) (fx<= o (lb-e (cdr (car ms))))) (cdr (car ms)))
+                                 ((and seq (lb-found prev)) prev)
+                                 (t (cdr (car ps)))))
+                   acc))))))
+
+  ;; The pairs with match clauses cls applied: each run of offsets inside a clause (the first list clause spanning it,
+  ;; as match-clause-at finds) takes the binder of name in that clause's pattern when there is one; acc is reversed.
+  (def- fb-match ((cls (list Sx)) (cx (fn (str) bool)) (name str) (ps (list (pair i64 LB))) (acc (list (pair i64 LB))))
+    -> (list (pair i64 LB))
+    (cond
+      ((null ps) (reverse acc))
+      ((null cls) (rev-onto acc ps))
+      ((or (null (sx-kids (car cls))) (fx< (sx-end (car cls)) (car (car ps)))) (fb-match (cdr cls) cx name ps acc))
+      ((fx> (sx-start (car cls)) (car (car ps))) (fb-match cls cx name (cdr ps) (cons (car ps) acc)))
+      (t (let ((sp (fb-split ps (sx-end (car cls)) nil))
+               (lb (pat-bind (car (sx-kids (car cls))) cx name (car cls) (lb-none))))
+           (fb-match (cdr cls) cx name (cdr sp) (if (lb-found lb) (fb-put (car sp) lb acc) (rev-onto (car sp) acc)))))))
+
+  ;; The pairs with binder lb, consed onto acc in reverse.
+  (def- fb-put ((ps (list (pair i64 LB))) (lb LB) (acc (list (pair i64 LB)))) -> (list (pair i64 LB))
+    (if (null ps) acc (fb-put (cdr ps) lb (cons (cons (car (car ps)) lb) acc))))
 
   ;; local-kids over the pairs: each run of offsets descends into the first kid spanning it; acc is reversed.
   (def- fb-kids ((ks (list Sx)) (cx (fn (str) bool)) (name str) (ps (list (pair i64 LB))) (depth i64) (acc (list (pair i64 LB))))
