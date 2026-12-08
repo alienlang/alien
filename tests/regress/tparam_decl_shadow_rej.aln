@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; A declared struct's accessor keeps its parameter type next to a generic struct whose header parameter has the
+;; struct's name, so a wrong argument is a static type error (it used to be read as a type variable).
+(struct Foo ((a i64)))
+(struct (Bx foo) ((v foo)))
+
+;; Passes an i64 where the accessor expects a Foo.
+(def main () -> i64 (Foo-a 5))

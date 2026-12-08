@@ -550,14 +550,14 @@
     nil))
 
 ;; Mirrors xa-mac-mat-resolve: (data-record . type-args) for a column type naming a declared ADT; a type parameter
-;; (any generic struct/data tparam or the definition's own), a builtin, a struct, an alias-wrapped `(struct Name)` or an
-;; unknown (0) type is an open domain (nil).
+;; (the definition's own, or a generic struct/data tparam no declared nullary type of the same name shadows), a builtin,
+;; a struct, an alias-wrapped `(struct Name)` or an unknown (0) type is an open domain (nil).
 (def xae-smv-resolve (rt tbl fntps)
   (cond
     ((null rt) nil)
     ((symbolp rt)
      (let ((s (string-downcase (str rt))))
-       (if (or (has (get tbl " tp") s) (has fntps s))
+       (if (or (and (has (get tbl " tp") s) (not (equal (get tbl (cat "n:" s)) 0))) (has fntps s))
          nil
          (let ((d (get tbl (cat "d:" s)))) (if (null d) nil (cons d nil))))))
     ((and (pairp rt) (symbolp (car rt)) (not (null (car rt))) (xae-proper-list-p rt))
