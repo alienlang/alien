@@ -82,6 +82,11 @@
 (def xa-x64-mir-w13-reserved-err (op)
   (error (cat "Unsupported x86-64 MIR opcode (reserved for W13-D): " (str op))))
 
+;; Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
+;; negative id): their catch-all arms used to size it as 3 bytes, encode it as the 0xF7 unary `idiv` and print `imul`.
+(def xa-x64-mir-unknown-err (op)
+  (error (cat "Unknown x86-64 MIR opcode: " (str op))))
+
 ;; Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
 (def xa-op-id-a ((op str)) -> i64
   (cond
@@ -2553,7 +2558,9 @@
     (67 (xa-cat3 "  sar " (xa-reg-name (nth 1 ins)) ", cl\n"))
     (68 "  rdtsc\n")
     (69 (xa-cat5 "  popcnt " (xa-reg-name (nth 1 ins)) ", " (xa-reg-name (nth 2 ins)) "\n"))
-    (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))
+    ((22 23 24 25 26 27 28 29 30 37)
+     (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))
+    (else (xa-x64-mir-unknown-err op))))
 
 ;; Renders GAS lines for mid opcodes (shifts, calls, 32-bit ops and SSE2 scalar ops).
 (def- xa-gas-inst-mid (op ins)
@@ -2608,7 +2615,7 @@
     (117 (xa-gas-xx "  cvtsd2ss " (nth 1 ins) (nth 2 ins)))
     (118 (xa-gas-xx "  addss " (nth 1 ins) (nth 2 ins)))
     (119 (xa-gas-xx "  mulss " (nth 1 ins) (nth 2 ins)))
-    (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))
+    (else (xa-x64-mir-unknown-err op))))
 
 ;; Renders GAS lines for high opcodes (AVX, packed, SHA-NI, GS-base and setcc ops).
 (def- xa-gas-inst-high (op ins)
@@ -2706,7 +2713,8 @@
     (214 (xa-cat5 "  vsqrtpd " (xa-ymm-name (nth 1 ins)) ", " (xa-ymm-name (nth 2 ins)) "\n"))
     (186 (case (nth 1 ins) (0 "  lfence\n") (1 "  sfence\n") (2 "  mfence\n")
            (else (error (cat "xa-gas-inst: invalid fence kind: " (str (nth 1 ins)))))))
-    (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))
+    (182 (error "xa-gas-inst: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object"))
+    (else (xa-x64-mir-unknown-err op))))
 
 ;; Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.
 (def xa-gas-inst (ins)
@@ -2944,7 +2952,8 @@
     (157
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 7 6))
     (163 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 3 2))
-    (else 3)))
+    ((1 22 23 24 25 26 27 28 29 30 55 56 57 58 61 62 63 64 65 66 67 182) 3)
+    (else (xa-x64-mir-unknown-err (car ins)))))
 
 ;; Return encoded byte size of push imm (2 bytes for i8, 5 bytes for i32).
 (def xa-pushi-size (imm) (if (xa-i8-fits imm) 2 5))
@@ -3115,7 +3124,8 @@
     (77 (xa-enc-imulrri-raw (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (78 (xa-enc-bsf-raw (nth 1 ins) (nth 2 ins) acc))
     (79 (xa-enc-pfx-rexw-xr-raw 102 110 (nth 1 ins) (nth 2 ins) acc))
-    (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
+    ((61 62 63 64 65 66) (xa-enc-unary-raw op (nth 1 ins) acc))
+    (else (xa-x64-mir-unknown-err op)))))
 
 ;; Encodes mid opcodes (GS, locks, SSE2 scalar, VEX and indexed ops) into packed byte chunks.
 (def- xa-enc-inst-raw-mid (ins vaddr lbls acc)
@@ -3171,7 +3181,7 @@
     (127 (xa-enc-vex-ymem-pp-raw 1 2 111 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (128 (xa-enc-vex-ymem-pp-raw 1 2 127 (nth 3 ins) (nth 1 ins) (nth 2 ins) acc))
     (129 (xa-enc-vex-yyy-pp-raw 1 1 0 254 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
-    (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
+    (else (xa-x64-mir-unknown-err op)))))
 
 ;; Encodes high opcodes (32-bit, AVX, SHA-NI and GS-base ops) into packed byte chunks.
 (def- xa-enc-inst-raw-high (ins vaddr lbls acc)
@@ -3267,7 +3277,7 @@
     (189 (xa-enc-tzcnt-raw (nth 1 ins) (nth 2 ins) acc))
     (191 (xa-push-nops-raw (xa-align32-op-pad ins vaddr) acc))
     (190 (xa-enc-idxop-disp-raw 1 (xa-alu-rr-opcode (nth 5 ins)) (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (nth 4 ins) acc))
-    (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
+    (else (xa-x64-mir-unknown-err op)))))
 
 ;; Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
 ;; Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
@@ -260556,20 +260566,26 @@ NG U2 ^ !NG0 xA8w
          (nt (if (xa-trat-proj-p proj ctx) (xa-trat-normalize proj ctx nil) proj)))
     (if (equal nt proj) nil (cons aname nt))))
 
-;; Name of the thunk serving one slot of a pack of receiver type `c`.
-(def xa-trdyn-thunk-name (tlow comp m)
-  (cat "__xat_dyn_" (cat (xa-tr-zenc tlow) (cat "_" (cat (xa-tr-zenc comp) (cat "_" (xa-tr-zenc (xa-tr-base-name m))))))))
+;; Name of the thunk serving slot method `m` of trait `tlow` in a pack of receiver component `comp` into nominal `nm`.
+;; The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
+;; `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
+;; `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+(def xa-trdyn-thunk-name (nm tlow comp m)
+  (let ((tail (cat (xa-tr-zenc tlow) (cat "_" (cat (xa-tr-zenc comp) (cat "_" (xa-tr-zenc (xa-tr-base-name m))))))))
+    (if (equal nm (xa-trdyn-nom-name tlow nil))
+      (cat "__xat_dyn_" tail)
+      (cat "__xat_dyn__" (cat (xa-tr-zenc (sub nm 5 (len nm))) (cat "_" tail))))))
 
 ;; Typed thunk parameters `((p1 A1) ...)`.
 (def xa-trdyn-thunk-ps (tys i acc)
   (if (null tys) (reverse acc) (xa-trdyn-thunk-ps (cdr tys) (+ i 1) (cons (list (sym (cat "__xa_dyn_p" (str i))) (car tys)) acc))))
 
-;; Builds (once per unit) and rewrites the thunk of one slot: a private `def-` taking the dyn value and the
-;; method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
+;; Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
+;; the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
 ;; receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
 (def xa-trdyn-thunk (ent c dt nm binds ctx st)
   (let* ((comp (xa-trmp-tuple-comp (list c) nil))
-         (name (xa-trdyn-thunk-name (car ent) comp (nth 0 (cdr ent))))
+         (name (xa-trdyn-thunk-name nm (car ent) comp (nth 0 (cdr ent))))
          (key (cat "dth:" name)))
     (if (xa-sb-has-p key (nth 0 st))
       (cons name st)
@@ -313354,8 +313370,16 @@ NG U2 ^ !NG0 xA8w
          (b3 (if (and (xa-w13-st-raises-p (lambda () (xa-inst-size (list 217 0 1) 0)) "reserved for W13-D")
                       (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 226 0 1 0) 0 (map) nil)) "reserved for W13-D")
                       (xa-w13-st-raises-p (lambda () (xa-gas-inst (list 215 0 1 2))) "reserved for W13-D"))
-               b2 (cons 'mir-reject b2))))
-    (xa-w13-st-hook-checks (xa-w13-st-layout-checks b3))))
+               b2 (cons 'mir-reject b2)))
+         (b4 (if (and (xa-w13-st-raises-p (lambda () (xa-inst-size (list 227 0 1) 0)) "Unknown x86-64 MIR opcode: 227")
+                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 227 0 1 0) 0 (map) nil)) "Unknown x86-64 MIR opcode")
+                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 146 0 1) 0 (map) nil)) "Unknown x86-64 MIR opcode")
+                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list -1 0) 0 (map) nil)) "Unknown x86-64 MIR opcode")
+                      (xa-w13-st-raises-p (lambda () (xa-gas-inst (list 227 0 1 2))) "Unknown x86-64 MIR opcode")
+                      (fx= (xa-inst-size (list 66 1) 0) 3) (fx= (xa-enc-chunks-len (xa-enc-inst-raw (list 66 1) 0 (map) nil) 0) 3)
+                      (equal (xa-gas-inst (list 37 1 2)) "  imul rcx, rdx\n"))
+               b3 (cons 'mir-unknown b3))))
+    (xa-w13-st-hook-checks (xa-w13-st-layout-checks b4))))
 
 ;; Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
 (def xa-w13-st-layout-checks (bad)
@@ -313419,8 +313443,8 @@ NG U2 ^ !NG0 xA8w
   (if (fx<= n 0) acc (xa-w13-st-nils (fx- n 1) (cons nil acc))))
 
 ;; W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
-;; clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, and the ABI layout stub
-;; reproduces today's conventions. Returns t or raises with the failing labels.
+;; clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, an unassigned MIR opcode fails
+;; closed, and the ABI layout stub reproduces today's conventions. Returns t or raises with the failing labels.
 (def xa-w13-scaffold-selftest () (!io !try)
   (let ((bad (xa-w13-st-be-checks (xa-w13-st-air-checks nil))))
     (if (null bad) t (error (cat "W13-0 scaffold selftest failed: " (format-sexp (reverse bad)))))))

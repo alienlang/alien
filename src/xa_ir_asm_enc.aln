@@ -126,7 +126,8 @@
     (157
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 7 6))
     (163 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 3 2))
-    (else 3)))
+    ((1 22 23 24 25 26 27 28 29 30 55 56 57 58 61 62 63 64 65 66 67 182) 3)
+    (else (xa-x64-mir-unknown-err (car ins)))))
 
 ;; Return encoded byte size of push imm (2 bytes for i8, 5 bytes for i32).
 (def xa-pushi-size (imm) (if (xa-i8-fits imm) 2 5))
@@ -297,7 +298,8 @@
     (77 (xa-enc-imulrri-raw (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (78 (xa-enc-bsf-raw (nth 1 ins) (nth 2 ins) acc))
     (79 (xa-enc-pfx-rexw-xr-raw 102 110 (nth 1 ins) (nth 2 ins) acc))
-    (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
+    ((61 62 63 64 65 66) (xa-enc-unary-raw op (nth 1 ins) acc))
+    (else (xa-x64-mir-unknown-err op)))))
 
 ;; Encodes mid opcodes (GS, locks, SSE2 scalar, VEX and indexed ops) into packed byte chunks.
 (def- xa-enc-inst-raw-mid (ins vaddr lbls acc)
@@ -353,7 +355,7 @@
     (127 (xa-enc-vex-ymem-pp-raw 1 2 111 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (128 (xa-enc-vex-ymem-pp-raw 1 2 127 (nth 3 ins) (nth 1 ins) (nth 2 ins) acc))
     (129 (xa-enc-vex-yyy-pp-raw 1 1 0 254 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
-    (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
+    (else (xa-x64-mir-unknown-err op)))))
 
 ;; Encodes high opcodes (32-bit, AVX, SHA-NI and GS-base ops) into packed byte chunks.
 (def- xa-enc-inst-raw-high (ins vaddr lbls acc)
@@ -449,7 +451,7 @@
     (189 (xa-enc-tzcnt-raw (nth 1 ins) (nth 2 ins) acc))
     (191 (xa-push-nops-raw (xa-align32-op-pad ins vaddr) acc))
     (190 (xa-enc-idxop-disp-raw 1 (xa-alu-rr-opcode (nth 5 ins)) (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (nth 4 ins) acc))
-    (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
+    (else (xa-x64-mir-unknown-err op)))))
 
 ;; Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
 ;; Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
