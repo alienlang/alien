@@ -2649,7 +2649,10 @@ pub fn xa_air_l_cw_run(ks: Val, vs: Val, ctx: Val) -> Val {
             xa_air_l_cw_run(xa_air_l_cw_push_seq(nth(2, fr), head(br), rem), tail(vs), tail(br))
         } else if al_eq(tag, sym("thread")) {
             xa_air_l_cw_thread(nth(1, fr), nth(2, fr), rem, vs, ctx)
-        } else if (al_eq(tag, sym("rput")) || al_eq(tag, sym("rget")) || al_eq(tag, sym("rlit"))) {
+        } else if (al_eq(tag, sym("rput")) ||
+            al_eq(tag, sym("rget")) ||
+            al_eq(tag, sym("rlit")) ||
+            al_eq(tag, sym("vop"))) {
             let r = xa_rec_cw_step(fr, vs, ctx);
             xa_air_l_cw_run(rem, head(r), tail(r))
         } else {
@@ -3190,7 +3193,7 @@ pub fn xa_air_l_cw_dropped_kst(rnames: Val, cg: Val, proofs: Val, acc: Val) -> V
         } else {
             None
         };
-        let nacc = (if numberp(pl) { cons(vec![pn, 104, pl], xa_append_fast(sacc, acc)) } else { (if (!oknd.is_none()) { cons(vec![pn, sym("opt"), oknd], acc) } else { acc }) });
+        let nacc = (if numberp(pl) { cons(vec![pn, sym("vs"), cons(104, pl)], cons(vec![pn, 104, pl], xa_append_fast(sacc, acc))) } else { (if (!oknd.is_none()) { cons(vec![pn, sym("opt"), oknd], acc) } else { xa_vlin_sv_cw_dropped_vs(pn, g, ok, acc) }) });
         xa_air_l_cw_dropped_kst(tail(rnames), tail(cg), (if pairp(proofs) { tail(proofs) } else { None }), nacc)
     }
 }
@@ -4203,7 +4206,7 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
     let fn_sigs = nth(0, sd);
     let defs = nth(1, sd);
     if ((!xa_cmod_trace_fn(cmod).is_none()) || al_truthy(&(xa_cmod_no_typecheck_p(cmod)))) {
-        vec![fn_sigs, xa_air_l_cw_strip_defs(defs, None)]
+        vec![fn_sigs, xa_vlin_sv_strip_defs(defs, cmod)]
     } else {
         let locals = xa_cmod_xcmlocals(cmod);
         let exports = xa_air_l_cw_export_set(xa_cmod_xcmexports(cmod), HashMap::new());
@@ -4215,7 +4218,7 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
         };
         let cands = xa_air_l_dual_merge(map_keys(dset), dset, cands0);
         if ((cands.len() == 0) && (!(al_truthy(&(xa_air_l_cw_any_retguard_p(defs, tfn)))))) {
-            vec![fn_sigs, xa_air_l_cw_strip_defs(defs, None)]
+            vec![fn_sigs, xa_vlin_sv_strip_defs(defs, cmod)]
         } else {
             let sqs = xa_air_l_cw_setq_sets(defs, None);
             let sr = xa_cwh_solve(defs, sqs, cands, fn_sigs, xa_cwh_elig(defs, locals, exports, tfn, HashMap::new()));

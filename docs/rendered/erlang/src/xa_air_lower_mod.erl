@@ -3117,7 +3117,7 @@ xa_air_l_cw_run(Ks, Vs, Ctx) ->
                                                                                 xa_air_l_cw_run(xa_air_l_cw_push_seq(al_nth(2, Fr), al_car(Br_2), Rem), al_cdr(Vs), al_cdr(Br_2));
                                                                                 false -> case (Tag =:= thread) of
                                                                                     true -> xa_air_l_cw_thread(al_nth(1, Fr), al_nth(2, Fr), Rem, Vs, Ctx);
-                                                                                    false -> case ((Tag =:= rput) orelse (Tag =:= rget) orelse (Tag =:= rlit)) of
+                                                                                    false -> case ((Tag =:= rput) orelse (Tag =:= rget) orelse (Tag =:= rlit) orelse (Tag =:= vop)) of
                                                                                         true -> R = xa_rec_cw_step(Fr, Vs, Ctx),
                                                                                         xa_air_l_cw_run(Rem, al_car(R), al_cdr(R));
                                                                                         false -> xa_air_l_cw_run(Rem, Vs, Ctx)
@@ -3799,10 +3799,10 @@ xa_air_l_cw_dropped_kst(Rnames, Cg, Proofs, Acc) ->
                 false -> nil
             end,
             Nacc = case is_number(Pl) of
-                true -> al_cons([Pn, 104, Pl], xa_append_fast(Sacc, Acc));
+                true -> [[Pn, vs, al_cons(104, Pl)] | al_cons([Pn, 104, Pl], xa_append_fast(Sacc, Acc))];
                 false -> case (not (Oknd =:= nil orelse Oknd =:= [])) of
                     true -> al_cons([Pn, opt, Oknd], Acc);
-                    false -> Acc
+                    false -> xa_vlin_sv_cw_dropped_vs(Pn, G, Ok, Acc)
                 end
             end,
             xa_air_l_cw_dropped_kst(
@@ -5059,7 +5059,7 @@ xa_air_l_cw_apply(Sd, Cmod, Tfn) ->
     FnSigs = al_nth(0, Sd),
     Defs = al_nth(1, Sd),
     case ((not al_null(xa_cmod_trace_fn(Cmod))) orelse al_truthy(xa_cmod_no_typecheck_p(Cmod))) of
-        true -> [FnSigs, xa_air_l_cw_strip_defs(Defs, nil)];
+        true -> [FnSigs, xa_vlin_sv_strip_defs(Defs, Cmod)];
         false ->
             Locals = xa_cmod_xcmlocals(Cmod),
             Exports = xa_air_l_cw_export_set(xa_cmod_xcmexports(Cmod), #{}),
@@ -5070,7 +5070,7 @@ xa_air_l_cw_apply(Sd, Cmod, Tfn) ->
             end,
             Cands = xa_air_l_dual_merge(maps:keys(Dset), Dset, Cands0),
             case ((al_len(Cands) =:= 0) andalso (not al_truthy(xa_air_l_cw_any_retguard_p(Defs, Tfn)))) of
-                true -> [FnSigs, xa_air_l_cw_strip_defs(Defs, nil)];
+                true -> [FnSigs, xa_vlin_sv_strip_defs(Defs, Cmod)];
                 false ->
                     Sqs = xa_air_l_cw_setq_sets(Defs, nil),
                     Sr = xa_cwh_solve(Defs, Sqs, Cands, FnSigs, xa_cwh_elig(Defs, Locals, Exports, Tfn, #{})),
