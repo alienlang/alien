@@ -1864,7 +1864,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+/// Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, div-r32, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
 /// neg and not keep their operand's region set (a double negation is the pointer again).
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xcb_step_unary(XaiCfgMap c, auto st, auto ins, int64_t idx) {
   const auto op = al_nth(int64_t{0}, ins);
@@ -1899,23 +1899,24 @@ inline std::string al_read_file(const std::string&) { return {}; }
       al_or(al_at_c<0>(xcb_flags(st)), [&]() -> AlVal { return xct_s(hi); }),
       nullptr
     ), int64_t{0}, nullptr);
-  } else if ((op == int64_t{65}) || (op == int64_t{66})) {
+  } else if ((op == int64_t{65}) || (op == int64_t{66}) || (op == int64_t{238})) {
     const auto avs = al_list(
       xcb_reg(st, int64_t{0}),
       xcb_reg(st, int64_t{2}),
       xcb_reg(st, al_nth(int64_t{1}, ins))
     );
-    const auto r = xct_data(avs);
-    const auto c1 = [&]() -> AlVal {
-      if (al_truthy(xct_s(r))) {
-        return xct_viol(
-          c,
-          al_cat(xcb_where(c, idx), ": secret operand to variable-latency ", ((op == int64_t{65}) ? "div" : "idiv"))
-        );
+    const auto r0 = xct_data(avs);
+    const auto r = al_if((op == int64_t{238}), [&]() { return xct_zext(r0, int64_t{32}); }, [&]() { return r0; });
+    const auto nm = [&]() -> AlVal {
+      if (op == int64_t{65}) {
+        return "div";
+      } else if (op == int64_t{66}) {
+        return "idiv";
       } else {
-        return c;
+        return "div-r32";
       }
     }();
+    const auto c1 = al_if(al_truthy(xct_s(r)), [&]() { return xct_viol(c, al_cat(xcb_where(c, idx), ": secret operand to variable-latency ", nm)); }, [&]() { return c; });
     return std::make_tuple(c1, xcb_set_flags(
       xcb_set(xcb_set(st, int64_t{0}, r), int64_t{2}, r),
       al_or(al_at_c<0>(xcb_flags(st)), [&]() -> AlVal { return xct_s(r); }),
@@ -3699,6 +3700,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       int64_t{64},
       int64_t{65},
       int64_t{66},
+      int64_t{238},
       int64_t{69},
       int64_t{77},
       int64_t{78},
