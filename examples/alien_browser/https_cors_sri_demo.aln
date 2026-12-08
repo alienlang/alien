@@ -56,6 +56,34 @@
 ;; single-symbol prefix codes emit zero-bit copy commands (2 MiB + 4 bytes of output, far past the cap).
 (def- br-bomb () -> str (hx "8b018041424344f9ffff01002228000800"))
 
+;; Encode a valid minimal RFC 8878 Zstandard single-segment raw-block frame (len(payload) <= 255).
+(def- make-zstd-raw ((payload str)) -> str
+  (let* ((n (len payload)) (bh (fxor 1 (fxshl n 3)))
+         ((s0 !strbuf) (strbuf-new (fx+ n 10)))
+         ((s1 !strbuf) (strbuf-push-byte! s0 40)) ((s2 !strbuf) (strbuf-push-byte! s1 181))
+         ((s3 !strbuf) (strbuf-push-byte! s2 47)) ((s4 !strbuf) (strbuf-push-byte! s3 253))
+         ((s5 !strbuf) (strbuf-push-byte! s4 32)) ((s6 !strbuf) (strbuf-push-byte! s5 (fxand n 255)))
+         ((s7 !strbuf) (strbuf-push-byte! s6 (fxand bh 255)))
+         ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fxshr bh 8) 255)))
+         ((s9 !strbuf) (strbuf-push-byte! s8 (fxand (fxshr bh 16) 255))))
+    (strbuf-to-str (strbuf-push-str! s9 payload))))
+
+;; Encode a 10-byte RFC 8878 Zstandard RLE zip-bomb (128 KiB window) expanding to `out-len` bytes of 'A'.
+(def- make-zstd-bomb ((out-len i64)) -> str
+  (let* ((bh (fxor 3 (fxshl out-len 3)))
+         ((s0 !strbuf) (strbuf-new 12))
+         ((s1 !strbuf) (strbuf-push-byte! s0 40)) ((s2 !strbuf) (strbuf-push-byte! s1 181))
+         ((s3 !strbuf) (strbuf-push-byte! s2 47)) ((s4 !strbuf) (strbuf-push-byte! s3 253))
+         ((s5 !strbuf) (strbuf-push-byte! s4 0)) ((s6 !strbuf) (strbuf-push-byte! s5 56))
+         ((s7 !strbuf) (strbuf-push-byte! s6 (fxand bh 255)))
+         ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fxshr bh 8) 255)))
+         ((s9 !strbuf) (strbuf-push-byte! s8 (fxand (fxshr bh 16) 255))))
+    (strbuf-to-str (strbuf-push-byte! s9 65))))
+
+;; Encode a 10-byte RFC 8878 Zstandard frame declaring an oversized 64 MiB window (wd = 0x80 > 8 MiB cap).
+(def- make-zstd-big-window () -> str
+  (hx "28b52ffd00800b000041"))
+
 ;; Extract request target path from raw HTTP/1.1 request head.
 (def- parse-req-path ((req str)) -> str
   (let* ((a (string-find req " " 0))
@@ -97,6 +125,20 @@
        (http-wire "200 OK"
          "Content-Type: text/plain\r\nContent-Encoding: br\r\nAccess-Control-Allow-Origin: *\r\n"
          (br-bomb)))
+      ((equal path "/zstd")
+       (if (fx< (string-find lo "accept-encoding: br," 0) 0)
+         (http-wire "406 Not Acceptable" "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n" "missing-br-ae")
+         (http-wire "200 OK"
+           "Content-Type: application/vnd.alien.aml+sexp\r\nContent-Encoding: zstd\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\n"
+           (make-zstd-raw aml-doc))))
+      ((equal path "/zstd-bomb")
+       (http-wire "200 OK"
+         "Content-Type: text/plain\r\nContent-Encoding: zstd\r\nAccess-Control-Allow-Origin: *\r\n"
+         (make-zstd-bomb 131072)))
+      ((equal path "/zstd-window")
+       (http-wire "200 OK"
+         "Content-Type: text/plain\r\nContent-Encoding: zstd\r\nAccess-Control-Allow-Origin: *\r\n"
+         (make-zstd-big-window)))
       ((equal path "/cors-ok")
        (http-wire "200 OK"
          "Content-Type: application/json\r\nAccess-Control-Allow-Origin: https://app.example\r\nAccess-Control-Allow-Credentials: true\r\nCross-Origin-Resource-Policy: cross-origin\r\n"
@@ -229,6 +271,37 @@
                                     (cors/CORS-CORS) (cors/CRED-OMIT) "" c2 3000 good-tls upol lims 3000)
                              ((res/Err e) (fx>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
                              ((res/Ok _) nil)))
+
+                         ;; 5b. Live RFC 8878 Zstd decode + Accept-Encoding: br + bomb & oversized-window defense.
+                         (check "3f. Content-Encoding: zstd decoded + Accept-Encoding: br + SRI sha256 verified"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/zstd") "https"
+                                    (cors/CORS-CORS) (cors/CRED-OMIT) sri-good c2 3000 good-tls upol lims 3000)
+                             ((res/Ok p6) (equal (nl/livefetchresp-body (nl/pooledfetchoutcome-resp (car p6))) aml-doc))
+                             ((res/Err e) (error (cat "3f zstd err: " e)))))
+                         (check "3g. hostile Zstd RLE bomb rejected before OOM"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/zstd-bomb") "https"
+                                    (cors/CORS-CORS) (cors/CRED-OMIT) "" c2 3000 good-tls upol lims 3000)
+                             ((res/Err e) (fx>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
+                             ((res/Ok _) nil)))
+                         (check "3h. oversized-window (64 MiB > 8 MiB) Zstd frame rejected before OOM"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/zstd-window") "https"
+                                    (cors/CORS-CORS) (cors/CRED-OMIT) "" c2 3000 good-tls upol lims 3000)
+                             ((res/Err e) (fx>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
+                             ((res/Ok _) nil)))
+
+                         ;; 5c. AlienNet AOSN1 backend ID & IPv4/IPv6 zone defense-in-depth checks.
+                         (check "3i. AlienNet AOSN1 backend ID == BACKEND-BROWSER-LIVE (3)"
+                           (fx= (nl/net-live-aosn1-backend-id) 3))
+                         (check "3j. AlienNet AOSN1 allows public IPv4/IPv6 + explicit loopback, denies IMDS/LAN/special-use"
+                           (and (res/ok-p (nl/net-live-aosn1-check-host-ip "example.com" "93.184.216.34" nil))
+                                (res/ok-p (nl/net-live-aosn1-check-host-ip "example.com" "2606:2800:220:1:248:1893:25c8:1946" nil))
+                                (res/ok-p (nl/net-live-aosn1-check-host-ip "localhost" "127.0.0.1" t))
+                                (res/err-p (nl/net-live-aosn1-check-host-ip "localhost" "127.0.0.1" nil))
+                                (res/err-p (nl/net-live-aosn1-check-host-ip "metadata" "169.254.169.254" t))
+                                (res/err-p (nl/net-live-aosn1-check-host-ip "lan.example" "10.0.0.1" t))
+                                (res/err-p (nl/net-live-aosn1-check-host-ip "imds6.example" "fd00:ec2::254" t))
+                                (res/err-p (nl/net-live-aosn1-check-host-ip "doc6.example" "2001:db8::1" t))
+                                (res/err-p (nl/net-live-aosn1-check-host-ip "svc.internal" "93.184.216.34" t))))
 
                          ;; 6. Cross-origin CORS CRED-INCLUDE allow, wildcard+creds deny, and CORP same-origin deny.
                          (check "4a. cross-origin CRED-INCLUDE CORS exact ACAO + ACAC:true allowed"
