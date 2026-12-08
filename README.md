@@ -125,11 +125,11 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Alternative to:** SwiftUI, Android SDK/Compose, React Native ([Details, code & live GIF](#4-mobile-alientouch) · [Guide](docs/TOUCH.md) · [Examples](examples/touch/README.md))
 - **Highlights:**
   - **iOS 26:**
-    - **0.13 ms** touch-to-frame (**63x** under the **8.33 ms** 120 Hz budget, `0.71 ms` max)
-    - **224x** faster live **104 B** `AMDP` delta push edits (**13.3 ms** vs `2.98 s` warm `swiftc`) with preserved 2.4x pinch-zoom & likes
+    - **0.13 ms** touch-to-frame (**63x** under the **8.33 ms** 120 Hz budget, `0.71 ms` max), **0.00%** 120 Hz jank (**3.34x** faster p50, **14%** faster cold start, **22.7%** less RAM vs Apple SwiftUI)
+    - **2.1 ms** cold / **0.76 ms** warm (`0.12 ms` same-theme) live **104 B** `AMDP` delta edits (**13.3 ms** in full 60 FPS video capture, **224x-3,926x** vs `swiftc`) with preserved 2.4x pinch-zoom & likes
   - **Android 15:**
-    - **0.28 ms** touch-to-frame (**30x** under the **8.33 ms** 120 Hz budget)
-    - **4,613x** faster live **104 B** `AMDP` delta push edits (**1.3 ms** total vs `5.91 s` Android SDK, **0.46 ms** incremental compile even at **25k LOC**) with structural `State` migration preserving 2.4x pinch-zoom & likes
+    - **0.28 ms** touch-to-frame (**30x** under the **8.33 ms** 120 Hz budget), **3.64x** faster cold start (`203 ms` vs `738 ms`) & **37.9%** less peak RAM (`56.1` vs `90.3 MiB`) vs Native Android SDK
+    - **4,613x** faster live **104 B** `AMDP` delta push edits (**1.3 ms** total vs `5.91 s` Android SDK, **0.46 ms** incremental compile even at **25k LOC**, **0.015 ms** across 10 modules) with structural `State` migration & **101** Lean 4 proofs
 
 <br>
 
@@ -653,7 +653,11 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
     - **0.28 ms** gesture p50 (**30x** under the **8.33 ms** 120 Hz budget)
     - **0.45 ms** 10K scroll frame time
     - **1.3 ms** (`1.28 ms`) live **104 B** `AMDP v1` TCP push edit (**4,613x** faster than Android SDK at `5.91 s`)
-  - **Scales to 25,000 LOC:** incremental per-`def` compiler (`lib/touch/inc_compile.aln`) compiles 1-function edits in **0.03 ms** on `AlienPic`, **0.22 ms** at **10k LOC**, and **0.46 ms** at **25k LOC** (**186.5x** faster than cold), with structural `State` field-name auto-migration (`0` view resets) and deterministic `AMEV` gesture-tape replay.
+  - **App-level production shootout (`AlienPic` Release vs Native SDKs):**
+    - **iOS 26 (M1):** **156.0 ms** vs `178.1 ms` cold-start TTFF (**1.14x** faster), **38.1 MiB** vs `49.2 MiB` peak RAM (**22.7%** less), **0.23 ms** vs `0.75 ms` 240-frame p50 (**3.34x** faster), **0.00%** vs `0.83%` 120 Hz jank, and **2.12 ms** cold / **0.76 ms** warm (`0.12 ms` same-theme) `104 B AMDP` reload.
+    - **Android 15 (SDK 35):** **203 ms** vs `738 ms` cold-start TTFF (**3.64x** faster), **56.1 MiB** vs `90.3 MiB` peak PSS (**37.9%** less), `0.43 ms` p50 / `7.83 ms` p99 UI-thread frames (under 120 Hz budget even at p99).
+  - **120 Hz physics, consumer primitives & 101 Lean 4 proofs:** freestanding `am_anim` runs **64 simultaneous springs/decays/heroes in `9.99 us`** (`0.15%` of 120 Hz budget); `touch.primitives` adds virtualized 10K 2D grid/masonry, sticky headers, multiline UTF-8/emoji wrapping, 0-alloc gesture reducers & VoiceOver/TalkBack/ARIA auditing; `touch.bridges` offers opt-in 0-bloat mobile pillar hooks; **101/101** Init-only zero-sorry Lean 4 proofs.
+  - **Scales to 25,000 LOC & live browser Playground:** incremental per-`def` + multi-file compiler (`lib/touch/inc_compile.aln`) compiles 1-function edits in **0.015 ms** (10-module app), **0.03 ms** (`AlienPic`), **0.22 ms** (10k LOC), and **0.46 ms** (25k LOC, **186.5x** vs cold), with structural `State` auto-migration (`0` view resets) and deterministic `AmDevTape` gesture-tape replay on iOS, Android, and Web (`https://yariv.github.io/alien/playground/`).
 - **Compact, deterministic & safe:**
   - **<= 512 KiB** widget slab, integer fixed-point flexbox, zero JS bridge, and checked `--strict-types --caps none` frontend.
   - Fuel-bounded `AMBC v1` bytecode for instant stateful hot reload (preserves zoom & likes, zero W^X JIT), plus C11 and [Direct ARM64 AOT](docs/TOUCH-WAVE3.md).
