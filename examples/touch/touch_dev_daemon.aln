@@ -1,0 +1,131 @@
+#!/usr/bin/env alien-run
+;;; examples/touch/touch_dev_daemon.aln -- Sub-5 ms In-the-Zone resident dev daemon.
+;;; Keeps touch.inc_compile IncSession hot in RAM, wakes on kernel inotify/kqueue
+;;; events from touch_dev_posix push-hub, compiles touched functions in <0.5 ms,
+;;; and broadcasts AMDV v1 frames (FULL_AMBC, DELTA_AMDP, or non-destructive
+;;; DIAG_ERR) to all connected iOS / Android / Web dev hosts over persistent TCP.
+;;;
+;;; Usage:
+;;;   ./build/alien --file examples/touch/touch_dev_daemon.aln --lib-dir lib -O2 --bin /tmp/touch_dev_daemon
+;;;   /tmp/touch_dev_daemon APP.aln --port 8765 --tool /path/to/touch_dev_posix [--delta] [--once]
+
+(import sh :as sh)
+(import str :as s)
+(import touch.inc_compile :as ic)
+
+(def- AMDV-FULL () -> i64 1)
+(def- AMDV-DELTA () -> i64 2)
+(def- AMDV-DIAG () -> i64 3)
+
+(def- arg-val ((argv (list str)) (flag str) (default str)) -> str
+  (cond
+    ((null argv) default)
+    ((and (equal (car argv) flag) (not (null (cdr argv)))) (cadr argv))
+    (t (arg-val (cdr argv) flag default))))
+
+(def- has-flag ((argv (list str)) (flag str)) -> bool
+  (cond
+    ((null argv) nil)
+    ((equal (car argv) flag) t)
+    (t (has-flag (cdr argv) flag))))
+
+(def- mode-name ((m i64)) -> str
+  (cond
+    ((= m (ic/INC-MODE-NOOP)) "noop")
+    ((= m (ic/INC-MODE-FAST)) "fast")
+    ((= m (ic/INC-MODE-SCHEMA)) "schema")
+    (t "full")))
+
+;; Read until the OK ack line, remembering any interleaved rapid-save W event.
+(def- read-ok-ack ((proc i64) (pending-w (? str))) -> (pair (? str) (? str)) (!io !exec)
+  (let ((ln (proc-read-line proc)))
+    (cond
+      ((null ln) (cons nil pending-w))
+      ((s/starts-with ln "W ") (read-ok-ack proc ln))
+      (t (cons ln pending-w)))))
+
+(def- send-frame ((proc i64) (kind i64) (seq i64) (payload str)) -> (pair (? str) (? str)) (!io !exec)
+  (let ((hdr (cat "P " (str kind) " " (str seq) " " (str (len payload)) "\n")))
+    (proc-write proc hdr)
+    (if (> (len payload) 0)
+      (proc-write proc payload)
+      nil)
+    (read-ok-ack proc nil)))
+
+(def- daemon-loop ((proc i64) (app-path str) (sess ic/IncSession) (seq i64)
+                   (once bool) (prefer-delta bool) (queued-line (? str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((line (if (null queued-line) (proc-read-line proc) queued-line)))
+    (cond
+      ((null line) 0)
+      ((s/starts-with line "W ")
+       (let* ((watch-us (sub line 2 (len line)))
+              (src (sh/read-file-or app-path ""))
+              (t0 (sys-time-ns))
+              (res (ic/inc-update sess src))
+              (compile-us (/ (- (sys-time-ns) t0) 1000)))
+         (match res
+           ((ic/IncErr code msg)
+            (let* ((diag (cat "compile error (" (str code) "): " msg))
+                   (ar (send-frame proc (AMDV-DIAG) seq diag))
+                   (ack (car ar))
+                   (next-w (cdr ar)))
+              (print (cat "[dev] seq=" (str seq) " mode=err watch_us=" watch-us
+                          " compile_us=" (str compile-us) " ack=" (if (null ack) "eof" ack)))
+              (if once 0 (daemon-loop proc app-path sess (+ seq 1) once prefer-delta next-w))))
+           ((ic/IncOk next-sess ambc amdp stats)
+            (let ((m (ic/incstats-mode stats)))
+              (if (= m (ic/INC-MODE-NOOP))
+                (progn
+                  (print (cat "[dev] seq=" (str seq) " mode=noop watch_us=" watch-us
+                              " compile_us=" (str compile-us)))
+                  (if once 0 (daemon-loop proc app-path next-sess seq once prefer-delta nil)))
+                (let* ((use-delta (and prefer-delta (= m (ic/INC-MODE-FAST)) (> (len amdp) 0)))
+                       (kind (if use-delta (AMDV-DELTA) (AMDV-FULL)))
+                       (wire (if use-delta amdp ambc))
+                       (ar (send-frame proc kind seq wire))
+                       (ack (car ar))
+                       (next-w (cdr ar)))
+                  (print (cat "[dev] seq=" (str seq) " mode=" (mode-name m)
+                              " fns=" (str (ic/incstats-recompiled-fns stats))
+                              " watch_us=" watch-us
+                              " compile_us=" (str compile-us)
+                              " wire_bytes=" (str (len wire))
+                              " kind=" (if use-delta "amdp" "ambc")
+                              " ack=" (if (null ack) "eof" ack)))
+                  (if once
+                    0
+                    (daemon-loop proc app-path next-sess (+ seq 1) once prefer-delta next-w)))))))))
+      (t (daemon-loop proc app-path sess seq once prefer-delta nil)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((argv (sys-argv)))
+    (if (or (null argv) (null (cdr argv)) (has-flag argv "--help"))
+      (progn
+        (print "usage: touch_dev_daemon APP.aln --port PORT --tool PATH [--delta] [--once]")
+        (if (has-flag argv "--help") 0 2))
+      (let* ((app-path (cadr argv))
+             (port (arg-val argv "--port" "8765"))
+             (tool (arg-val argv "--tool" ""))
+             (once (has-flag argv "--once"))
+             (prefer-delta (has-flag argv "--delta"))
+             (src0 (sh/read-file-or app-path "")))
+        (if (or (equal tool "") (equal src0 ""))
+          (progn (print-err "touch_dev_daemon: missing readable APP.aln or --tool path") 2)
+          (let* ((t0 (sys-time-ns))
+                 (init-r (ic/inc-init src0))
+                 (cold-us (/ (- (sys-time-ns) t0) 1000)))
+            (match init-r
+              ((ic/IncErr c m)
+               (progn (print-err (cat "initial compile failed (" (str c) "): " m)) 1))
+              ((ic/IncOk sess0 ambc0 _ _)
+               (let* ((proc (proc-spawn (list tool "push-hub" port "--watch" app-path)))
+                      (ready (proc-read-line proc)))
+                 (if (or (null ready) (not (s/starts-with ready "LISTEN ")))
+                   (progn (print-err "push-hub failed to start") (proc-write proc "Q\n") (proc-wait proc) 1)
+                   (progn
+                     (print (cat "[dev] ready " ready " cold_us=" (str cold-us)
+                                 " ambc_bytes=" (str (len ambc0)) " app=" app-path))
+                     (let ((rc (daemon-loop proc app-path sess0 1 once prefer-delta nil)))
+                       (proc-write proc "Q\n")
+                       (proc-wait proc)
+                       rc))))))))))))

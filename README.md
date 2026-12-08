@@ -124,12 +124,12 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 
 - **Alternative to:** SwiftUI, Android SDK/Compose, React Native ([Details, code & live GIF](#4-mobile-alientouch) · [Guide](docs/TOUCH.md) · [Examples](examples/touch/README.md))
 - **Highlights:**
-  - **iOS 26.2:**
-    - **0.18 ms** touch-to-frame (**45x** under the **8.33 ms** 120 Hz budget)
-    - **68x** faster live diff edits (**40.0 ms** vs `2.70 s` warm `swiftc`) with preserved 2.4x pinch-zoom & likes
+  - **iOS 26:**
+    - **0.13 ms** touch-to-frame (**63x** under the **8.33 ms** 120 Hz budget, `0.71 ms` max)
+    - **224x** faster live **104 B** `AMDP` delta push edits (**13.3 ms** vs `2.98 s` warm `swiftc`) with preserved 2.4x pinch-zoom & likes
   - **Android 15:**
-    - **0.30 ms** touch-to-frame (**28x** under the **8.33 ms** 120 Hz budget)
-    - **651x** faster live diff edits (**0.82 ms** on-device, **9.1 ms** edit-to-patch vs `5.95 s` Android SDK) with preserved 2.4x pinch-zoom & likes
+    - **0.28 ms** touch-to-frame (**30x** under the **8.33 ms** 120 Hz budget)
+    - **4,613x** faster live **104 B** `AMDP` delta push edits (**1.3 ms** total vs `5.91 s` Android SDK, **0.46 ms** incremental compile even at **25k LOC**) with structural `State` migration preserving 2.4x pinch-zoom & likes
 
 <br>
 
@@ -644,15 +644,16 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 **AlienTouch (`lib/touch/`, `ext/touch/`)** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond frames and instant stateful hot reload.
 
-- **Sub-millisecond 120 Hz frames & stateful live edits:**
-  - **iOS 26.2 (`AlienPic`, iPhone 17 Pro):**
-    - **0.18 ms** gesture p50 (**45x** under the **8.33 ms** 120 Hz budget)
+- **Sub-millisecond 120 Hz frames & in-the-zone stateful live edits:**
+  - **iOS 26 (`AlienPic`, iPhone 17 Pro):**
+    - **0.13 ms** gesture p50 (**63x** under the **8.33 ms** 120 Hz budget, `0.71 ms` max)
     - **0.24 ms** 10K scroll frame time
-    - **40.0 ms** live diff edit-to-patch (**68x** faster than warm `swiftc` at `2.70 s`)
+    - **13.3 ms** live **104 B** `AMDP v1` TCP push edit (**224x** faster than warm `swiftc` at `2.98 s`)
   - **Android 15 (`AlienPic`, SDK 35):**
-    - **0.30 ms** gesture p50 (**28x** under the **8.33 ms** 120 Hz budget)
-    - **0.44 ms** 10K scroll frame time
-    - **9.1 ms** live diff edit-to-patch (**0.82 ms** on-device, **17.3 ms** over `adb`, **651x** faster than Android SDK at `5.95 s`)
+    - **0.28 ms** gesture p50 (**30x** under the **8.33 ms** 120 Hz budget)
+    - **0.45 ms** 10K scroll frame time
+    - **1.3 ms** (`1.28 ms`) live **104 B** `AMDP v1` TCP push edit (**4,613x** faster than Android SDK at `5.91 s`)
+  - **Scales to 25,000 LOC:** incremental per-`def` compiler (`lib/touch/inc_compile.aln`) compiles 1-function edits in **0.03 ms** on `AlienPic`, **0.22 ms** at **10k LOC**, and **0.46 ms** at **25k LOC** (**186.5x** faster than cold), with structural `State` field-name auto-migration (`0` view resets) and deterministic `AMEV` gesture-tape replay.
 - **Compact, deterministic & safe:**
   - **<= 512 KiB** widget slab, integer fixed-point flexbox, zero JS bridge, and checked `--strict-types --caps none` frontend.
   - Fuel-bounded `AMBC v1` bytecode for instant stateful hot reload (preserves zoom & likes, zero W^X JIT), plus C11 and [Direct ARM64 AOT](docs/TOUCH-WAVE3.md).

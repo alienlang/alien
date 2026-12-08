@@ -888,6 +888,7 @@ All work runs in `<worktree>` (`feat/exp-touch`) with strict contract-first phas
   - Direct ARM64 AOT Milestones 1-7 (`lib/touch/aot_arm64*.aln`, `a19168251`): zero-clang Mach-O/ELF64 codegen with bounded leaf inlining, Granlund-Montgomery `SMULH` const div/mod, and 64B `LDP`/`STP` copy loops achieving a **6/6 clean sweep vs Clang C11 `-O2`** on live Apple Silicon M1 (`224.3 KB` iOS dylib, `210.8 KB` Android `.so`).
   - Direct Wasm32 AOT v3 (`lib/touch/aot_wasm32*.aln`, `1b2bbfc3f`): pure-Alien zero-clang Wasm32 backend with inlined stubs, constant folding, and reachable-call DCE (`12.4 KiB` / `12,702 B` gz9 `alienpic.aot.wasm`, `75.9 KiB` / `77,681 B` total cold PWA shell, live on GitHub Pages `/alienpic/` and `/touch/`).
   - Wave 3 Core AMEV/insets/deep-link admission (`392532337`), Wave 3 Android View Host (`c2bfa5657`, see [TOUCH-WAVE3.md](TOUCH-WAVE3.md)), smooth compositor/host transitions (`d1f11fde4`), `ALIEN_TOUCH_AOT_ONLY` slab trim (`629 KB` widget slab, `a01c72446`), hardened offline-first sync (`lib/touch/offline_sync.aln`), pure-Alien AlienPic build/install scripts (`0` `.sh`/`.py` remaining), and **77/77 zero-sorry Init-only Lean 4 v4.36.0** theorems (`lib/touch/verify_touch_theorems.lean`, `00bf21a87`).
+  - Wave 10 In-the-Zone Mobile Iteration Engine (`lib/touch/inc_compile.aln`, `examples/touch/touch_dev_daemon.aln`, `examples/touch/touch_dev_posix.c`, `ext/touch/core/am_reload.c`, `ext/touch/android/sdk/java/com/alien/touch/sdk/AlienDevPushClient.java`, [`bench/touch/bench_inc_iteration.aln`](../bench/touch/bench_inc_iteration.aln), [`bench/touch/iteration_scaling_report.json`](../bench/touch/iteration_scaling_report.json)): pure-Alien incremental per-`def` compiler (**0.03 ms** on `AlienPic`, **0.22 ms** at **10k LOC**, **0.46 ms** at **25k LOC** = **186.5x** faster than cold), `AMDP v1` compact delta patches (**104 B-820 B** verified byte-exact by freestanding C11 `am_bc_apply_delta`), zero-poll `inotify`/`kqueue` + persistent `AMDV` TCP push (**0.98 ms** save-to-socket), structural field-name `State` auto-migration (`AM_RELOAD_FLAG_AUTO_MIGRATE`, **0** view resets across `State` schema edits), deterministic 64-turn `AmDevTape` gesture replay, and non-destructive error HUD across iOS, Android, and Web (all compiled out with `0` symbols under `-DALIEN_TOUCH_RELEASE`).
 - **Remaining roadmap**:
   - Physical iPhone / Pixel 120 Hz head-to-head device measurements against matched release SwiftUI, Jetpack Compose, and React Native Fabric/Hermes builds.
   - Core `src/xa_be_a64.aln` `libSystem`/`bionic` runtime backend integration for full standalone shared-library emission; multi-chunk `AMBP` (`CONTINUES`), variable-height `LazyList` (prefix-sum/Fenwick + scroll-anchor correction), multi-line `flex-wrap`, RTL bidi layout, and DWARF/dSYM crash symbolication.
@@ -907,16 +908,16 @@ The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editor
 ![AlienPic vs Native Android 15: 50 FPS Live Capture](assets/touch-iteration-android.gif)
 
 **Headline live-capture results (60 FPS continuous capture):**
-- **iOS 26.2 (`iPhone 17 Pro` M1 Simulator, SF Symbols):** **0.18 ms** (`183.8 us`) p50 touch->frame (`0.99 ms` max), **0.24 ms** (`238.2 us`) p50 10K scroll, **40.0 ms** diff edit-to-patch (`75.0 ms` poll) vs **2.70 s** warm `swiftc` (**68x** edit-to-patch / **36x** incl. poll), state preserved (`#13`, `2.4x`, `1285`).
-- **Android 15 (`SDK 35` Emulator, Material 3):** **0.30 ms** (`303.0 us`) p50 touch->frame (`1.77 ms` max), **0.44 ms** (`436.0 us`) p50 10K scroll, **9.1 ms** diff edit-to-patch (`0.82 ms` device apply, `17.3 ms` over `adb`) vs **5.95 s** SDK (**651x** edit-to-patch / **343x** over `adb`), state preserved (`#13`, `2.4x`, `1285`).
+- **iOS 26 (`iPhone 17 Pro` M1 Simulator, SF Symbols):** **0.13 ms** (`131.5 us`) p50 touch->frame (`0.71 ms` max), **0.24 ms** (`244.5 us`) p50 10K scroll, **13.3 ms** (`0.03 ms` inc compile + `0.40 ms` TCP push of `104 B` `AMDP v1` + `12.89 ms` `hotReloadDeltaAmdp`) vs **2.98 s** warm `swiftc` (**224x** faster, zero polling), state preserved (`#13`, `2.4x`, `1285`).
+- **Android 15 (`SDK 35` Emulator, Material 3):** **0.28 ms** (`277.0 us`) p50 touch->frame, **0.45 ms** (`452.5 us`) p50 10K scroll, **1.28 ms** (`0.03 ms` inc compile + `0.32 ms` TCP push of `104 B` `AMDP v1` + `0.93 ms` `applyDeltaAmdp` + `hotReloadLive`) vs **5.91 s** SDK (**4,613x** faster), state preserved (`#13`, `2.4x`, `1285`).
 
 <details>
-<summary>Full 60 FPS AlienPic live capture table (iOS 26.2 & Android 15)</summary>
+<summary>Full 60 FPS AlienPic live capture table (iOS 26 & Android 15)</summary>
 
-| Platform (60 FPS Continuous Live Capture) | Touch->Frame (Pinch/Pan/Heart) | Fast 10K Scroll | 1-Line Live Edit Mid-Zoom vs. Native | State After Edit |
+| Platform (60 FPS Continuous Live Capture) | Touch->Frame (Pinch/Pan/Heart) | Fast 10K Scroll | 1-Line Live 104 B AMDP Push vs. Native | State After Edit |
 |---|---:|---:|---:|---|
-| **iOS 26.2 (`iPhone 17 Pro` M1 Simulator, SF Symbols)** | **0.18 ms** p50 (`0.99 ms` max, 192 frames) | **0.24 ms** p50 (128 frames) | **40.0 ms** (`75.0 ms` poll) vs. **2.70 s** warm `swiftc` (**68x** / **36x** poll) | **Preserved** (`#13`, `2.4x`, `1285`) |
-| **Android 15 (`SDK 35` Emulator, Material 3)** | **0.30 ms** p50 (`1.77 ms` max, 158 frames) | **0.44 ms** p50 (105 frames) | **9.1 ms** (`0.82 ms` apply, `17.3 ms` adb) vs. **5.95 s** SDK (**651x** / **343x** adb) | **Preserved** (`#13`, `2.4x`, `1285`) |
+| **iOS 26 (`iPhone 17 Pro` M1 Simulator, SF Symbols)** | **0.13 ms** p50 (`0.71 ms` max, 194 frames) | **0.24 ms** p50 (127 frames) | **13.3 ms** (`104 B` `AMDP` TCP push) vs. **2.98 s** warm `swiftc` (**224x**) | **Preserved** (`#13`, `2.4x`, `1285`) |
+| **Android 15 (`SDK 35` Emulator, Material 3)** | **0.28 ms** p50 (171 frames) | **0.45 ms** p50 (106 frames) | **1.28 ms** (`104 B` `AMDP` TCP push) vs. **5.91 s** SDK (**4,613x**) | **Preserved** (`#13`, `2.4x`, `1285`) |
 
 </details>
 

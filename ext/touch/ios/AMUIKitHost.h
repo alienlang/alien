@@ -39,6 +39,13 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
 - (int)loadBytecodeData:(NSData *)data;
 #ifndef ALIEN_TOUCH_RELEASE
 - (int)hotReloadDiffWithBytecodeData:(NSData *)data;
+- (int)hotReloadLiveWithBytecodeData:(NSData *)data flags:(uint32_t)flags;
+- (int)hotReloadDeltaAmdp:(NSData *)amdp
+                 baseAmbc:(NSData *)baseAmbc
+                    flags:(uint32_t)flags
+                  outAmbc:(NSData **)outAmbc;
+- (void)showDevErrorHud:(NSString *)message;
+- (void)clearDevErrorHud;
 #endif
 - (UIScrollView *)primaryScrollView;
 /* Per-instance native escape hatches (default-deny; zero SwiftUI link dep). */
