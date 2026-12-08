@@ -34,7 +34,8 @@
     acr-tls-self-signed-cert acr-tls-cert-pubkey
     acr-tls-connect acr-tls-connect-pinned acr-tls-connect-ca acr-tls-connect-opts acr-tls-connect-insecure
     acr-tls-handoff acr-tls-handoff-duplex acr-tls-read-duplex acr-tls-read-ahead acr-tls-record-limit
-    acr-tls-accept acr-tls-accept-opts acr-tls-accept-fd acr-tls-read acr-tls-write acr-tls-close acr-tls-close-notify
+    acr-tls-accept acr-tls-accept-opts acr-tls-accept-fd acr-tls-read acr-tls-write acr-tls-write-deadline
+    acr-tls-close acr-tls-close-notify
     acr-tls-scrub acr-tls-close-scrub acr-tls-session-secrets
     TLSServerCfg acr-tls-server-cfg-opts acr-tls-accept-fd-opts
     acr-tls-key-update acr-tls-update-owed acr-tls-cipher acr-tls-alpn acr-tls-peer-cert
@@ -1345,12 +1346,15 @@
     (let ((rec (tls-seal-tx c 22 (cat (bytes-byte 24) (bytes-u24-be 1) (bytes-byte (if request 1 0))))))
       (if (null rec) nil (cons (tls-rotate c (tlsconnection-client c) nil) rec))))
 
-  ;; Flush the already sealed pending batch. ACR resumes short sends from the exact offset in this string;
-  ;; nil means the offset is no longer available to TLS and this batch must never be retried.
-  (def- tls-flush ((c TLSConnection) (acc (list str))) -> bool !io
+  ;; Flush the already sealed pending batch before deadline (absolute monotonic ns, or < 0 for the default
+  ;; 10 s per-batch budget). ACR resumes short sends from the exact offset in this string; nil means the
+  ;; offset is no longer available to TLS and this batch must never be retried.
+  (def- tls-flush ((c TLSConnection) (acc (list str)) (deadline i64)) -> bool !io
     (or (null acc)
-        (let ((pending (bytes-concat (reverse acc))))
-          (equal (acr-tcp-write-opt (tlsconnection-fd c) pending 10000) (len pending)))))
+        (let ((left (tls-ms-left deadline)))
+          (and (not (fx= left 0))
+               (let ((pending (bytes-concat (reverse acc))))
+                 (equal (acr-tcp-write-opt (tlsconnection-fd c) pending (if (fx< left 0) 10000 left)) (len pending)))))))
 
   ;; Pure sealing step of acr-tls-write: seal any owed or budget KeyUpdate and then data from off in records of at
   ;; most 16 KiB, at most 4 records per batch, as (state off sealed-records-newest-first); nil once a sequence is
@@ -1371,19 +1375,29 @@
 
   ;; Seal and write batches until data is sent. The transmit lane is already claimed, so only this call can seal
   ;; these sequence numbers; a failed write is terminal (the socket closes), so a sealed sequence is never resealed.
-  (def- tls-write-loop ((c TLSConnection) (data str) (off i64)) -> (? TLSConnection) !io
+  (def- tls-write-loop ((c TLSConnection) (data str) (off i64) (deadline i64)) -> (? TLSConnection) !io
     (let ((b (tls-seal-batch c data off nil 0)))
       (cond
-        ((or (null b) (not (tls-flush c (at b 2)))) (tls-abort (tlsconnection-fd c)))
+        ((or (null b) (not (tls-flush c (at b 2) deadline))) (tls-abort (tlsconnection-fd c)))
         ((fx>= (at b 1) (len data)) (at b 0))
-        (t (tls-write-loop (at b 0) data (at b 1))))))
+        (t (tls-write-loop (at b 0) data (at b 1) deadline)))))
 
   ;; Write application data, first sending any KeyUpdate the peer requested and rotating before a key reaches its
   ;; record limit (2^23 AES-128-GCM, 2^36 ChaCha20-Poly1305). Use only the returned state: nil for a stale or
   ;; handed-off state (the socket is left to its owner), and otherwise nil is terminal and closes the socket.
   (def acr-tls-write ((conn TLSConnection) (data str)) -> (? TLSConnection) !io
     (let ((c (tls-claim conn 1 nil)))
-      (if (null c) nil (tls-write-loop c data 0))))
+      (if (null c) nil (tls-write-loop c data 0 -1))))
+
+  ;; Write application data bounded by one absolute monotonic deadline (sys-time-ns / acr-monotonic-ns); a
+  ;; deadline <= 0 or already reached fails closed instead of waiting indefinitely. Use only the returned state:
+  ;; nil for a stale or handed-off state leaves the socket alone, otherwise nil is terminal and closes the socket.
+  (def acr-tls-write-deadline ((conn TLSConnection) (data str) (deadline-ns i64)) -> (? TLSConnection) !io
+    (let ((c (tls-claim conn 1 nil)))
+      (cond
+        ((null c) nil)
+        ((or (fx<= deadline-ns 0) (fx= (tls-ms-left deadline-ns) 0)) (tls-abort (tlsconnection-fd c)))
+        (t (tls-write-loop c data 0 deadline-ns)))))
 
   ;; Send a TLS 1.3 KeyUpdate and move to the next sending keys; request-peer asks the peer to update too.
   ;; Use only the returned state; nil as for acr-tls-write.
@@ -1391,7 +1405,7 @@
     (let ((c (tls-claim conn 1 nil)))
       (if (null c) nil
         (let ((ku (tls-seal-ku c request-peer)))
-          (if (and (not (null ku)) (tls-flush c (list (cdr ku)))) (car ku) (tls-abort (tlsconnection-fd conn)))))))
+          (if (and (not (null ku)) (tls-flush c (list (cdr ku)) -1)) (car ku) (tls-abort (tlsconnection-fd conn)))))))
 
   ;; Atomically retire both directions of the original socket owner. A stale handoff has no side effects.
   (def acr-tls-handoff ((conn TLSConnection)) -> (? TLSConnection) !io
@@ -1607,7 +1621,7 @@
   ;; Seal and flush the terminal alert from a state whose epoch has already been retired.
   (def- tls-send-close ((c TLSConnection)) -> bool !io
     (let ((rec (tls-seal-tx c 21 (bytes-u16-be 256))))
-      (and (not (null rec)) (tls-flush c (list rec)))))
+      (and (not (null rec)) (tls-flush c (list rec) -1))))
 
   ;; Consume TLS state and send close_notify. On success the socket owner must drain/close the raw fd;
   ;; on failure close immediately because the last write's offset may be unknown.

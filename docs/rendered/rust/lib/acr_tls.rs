@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 163 fns, 3 structs | 70 effectful]
+// [Alien pure view (rust) | 164 fns, 3 structs | 71 effectful]
 // effects: spawn=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -21,7 +21,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_tls {
-    // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+    // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-write-deadline, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
     use acr_net::*;
 
@@ -2338,17 +2338,25 @@ pub mod acr_tls {
         }
     }
 
-    /// Flush the already sealed pending batch. ACR resumes short sends from the exact offset in this string;
-    /// nil means the offset is no longer available to TLS and this batch must never be retried.
+    /// Flush the already sealed pending batch before deadline (absolute monotonic ns, or < 0 for the default
+    /// 10 s per-batch budget). ACR resumes short sends from the exact offset in this string; nil means the
+    /// offset is no longer available to TLS and this batch must never be retried.
     // local
     // !caps: !io
-    fn tls_flush(c: TLSConnection, acc: Vec<String>) -> bool {
+    fn tls_flush(c: TLSConnection, acc: Vec<String>, deadline: i64) -> bool {
         if acc.is_none() {
             true
         } else {
             {
-                let pending = bytes_concat(reverse(acc));
-                (acr_tcp_write_opt(tlsconnection_fd(c), pending, 10000) == pending.len())
+                let left = tls_ms_left(deadline);
+                if (!(left == 0)) {
+                    {
+                        let pending = bytes_concat(reverse(acc));
+                        (acr_tcp_write_opt(tlsconnection_fd(c), pending, (if (left < 0) { 10000 } else { left })) == pending.len())
+                    }
+                } else {
+                    None
+                }
             }
         }
     }
@@ -2384,14 +2392,14 @@ pub mod acr_tls {
     /// these sequence numbers; a failed write is terminal (the socket closes), so a sealed sequence is never resealed.
     // local
     // !caps: !io
-    fn tls_write_loop(c: TLSConnection, data: String, off: i64) -> Option<TLSConnection> {
+    fn tls_write_loop(c: TLSConnection, data: String, off: i64, deadline: i64) -> Option<TLSConnection> {
         let b = tls_seal_batch(c, data, off, None, 0);
-        if (b.is_none() || (!(al_truthy(&(tls_flush(c, al_at(b, 2))))))) {
+        if (b.is_none() || (!(al_truthy(&(tls_flush(c, al_at(b, 2), deadline)))))) {
             tls_abort(tlsconnection_fd(c))
         } else if (al_at(b, 1) >= data.len()) {
             al_at(b, 0)
         } else {
-            tls_write_loop(al_at(b, 0), data, al_at(b, 1))
+            tls_write_loop(al_at(b, 0), data, al_at(b, 1), deadline)
         }
     }
 
@@ -2404,7 +2412,22 @@ pub mod acr_tls {
         if c.is_none() {
             None
         } else {
-            tls_write_loop(c, data, 0)
+            tls_write_loop(c, data, 0, -1)
+        }
+    }
+
+    /// Write application data bounded by one absolute monotonic deadline (sys-time-ns / acr-monotonic-ns); a
+    /// deadline <= 0 or already reached fails closed instead of waiting indefinitely. Use only the returned state:
+    /// nil for a stale or handed-off state leaves the socket alone, otherwise nil is terminal and closes the socket.
+    // !caps: !io
+    pub fn acr_tls_write_deadline(conn: TLSConnection, data: String, deadline_ns: i64) -> Option<TLSConnection> {
+        let c = tls_claim(conn, 1, None);
+        if c.is_none() {
+            None
+        } else if ((deadline_ns <= 0) || (tls_ms_left(deadline_ns) == 0)) {
+            tls_abort(tlsconnection_fd(c))
+        } else {
+            tls_write_loop(c, data, 0, deadline_ns)
         }
     }
 
@@ -2417,7 +2440,7 @@ pub mod acr_tls {
             None
         } else {
             let ku = tls_seal_ku(c, request_peer);
-            if ((!ku.is_none()) && al_truthy(&(tls_flush(c, vec![tail(ku)])))) {
+            if ((!ku.is_none()) && al_truthy(&(tls_flush(c, vec![tail(ku)], -1)))) {
                 head(ku)
             } else {
                 tls_abort(tlsconnection_fd(conn))
@@ -2990,7 +3013,7 @@ pub mod acr_tls {
     // !caps: !io
     fn tls_send_close(c: TLSConnection) -> bool {
         let rec = tls_seal_tx(c, 21, bytes_u16_be(256));
-        (if (!rec.is_none()) { tls_flush(c, vec![rec]) } else { None })
+        (if (!rec.is_none()) { tls_flush(c, vec![rec], -1) } else { None })
     }
 
     /// Consume TLS state and send close_notify. On success the socket owner must drain/close the raw fd;

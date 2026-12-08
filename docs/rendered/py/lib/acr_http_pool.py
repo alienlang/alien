@@ -2483,7 +2483,7 @@ def acr_http_pool__exchange_ex(src: hp.Dlsrc, wire: str, method: str, dl: int, m
         else:
             return acr_http_pool__write_fail(src, dl)
     elif False:
-        c2 = (None if (acr_http_pool__ms_left(dl) <= 0) else tls.acr_tls_write(c, wire))
+        c2 = tls.acr_tls_write_deadline(c, wire, dl)
         if (c2 is None):
             return acr_http_pool__write_fail(src, dl)
         else:
@@ -2641,8 +2641,8 @@ def acr_http_pool__pinned_ex_run(pool: AcrHttpPool__HttpPool, origin: str, https
                 return res.err(AcrHttpPool__PoolErrClosed())
 
 # http-pool-request-pinned with one absolute deadline, a wire head cap and typed errors (HTTP/1.1 schemes "http" and
-# "https"): every dial, checkout, read and plaintext write slice stops at o's deadline-ns (the TLS connector and TLS
-# writes are bounded by the caller's wedged-worker rule), 101 is refused, and the raw header list is returned.
+# "https"): every dial, checkout, read, plaintext write slice and TLS write batch stops at o's deadline-ns (only the
+# TLS handshake connector is bounded by min(remaining, 15 s)), 101 is refused, and the raw header list is returned.
 # With no-reuse the connection is fresh and closed after the response. Validation happens before any I/O.
 # !caps: (!io !fs-ro !actors !try)
 def acr_http_pool__http_pool_request_pinned_ex(pool: AcrHttpPool__HttpPool, scheme: str, d: AcrHttpPool__HttpPoolDial, port: int, method: str, path: str, headers: dict[str, str], body: str, o: AcrHttpPool__HttpPoolReqOpts) -> res.Result[AcrHttpPool__HttpPoolRespEx, AcrHttpPool__HttpPoolErr]:
