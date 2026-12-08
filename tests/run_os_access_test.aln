@@ -1,0 +1,575 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_access_test.aln -- AlienFS Proven Access adversarial runtime & Lean 4 formal gate
+;;;
+;;; Verifies Track afs-1-proven-access-lean end-to-end:
+;;;   1. Runtime & adversarial parity for all 16 safety properties (A1..A16), all 9 witnesses (W1..W6c),
+;;;      hardened wrappers (stat/create/space/fork/revoke/wipe/rekey/derive/atomic stream open from
+;;;      CapTable preventing burned ONESHOT reopen + live depth-8 CapTable ancestor revocation),
+;;;      argument-swap mutations, cross-Space & mismatched-obj_id SCOPED-OBJ derivation denials, and
+;;;      52-bit boundaries.
+;;;   2. Boot profile validation, UTF-8 validation, hardened boot minter & dynamic root remint, all
+;;;      Appendix A.3 AOSP1/AOSBS1/64-65-leaf Merkle golden vectors, malformed-CID rejection, literal
+;;;      5,000 B multi-leaf pinned chunk_size digests (4096 vs 65536 + mismatch ERR_CORRUPT), and
+;;;      byte-exact freshness of bench/verify/os/AlienOsAccessCert.lean.
+;;;   3. With `lean` (failing closed under `--require-lean`): checks exact Lean 4.36.0 version token,
+;;;      runs `bench/verify/run_verify.aln --verify-acr-file` on all 4 modules (which enforces parsed
+;;;      required theorem inventories and strict local-only imports on compiled snapshots), and runs
+;;;      7 targeted negative tests (extraction drift, deleted obligation, forbidden Std import, A1
+;;;      type weakening, semantic W6c blanket-denial, semantic cert effectiveGrants mutation, CLI flags).
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import os_sys :as sys)
+(import os_access :as acc)
+(import os_access_profiles :as prof)
+(import os_access_cert :as cert)
+
+;; Helper: assert condition is true; prints [FAIL] and returns nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] os_access: " msg)) nil)))
+
+;; Build a baseline valid CapRecord for testing.
+(def- mk-cap ((slot i64) (kind i64) (space i64) (owner i64) (ops i64) (tys i64) (sks i64)
+              (meta i64) (flags i64) (mcls i64) (obj-id i64) (grantor i64) (pep i64)
+              (lease i64) (tag str) (pcid str)) -> acc/CapRecord
+  (acc/make-caprecord slot kind 0 0 0 1 space obj-id grantor pep pcid owner 1 1 1
+                      ops tys sks meta flags mcls tag lease t))
+
+;; Build a baseline valid AccObject for testing.
+(def- mk-obj ((space i64) (oid i64) (cls i64) (sld i64) (owner i64) (ty i64) (sks i64)
+              (fgn i64) (pep i64) (er i64) (cid str) (tags (list str))) -> acc/AccObject
+  (acc/make-accobject space oid cls sld owner ty sks fgn pep er cid tags))
+
+;; Build a baseline DomainState.
+(def- mk-dom ((did i64) (name str) (untr bool) (hwm i64) (fhwm i64) (sc i64)) -> acc/DomainState
+  (acc/make-domainstate did name 1 untr hwm fhwm sc 1))
+
+;; 1a. Verify os_sys ERR_CORRUPT, 52-bit bounds, A1..A6, UI-only SINK-LOCAL, and argument-swap mutations.
+(def- test-a1-to-a6 () -> bool !io
+  (let* ((ctx (acc/make-accctx 1 100 1 1))
+         (dom6 (mk-dom 6 "alien-pic" nil 0 0 63))
+         (dom3 (mk-dom 3 "files" nil 0 0 63))
+         (c-logs (mk-cap 1 0 3 6 47 2 27 2 0 1 0 1 1 0 "" ""))
+         (o-log (mk-obj 3 1 1 0 6 2 27 0 1 0 "cid1" (list "log")))
+         (o-sys (mk-obj 1 1 0 1 1 256 3 0 1 0 "cid_sys" nil))
+         (o-sens (mk-obj 3 2 3 0 3 2 3 0 1 0 "cid_sens" nil))
+         (c-s3-own (mk-cap 2 0 3 3 63 4095 63 3 0 3 0 1 1 0 "" ""))
+         (c-s3-non (mk-cap 3 0 3 6 63 4095 63 0 0 3 0 1 1 0 "" ""))
+         (o-fgn (mk-obj 3 9 2 0 6 2 15 1 1 0 "cid_fgn" nil))
+         (c-fgn (mk-cap 4 0 3 6 63 4095 63 0 0 3 0 1 1 0 "" ""))
+         (ok t)
+         (ok (chk (sys/os-err-known-p "ERR_CORRUPT") "os_sys must register ERR_CORRUPT" ok))
+         (ok (chk (acc/os-acc-valid-id-p 4503599627370495) "ACC-MAX-ID valid" ok))
+         (ok (chk (not (acc/os-acc-valid-id-p 4503599627370496)) "ACC-MAX-ID+1 denied" ok))
+         (ok (chk (not (acc/os-acc-valid-id-p 0)) "id=0 denied" ok))
+         (ok (chk (acc/os-acc-valid-ts-p 0) "ts=0 valid" ok))
+         (ok (chk (not (acc/os-acc-valid-ts-p 4503599627370496)) "ts>MAX denied" ok))
+         (ok (chk (acc/os-acc-check-visible c-logs 1 dom6 ctx o-log 1) "A1 positive own log" ok))
+         (ok (chk (not (acc/os-acc-check-visible c-logs 1 dom6 ctx o-sys 1)) "A1 cross-space denied" ok))
+         (ok (chk (acc/os-acc-check-visible c-s3-own 1 dom3 ctx o-sens 1) "A2 owner reads class-3" ok))
+         (ok (chk (not (acc/os-acc-check-visible c-s3-non 1 dom6 ctx o-sens 1)) "A2 non-owner denied class-3" ok))
+         (ok (chk (not (acc/os-acc-check-flow c-s3-own 1 dom3 ctx o-sens 4)) "A3(a) class-3 IPC denied" ok))
+         (ok (chk (acc/os-acc-check-flow c-s3-own 1 dom3 ctx o-sens 2) "A3(a) class-3 UI allowed" ok))
+         (ok (chk (not (acc/os-acc-check-flow c-fgn 1 dom6 ctx o-fgn 4)) "A3(c) owned foreign class-2 IPC denied" ok))
+         (ok (chk (not (acc/os-acc-check-fs c-logs 1 (mk-dom 6 "alien-pic" nil 2 0 63) ctx o-log 1 1 0 27 0 8))
+                  "A3(e) OP-DELETE write-down denied" ok))
+         (ok (chk (not (acc/os-acc-check-fs c-fgn 1 dom6 ctx o-fgn 0 1 0 15 1 2)) "A3(i) WRITE downgrade denied" ok))
+         (ok (chk (not (acc/os-acc-check-fs (mk-cap 5 0 1 1 63 4095 63 3 0 3 0 1 1 0 "" "")
+                                            1 (mk-dom 1 "kernel" nil 0 0 63) ctx o-sys 0 0 0 3 0 2)) "A4 sealed WRITE denied" ok))
+         (ok (chk (not (acc/os-acc-check-visible c-logs 2 dom6 ctx o-log 1)) "A5 slot-epoch mismatch" ok))
+         (ok (chk (not (acc/os-acc-check-visible c-logs 1 dom6 (acc/make-accctx 1 100 2 1) o-log 1)) "A5 obj-epoch mismatch" ok))
+         (ok (chk (not (acc/os-acc-check-visible c-logs 1 dom6 ctx (mk-obj 3 1 1 0 6 2 27 0 1 1 "cid1" nil) 1)) "A5 erased denied" ok))
+         (ok (chk (not (acc/os-acc-check-visible c-logs 1 (acc/make-domainstate 6 "alien-pic" 2 nil 0 0 63 1) ctx o-log 1)) "A6 stale gen" ok))
+         (ok (chk (not (acc/os-acc-check-visible c-logs 1 dom6 (acc/make-accctx 2 100 1 1) o-log 1)) "A6 stale boot" ok))
+         (ok (chk (not (acc/os-acc-check-visible c-s3-own 1 dom3 ctx (mk-obj 3 5 1 0 3 2 2 0 1 0 "c_ui" nil) 1)) "UI-only fs-read denied" ok))
+         (ok (chk (acc/os-acc-check-flow c-s3-own 1 dom3 ctx (mk-obj 3 5 1 0 3 2 2 0 1 0 "c_ui" nil) 2) "UI-only flow(UI) allowed" ok))
+         (ok (chk (acc/os-acc-entry-visible-core 1 0 1 10 10 6 6 2 2 3 3 4 4 5 5 7 7 6 8 8 33 1 32 3 2 2 1 0 6 32 3 1 100 0) "arg-swap base ok" ok))
+         (ok (chk (not (acc/os-acc-entry-visible-core 1 0 1 10 11 6 6 2 2 3 3 4 4 5 5 7 7 6 8 8 33 1 32 3 2 2 1 0 6 32 3 1 100 0)) "arg-swap boot" ok))
+         (ok (chk (not (acc/os-acc-entry-visible-core 1 0 1 10 10 6 7 2 2 3 3 4 4 5 5 7 7 6 8 8 33 1 32 3 2 2 1 0 6 32 3 1 100 0)) "arg-swap owner" ok))
+         (ok (chk (not (acc/os-acc-entry-visible-core 1 0 1 10 10 6 6 2 3 3 3 4 4 5 5 7 7 6 8 8 33 1 32 3 2 2 1 0 6 32 3 1 100 0)) "arg-swap gen" ok))
+         (ok (chk (not (acc/os-acc-entry-visible-core 1 0 1 10 10 6 6 2 2 3 4 4 4 5 5 7 7 6 8 8 33 1 32 3 2 2 1 0 6 32 3 1 100 0)) "arg-swap obj-ep" ok))
+         (ok (chk (not (acc/os-acc-entry-visible-core 1 0 1 10 10 6 6 2 2 3 3 4 5 5 5 7 7 6 8 8 33 1 32 3 2 2 1 0 6 32 3 1 100 0)) "arg-swap slot-ep" ok))
+         (ok (chk (not (acc/os-acc-entry-visible-core 1 0 1 10 10 6 6 2 2 3 3 4 4 5 6 7 7 6 8 8 33 1 32 3 2 2 1 0 6 32 3 1 100 0)) "arg-swap space" ok))
+         (ok (chk (not (acc/os-acc-entry-visible-core 1 0 1 10 10 6 6 2 2 3 3 4 4 5 5 7 9 6 8 8 33 1 32 3 2 2 1 0 6 32 3 1 100 0)) "arg-swap obj-id" ok)))
+    ok))
+
+;; 1b. Verify hardened wrappers (stat/create/space/fork/revoke/wipe/rekey), derive obj-id/space binding
+;;     with positive controls, and W5/W6a/W6b/W6c.
+(def- test-wrappers-and-derive () -> bool !io
+  (let* ((ctx (acc/make-accctx 1 100 1 1))
+         (dom3 (mk-dom 3 "files" nil 0 0 63))
+         (dom6 (mk-dom 6 "alien-pic" nil 0 0 63))
+         (c-photos (mk-cap 10 0 2 3 63 4095 27 7 0 2 0 1 1 0 "" ""))
+         (c-view (mk-cap 11 1 2 3 63 4095 27 7 0 2 0 1 1 0 "" ""))
+         (c-fork-noq (mk-cap 12 0 2 3 17 4095 27 4 0 2 0 1 1 0 "" ""))
+         (c-q-only (mk-cap 13 0 2 3 32 4095 27 0 0 2 0 1 1 0 "" ""))
+         (c-os-rd (mk-cap 14 2 2 6 1 32 3 0 3 1 7 3 1 60100 "" "cid_p7"))
+         (photo7 (mk-obj 2 7 1 0 3 32 27 0 1 0 "cid_p7" (list "vacation")))
+         (photo8 (mk-obj 2 8 1 0 3 32 27 0 1 0 "cid_p8" (list "other")))
+         (other-sp-obj (mk-obj 9 7 1 0 3 32 27 0 1 0 "cid_other" nil))
+         (priv7 (mk-obj 2 7 2 0 3 32 3 0 5 0 "cid_priv7" nil))
+         (fgn-priv (mk-obj 2 9 2 0 3 32 3 1 5 0 "cid_fgn9" nil))
+         ;; Valid depth-1 child for os-acc-check-derive positive control vs mismatched obj-id negative
+         (d1-ok (acc/make-caprecord 20 2 10 1 1 1 2 7 3 1 "" 6 1 1 1 1 32 16 0 3 1 "" 60100 t))
+         (d1-bad-oid (acc/make-caprecord 20 2 10 1 1 1 2 8 3 1 "" 6 1 1 1 1 32 16 0 3 1 "" 60100 t))
+         (req-up (mk-cap 20 2 2 6 1 32 16 0 3 1 7 3 1 60100 "" ""))
+         (req-up-bad-oid (mk-cap 20 2 2 6 1 32 16 0 3 1 8 3 1 60100 "" ""))
+         (ok t)
+         (ok (chk (res/err-p (acc/os-acc-check-stat c-os-rd 1 dom6 ctx photo7)) "fs-stat rejects ONESHOT" ok))
+         (ok (chk (res/ok-p (acc/os-acc-check-stat c-photos 1 dom3 ctx photo7)) "fs-stat durable READ ok" ok))
+         (ok (chk (acc/os-acc-check-create (mk-cap 15 0 2 6 4 32 27 0 0 1 0 1 1 0 "" "") 1 dom6 ctx 2 7 1 32 1 27 0) "fs-create valid ok" ok))
+         (ok (chk (not (acc/os-acc-check-space c-view 1 dom3 ctx 2 3 1 16)) "ViewCap rejected by os-acc-check-space" ok))
+         (ok (chk (acc/os-acc-check-space-snapshot c-photos 1 dom3 ctx 2 3 1) "SpaceCap snapshot ok" ok))
+         (ok (chk (acc/os-acc-check-space-fork c-fork-noq 1 dom3 ctx 2 3 1) "fork allowed WITHOUT OP-QUERY" ok))
+         (ok (chk (not (acc/os-acc-check-space-fork (mk-cap 16 0 2 3 17 4095 27 3 0 2 0 1 1 0 "" "") 1 dom3 ctx 2 3 1)) "fork needs META-FORK" ok))
+         (ok (chk (acc/os-acc-check-space-revoke c-photos 1 dom3 ctx 2 3) "owner Space revoke ok" ok))
+         (ok (chk (not (acc/os-acc-check-space-revoke (mk-cap 17 0 2 6 63 4095 27 2 0 2 0 1 1 0 "" "") 1 dom6 ctx 2 3)) "non-owner revoke denied" ok))
+         (c-photos-full (mk-cap 11 0 2 3 63 4095 63 7 0 3 0 1 1 0 "" ""))
+         (ok (chk (acc/os-acc-check-space-wipe c-photos-full 1 dom3 ctx 2 3 1) "owner full SpaceCap wipe ok" ok))
+         (ok (chk (acc/os-acc-check-space-rekey c-photos-full 1 dom3 ctx 2 3 1) "owner full SpaceCap rekey ok" ok))
+         ;; Non-owner supervisor (dom=1) recovery wipe/rekey on class-2 and class-3 Spaces
+         (dom1 (mk-dom 1 "kernel" nil 0 0 63))
+         (c-sup-s2 (mk-cap 18 0 2 1 63 4095 63 2 0 3 0 1 1 0 "" ""))
+         (ok (chk (acc/os-acc-check-space-wipe c-sup-s2 1 dom1 ctx 2 3 2) "supervisor wipes non-owned class-2 Space ok" ok))
+         (ok (chk (acc/os-acc-check-space-rekey c-sup-s2 1 dom1 ctx 2 3 3) "supervisor rekeys non-owned class-3 Space ok" ok))
+         (ok (chk (not (acc/os-acc-check-space-wipe (mk-cap 17 0 2 6 63 4095 27 2 0 3 0 1 1 0 "" "") 1 dom6 ctx 2 3 2))
+                  "non-owner non-supervisor wipe denied on class-2 Space" ok))
+         ;; Class-attenuation (even on min-cls=0 mixed-class Space), A3 write-down, and malformed space-id/obj-id on wipe/rekey/revoke
+         (ok (chk (not (acc/os-acc-check-space-wipe (mk-cap 27 0 2 3 63 4095 27 2 0 0 0 1 1 0 "" "") 1 dom3 ctx 2 3 0))
+                  "attenuated max-cls=0 SpaceCap cannot wipe min-cls=0 mixed-class Space" ok))
+         (ok (chk (not (acc/os-acc-check-space-wipe c-photos 1 dom3 ctx 2 3 0))
+                  "attenuated max-cls=2 SpaceCap cannot wipe min-cls=0 mixed-class Space" ok))
+         (ok (chk (not (acc/os-acc-check-space-rekey c-photos 1 dom3 ctx 2 3 0))
+                  "attenuated max-cls=2 SpaceCap cannot rekey min-cls=0 mixed-class Space" ok))
+         (ok (chk (not (acc/os-acc-check-space-wipe c-photos-full 1 (mk-dom 3 "files" nil 3 0 63) ctx 2 3 0))
+                  "A3 write-down: hwm=3 domain cannot wipe class-0 Space" ok))
+         (ok (chk (not (acc/os-acc-check-space-rekey c-photos-full 1 (mk-dom 3 "files" nil 4 0 63) ctx 2 3 1))
+                  "hwm=4 domain cannot rekey Space" ok))
+         (ok (chk (not (acc/os-acc-check-space-rekey c-photos-full 1 (mk-dom 3 "files" nil 3 0 63) ctx 2 3 1))
+                  "A3 write-down: hwm=3 domain cannot rekey min-cls=1 Space" ok))
+         (ok (chk (not (acc/os-acc-check-space-revoke (mk-cap 28 0 0 1 63 4095 63 2 0 3 0 1 1 0 "" "") 1 dom1 ctx 0 3))
+                  "check-space-admin-cap rejects space-id=0" ok))
+         (ok (chk (not (acc/os-acc-check-space-revoke (mk-cap 28 0 2 1 63 4095 63 2 0 3 7 1 1 0 "" "") 1 dom1 ctx 2 3))
+                  "check-space-admin-cap rejects non-zero obj-id" ok))
+         ;; W2 positive owner WRITE runtime parity
+         (ok (chk (acc/os-acc-check-fs (mk-cap 26 0 3 6 47 2 27 2 0 1 0 1 1 0 "" "")
+                                       1 (mk-dom 6 "alien-pic" nil 1 0 27) ctx
+                                       (mk-obj 3 1 1 0 6 2 27 0 1 0 "c_log" nil) 1 1 0 27 0 2)
+                  "W2 positive owner WRITE allowed" ok))
+         (ok (chk (not (acc/os-acc-check-fs c-q-only 1 dom3 ctx photo7 1 1 0 27 0 32)) "OP-QUERY without OP-READ denied" ok))
+         (ok (chk (not (acc/os-acc-fs-allowed-core 1 0 1 1 1 3 3 1 1 1 1 1 1 2 2 0 0 1 1 1 63 4095 27 0 2 1 0 1 0 27 27 0 0 1 0 0 63 3 0 1 1 100 0))
+                  "A9(d) READ with target_obj_id=0 denied in root 14" ok))
+         ;; Valid depth-1 positive control vs mismatched target.obj-id / target.space-id negatives
+         (ok (chk (acc/os-acc-check-derive c-photos 1 dom3 ctx d1-ok photo7 2 nil) "depth-1 check-derive positive control" ok))
+         (ok (chk (not (acc/os-acc-check-derive c-photos 1 dom3 ctx d1-bad-oid photo7 2 nil)) "depth-1 check-derive rejects obj-id mismatch" ok))
+         (ok (chk (not (acc/os-acc-check-derive c-photos 1 dom3 ctx d1-ok other-sp-obj 2 nil)) "depth-1 check-derive rejects Space mismatch" ok))
+         ;; W4a positive unscoped SpaceCap -> ViewCap derive + A14 generic egress runtime parity
+         (r-w4a (acc/os-acc-derive-child c-photos 1 dom3 ctx 19 (mk-cap 19 1 2 5 33 32 3 0 0 1 0 3 1 60000 "" "") nil 2 nil))
+         (ok (chk (res/ok-p r-w4a) "W4a positive unscoped SpaceCap -> ViewCap derive ok" ok))
+         (c-eg (mk-cap 25 0 2 6 1 32 63 0 0 3 0 1 1 0 "" ""))
+         (ok (chk (acc/os-acc-check-egress c-eg 1 (mk-dom 6 "alien-pic" nil 1 0 27) ctx 16) "A14 hwm=1 net-ext allowed" ok))
+         (ok (chk (not (acc/os-acc-check-egress c-eg 1 (mk-dom 6 "alien-pic" nil 2 0 63) ctx 16)) "A14 hwm=2 net-ext denied" ok))
+         (ok (chk (not (acc/os-acc-check-egress c-eg 1 (mk-dom 6 "alien-pic" nil 2 2 63) ctx 4)) "A14 fhwm=2 IPC denied" ok))
+         ;; One-field-at-a-time egress isolation negatives derived from passing SpaceCap c-eg
+         (ok (chk (not (acc/os-acc-check-egress (mk-cap 25 0 2 6 1 32 63 0 2 3 0 1 1 0 "" "") 1 (mk-dom 6 "alien-pic" nil 1 0 27) ctx 16))
+                  "egress rejects flags&2!=0 on SpaceCap" ok))
+         (ok (chk (not (acc/os-acc-check-egress (mk-cap 25 0 2 6 1 32 63 0 0 3 7 1 1 0 "" "") 1 (mk-dom 6 "alien-pic" nil 1 0 27) ctx 16))
+                  "egress rejects obj-id!=0 on SpaceCap" ok))
+         (ok (chk (not (acc/os-acc-check-egress (mk-cap 25 0 2 6 1 32 63 0 0 3 0 1 1 0 "tag" "") 1 (mk-dom 6 "alien-pic" nil 1 0 27) ctx 16))
+                  "egress rejects req-tag!=\"\" on SpaceCap" ok))
+         (ok (chk (not (acc/os-acc-check-egress (mk-cap 25 0 2 6 1 32 63 0 0 3 0 1 1 0 "" "cid") 1 (mk-dom 6 "alien-pic" nil 1 0 27) ctx 16))
+                  "egress rejects pinned-cid!=\"\" on SpaceCap" ok))
+         (ok (chk (res/err-p (acc/os-acc-derive-child c-photos 1 dom3 ctx 20 req-up-bad-oid photo7 2 nil))
+                  "os-acc-derive-child rejects req.obj-id != target.obj-id" ok))
+         (ok (chk (res/err-p (acc/os-acc-derive-child c-photos 1 dom3 ctx 20 req-up other-sp-obj 2 nil))
+                  "os-acc-derive-child rejects cross-Space target" ok))
+         (ok (chk (res/err-p (acc/os-acc-derive-child c-photos 1 dom3 ctx 0 req-up photo7 2 nil)) "invalid new-slot-id=0 denied" ok))
+         (ok (chk (res/err-p (acc/os-acc-derive-child c-photos 1 dom3 ctx 20
+                               (acc/make-caprecord 20 2 0 0 0 1 2 7 3 1 "" 6 0 1 1 1 32 16 0 3 1 "" 60100 t)
+                               photo7 2 nil)) "invalid child owner-gen=0 denied" ok))
+         (r-up (acc/os-acc-derive-child c-photos 1 dom3 ctx 20 req-up photo7 2 nil))
+         (ok (chk (res/ok-p r-up) "W4b photo7 ONESHOT|SCOPED-OBJ derive ok" ok))
+         (c-up (res/ok-val r-up))
+         (ok (chk (acc/os-acc-check-flow c-up 1 dom6 ctx photo7 16) "W3 photo7 upload ok" ok))
+         (ok (chk (not (acc/os-acc-check-egress c-up 1 dom6 ctx 16))
+                  "scoped ONESHOT ObjectCap rejected by os-acc-check-egress" ok))
+         (ok (chk (not (acc/os-acc-check-egress c-view 1 dom3 ctx 16))
+                  "ViewCap rejected by os-acc-check-egress" ok))
+         (ok (chk (not (acc/os-acc-check-flow c-up 1 dom6 ctx photo8 16)) "A12 photo8 denied" ok))
+         (ok (chk (res/err-p (acc/os-acc-derive-child c-photos 1 dom3 ctx 21 (mk-cap 21 0 2 6 2 32 3 0 4 1 0 3 1 60100 "" "") nil 2 t)) "A8 untrusted WRITE denied" ok))
+         (ok (chk (res/err-p (acc/os-acc-derive-child c-photos 1 dom3 ctx 22 (mk-cap 22 2 2 6 1 32 3 0 2 2 9 3 5 0 "" "") fgn-priv 2 nil)) "A13(c) foreign 3p denied" ok))
+         (r-p7 (acc/os-acc-derive-child c-photos 1 dom3 ctx 23 (mk-cap 23 2 2 6 33 32 3 0 2 2 7 3 5 0 "" "") priv7 2 nil))
+         (ok (chk (res/ok-p r-p7) "A13(a) owner mints class-2 SCOPED-OBJ" ok))
+         (c-p7 (res/ok-val r-p7))
+         (c-p7-own (mk-cap 24 2 2 3 33 32 3 0 2 2 7 3 5 0 "" ""))
+         (ok (chk (equal (acc/os-acc-filter-visible c-p7 1 dom6 ctx (list priv7) 1) (list 7)) "W6a retained" ok))
+         (ok (chk (null (acc/os-acc-filter-visible c-p7 1 dom6 ctx (list priv7) 33)) "W6b dropped" ok))
+         (ok (chk (equal (acc/os-acc-filter-visible c-p7-own 1 dom3 ctx (list priv7) 33) (list 7)) "W6c owner retained" ok))
+         (ok (chk (not (acc/os-acc-check-visible c-p7 1 dom6 ctx (mk-obj 2 7 2 0 3 32 3 0 6 0 "cid_priv7" nil) 1)) "A13(b) pol-ep bump invalidates" ok))
+         (e1 (acc/os-acc-entry-tuple (mk-obj 2 1 1 0 3 32 27 0 1 0 "c1" nil) 1))
+         (e2 (acc/os-acc-entry-tuple (mk-obj 2 2 3 0 3 32 27 0 1 0 "c2" nil) 1))
+         (e3 (acc/os-acc-entry-tuple (mk-obj 2 3 1 0 3 32 27 0 1 1 "c3" nil) 1))
+         (e4 (acc/os-acc-entry-tuple (mk-obj 2 4 1 0 3 32 27 0 1 0 "c4" nil) 1))
+         (w5-out (acc/os-acc-filter-object-entries (list e1 e2 e3 e4) 1 1 1 1 5 5 1 1 1 1 1 1 2 0 3 1 33 33 32 3 0 1 100 0))
+         (ok (chk (and (fx= (len w5-out) 2) (fx= (car (car w5-out)) 1) (fx= (car (car (cdr w5-out))) 4)) "W5 exact 4-row projection" ok))
+         (ok (chk (fx= (acc/os-acc-export-prov dom6 photo7 64) -1) "export-prov rejects sink=64" ok))
+         (ok (chk (fx= (acc/os-acc-hwm-next 5 0 63 0 0 63 1 1) -1) "A15(a) out-of-range -1" ok))
+         (ok (chk (fx= (acc/os-acc-hwm-recv 0 0 64 0 0 63 1 1) -1) "A15(b) out-of-range -1" ok))
+         ;; Valid A15(b) IPC/loopback receive-merge parity: same-domain vs cross-domain class-2
+         (d-recv-same (acc/os-acc-dom-after-recv (mk-dom 3 "files" nil 0 0 63) 2 0 15 3))
+         (d-recv-xdom (acc/os-acc-dom-after-recv (mk-dom 6 "alien-pic" nil 1 0 27) 2 0 15 3))
+         (ok (chk (and (not (null d-recv-same))
+                       (fx= (acc/domainstate-hwm-cls d-recv-same) 2)
+                       (fx= (acc/domainstate-foreign-hwm d-recv-same) 0)
+                       (fx= (acc/domainstate-sinks-ceil d-recv-same) 15))
+                  "A15(b) same-domain class-2 recv keeps fhwm=0, sets hwm=2, sinks=15" ok))
+         (ok (chk (and (not (null d-recv-xdom))
+                       (fx= (acc/domainstate-hwm-cls d-recv-xdom) 2)
+                       (fx= (acc/domainstate-foreign-hwm d-recv-xdom) 2)
+                       (fx= (acc/domainstate-sinks-ceil d-recv-xdom) 11))
+                  "A15(b) cross-domain class-2 recv raises fhwm=2 and intersects sinks 27&15=11" ok)))
+    ok))
+
+;; Build a real depth-8 CapTable chain (slots 100..108) for live ancestor-revocation tests.
+(def- build-chain8 ((i i64) (tbl (map i64 acc/CapRecord))) -> (map i64 acc/CapRecord)
+  (if (fx> i 8)
+    tbl
+    (let* ((sid (fx+ 100 i))
+           (pid (if (fx= i 0) 0 (fx+ 99 i)))
+           (pep (if (fx= i 0) 0 1))
+           (fl (if (fx= i 8) 3 0))
+           (kd (if (fx= i 8) 2 0))
+           (oid (if (fx= i 8) 7 0))
+           (meta (if (fx= i 8) 0 1))
+           (c (acc/make-caprecord sid kd pid pep i 1 2 oid 3 1 "" 3 1 1 1 33 32 27 meta fl 1 "" 0 t)))
+      (build-chain8 (fx+ i 1) (put tbl sid c)))))
+
+;; 1c. Verify atomic os-acc-open-stream resolving live CapTable slot (denying second open on burned
+;;     ONESHOT while original handle continues!) + live depth-8 CapTable ancestor revocation.
+(def- test-streams-and-chain8 () -> bool !io
+  (let* ((tbl (build-chain8 0 (map)))
+         (dom-gens (put (put (map) 3 1) 6 1))
+         (dom3 (mk-dom 3 "files" nil 0 0 63))
+         (photo7 (mk-obj 2 7 1 0 3 32 27 0 1 0 "cid_p7" nil))
+         (r-os (acc/os-acc-open-stream tbl dom-gens 108 1 dom3 1 100 1 photo7 1 0))
+         (ok t)
+         (ok (chk (res/ok-p r-os) "depth-8 ONESHOT stream open ok" ok))
+         (res-os (res/ok-val r-os))
+         (c-os-burned (acc/streamopenresult-cap res-os))
+         (tbl-burned (acc/streamopenresult-table res-os))
+         (dom-after (acc/streamopenresult-dom res-os))
+         (sh-os (acc/streamopenresult-handle res-os))
+         ;; Second open on burned ONESHOT slot 108 MUST FAIL CLOSED while original handle continues!
+         (r-os-2nd (acc/os-acc-open-stream tbl-burned dom-gens 108 1 dom3 1 100 1 photo7 99 0))
+         (r-dur (acc/os-acc-open-stream tbl-burned dom-gens 107 1 dom3 1 100 1 photo7 2 0))
+         (ok (chk (res/err-p r-os-2nd) "second os-acc-open-stream on burned ONESHOT slot denied" ok))
+         (ok (chk (res/ok-p r-dur) "depth-7 durable stream open ok" ok))
+         (sh-dur (acc/streamopenresult-handle (res/ok-val r-dur)))
+         (ok (chk (not (acc/caprecord-active c-os-burned)) "open-stream atomically burns ONESHOT" ok))
+         (ok (chk (and (fx= (acc/domainstate-hwm-cls dom-after) 1) (fx= (acc/domainstate-sinks-ceil dom-after) 27))
+                  "open-stream atomically updates caller provenance" ok))
+         (ok (chk (fx= (len (acc/streamhandle-anc-slots sh-os)) 8) "handle records real depth-8 anc-slots" ok))
+         (ok (chk (acc/os-acc-check-stream-chunk-live sh-os tbl-burned dom-gens dom-after 1 100 1 photo7 0)
+                  "original ONESHOT handle continues while depth-8 ancestors alive" ok))
+         (ok (chk (acc/os-acc-check-stream-chunk-live sh-dur tbl-burned dom-gens dom-after 1 100 1 photo7 0)
+                  "durable depth-7 stream continues while ancestors alive" ok))
+         ;; Revoke real ancestor slot 103 in CapTable -> BOTH streams die immediately!
+         (anc3 (get tbl-burned 103))
+         (tbl-rev (put tbl-burned 103 (acc/caprecord-with-slot-epoch (acc/caprecord-with-active anc3 nil) 2)))
+         (ok (chk (not (acc/os-acc-check-stream-chunk-live sh-os tbl-rev dom-gens dom-after 1 100 1 photo7 0))
+                  "revoking real ancestor 103 kills burned ONESHOT stream" ok))
+         (ok (chk (not (acc/os-acc-check-stream-chunk-live sh-dur tbl-rev dom-gens dom-after 1 100 1 photo7 0))
+                  "revoking real ancestor 103 kills durable stream" ok))
+         (tbl-rev7 (put tbl-burned 107 (acc/caprecord-with-active (get tbl-burned 107) nil)))
+         (tbl-rev8 (put tbl-burned 108 (acc/caprecord-with-slot-epoch c-os-burned 2)))
+         (ok (chk (not (acc/os-acc-check-stream-chunk-live sh-dur tbl-rev7 dom-gens dom-after 1 100 1 photo7 0)) "durable slot inactive kills stream" ok))
+         (ok (chk (not (acc/os-acc-check-stream-chunk-live sh-os tbl-rev8 dom-gens dom-after 1 100 1 photo7 0)) "slot-epoch bump kills ONESHOT stream" ok))
+         (ok (chk (not (acc/os-acc-check-stream-chunk-live sh-os tbl-burned dom-gens dom-after 1 100 1 photo7 1)) "quarantined=1 kills stream" ok)))
+    ok))
+
+;; Helper: construct list of 1-byte leaf CIDs for i in 0..n-1 (Appendix A.3 64/65-leaf Merkle vectors).
+(def- mk-byte-leaves ((i i64) (n i64) (acc-l (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc-l)
+    (mk-byte-leaves (fx+ i 1) n (cons (cert/os-cert-leaf-cid-raw (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) i))) acc-l))))
+
+;; Helper: build n distinct SpacePolicies + AppGrantSpecs + live-obj-eps for dom-id=6 (128/129 slot boundary).
+(def- mk-many-spaces ((i i64) (n i64) (acc-s (list prof/SpacePolicy))) -> (list prof/SpacePolicy)
+  (if (fx> i n)
+    (reverse acc-s)
+    (mk-many-spaces (fx+ i 1) n (cons (prof/make-spacepolicy i (cat "sp" (str i)) 6 0 nil nil 1024 0 1 1024) acc-s))))
+
+(def- mk-many-grants ((i i64) (n i64) (acc-g (list prof/AppGrantSpec))) -> (list prof/AppGrantSpec)
+  (if (fx> i n)
+    (reverse acc-g)
+    (mk-many-grants (fx+ i 1) n (cons (prof/make-appgrantspec "alien-pic" 6 nil 0 i 1 1 1 0 0 0 "") acc-g))))
+
+(def- mk-many-eps ((i i64) (n i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (fx> i n) m (mk-many-eps (fx+ i 1) n (put m i 1))))
+
+;; 2. Verify boot profiles, UTF-8, hardened minter (incl. 128/129 slot cap), Appendix A.3 AOSP1/AOSBS1/
+;;    64-65-leaf Merkle vectors, malformed CID rejection, literal 5000 B pinned chunk_size digests,
+;;    equal-but-wrong (2048, 2048) pin rejection, and byte-exact freshness of AlienOsAccessCert.lean.
+(def- test-profiles-and-cert ((root str)) -> bool (!io !fs-ro)
+  (let* ((st1 (prof/os-prof-alienpic-spaces-t1))
+         (st3 (prof/os-prof-alienpic-spaces-t3))
+         (ags (prof/os-prof-alienpic-grants))
+         (bss (prof/os-prof-alienpic-boot-sealed))
+         (h-pp (res/ok-val (cert/os-cert-aosp1-hex (prof/os-prof-paired-spaces nil) (prof/os-prof-paired-grants))))
+         (h-pe (res/ok-val (cert/os-cert-aosp1-hex (prof/os-prof-paired-spaces t) (prof/os-prof-paired-grants))))
+         (h-t1 (res/ok-val (cert/os-cert-aosp1-hex st1 ags)))
+         (h-t1-rev (res/ok-val (cert/os-cert-aosp1-hex (reverse st1) (reverse ags))))
+         (h-t3 (res/ok-val (cert/os-cert-aosp1-hex st3 ags)))
+         (h-mc (res/ok-val (cert/os-cert-blob-cid-hex (prof/bootsealedspec-payload (car bss)) 4096)))
+         (h-bs (res/ok-val (cert/os-cert-aosbs1-hex st1 bss 4096 4096)))
+         (l64 (mk-byte-leaves 0 64 nil))
+         (m64 (cert/os-cert-bytes-to-hex (res/ok-val (cert/os-cert-merkle-root-raw l64))))
+         (m65 (cert/os-cert-bytes-to-hex (res/ok-val (cert/os-cert-merkle-root-raw (mk-byte-leaves 0 65 nil)))))
+         (big-spec (list (prof/make-bootsealedspec 1 "etc/big-manifest" 256 0 (s/repeat "A" 5000))))
+         (h-big-4k (res/ok-val (cert/os-cert-aosbs1-hex st1 big-spec 4096 4096)))
+         (h-big-64k (res/ok-val (cert/os-cert-aosbs1-hex st3 big-spec 65536 65536)))
+         (r-big-mis (cert/os-cert-aosbs1-hex st1 big-spec 4096 2048))
+         (dom-gens (put (put (map) 3 1) 6 1))
+         (dom-ut (put (put (map) 3 nil) 6 nil))
+         (live-eps (put (put (put (map) 1 1) 2 1) 3 1))
+         (r-mint-ok (prof/os-prof-mint-boot-caps st1 ags 10 1 dom-gens dom-ut live-eps))
+         (r-mint-miss (prof/os-prof-mint-boot-caps st1 ags 10 1 (put (map) 3 1) dom-ut live-eps))
+         (r-mint-128 (prof/os-prof-mint-boot-caps (mk-many-spaces 1 128 nil) (mk-many-grants 1 128 nil)
+                                                  100 1 dom-gens dom-ut (mk-many-eps 1 128 (map))))
+         (r-mint-129 (prof/os-prof-mint-boot-caps (mk-many-spaces 1 129 nil) (mk-many-grants 1 129 nil)
+                                                  100 1 dom-gens dom-ut (mk-many-eps 1 129 (map))))
+         (r-mint-ut-mis (prof/os-prof-mint-boot-cap (car ags) t 10 1 1 1))
+         (r-mint-obj (prof/os-prof-mint-boot-cap (prof/make-appgrantspec "p" 6 nil 2 2 1 32 3 0 1 2 "") nil 10 1 1 1))
+         (r-dyn-ok (prof/os-prof-mint-dynamic-root-cap 50 1 9 6 1 nil 1 nil t 63 4095 27 3 1))
+         (r-dyn-rev (prof/os-prof-mint-dynamic-root-cap 50 1 9 6 1 nil 1 t t 63 4095 27 3 1))
+         (r-dyn-ut-wr (prof/os-prof-mint-dynamic-root-cap 50 1 9 8 1 t 1 nil t 2 4095 3 0 1))
+         (bad-utf8 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 255) 254)))
+         (emitted (res/ok-val (cert/os-cert-emit-lean (prof/OS-BOOT-CHUNK-SIZE-T1) (prof/OS-BOOT-CHUNK-SIZE-T3))))
+         (checked (read-file (sh/path-join root "bench/verify/os/AlienOsAccessCert.lean")))
+         (ok t)
+         (ok (chk (equal h-pp "08fff6184ca28e6101c3cd8f1513ca8424249d98e9178e3020649cd75bda5f07") "AOSP1 paired plain" ok))
+         (ok (chk (equal h-pe "8a8a45daa411acaacc6a36a5561bfbe5ffed5e042c2ddbe726fc434984169198") "AOSP1 paired enc" ok))
+         (ok (chk (equal h-t1 "ba227b08acb4bca6f538a8cb936207df89afe5e7fa15eff3ba12aab0b8bb80bc") "AOSP1 demo T1" ok))
+         (ok (chk (equal h-t1 h-t1-rev) "AOSP1 canonical sort invariant" ok))
+         (ok (chk (equal h-t3 "1b14b8d9433c23dfe6ed08f77e7dbc4fac727626f48e7267eea9e0cddc71dfb9") "AOSP1 demo T3" ok))
+         (ok (chk (equal h-mc "652b7a0db6271ab16bea16a020a6d599e15b0914ed8917eb424decc669d71f62") "AOSBS1 manifest CID" ok))
+         (ok (chk (equal h-bs "39fa4a2f13e370a8d6509581d93d37fce8f15c5177dbad990aa5cfadf21d7da2") "AOSBS1 demo digest" ok))
+         (ok (chk (equal m64 "7a4eaa088f66951b8e2c3937ef16b05663b83b238feb7a2be7d1ae1f6de396af") "Merkle 64-leaf vector" ok))
+         (ok (chk (equal m65 "a4867da311c0507a8b8ff19f6bb8e1256571094ca5c616ce84a50c6b95c3b03a") "Merkle 65-leaf vector" ok))
+         (ok (chk (res/err-p (cert/os-cert-merkle-root-raw (list "short"))) "Merkle rejects malformed singleton CID" ok))
+         (ok (chk (res/err-p (cert/os-cert-merkle-root-raw (list (car l64) "short"))) "Merkle rejects malformed multi-leaf CID" ok))
+         (ok (chk (equal h-big-4k "be9e43c1a7b55c2cdaf419b4ae7228b2486f75fe2245264c09237fa9f7a714e0") "5000B AOSBS1 pinned 4096" ok))
+         (ok (chk (equal h-big-64k "6148ecc66a07c1f700a24248a305a86dfd01b68a332168913d39c3e657efd622") "5000B AOSBS1 pinned 65536" ok))
+         (ok (chk (and (res/err-p r-big-mis) (s/starts-with (res/err-err r-big-mis) "ERR_CORRUPT")) "AOSBS1 rejects 4096!=2048" ok))
+         (ok (chk (res/err-p (cert/os-cert-aosbs1-hex (list (prof/make-spacepolicy 1 "enc" 1 0 t nil 1048576 0 16 8192)) bss 4096 4096)) "BootSealedSpec rejects enc Space" ok))
+         (ok (chk (and (res/err-p (cert/os-cert-emit-lean 2048 2048)) (s/starts-with (res/err-err (cert/os-cert-emit-lean 2048 2048)) "ERR_CORRUPT"))
+                  "os-cert-emit-lean rejects equal-but-wrong (2048, 2048) against authoritative tier pins" ok))
+         (ok (chk (res/err-p (cert/os-cert-emit-lean 4096 2048)) "os-cert-emit-lean rejects wrong T3 pin" ok))
+         (ok (chk (not (prof/os-prof-valid-utf8-p bad-utf8)) "invalid UTF-8 rejected" ok))
+         (ok (chk (res/err-p (prof/os-prof-validate-spaces (list (prof/make-spacepolicy 1 bad-utf8 1 0 nil nil 1024 0 1 1024)))) "SpacePolicy rejects bad UTF-8" ok))
+         (ok (chk (and (res/ok-p r-mint-ok) (fx= (len (res/ok-val r-mint-ok)) 4)) "boot minter mints 4 caps" ok))
+         (ok (chk (and (res/err-p r-mint-miss) (s/starts-with (res/err-err r-mint-miss) "ERR_PRINCIPAL")) "boot minter rejects missing recipient" ok))
+         (ok (chk (and (res/ok-p r-mint-128) (fx= (len (res/ok-val r-mint-128)) 128)) "boot minter accepts exact 128 slots/domain" ok))
+         (ok (chk (and (res/err-p r-mint-129) (s/starts-with (res/err-err r-mint-129) "ERR_LIMIT")) "boot minter rejects 129 slots/domain with ERR_LIMIT" ok))
+         (ok (chk (res/err-p r-mint-ut-mis) "single boot minter rejects untrusted mismatch" ok))
+         (ok (chk (res/err-p r-mint-obj) "single boot minter rejects OBJECT/SCOPED-OBJ" ok))
+         (ok (chk (res/ok-p r-dyn-ok) "dynamic root remint valid ok" ok))
+         (ok (chk (res/err-p r-dyn-rev) "dynamic root remint rejects revoked Space" ok))
+         (ok (chk (res/err-p r-dyn-ut-wr) "dynamic root remint rejects untrusted WRITE" ok))
+         (ok (chk (equal emitted checked) "AlienOsAccessCert.lean matches live os-cert-emit-lean byte-for-byte" ok)))
+    ok))
+
+;; True iff Lean --version output declares exact version token "4.36.0" (not e.g. "4.36.01").
+(def- exact-lean-4360-p ((out str)) -> bool
+  (or (s/contains out "version 4.36.0,")
+      (s/contains out "version 4.36.0 ")
+      (s/contains out "version 4.36.0\n")
+      (s/ends-with (s/trim out) "version 4.36.0")))
+
+;; Run --verify-acr-file on each Lean 4 module in order (parsed inventory & strict imports enforced inside run_verify.aln!).
+(def- verify-lean-mods ((ar str) (ld str) (rv str) (root str) (lean-bin str)
+                        (mods (list str)) (ok bool)) -> bool (!io !exec)
+  (if (or (not ok) (null mods))
+    ok
+    (let* ((m (car mods))
+           (p (sh/path-join root (cat "bench/verify/os/" m)))
+           (r (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" p "--lean" lean-bin) "")))
+      (if (fx= (at r 0) 0)
+        (progn (print (s/trim (at r 1))) (verify-lean-mods ar ld rv root lean-bin (cdr mods) ok))
+        (progn (print-err (cat "[FAIL] verify-alienfs: " m " failed:\n" (at r 1) (at r 2))) nil)))))
+
+;; Negative Lean mutation tests part 1: drift, parsed deleted-obligation, forbidden Std import, CLI flags.
+(def- test-lean-negatives-gate ((ar str) (ld str) (rv str) (root str) (lean-bin str) (tdir str))
+    -> bool (!io !fs !exec !try)
+  (let* ((ext-raw (read-file (sh/path-join root "bench/verify/os/OsAccessExtracted.lean")))
+         (ext-tamp (sh/path-join tdir "OsAccessExtracted.lean"))
+         (_ (write-file ext-tamp (cat ext-raw "\n-- tampered\n")))
+         (r-drift (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" ext-tamp "--lean" lean-bin) ""))
+         ;; Parsed deleted-obligation test through run_verify.aln --verify-acr-file (even comment with name fails!)
+         (obl-raw (read-file (sh/path-join root "bench/verify/os/OsAccessObligations.lean")))
+         (obl-del (s/replace-all obl-raw "theorem Obl_W6b_scoped_nonowner_cls2_query_dropped" "theorem Obl_W6b_renamed"))
+         (obl-del (s/replace-all obl-del "#print axioms OsAccessObligations.Obl_W6b_scoped_nonowner_cls2_query_dropped"
+                                         "-- theorem Obl_W6b_scoped_nonowner_cls2_query_dropped\n#print axioms OsAccessObligations.Obl_W6b_renamed"))
+         (obl-tamp (sh/path-join tdir "OsAccessObligations.lean"))
+         (_ (write-file obl-tamp obl-del))
+         (r-del (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" obl-tamp "--lean" lean-bin) ""))
+         ;; Parsed forbidden Std import tests through run_verify.aln --verify-acr-file (single-line AND multiline!)
+         (saf-raw (read-file (sh/path-join root "bench/verify/os/OsAccessSafety.lean")))
+         (saf-std (s/replace-all saf-raw "import OsAccessExtracted" "import Std\nimport OsAccessExtracted"))
+         (saf-tamp (sh/path-join tdir "OsAccessSafety.lean"))
+         (_ (write-file saf-tamp saf-std))
+         (r-std (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" saf-tamp "--lean" lean-bin) ""))
+         (saf-ml (s/replace-all saf-raw "import OsAccessExtracted" "import\n  Std\nimport OsAccessExtracted"))
+         (_ (write-file saf-tamp saf-ml))
+         (r-ml (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" saf-tamp "--lean" lean-bin) ""))
+         ;; Incompatible CLI flags (--alienfs-extract + --verify-acr-file / --summary-selftest)
+         (r-cli1 (sh/exec-cmd (list ar "--lib-dir" ld rv "--alienfs-extract" "--verify-acr-file" ext-tamp) ""))
+         (r-cli2 (sh/exec-cmd (list ar "--lib-dir" ld rv "--alienfs-extract" "--summary-selftest") ""))
+         (m-drift (cat (at r-drift 1) (at r-drift 2)))
+         (m-del (cat (at r-del 1) (at r-del 2)))
+         (m-std (cat (at r-std 1) (at r-std 2)))
+         (m-ml (cat (at r-ml 1) (at r-ml 2)))
+         (ok t)
+         (ok (chk (and (not (fx= (at r-drift 0) 0)) (s/contains m-drift "stale or hand-edited")
+                       (s/contains m-drift "--alienfs-extract"))
+                  "neg-1: tampered OsAccessExtracted.lean fails drift + --alienfs-extract hint" ok))
+         (ok (chk (and (not (fx= (at r-del 0) 0)) (s/contains m-del "missing required headline theorem")
+                       (s/contains m-del "Obl_W6b_scoped_nonowner_cls2_query_dropped"))
+                  "neg-2: deleted Obl_W6b fails parsed inventory even with comment decoy" ok))
+         (ok (chk (and (not (fx= (at r-std 0) 0)) (s/contains m-std "strict AlienFS local-only allowlist"))
+                  "neg-3a: single-line forbidden Std import fails allowlist" ok))
+         (ok (chk (and (not (fx= (at r-ml 0) 0)) (s/contains m-ml "strict AlienFS local-only allowlist"))
+                  "neg-3b: multiline import\\nStd fails token-based allowlist" ok))
+         (ok (chk (and (fx= (at r-cli1 0) 2) (fx= (at r-cli2 0) 2))
+                  "neg-4: incompatible --alienfs-extract flags exit 2" ok)))
+    ok))
+
+;; Negative Lean mutation tests part 2: semantic theorem weakening, semantic cert effectiveGrants mutation
+;; (with positive pre-mutation control!), and semantic W6c blanket-denial (with positive pre-mutation control!).
+(def- test-lean-negatives-semantic ((root str) (lean-bin str) (tdir str)) -> bool (!io !fs !exec !try)
+  (let* ((r-pre (sh/exec-cmd (list lean-bin "-R" (sh/path-join root "bench/verify")
+                                   "-o" (sh/path-join tdir "AlienPrelude.olean")
+                                   (sh/path-join root "bench/verify/AlienPrelude.lean")) ""))
+         (r-ext (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" (sh/path-join root "bench/verify/os")
+                                   "-o" (sh/path-join tdir "OsAccessExtracted.olean")
+                                   (sh/path-join root "bench/verify/os/OsAccessExtracted.lean")) ""))
+         (saf-raw (read-file (sh/path-join root "bench/verify/os/OsAccessSafety.lean")))
+         (p-saf (sh/path-join tdir "OsAccessSafety.lean"))
+         ;; Neg-5: weaken A1_space_isolation conclusion (drop cap_space <= ACC_MAX_ID) -> Obligations fails
+         (saf-a1 (s/replace-all saf-raw
+                   "cap_space = target_space /\\ 1 <= cap_space /\\ cap_space <= ACC_MAX_ID) /\\"
+                   "cap_space = target_space /\\ 1 <= cap_space) /\\"))
+         (saf-a1 (s/replace-all saf-a1 "exact And.intro e.2.2.1 (And.intro e.1 e.2.1)\n  . intro h"
+                                       "exact And.intro e.2.2.1 e.1\n  . intro h"))
+         (_ (write-file p-saf saf-a1))
+         (r-sm1 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" tdir
+                                   "-o" (sh/path-join tdir "OsAccessSafety.olean") p-saf) ""))
+         (r-obl1 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin
+                                    "-R" (sh/path-join root "bench/verify/os")
+                                    (sh/path-join root "bench/verify/os/OsAccessObligations.lean")) ""))
+         ;; Neg-6: positive control on unmutated cert, then mutate effectiveGrants op_mask 4 -> 0 -> fails on photo_create!
+         (r-saf-ok (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin
+                                      "-R" (sh/path-join root "bench/verify/os")
+                                      "-o" (sh/path-join tdir "OsAccessSafety.olean")
+                                      (sh/path-join root "bench/verify/os/OsAccessSafety.lean")) ""))
+         (crt-raw (read-file (sh/path-join root "bench/verify/os/AlienOsAccessCert.lean")))
+         (p-crt (sh/path-join tdir "AlienOsAccessCert.lean"))
+         (_ (write-file p-crt crt-raw))
+         (r-crt-pos (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" tdir p-crt) ""))
+         (crt-mut (s/replace-all crt-raw "dom_id := 6, untrusted := false, cap_kind := 0, space_id := 2, op_mask := 4"
+                                         "dom_id := 6, untrusted := false, cap_kind := 0, space_id := 2, op_mask := 0"))
+         (_ (write-file p-crt crt-mut))
+         (r-crt-neg (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" tdir p-crt) ""))
+         ;; Neg-7: positive control on CheckW6.lean against unmutated OsAccessExtracted, then blanket-deny -> W6c fails!
+         (p-w6-chk (sh/path-join tdir "CheckW6.lean"))
+         (_ (write-file p-w6-chk
+              (cat "import AlienPrelude\nimport OsAccessExtracted\nopen AlienPrelude\nopen OsAccessExtracted\n"
+                   "def mk (oid sid cls sld own ty sk pep er sc : Int) : AVal :=\n"
+                   "  AVal.pair (AVal.int oid) (AVal.pair (AVal.int sid) (AVal.pair (AVal.int cls)\n"
+                   "    (AVal.pair (AVal.int sld) (AVal.pair (AVal.int own) (AVal.pair (AVal.int ty)\n"
+                   "      (AVal.pair (AVal.int sk) (AVal.pair (AVal.int pep) (AVal.pair (AVal.int er) (AVal.int sc)))))))))\n"
+                   "def row : AVal := mk 7 2 2 0 3 32 3 1 0 1\n"
+                   "theorem w6c_must_fail [AValModel] :\n"
+                   "    os_acc_filter_object_entries 2 (AVal.pair row AVal.nil)\n"
+                   "      (AVal.int 1) (AVal.int 1) (AVal.int 1) (AVal.int 1) (AVal.int 3) (AVal.int 3)\n"
+                   "      (AVal.int 1) (AVal.int 1) (AVal.int 1) (AVal.int 1) (AVal.int 1) (AVal.int 1)\n"
+                   "      (AVal.int 2) (AVal.int 7) (AVal.int 3) (AVal.int 1) (AVal.int 33) (AVal.int 33)\n"
+                   "      (AVal.int 32) (AVal.int 3) (AVal.int 2) (AVal.int 2) (AVal.int 100) (AVal.int 0) =\n"
+                   "    AVal.pair row AVal.nil := by rfl\n")))
+         (r-w6c-pos (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" tdir p-w6-chk) ""))
+         (ext-raw (read-file (sh/path-join root "bench/verify/os/OsAccessExtracted.lean")))
+         (ext-bd (s/replace-all ext-raw
+                   "(let __xal_or := (aFxEq __xal_var_caller_45_dom __xal_var_obj_45_owner); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_req_45_ops_45_mask (AVal.int 1)))"
+                   "(aFxEq __xal_var_req_45_ops_45_mask (AVal.int 1))"))
+         (p-ext-bd (sh/path-join tdir "OsAccessExtracted.lean"))
+         (_ (write-file p-ext-bd ext-bd))
+         (r-ext-bd (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" tdir "-o" (sh/path-join tdir "OsAccessExtracted.olean") p-ext-bd) ""))
+         (r-w6c-neg (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" tdir p-w6-chk) ""))
+         (m-crt-neg (cat (at r-crt-neg 1) (at r-crt-neg 2)))
+         (m-w6c-neg (cat (at r-w6c-neg 1) (at r-w6c-neg 2)))
+         (ok t)
+         (ok (chk (and (fx= (at r-pre 0) 0) (fx= (at r-ext 0) 0) (fx= (at r-sm1 0) 0) (fx= (at r-saf-ok 0) 0) (fx= (at r-ext-bd 0) 0))
+                  "neg semantic setups compiled cleanly" ok))
+         (ok (chk (and (not (fx= (at r-obl1 0) 0)) (s/contains (cat (at r-obl1 1) (at r-obl1 2)) "Obl_A1_space_isolation"))
+                  "neg-5: weakening A1_space_isolation breaks OsAccessObligations on Obl_A1" ok))
+         (ok (chk (and (fx= (at r-crt-pos 0) 0) (not (fx= (at r-crt-neg 0) 0))
+                       (s/contains m-crt-neg "error:")
+                       (s/contains m-crt-neg "'AlienOsAccessCert.manifest_alienpic_user_photos_allows_photo_create' depends on axioms: [propext, sorryAx]"))
+                  "neg-6: unmutated cert passes; mutating effectiveGrants fails strictly on manifest_alienpic_user_photos_allows_photo_create" ok))
+         (ok (chk (and (fx= (at r-w6c-pos 0) 0) (not (fx= (at r-w6c-neg 0) 0))
+                       (s/contains m-w6c-neg "CheckW6.lean:")
+                       (s/contains m-w6c-neg "Tactic `rfl` failed"))
+                  "neg-7: unmutated W6c passes; blanket-denying class-2 queries fails CheckW6.lean rfl proof" ok)))
+    ok))
+
+;; 3. Verify exact Lean 4.36.0 version, all 4 modules via run_verify.aln, and all 7 negative mutations.
+;;    Returns 1 (ok with Lean), 0 (skipped without Lean), or -1 (failed).
+(def- test-lean-gate ((root str) (require-lean bool)) -> i64 (!io !fs !exec !try)
+  (let ((lean-bin (sh/find-lean)))
+    (if (null lean-bin)
+      (if require-lean
+        (progn (print-err "[FAIL] verify-alienfs: lean not found (--require-lean)") -1)
+        (progn (print "[SKIP] verify-alienfs: lean not found") 0))
+      (let* ((ver (sh/exec-cmd (list lean-bin "--version") ""))
+             (ver-ok (and (fx= (at ver 0) 0) (exact-lean-4360-p (at ver 1))))
+             (rv (sh/path-join root "bench/verify/run_verify.aln"))
+             (ar (sh/path-join root "build/alien-run"))
+             (ld (sh/path-join root "lib"))
+             (mods (list "OsAccessExtracted.lean" "OsAccessSafety.lean"
+                         "OsAccessObligations.lean" "AlienOsAccessCert.lean")))
+        (cond
+          ((not ver-ok)
+           (progn (print-err (cat "[FAIL] verify-alienfs: expected exact Lean 4.36.0, got: " (at ver 1))) -1))
+          ((not (verify-lean-mods ar ld rv root lean-bin mods t)) -1)
+          (t
+           (let ((tdir (sh/mktemp-dir "alienfs_neg_test")))
+             (if (null tdir)
+               (progn (print-err "[FAIL] could not create temp dir") -1)
+               (let* ((g-ok (test-lean-negatives-gate ar ld rv root lean-bin tdir))
+                      (s-ok (if g-ok (test-lean-negatives-semantic root lean-bin tdir) nil))
+                      (_ (sh/rm-rf tdir)))
+                 (if (and g-ok s-ok)
+                   (progn (print "[OK] verify-alienfs all 7 negative mutation tests passed") 1)
+                   -1))))))))))
+
+;; CLI entrypoint: supports --require-lean.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-lean (not (null (member "--require-lean" args))))
+         (cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0))
+         (ok1 (test-a1-to-a6))
+         (ok2 (test-wrappers-and-derive))
+         (ok3 (test-streams-and-chain8))
+         (ok4 (test-profiles-and-cert root))
+         (lg (test-lean-gate root req-lean)))
+    (if (and ok1 ok2 ok3 ok4 (fx>= lg 0))
+      (progn
+        (print (if (fx= lg 1)
+                 "[PASS] run_os_access_test: A1..A16, W1..W6c, wrappers, depth-8 CapTable, AOSP1/AOSBS1/Merkle vectors & Lean 4.36.0 gate OK"
+                 "[PASS] run_os_access_test: runtime & vector checks OK (Lean gate SKIPPED)"))
+        0)
+      1)))

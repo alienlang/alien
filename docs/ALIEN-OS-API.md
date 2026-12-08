@@ -127,6 +127,7 @@ Every failure string is `CODE: detail` with one registry code. `(os-err-code s)`
 | `ERR_LIMIT` | Bounded table, effect queue, step budget, per-domain frame quota, per-sender reservation cap, or 52-bit counter exhausted. |
 | `ERR_NOSYS` | Op not implemented by this driver profile (section 9.4). |
 | `ERR_KIND` | Handle kind does not fit the request. |
+| `ERR_CORRUPT` | On-media checksum, AEAD tag, wire framing, policy floor, or manifest integrity check failed. |
 
 ### 3.3 Exact 52-bit Counters & Length Bounds
 
