@@ -13,8 +13,8 @@
  * structs with precomputed last-use expiry lists.
  * ------------------------------------------------------------------------- */
 
-#define RT_PLAN_MAX_OPS 8192
-#define RT_PLAN_MAX_IO  1024
+#define RT_PLAN_MAX_OPS 16384
+#define RT_PLAN_MAX_IO  4096
 #define RT_PLAN_MAX_CG_BUFS (RT_PLAN_MAX_OPS + RT_PLAN_MAX_IO)
 /* CR5-W1: the warm-up frees one buffer per op (plus the inputs) into cu_pool before capture. */
 _Static_assert(RT_MAX_POOL >= RT_PLAN_MAX_OPS + RT_PLAN_MAX_IO,
