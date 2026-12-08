@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 56 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2293,13 +2293,13 @@ export function xaAirM4bTrampParSbIrC(acc: unknown): unknown {
 }
 
 /**
- * Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+ * Emit only the x86-64 SHA-NI multi-block SHA-256 compressor leaf `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
  * Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10, which are zeroed
  * before return so no hash state or message words survive.
  */
-export function xaAirM4bTrampShaniIr(acc: unknown): unknown {
+export function xaAirM4bTrampShaniOnlyIr(acc: unknown): unknown {
   return xaAsm(
-    xaRtCrc32cHwOnto(acc),
+    acc,
     label("rt_sha256_blocks_shani"),
     cmpRi(2n, 0n),
     jcc("le", ".Lm4b_shani_ret"),
@@ -2343,6 +2343,11 @@ export function xaAirM4bTrampShaniIr(acc: unknown): unknown {
   );
 }
 
+/** Emit M4b x86-64 CRC32C and SHA-NI trampolines together (kept for callers that need both). */
+export function xaAirM4bTrampShaniIr(acc: unknown): unknown {
+  return xaAirM4bTrampShaniOnlyIr(xaRtCrc32cHwOnto(acc));
+}
+
 /** Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export. */
 export function xaAirM4bTrampolineIrOpts(cliMainP: unknown): unknown {
   const a0 = xaAirM4bTrampStartPrefixIr(null);
@@ -2357,7 +2362,7 @@ export function xaAirM4bTrampolineIrOpts(cliMainP: unknown): unknown {
       const __th_2 = xaAirM4bTrampCloIr(__th_1);
       const __th_3 = xaAirM4bTrampTryUnwindIr(__th_2);
       const __th_4 = xaAirM4bTrampParSbIr(__th_3);
-      return xaAirM4bTrampShaniIr(__th_4);
+      return xaRtCrc32cHwOnto(__th_4);
     })()
   );
 }
