@@ -158,7 +158,7 @@
                                (if (null ro-rs) nil "Rust `-O`"))))
            (comp-line (if (and (not (null comp-ratios))
                                (not (null comp-peers)))
-                        (let ((cold-note (if (pos-f64-p c-a1)
+                        (let ((cold-note (if (and (pos-f64-p c-a1) (f64< c-a1 1.0e9))
                                            (cat " (**~" (s/fmt-commas (round-even-int c-a1)) " ms** cold)")
                                            "")))
                           (cat "  - Compiles **" (fmt-ratio-span-1 comp-ratios) " faster** than "
@@ -1655,9 +1655,10 @@
            (fn-n (get-conc-nonneg-int conc "fanout" "alien" "n"))
            (fn-kpa (get-conc-float conc "fanout" "alien" "kb_per_actor"))
            (fn-line (cond
-                      ((and (pos-f64-p fn-kpa) (pos-int-p fn-n))
+                      ((and (pos-f64-p fn-kpa) (f64< fn-kpa 1.0e9) (pos-int-p fn-n))
                        (cat "  - **" (fmt2 fn-kpa) " KB/actor** at " (safe-fmt-count-short fn-n) " actors"))
-                      ((pos-f64-p fn-kpa) (cat "  - **" (fmt2 fn-kpa) " KB/actor**"))
+                      ((and (pos-f64-p fn-kpa) (f64< fn-kpa 1.0e9))
+                       (cat "  - **" (fmt2 fn-kpa) " KB/actor**"))
                       ((pos-int-p fn-n) (cat "  - **" (fmt-int-compact fn-n) "** live actors"))
                       (t nil)))
            (metric-lines
@@ -1675,11 +1676,11 @@
                ((and (> tot 0) (= wins tot))
                 (list (if (not (null beat-line)) beat-line (cat "  - Leads ACR concurrency" lang-s))))
                ((and (> tot 0) (> wins 0))
-                (let ((t-line (if (null trailed) nil (cat "  - Trailing on " (join-comma-and trailed)))))
+                (let ((t-line (if (null trailed) nil (cat "  - Trails on " (join-comma-and trailed)))))
                   (cond
                     ((and (not (null beat-line)) (not (null t-line))) (list beat-line t-line))
                     ((not (null beat-line)) (list beat-line))
-                    ((not (null t-line)) (list (cat "  - Trails on " (join-comma-and trailed))))
+                    ((not (null t-line)) (list t-line))
                     (t (list (cat "  - Matches or leads baselines" lang-s))))))
                ((and (> tot 0) (not (null trailed)))
                 (keep-some (list beat-line (cat "  - Trails on " (join-comma-and trailed)))))
