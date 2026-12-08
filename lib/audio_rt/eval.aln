@@ -7,12 +7,15 @@
 ;;; `sat16`, high and exact 64-bit products, and `clz` giving the width for 0. Index expressions evaluate in
 ;;; 32-bit words: modular nodes wrap their operand. Horizontal adds use the fixed pairwise order. Scheduler
 ;;; state is passed in: frame inputs, block buffers, and each delay line's write cursor; a delay read clamps
-;;; its distance to [1, N] when the line has not been written in this invocation and to [0, N - 1] after. A
-;;; failed check raises an error.
+;;; its distance to [1, N] when the line has not been written in this invocation and to [0, N - 1] after; a step
+;;; whose read site would see both (the order differs between paths or loop iterations) is refused, so the
+;;; dynamic rule equals section 5.4's per-site order. An integer horizontal add is the exact lane sum wrapped
+;;; to its i32 result. A failed check raises an error.
 (module audio_rt.eval
   (export Val VF VI VM VV Slab slab-of slab-get slab-put region-zero Prims make-prims prims-inputs prims-blocks
-          prims-cursors Run run-slab run-outs eval-step wrap32 wrap64 trunc-div)
+          prims-cursors Run make-run run-slab run-outs eval-step wrap32 wrap64 trunc-div)
 
+  (import result :as res)
   (import audio_rt.ir :as ir)
   (import audio_rt.f32_exact :as fe)
 
@@ -114,8 +117,7 @@
   ;; A shift count taken modulo the width, as a fixnum.
   (def- fx-mod-w ((b int) (w i64)) -> i64 (let ((m (mod b w))) (if (fixnump m) m 0)))
 
-  ;; The evaluation context: the kernel, the step, the scheduler state, and which delay lines this invocation
-  ;; has written so far.
+  ;; The evaluation context: the kernel, the step, and the scheduler state.
   (struct Ctx (k ir/Kernel) (st ir/Step) (prims Prims))
 
   ;; The evaluation state: locals (innermost first), the slab, the outputs, and the delay lines written.
@@ -151,7 +153,8 @@
       ((ir/IMask k a) (mod (wrap32 (ix s a)) (pow2 k)))
       ((ir/IClamp lo hi a) (clamp (wrap32 (ix s a)) lo hi))))
 
-  ;; The element at index i of region rn, checked.
+  ;; The element at index i of region rn, checked against the region's storage (whose length eval-step has
+  ;; checked against the declaration).
   (def- elem ((s St) (rn str) (i int)) -> Val
     (let ((v (slab-get (st-slab s) rn)))
       (cond ((null v) (fail (cat "unknown region '" rn "'")))
@@ -189,7 +192,7 @@
     (match op
       ((ir/FNeg) (fe/f-neg a)) ((ir/FAbs) (fe/f-abs a))
       ((ir/FSqrt) (if (equal sc (ir/TF32)) (fe/f32-sqrt a) (f64sqrt a)))
-      ((ir/FCanon) (fe/canon32 a)) ((ir/FFlush) (fe/flush a))))
+      ((ir/FCanon) (if (equal sc (ir/TF32)) (fe/canon32 a) (fe/canon64 a))) ((ir/FFlush) (fe/flush a))))
 
   ;; An ordered float comparison.
   (def- fcmp1 ((op ir/FCmp) (a f64) (b f64)) -> bool
@@ -276,7 +279,7 @@
        (let ((w (width ty))) (lift2 ty (lambda ((x Val) (y Val)) -> Val (VM (icmp1 op w (int-of x) (int-of y)))) (ev c s a) (ev c s b))))
       (_ (ev2 c s e))))
 
-  ;; Three-lane fma of f32 vectors.
+  ;; Lane-wise fma of f32 vectors (three operands per lane).
   (def- fma-lanes ((as (list Val)) (bs (list Val)) (cs (list Val)) (acc (list Val))) -> (list Val)
     (if (null as) (reverse acc)
       (fma-lanes (cdr as) (cdr bs) (cdr cs)
@@ -308,18 +311,38 @@
       ((ir/XCvt op from to a) (cvt1 op from to (ev c s a)))
       ((ir/XSplat ty a)
        (let ((v (ev c s a))) (VV (copies (if (equal ty (ir/TI16x8)) (VI (wrap16 (int-of v))) v) (ir/ty-lanes ty) nil))))
-      ((ir/XExtract _ lane a) (elt (lanes-of (ev c s a)) lane))
-      ((ir/XInsert _ lane a v) (VV (replace-at (lanes-of (ev c s a)) lane (ev c s v))))
+      ((ir/XExtract _ lane a) (nth-checked (lanes-of (ev c s a)) lane "lane"))
+      ((ir/XInsert _ lane a v)
+       (let ((ls (lanes-of (ev c s a))))
+         (if (and (fx>= lane 0) (fx< lane (len ls))) (VV (replace-at ls lane (ev c s v))) (fail "insert lane out of range"))))
       ((ir/XHadd ty a)
-       (let ((sc (ir/ty-scalar ty)) (w (width ty)))
-         (hsum (if (ir/ty-float-p ty)
-                 (lambda ((x Val) (y Val)) -> Val (VF (fbin1 (ir/FAdd) sc (flt-of x) (flt-of y))))
-                 (lambda ((x Val) (y Val)) -> Val (VI (wrapw w (+ (int-of x) (int-of y))))))
-               (lanes-of (ev c s a)))))
-      ((ir/XIn p) (elt (prims-inputs (ctx-prims c)) p))
-      ((ir/XBlockIn p j) (let ((b (elt (prims-blocks (ctx-prims c)) p)) (i (ix s j))) (elt b (small i))))
+       (let ((sc (ir/ty-scalar ty)))
+         (if (ir/ty-float-p ty)
+           (hsum (lambda ((x Val) (y Val)) -> Val (VF (fbin1 (ir/FAdd) sc (flt-of x) (flt-of y)))) (lanes-of (ev c s a)))
+           (VI (wrap32 (int-sum (lanes-of (ev c s a)) 0))))))
+      ((ir/XIn p) (nth-checked (prims-inputs (ctx-prims c)) p "frame input"))
+      ((ir/XBlockIn p j)
+       (let ((b (nth-blocks (prims-blocks (ctx-prims c)) p)) (i (ix s j)))
+         (if (and (>= i 0) (< i (len b))) (nth-checked b (small i) "block-buffer frame") (fail "block-buffer index outside the block"))))
       ((ir/XDelayRead ln d) (delay-read c s ln (int-of (ev c s d))))
       (_ (fail "unknown expression"))))
+
+  ;; Element i of xs, or an error naming what was out of range.
+  (def- nth-checked ((xs (list Val)) (i i64) (what str)) -> Val
+    (cond ((null xs) (fail (cat what " out of range")))
+          ((fx< i 0) (fail (cat what " out of range")))
+          ((fx= i 0) (car xs))
+          (t (nth-checked (cdr xs) (fx- i 1) what))))
+
+  ;; Block buffer p, or an error when no such buffer is supplied.
+  (def- nth-blocks ((bs (list (list Val))) (p i64)) -> (list Val)
+    (cond ((or (null bs) (fx< p 0)) (error "audio_rt.eval: block buffer out of range"))
+          ((fx= p 0) (car bs))
+          (t (nth-blocks (cdr bs) (fx- p 1)))))
+
+  ;; The exact sum of integer lanes (an integer horizontal add is the exact sum wrapped to its i32 result, which
+  ;; for i16x8 lanes is the exact sum and for i32x4 lanes equals pairwise wrapping additions).
+  (def- int-sum ((ls (list Val)) (acc int)) -> int (if (null ls) acc (int-sum (cdr ls) (+ acc (int-of (car ls))))))
 
   ;; Lane-wise select.
   (def- select-lanes ((ms (list Val)) (as (list Val)) (bs (list Val)) (acc (list Val))) -> (list Val)
@@ -330,16 +353,34 @@
   (def- line-cap ((c Ctx) (ln str)) -> i64
     (if-some (r (ir/kernel-find-region (ctx-k c) ln)) (ir/region-count r) 0))
 
+  ;; The write cursor of delay line ln: it must be supplied and lie in [0, N).
+  (def- cursor ((c Ctx) (ln str)) -> i64
+    (let ((cur (map-get (prims-cursors (ctx-prims c)) ln)) (n (line-cap c ln)))
+      (cond ((null cur) (error (cat "audio_rt.eval: no cursor for delay line '" ln "'")))
+            ((or (fx< cur 0) (fx>= cur n)) (error (cat "audio_rt.eval: cursor of delay line '" ln "' outside its capacity")))
+            (t cur))))
+
   ;; A delay read at distance d: clamped to [0, N - 1] when this invocation has already written the line, else
   ;; to [1, N]; the slot is (cursor - d) mod N, where the cursor is the slot the next write fills (after a write
   ;; in this invocation, the slot it filled).
   (def- delay-read ((c Ctx) (s St) (ln str) (d int)) -> Val
     (let* ((n (line-cap c ln))
            (wrote (not (null (member ln (st-written s)))))
-           (dd (if wrote (clamp d 0 (- n 1)) (clamp d 1 n)))
-           (cur (map-get (prims-cursors (ctx-prims c)) ln))
-           (base (if (null cur) 0 cur)))
-      (elem s ln (mod (- base dd) n))))
+           (dd (if wrote (clamp d 0 (- n 1)) (clamp d 1 n))))
+      (elem s ln (mod (- (cursor c ln) dd) n))))
+
+  ;; True when region rn holds i16 elements.
+  (def- i16-region-p ((c Ctx) (rn str)) -> bool
+    (if-some (r (ir/kernel-find-region (ctx-k c) rn))
+      (equal (ir/region-elem r) (ir/EI16))
+      nil))
+
+  ;; True when a stored value (a scalar or every lane) lies in the i16 range.
+  (def- i16-ok-p ((v Val)) -> bool
+    (match v
+      ((VI i) (and (<= -32768 i) (<= i 32767)))
+      ((VV ls) (or (null ls) (and (i16-ok-p (car ls)) (i16-ok-p (VV (cdr ls))))))
+      (_ nil)))
 
   ;; Execute a statement list.
   (def- exec ((c Ctx) (s St) (ss (list ir/Stmt))) -> St
@@ -365,14 +406,17 @@
       ((ir/SSet n e) (st-with-env s (set-env (st-env s) n (ev c s e))))
       ((ir/SStore ty rn idx v)
        (let ((i (ix s idx)) (val (ev c s v)))
-         (st-with-slab s (if (ir/ty-vector-p ty) (store-lanes (st-slab s) rn i (lanes-of val)) (store1 (st-slab s) rn i val)))))
+         (if (and (i16-region-p c rn) (not (i16-ok-p val)))
+           (error (cat "audio_rt.eval: a value outside the i16 range stored into '" rn "'"))
+           (st-with-slab s (if (ir/ty-vector-p ty) (store-lanes (st-slab s) rn i (lanes-of val)) (store1 (st-slab s) rn i val))))))
       ((ir/SIf cnd th el) (if (bool-of (ev c s cnd)) (block c s th) (block c s el)))
       ((ir/SFor v n body) (loop c s v 0 n body))
       ((ir/SLoopExit v m ex body) (loop-exit c s v 0 m ex body))
-      ((ir/SOut p e) (st-with-outs s (map-put (st-outs s) p (ev c s e))))
+      ((ir/SOut p e)
+       (if (and (fx>= p 0) (fx< p (ir/step-outs (ctx-st c)))) (st-with-outs s (map-put (st-outs s) p (ev c s e)))
+         (error "audio_rt.eval: output port out of range")))
       ((ir/SDelayWrite ln v)
-       (let* ((cur (map-get (prims-cursors (ctx-prims c)) ln))
-              (slot (if (null cur) 0 cur)))
+       (let ((slot (cursor c ln)))
          (st-with-written (st-with-slab s (store1 (st-slab s) ln slot (ev c s v)))
                           (if (null (member ln (st-written s))) (cons ln (st-written s)) (st-written s)))))))
 
@@ -389,8 +433,167 @@
         (if (bool-of (ev c s1 ex)) s
           (let ((r (block c s1 body))) (loop-exit c (st-with-env r (cdr (st-env r))) v (fx+ i 1) m ex body))))))
 
-  ;; Run one invocation of a step over a slab with the given scheduler state. Every access is checked; a failed
-  ;; check raises an error naming it (a checked kernel never fails one).
-  (def eval-step ((k ir/Kernel) (st ir/Step) (slab Slab) (p Prims)) -> Run
-    (let ((s (exec (make-ctx k st p) (make-st nil slab (map) nil) (ir/step-body st))))
-      (make-run (st-slab s) (st-outs s)))))
+  ;; True when v is a canonical value of element type el: an f32 element holds an f64 equal to an f32 (or a NaN),
+  ;; and integer elements hold exact integers in their signed range.
+  (def- canonical-p ((el ir/Elem) (v Val)) -> bool
+    (match v
+      ((VF x) (match el ((ir/EF32) (or (not (f64= x x)) (f64= (fe/f32-round x) x))) ((ir/EF64) t) (_ nil)))
+      ((VI i) (match el
+                ((ir/EI16) (and (<= -32768 i) (<= i 32767)))
+                ((ir/EI32) (and (<= -2147483648 i) (<= i 2147483647)))
+                ((ir/EI64) (and (<= -9223372036854775808 i) (<= i 9223372036854775807)))
+                (_ nil)))
+      (_ nil)))
+
+  ;; True when every element of v from i on is canonical for el.
+  (def- all-canonical-p ((el ir/Elem) (v (vec Val)) (i i64)) -> bool
+    (or (fx>= i (vec-len v)) (and (canonical-p el (vec-ref v i)) (all-canonical-p el v (fx+ i 1)))))
+
+  ;; The first region whose storage is missing, of the wrong length, or holds a noncanonical value, or "".
+  (def- slab-error ((rs (list ir/Region)) (slab Slab)) -> str
+    (if (null rs) ""
+      (let ((v (slab-get slab (ir/region-name (car rs)))))
+        (cond ((null v) (cat "region '" (ir/region-name (car rs)) "' has no storage"))
+              ((not (fx= (vec-len v) (ir/region-count (car rs)))) (cat "region '" (ir/region-name (car rs)) "' storage length differs from its declaration"))
+              ((not (all-canonical-p (ir/region-elem (car rs)) v 0)) (cat "region '" (ir/region-name (car rs)) "' holds a value outside its element type"))
+              (t (slab-error (cdr rs) slab))))))
+
+  ;; True when every value is an f32 frame sample (an f64 equal to an f32, or a NaN).
+  (def- f32-values-p ((vs (list Val))) -> bool
+    (or (null vs) (and (canonical-p (ir/EF32) (car vs)) (f32-values-p (cdr vs)))))
+
+  ;; True when every block buffer holds f32 frame samples.
+  (def- blocks-ok-p ((bs (list (list Val)))) -> bool (or (null bs) (and (f32-values-p (car bs)) (blocks-ok-p (cdr bs)))))
+
+  ;; The first delay line among names whose cursor is missing or outside [0, N), or "".
+  (def- cursor-error ((k ir/Kernel) (p Prims) (names (list str))) -> str
+    (if (null names)
+      ""
+      (let ((cur (map-get (prims-cursors p) (car names)))
+            (n
+              (if-some (r (ir/kernel-find-region k (car names)))
+                (ir/region-count r)
+                0)))
+        (if (or (null cur) (fx< cur 0) (fx>= cur n)) (cat "delay line '" (car names) "' has no cursor in [0, N)")
+          (cursor-error k p (cdr names))))))
+
+  ;; The delay lines a statement list uses, added onto acc.
+  (def- lines-of ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
+    (if (null ss) acc
+      (lines-of (cdr ss)
+                (match (car ss)
+                  ((ir/SDelayWrite ln v) (expr-lines v (if (null (member ln acc)) (cons ln acc) acc)))
+                  ((ir/SLet _ _ e) (expr-lines e acc)) ((ir/SSet _ e) (expr-lines e acc))
+                  ((ir/SStore _ _ _ v) (expr-lines v acc)) ((ir/SOut _ e) (expr-lines e acc))
+                  ((ir/SIf cnd th el) (lines-of el (lines-of th (expr-lines cnd acc))))
+                  ((ir/SFor _ _ body) (lines-of body acc))
+                  ((ir/SLoopExit _ _ ex body) (lines-of body (expr-lines ex acc)))))))
+
+  ;; The delay lines an expression reads, added onto acc.
+  (def- expr-lines ((e ir/Expr) (acc (list str))) -> (list str)
+    (match e
+      ((ir/XDelayRead ln d) (expr-lines d (if (null (member ln acc)) (cons ln acc) acc)))
+      ((ir/XFBin _ _ a b) (expr-lines b (expr-lines a acc))) ((ir/XFUn _ _ a) (expr-lines a acc))
+      ((ir/XFma _ a b d) (expr-lines d (expr-lines b (expr-lines a acc))))
+      ((ir/XFCmp _ _ a b) (expr-lines b (expr-lines a acc))) ((ir/XIBin _ _ a b) (expr-lines b (expr-lines a acc)))
+      ((ir/XIUn _ _ a) (expr-lines a acc)) ((ir/XICmp _ _ a b) (expr-lines b (expr-lines a acc)))
+      ((ir/XSelect _ m a b) (expr-lines b (expr-lines a (expr-lines m acc))))
+      ((ir/XGuard _ a r) (expr-lines r (expr-lines a acc))) ((ir/XCvt _ _ _ a) (expr-lines a acc))
+      ((ir/XSplat _ a) (expr-lines a acc)) ((ir/XExtract _ _ a) (expr-lines a acc))
+      ((ir/XInsert _ _ a v) (expr-lines v (expr-lines a acc))) ((ir/XHadd _ a) (expr-lines a acc))
+      (_ acc)))
+
+  ;; Delay-line write sets along a program point: lines written on every path (must) and on some path (may).
+  (struct Wsets (must (list str)) (may (list str)))
+
+  ;; The first delay read in an expression whose line is written before it on some paths but not all, or "".
+  (def- order-expr ((w Wsets) (e ir/Expr)) -> str
+    (let ((ls (expr-lines e nil)))
+      (mixed-line w ls)))
+
+  ;; The first of the lines read whose order is mixed: written on some path (may) but not every path (must).
+  (def- mixed-line ((w Wsets) (ls (list str))) -> str
+    (cond ((null ls) "")
+          ((and (not (null (member (car ls) (wsets-may w)))) (null (member (car ls) (wsets-must w)))) (car ls))
+          (t (mixed-line w (cdr ls)))))
+
+  ;; The union of two line lists.
+  (def- union ((xs (list str)) (ys (list str))) -> (list str)
+    (cond ((null xs) ys) ((null (member (car xs) ys)) (union (cdr xs) (cons (car xs) ys))) (t (union (cdr xs) ys))))
+
+  ;; The intersection of two line lists.
+  (def- inter ((xs (list str)) (ys (list str))) -> (list str)
+    (cond ((null xs) nil) ((null (member (car xs) ys)) (inter (cdr xs) ys)) (t (cons (car xs) (inter (cdr xs) ys)))))
+
+  ;; Walk statements for the delay-read order rule of section 5.4: every read site must see its line written
+  ;; before it on every path (write first) or on none (read first), loop back edges included. Returns the write
+  ;; sets after the statements, or the offending line name in err.
+  (struct Ord (w Wsets) (err str))
+
+  ;; See Ord.
+  (def- order-stmts ((w Wsets) (ss (list ir/Stmt))) -> Ord
+    (if (null ss) (make-ord w "")
+      (let ((r (order-stmt w (car ss))))
+        (if (equal (ord-err r) "") (order-stmts (ord-w r) (cdr ss)) r))))
+
+  ;; One statement of the order walk.
+  (def- order-stmt ((w Wsets) (st ir/Stmt)) -> Ord
+    (match st
+      ((ir/SDelayWrite ln v)
+       (let ((e (order-expr w v))) (if (equal e "") (make-ord (make-wsets (union (list ln) (wsets-must w)) (union (list ln) (wsets-may w))) "") (make-ord w e))))
+      ((ir/SIf cnd th el)
+       (let ((e (order-expr w cnd)))
+         (if (not (equal e "")) (make-ord w e)
+           (let* ((a (order-stmts w th)) (b (order-stmts w el)))
+             (cond ((not (equal (ord-err a) "")) a)
+                   ((not (equal (ord-err b) "")) b)
+                   (t (make-ord (make-wsets (inter (wsets-must (ord-w a)) (wsets-must (ord-w b))) (union (wsets-may (ord-w a)) (wsets-may (ord-w b)))) "")))))))
+      ((ir/SFor _ n body) (order-loop w body nil (fx>= n 2) t))
+      ((ir/SLoopExit _ m ex body) (order-loop w body (list ex) (fx>= m 1) nil))
+      ((ir/SLet _ _ e) (make-ord w (order-expr w e)))
+      ((ir/SSet _ e) (make-ord w (order-expr w e)))
+      ((ir/SStore _ _ _ v) (make-ord w (order-expr w v)))
+      ((ir/SOut _ e) (make-ord w (order-expr w e)))))
+
+  ;; A loop of the order walk: when it can repeat, its body and exit test see the body's writes as possible; a
+  ;; counted loop (runs-once) adds the body's must writes afterwards, an early-exit loop only its may writes.
+  (def- order-loop ((w Wsets) (body (list ir/Stmt)) (exits (list ir/Expr)) (repeats bool) (runs-once bool)) -> Ord
+    (let* ((first (order-stmts w body))
+           (may-body (wsets-may (ord-w first)))
+           (w2 (if repeats (make-wsets (wsets-must w) (union may-body (wsets-may w))) w))
+           (again (order-stmts w2 body))
+           (e (if (null exits) "" (order-expr w2 (car exits)))))
+      (cond ((not (equal (ord-err first) "")) first)
+            ((not (equal (ord-err again) "")) again)
+            ((not (equal e "")) (make-ord w e))
+            (t (make-ord (make-wsets (if runs-once (wsets-must (ord-w first)) (wsets-must w)) (union may-body (wsets-may w))) "")))))
+
+  ;; Why the frame inputs or block buffers do not fit the step, or "": a frame step gets one input per declared
+  ;; port, and a block step one buffer of exactly B frames per declared port.
+  (def- shape-error ((st ir/Step) (p Prims)) -> str
+    (match (ir/step-kind st)
+      ((ir/SKFrame) (if (fx>= (len (prims-inputs p)) (ir/step-ins st)) "" "fewer frame inputs than the step's ports"))
+      ((ir/SKBlock b) (if (and (fx>= (len (prims-blocks p)) (ir/step-ins st)) (blocks-len-p (prims-blocks p) b)) ""
+                        "block buffers missing or not exactly one block long"))
+      (_ "")))
+
+  ;; True when every buffer has exactly b frames.
+  (def- blocks-len-p ((bs (list (list Val))) (b i64)) -> bool (or (null bs) (and (fx= (len (car bs)) b) (blocks-len-p (cdr bs) b))))
+
+  ;; Run one invocation of a step over a slab with the given scheduler state. The inputs are validated first: the
+  ;; slab must hold every declared region at its declared length with canonical values, the frame inputs and
+  ;; block buffers must be f32 samples, and every delay line the step uses needs a cursor in [0, N); a failure is
+  ;; an Err naming it. During the run every access is checked, and a failed check raises an error naming it (a
+  ;; kernel that passed audio_rt.check and audio_rt.bounds never fails one).
+  (def eval-step ((k ir/Kernel) (st ir/Step) (slab Slab) (p Prims)) -> (res/Result Run str)
+    (let ((se (slab-error (ir/kernel-regions k) slab))
+          (ce (cursor-error k p (lines-of (ir/step-body st) nil))))
+      (cond ((not (equal se "")) (res/Err (cat "audio_rt.eval: " se)))
+            ((not (and (f32-values-p (prims-inputs p)) (blocks-ok-p (prims-blocks p)))) (res/Err "audio_rt.eval: an input is not an f32 sample"))
+            ((not (equal ce "")) (res/Err (cat "audio_rt.eval: " ce)))
+            ((not (equal (shape-error st p) "")) (res/Err (cat "audio_rt.eval: " (shape-error st p))))
+            ((not (equal (ord-err (order-stmts (make-wsets nil nil) (ir/step-body st))) ""))
+             (res/Err (cat "audio_rt.eval: delay line '" (ord-err (order-stmts (make-wsets nil nil) (ir/step-body st)))
+                           "' is read both before and after a write in this invocation")))
+            (t (let ((s (exec (make-ctx k st p) (make-st nil slab (map) nil) (ir/step-body st))))
+                 (res/Ok (make-run (st-slab s) (st-outs s)))))))))

@@ -2,6 +2,7 @@
 ;;; Run with: build/alien --lib-dir lib --file tests/audio_rt/eval_test.aln --run main -O2 --caps none --strict-types
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
+(import result :as res)
 (import audio_rt.ir :as ir)
 (import audio_rt.eval :as ev)
 (import audio_rt.f32_exact :as fe)
@@ -19,12 +20,19 @@
 ;; A frame step of node n with one input, one output, and body b.
 (def- fstep ((b (list ir/Stmt))) -> ir/Step (ir/make-step "n" (ir/SKFrame) 1 1 b))
 
-;; Scheduler state with frame input x, no block buffers, and the delay line's cursor at c.
-(def- prims ((x f64) (c i64)) -> ev/Prims (ev/make-prims (list (ev/VF x)) nil (map-put (map) "line" c)))
+;; Scheduler state with frame input x (rounded to f32), no block buffers, and the delay line's cursor at c.
+(def- prims ((x f64) (c i64)) -> ev/Prims (ev/make-prims (list (ev/VF (fe/f32-round x))) nil (map-put (map) "line" c)))
+
+;; The run of a successful evaluation; an empty run when validation failed (the tests then fail).
+(def- ok ((r (res/Result ev/Run str))) -> ev/Run
+  (match r ((res/Ok x) x) ((res/Err _) (ev/make-run (map) (map)))))
+
+;; True when evaluation was refused at validation.
+(def- refused ((r (res/Result ev/Run str))) -> bool (match r ((res/Ok _) nil) ((res/Err _) t)))
 
 ;; Run a frame step with body b on slab s with input x; the result.
 (def- run ((s ev/Slab) (b (list ir/Stmt)) (x f64)) -> ev/Run
-  (let ((k (kern (list (fstep b))))) (ev/eval-step k (fstep b) s (prims x 0))))
+  (let ((k (kern (list (fstep b))))) (ok (ev/eval-step k (fstep b) s (prims x 0)))))
 
 ;; The zeroed slab of the test kernel.
 (def- slab0 () -> ev/Slab (ev/slab-of (kern nil)))
@@ -68,8 +76,8 @@
          (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XFma (f32) (c32 1.00000011920928955078125) (c32 1.5) (c32 -1.401298464324817e-45)))) 0.0))
                1.5000001192092896))))
 
-;; Run a frame step that stores the i32 value of e into i64s[0] via i64 conversion... the value of e as an
-;; integer, through an i32 local stored as i64 by sign extension of the exact value.
+;; The integer value of e: an i64 expression is stored into i64s[0] directly, and an i32 one after widening it
+;; with an exact product by 1.
 (def- ival ((e ir/Expr) (ty ir/Ty)) -> int
   (int-at (run (slab0) (list (ir/SStore (ir/TI64) "i64s" (ir/IConst 0) (if (equal ty (ir/TI64)) e (ir/XIBin (ir/IMul64S) (ir/TI32) e (i32 1))))
                              (ir/SOut 0 (ir/XIn 0)))
@@ -122,6 +130,20 @@
          (one (c32 1.0))
          (vv (ir/XInsert v4 0 (ir/XInsert v4 1 (ir/XSplat v4 one) big) big)))
     (and (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XHadd v4 (ir/XSplat v4 (c32 0.25))))) 0.0)) 1.0)
+         (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XHadd v4 (ir/XInsert v4 2 (ir/XInsert v4 0 (ir/XSplat v4 one) (c32 33554432.0))
+                                                                         (c32 -33554432.0)))))
+                          0.0))
+               0.0)
+         (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XExtract v4 1 (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XInsert v4 1 (ir/XSplat v4 one) (c32 -1.0))
+                                                                                      (ir/XSplat v4 (c32 0.0)))
+                                                                         (ir/XSplat v4 (c32 2.0)) (ir/XSplat v4 (c32 3.0))))))
+                          0.0))
+               2.0)
+         (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XExtract v4 0 (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XInsert v4 1 (ir/XSplat v4 one) (c32 -1.0))
+                                                                                      (ir/XSplat v4 (c32 0.0)))
+                                                                         (ir/XSplat v4 (c32 2.0)) (ir/XSplat v4 (c32 3.0))))))
+                          0.0))
+               3.0)
          (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XHadd v4 vv))) 0.0)) 33554432.0)
          (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XExtract v4 2 (ir/XFBin (ir/FMul) v4 (ir/XSplat v4 (ir/XIn 0)) (ir/XSplat v4 (c32 2.0)))))) 1.5)) 3.0)
          (same (flt-at (run (slab0) (list (ir/SStore v4 "st" (ir/IConst 4) (ir/XSplat v4 (ir/XIn 0))) (ir/SOut 0 (ir/XIn 0))) 2.0) "st" 7) 2.0))))
@@ -154,15 +176,100 @@
 (def- t-delay () -> bool
   (let* ((k (kern nil))
          (s1 (ev/slab-put (slab0) "line" (vec-set (vec-make 8 (ev/VF 0.0)) 6 (ev/VF 42.0))))
-         (rd (lambda ((b (list ir/Stmt))) -> f64 (out0 (ev/eval-step k (fstep b) s1 (prims 5.0 7))))))
+         (rd (lambda ((b (list ir/Stmt))) -> f64 (out0 (ok (ev/eval-step k (fstep b) s1 (prims 5.0 7))))))
+         (s0 (ev/slab-put (slab0) "line" (vec-set (vec-set (vec-make 8 (ev/VF 0.0)) 0 (ev/VF 10.0)) 1 (ev/VF 11.0))))
+         (rd0 (lambda ((b (list ir/Stmt))) -> f64 (out0 (ok (ev/eval-step k (fstep b) s0 (prims 5.0 0)))))))
     (and (same (funcall rd (list (ir/SOut 0 (ir/XDelayRead "line" (i32 1))))) 42.0)
          (same (funcall rd (list (ir/SOut 0 (ir/XDelayRead "line" (i32 0))))) 42.0)
          (same (funcall rd (list (ir/SDelayWrite "line" (ir/XIn 0)) (ir/SOut 0 (ir/XDelayRead "line" (i32 0))))) 5.0)
          (same (funcall rd (list (ir/SDelayWrite "line" (ir/XIn 0)) (ir/SOut 0 (ir/XDelayRead "line" (i32 1))))) 42.0)
          (same (funcall rd (list (ir/SOut 0 (ir/XDelayRead "line" (i32 -5))))) 42.0)
+         (same (funcall rd0 (list (ir/SOut 0 (ir/XDelayRead "line" (i32 8))))) 10.0)
+         (same (funcall rd0 (list (ir/SDelayWrite "line" (ir/XIn 0)) (ir/SOut 0 (ir/XDelayRead "line" (i32 8))))) 11.0)
          (= (int-at (run (slab0) (list (ir/SStore (ir/TI32) "s16" (ir/IConst 1) (ir/XIUn (ir/ISat16) (ir/TI32) (i32 -99999))) (ir/SOut 0 (ir/XIn 0))) 0.0)
                     "s16" 1)
             -32768))))
+
+;; The i16x8 vector with every lane v, as an i16 state store and reload, then lane 3 widened into i64s[0].
+(def- i16-lane ((e ir/Expr)) -> int
+  (ival (ir/XIBin (ir/IMul64S) (ir/TI32) (ir/XExtract (ir/TI16x8) 3 e) (i32 1)) (ir/TI64)))
+
+;; Group 7: i16x8 lanes wrap and saturate at 16 bits; i64 comparisons and shifts beyond the fixnum range;
+;; validation refuses storage of the wrong shape, noncanonical values, and missing cursors; branch-local
+;; declarations end with the branch while assignments to outer locals persist.
+(def- t-more () -> bool
+  (let* ((h (lambda ((v int)) -> ir/Expr (ir/XSplat (ir/TI16x8) (i32 v))))
+         (big (ir/XInt (ir/TI64) -9223372036854775808))
+         (k (kern nil))
+         (bad-len (ev/slab-put (slab0) "st" (vec-make 9 (ev/VF 0.0))))
+         (bad-val (ev/slab-put (slab0) "s16" (vec-make 4 (ev/VI 65535)))))
+    (and (= (i16-lane (ir/XIBin (ir/IAddW) (ir/TI16x8) (funcall h 32767) (funcall h 1))) -32768)
+         (= (i16-lane (ir/XIBin (ir/IAddSatS) (ir/TI16x8) (funcall h 32767) (funcall h 1))) 32767)
+         (= (i16-lane (ir/XIBin (ir/ISubSatS) (ir/TI16x8) (funcall h -32768) (funcall h 1))) -32768)
+         (= (ival (ir/XSelect (ir/TI64) (ir/XICmp (ir/ILtU) (ir/TI64) big (ir/XInt (ir/TI64) 1)) (ir/XInt (ir/TI64) 1) (ir/XInt (ir/TI64) 0)) (ir/TI64)) 0)
+         (= (ival (ir/XSelect (ir/TI64) (ir/XICmp (ir/ILtS) (ir/TI64) big (ir/XInt (ir/TI64) 1)) (ir/XInt (ir/TI64) 1) (ir/XInt (ir/TI64) 0)) (ir/TI64)) 1)
+         (= (ival (ir/XIBin (ir/IShrU) (ir/TI64) big (ir/XInt (ir/TI64) 63)) (ir/TI64)) 1)
+         (= (ival (ir/XIBin (ir/IShrS) (ir/TI64) big (ir/XInt (ir/TI64) 127)) (ir/TI64)) -1)
+         (refused (ev/eval-step k (fstep (list (ir/SOut 0 (ir/XIn 0)))) bad-len (prims 0.0 0)))
+         (refused (ev/eval-step k (fstep (list (ir/SOut 0 (ir/XIn 0)))) bad-val (prims 0.0 0)))
+         (refused (ev/eval-step k (fstep (list (ir/SOut 0 (ir/XIn 0)))) (slab0) (ev/make-prims (list (ev/VF 16777217.0)) nil (map))))
+         (refused (ev/eval-step k (fstep (list (ir/SDelayWrite "line" (ir/XIn 0)) (ir/SOut 0 (ir/XIn 0)))) (slab0)
+                                (ev/make-prims (list (ev/VF 0.0)) nil (map))))
+         (refused (ev/eval-step k (fstep (list (ir/SDelayWrite "line" (ir/XIn 0)) (ir/SOut 0 (ir/XIn 0)))) (slab0) (prims 0.0 8)))
+         (same (out0 (run (slab0) (list (ir/SLet "a" (f32) (c32 1.0))
+                                        (ir/SIf (ir/XFCmp (ir/FLt) (f32) (ir/XIn 0) (c32 1.0))
+                                                (list (ir/SLet "b" (f32) (c32 5.0)) (ir/SSet "a" (ir/XVar "b"))) nil)
+                                        (ir/SLet "b" (f32) (c32 7.0))
+                                        (ir/SOut 0 (ir/XFBin (ir/FAdd) (f32) (ir/XVar "a") (ir/XVar "b"))))
+                          0.0))
+               12.0))))
+
+;; A block step of node n reading block buffer 0 (two frames) in an early-exit loop of two trips whose test reads
+;; the buffer: the test runs for frames 0 and 1 only.
+(def- t-block () -> bool
+  (let* ((st (ir/make-step "n" (ir/SKBlock 2) 1 0
+                           (list (ir/SLoopExit "i" 2 (ir/XFCmp (ir/FLt) (f32) (ir/XBlockIn 0 (ir/IVar "i")) (c32 0.0))
+                                               (list (ir/SStore (f32) "st" (ir/IVar "i") (ir/XBlockIn 0 (ir/IVar "i"))))))))
+         (k (kern (list st)))
+         (r (ok (ev/eval-step k st (slab0) (ev/make-prims nil (list (list (ev/VF 1.5) (ev/VF 2.5))) (map))))))
+    (and (same (flt-at r "st" 0) 1.5) (same (flt-at r "st" 1) 2.5))))
+
+;; Group 9: the delay-read order rule refuses mixed sites; integer horizontal adds are exact lane sums; and more
+;; operations whose results tell right from wrong.
+(def- t-rules () -> bool
+  (let* ((k (kern nil))
+         (x (ir/XIn 0))
+         (v4 (ir/TF32x4))
+         (c (ir/XFCmp (ir/FLt) (f32) x (c32 0.0)))
+         (refuse (lambda ((b (list ir/Stmt))) -> bool (refused (ev/eval-step k (fstep b) (slab0) (prims 0.0 0)))))
+         (ib (lambda ((op ir/IBin) (a int) (b int)) -> int (ival (ir/XIBin op (ir/TI32) (i32 a) (i32 b)) (ir/TI32)))))
+    (and (funcall refuse (list (ir/SFor "i" 2 (list (ir/SOut 0 (ir/XDelayRead "line" (i32 0))) (ir/SDelayWrite "line" x)))))
+         (funcall refuse (list (ir/SIf c (list (ir/SDelayWrite "line" x)) nil) (ir/SOut 0 (ir/XDelayRead "line" (i32 8)))))
+         (not (funcall refuse (list (ir/SFor "i" 2 (list (ir/SDelayWrite "line" x) (ir/SOut 0 (ir/XDelayRead "line" (i32 0))))))))
+         (not (funcall refuse (list (ir/SOut 0 (ir/XDelayRead "line" (i32 1))) (ir/SDelayWrite "line" x))))
+         (= (ival (ir/XIBin (ir/IMul64S) (ir/TI32) (ir/XHadd (ir/TI16x8) (ir/XSplat (ir/TI16x8) (i32 20000))) (i32 1)) (ir/TI64)) 160000)
+         (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XHadd v4 (ir/XInsert v4 0 (ir/XInsert v4 1 (ir/XSplat v4 (c32 1.0)) (c32 0.0)) (c32 16777216.0))))) 0.0))
+               16777218.0)
+         (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XFBin (ir/FPmin) (f32) (c32 -0.0) (c32 0.0)))) 0.0)) -0.0)
+         (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XFBin (ir/FPmax) (f32) (c32 1.0) (ir/XFBin (ir/FDiv) (f32) (c32 0.0) (c32 0.0))))) 0.0)) 1.0)
+         (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XSelect (f32) (ir/XFCmp (ir/FLe) (f32) (c32 2.0) (c32 2.0)) (c32 1.0) (c32 0.0)))) 0.0)) 1.0)
+         (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XCvt (ir/CvtF64F32) (ir/TF64) (f32) (ir/XFBin (ir/FAdd) (ir/TF64) (ir/XF64 0.1) (ir/XF64 0.2))))) 0.0))
+               (fe/f32-round 0.30000000000000004))
+         (= (ival (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtU) (ir/TI32) (i32 -1) (i32 1)) (i32 1) (i32 0)) (ir/TI32)) 0)
+         (= (ival (ir/XIUn (ir/IClz) (ir/TI64) (ir/XInt (ir/TI64) 1)) (ir/TI64)) 63)
+         (= (ival (ir/XIUn (ir/INot) (ir/TI32) (i32 0)) (ir/TI32)) -1)
+         (= (funcall ib (ir/ISubW) -2147483648 1) 2147483647)
+         (= (funcall ib (ir/IOr) 5 3) 7)
+         (= (funcall ib (ir/IXor) 5 3) 6)
+         (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XCvt (ir/BitsIF) (ir/TI32) (f32) (i32 -1082130432)))) 0.0)) -1.0)
+         (same (out0 (run (slab0) (list (ir/SOut 0 (ir/XCvt (ir/CvtS) (ir/TI64) (f32) (ir/XInt (ir/TI64) 4611686293305294849)))) 0.0))
+               4.611686568183202e18)
+         (same (out0 (run (slab0) (list (ir/SLet "a" (f32) (c32 0.0))
+                                        (ir/SLoopExit "i" 3 (ir/XFCmp (ir/FLt) (f32) (c32 1.0) (c32 0.0))
+                                                      (list (ir/SSet "a" (ir/XFBin (ir/FAdd) (f32) (ir/XVar "a") (c32 1.0)))))
+                                        (ir/SOut 0 (ir/XVar "a")))
+                          0.0))
+               3.0))))
 
 ;; Return the 1-based index of the first false result, or 0 when all are true.
 (def- first-fail ((rs (list bool)) (i i64)) -> i64
@@ -172,4 +279,4 @@
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-gain) (t-int) (t-misc) (t-vec) (t-control) (t-delay)) 1))
+  (first-fail (list (t-gain) (t-int) (t-misc) (t-vec) (t-control) (t-delay) (t-more) (t-block) (t-rules)) 1))
