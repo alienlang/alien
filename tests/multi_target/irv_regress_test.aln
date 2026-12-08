@@ -19,6 +19,51 @@
 ;;;      entrypoint reads r10"), and a `vec-len` that may see a raw struct (a newtype over a vector) kept in a
 ;;;      callee-saved register across an allocating call is a provable fixnum, not an R1 violation
 ;;;      (tests/regress/t24_papercuts_borrow_plain_ok.aln in lane 3).
+;;;   6. --ct-check Level B thread control block (x86-64 and AArch64 MIR): a secret fixnum in an extra-argument slot
+;;;      stays secret when it is read back through a TCB pointer (gs:[0] plus an offset, x28 with an index register)
+;;;      after a public store created the "tcb" region, and an unaligned or partial load straddling the slot joins its
+;;;      taint instead of reading an unrecorded offset as public; a public slot still round-trips as public.
+;;;   7. --ct-check Level B region sets through memory and register rewrites (x86-64 and AArch64 MIR): a public pointer
+;;;      to secret data held in a TCB value slot or a stack slot still reaches that data after a 16-byte, paired or
+;;;      indexed reload (`movdqu`, `ldr q`, `ldp q`, `ldr q [x28, x2]`) moves a lane back to a general register, or after
+;;;      two sign-extending 32-bit loads reassemble it; on x86-64 so does a pointer passed through `neg`, `bswap`, `adc`,
+;;;      `setcc` or a `movsx` reassembly; and an unaligned TCB store joins only taint and region sets into the words it
+;;;      overlaps, so a reload no longer claims known bits that prune a reachable secret branch. A genuine pruning on a
+;;;      path-tracked word, a value slot rewritten on the path (a false rejection before), a 16-byte reload of public
+;;;      scalars and an `sbb` mask still pass.
+;;;   8. --ct-check Level B flow-insensitive TCB words and pointer provenance through memory (x86-64 and AArch64 MIR):
+;;;      a TCB word read where the path tracks no value (before the store the "gs" map joins, after an immediate store,
+;;;      after a runtime helper call, on a sibling path, or a value slot read before its store) is widened, so it prunes
+;;;      no reachable secret branch, and a callee no longer dereferences a caller's rsp / sp at its un-rebased frame
+;;;      offset; a store through an unattributed pointer forgets the path-tracked TCB words; a stack address xor /
+;;;      eor-laundered with the heap pointer no longer reads or writes secret frame slots as public heap data; a stored
+;;;      stack address taints its destination, so neither 32-bit halves reloaded from the heap or through an indexed TCB
+;;;      load nor a raw i64-vector reload can turn it into a public pointer; and sub-word reloads of any pointer from a
+;;;      heap or global region are unattributed, so a pointer reassembled from them and re-attributed by xor / eor with
+;;;      another pointer cannot write a secret into a fresh object or the TCB unseen. An untracked word reloaded after a
+;;;      runtime helper call stays public.
+;;;   9. --ct-check Level B TCB self-pointer and unattributed writes (x86-64 and AArch64 MIR): a store may not overlap
+;;;      the self-pointer word [0, 8) (gs:[0], [x28, #0]), a TCB store at an unknown offset or through an unattributed
+;;;      pointer makes a later `mov r, gs:[0]` and x86-64 runtime helper call fail closed (also across a call), a TCB
+;;;      pointer stored to memory taints it, x28 is never rewritten, and a stack address is stored only as the
+;;;      multi-value marker gs:[224]; a callee store or a runtime helper write through an unattributed pointer widens
+;;;      every caller slot, and an index register's pointer regions join the base's. The marker round trip, gs:[0]
+;;;      after a runtime helper call, and caller-slot pruning after a callee with no unattributed store still pass.
+;;;  10. --ct-check Level B TCB words and consumed builders (x86-64 and AArch64 MIR, one AIR-L case): a TCB word read
+;;;      where no analyzed store reached it holds its runtime content, which may be a pointer anywhere (nursery start,
+;;;      stack limit), and an exact load of the self-pointer word through a TCB pointer is the TCB address, while a
+;;;      partial one or one outside the 128 KiB block fails closed; `rt_fbip_strbuf_to_str` consumes its builder in
+;;;      place, so a field slot of the builder, a store through the result, the builder's reused tail and a builder
+;;;      a callee consumed no longer read or write as public data; a mutating helper writing through a TCB pointer is
+;;;      a TCB store. A stack-limit compare, a self-pointer reload, and strings and bump objects after a consumption
+;;;      keep their precision.
+;;;  11. --ct-check Level B field-held builders and TCB pointers at unknown offsets (x86-64 and AArch64 MIR): a builder
+;;;      stashed in a field of an rt_alloc or inline bump object is retired there when `rt_fbip_strbuf_to_str` consumes
+;;;      it (here or in a callee), so a secret written through the result or the builder's reused tail no longer reads
+;;;      or prunes as public; an indexed or computed TCB load is top and such a store is unattributed, so neither reads
+;;;      a secret stack slot nor rewrites a field or stack slot unseen; a runtime helper reads through a TCB pointer as
+;;;      secret and writes through it as an unattributed store. An unrelated field pointer after a consumption and an
+;;;      exact x28 load after a public indexed store keep their precision.
 ;;; Usage: ./tests/multi_target/irv_regress_test.aln (from the repository root, after make)
 
 (import sh :as sh)
@@ -65,6 +110,16 @@
 (def- irvr-a64 ((insts str)) -> str
   (cat "(xa-air-a64-mir-dump \"air\" nil nil ((\"xfn_t\" 0 0 nil ((lbl \"xfn_t\") " insts ") nil)))"))
 
+;; Synthetic x86-64 MIR dump of xfn_t (rdi secret under spec xfn_t:0) and its module callee xfn_c.
+(def- irvr-x64-call ((insts str) (callee str)) -> str
+  (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 0 nil ((0 \"xfn_t\") " insts ") nil) (\"xfn_c\" 0 0 nil ((0 \"xfn_c\") "
+       callee ") nil)))"))
+
+;; Synthetic AArch64 MIR dump of xfn_t (x0 secret under spec xfn_t:0) and its module callee xfn_c.
+(def- irvr-a64-call ((insts str) (callee str)) -> str
+  (cat "(xa-air-a64-mir-dump \"air\" nil nil ((\"xfn_t\" 0 0 nil ((lbl \"xfn_t\") " insts ") nil) (\"xfn_c\" 0 0 nil ((lbl \"xfn_c\") "
+       callee ") nil)))"))
+
 ;; CT cases: (label dump spec expected-substring-or-empty-for-PASS).
 (def- irvr-ct-cases () -> (list (list str))
   (list
@@ -93,6 +148,460 @@
     (list "Level B x86-64 bumped object keeps a public slot"
           (irvr-x64 "(1 0 12) (14 12 12 32) (3 0 8 7) (3 0 16 6) (2 1 0 16) (10 1 0) (5 \"e\" 1) (0 1) (21)")
           "xfn_t:0" "")))
+
+;; Lane 6 CT cases: a secret fixnum in a TCB extra-argument slot read back through a TCB pointer, an index register
+;; or a load straddling the slot (each passed before), and two public round trips that must still pass.
+(def- irvr-tcb-cases () -> (list (list str))
+  (list
+    (list "Level B x86-64 TCB-pointer reload of a value slot after a public TCB store"
+          (irvr-x64 "(34 7 3) (71 512 7) (70 0 0) (4 1 8) (3 0 1024 1) (2 2 0 512) (28 2 2) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B x86-64 indexed TCB-pointer load after a public TCB store"
+          (irvr-x64 "(34 7 3) (71 512 7) (70 0 0) (4 3 0) (3 0 600 3) (4 1 512) (44 2 0 1 0) (28 2 2) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B x86-64 unaligned gs load straddling a value slot"
+          (irvr-x64 "(34 7 3) (71 512 7) (70 2 516) (28 2 2) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B x86-64 public value slot round trip through a TCB pointer"
+          (irvr-x64 "(4 1 8) (71 512 1) (70 0 0) (2 2 0 512) (28 2 2) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+          "xfn_t:0" "")
+    (list "Level B AArch64 indexed x28 load after a public indexed store"
+          (irvr-a64 (cat "(ubfm 1 0 61 60) (str-x 1 28 520) (movz 3 600 0) (str-rx 31 28 3 0) (movz 2 520 0) (ldr-rx 4 28 2 0) "
+                         "(cbz 4 1) (lbl 1) (ret)"))
+          "xfn_t:0" "cbz on secret register x4")
+    (list "Level B AArch64 unaligned x28 load straddling a value slot"
+          (irvr-a64 "(ubfm 1 0 61 60) (str-x 1 28 512) (ldur-x 4 28 516) (cbz 4 1) (lbl 1) (ret)")
+          "xfn_t:0" "cbz on secret register x4")
+    (list "Level B AArch64 upper-half x28 load of a value slot"
+          (irvr-a64 "(ubfm 1 0 61 60) (str-x 1 28 512) (ldur-w 4 28 516) (cbz 4 1) (lbl 1) (ret)")
+          "xfn_t:0" "cbz on secret register x4")
+    (list "Level B AArch64 public value slot low-half reload"
+          (irvr-a64 "(movz 1 8 0) (str-x 1 28 520) (ldr-w 4 28 520) (cbz 4 1) (lbl 1) (ret)")
+          "xfn_t:0" "")))
+
+;; Lane 7 CT cases: a public pointer to secret data (spec 0s) read back from a TCB or stack slot by a 16-byte, paired,
+;; indexed or split reload or rewritten in an x86-64 register, and unaligned TCB stores whose stale known bits pruned a
+;; reachable secret branch (each passed before), then twins that must pass: a genuine pruning, a value slot rewritten
+;; on the path (a false rejection before), a 16-byte reload of public scalars and an sbb mask.
+(def- irvr-mem-cases () -> (list (list str))
+  (list
+    (list "Level B x86-64 16-byte TCB reload of a pointer to secret data"
+          (irvr-x64 "(71 512 7) (150 520 0) (70 0 0) (97 0 0 512) (80 7 0) (9 \"rt_b_i64_vec_from_list\") (4 0 0) (21)")
+          "xfn_t:0s" "secret list content passed to rt_b_i64_vec_from_list")
+    (list "Level B AArch64 16-byte TCB reload of a pointer to secret data"
+          (irvr-a64 "(str-x 0 28 512) (str-x 31 28 520) (ldr-q 0 28 512) (fmov-xd 0 0) (bl \"rt_b_i64_vec_from_list\") (movz 0 0 0) (ret)")
+          "xfn_t:0s" "secret list content passed to rt_b_i64_vec_from_list")
+    (list "Level B x86-64 16-byte TCB reload stored into a runtime TCB word"
+          (irvr-x64 "(71 512 7) (150 520 0) (70 0 0) (97 0 0 512) (80 7 0) (3 0 100 7) (4 0 0) (21)")
+          "xfn_t:0s" "secret store into the thread control block")
+    (list "Level B AArch64 indexed 16-byte TCB load of a pointer to secret data"
+          (irvr-a64 (cat "(str-x 0 28 512) (movz 3 600 0) (str-rx 31 28 3 0) (movz 2 512 0) (ldr-rq 0 28 2 0) (fmov-xd 0 0) "
+                         "(bl \"rt_b_i64_vec_from_list\") (movz 0 0 0) (ret)"))
+          "xfn_t:0s" "secret list pointer passed to rt_b_i64_vec_from_list")
+    (list "Level B AArch64 paired 16-byte TCB reload of a pointer to secret data"
+          (irvr-a64 (cat "(str-x 0 28 512) (str-x 31 28 520) (str-x 31 28 528) (str-x 31 28 536) (ldp-q-off 0 1 28 32) "
+                         "(fmov-xd 0 0) (bl \"rt_b_i64_vec_from_list\") (movz 0 0 0) (ret)"))
+          "xfn_t:0s" "secret list content passed to rt_b_i64_vec_from_list")
+    (list "Level B x86-64 16-byte stack reload of a spilled pointer to secret data"
+          (irvr-x64 "(20 0) (18 7) (97 0 4 0) (80 7 0) (9 \"rt_b_i64_vec_from_list\") (19 1) (19 1) (4 0 0) (21)")
+          "xfn_t:0s" "secret list content passed to rt_b_i64_vec_from_list")
+    (list "Level B AArch64 16-byte stack reload of a spilled pointer to secret data"
+          (irvr-a64 (cat "(sub-i 31 31 16) (str-x 0 31 0) (str-x 31 31 8) (ldr-q 0 31 0) (fmov-xd 0 0) "
+                         "(bl \"rt_b_i64_vec_from_list\") (add-i 31 31 16) (movz 0 0 0) (ret)"))
+          "xfn_t:0s" "secret list content passed to rt_b_i64_vec_from_list")
+    (list "Level B AArch64 spilled pointer reassembled from sign-extended halves"
+          (irvr-a64 (cat "(sub-i 31 31 16) (str-x 0 31 0) (str-x 31 31 8) (ldrsw-x 1 31 0) (ldursw-x 2 31 4) (ubfm 1 1 0 31) "
+                         "(orr-r-lsl 0 1 2 32) (bl \"rt_b_i64_vec_from_list\") (add-i 31 31 16) (movz 0 0 0) (ret)"))
+          "xfn_t:0s" "secret list content passed to rt_b_i64_vec_from_list")
+    (list "Level B AArch64 TCB value slot reassembled from sign-extended halves"
+          (irvr-a64 (cat "(str-x 0 28 512) (ldrsw-x 1 28 512) (ldursw-x 2 28 516) (ubfm 1 1 0 31) (orr-r-lsl 0 1 2 32) "
+                         "(bl \"rt_b_i64_vec_from_list\") (movz 0 0 0) (ret)"))
+          "xfn_t:0s" "secret list content passed to rt_b_i64_vec_from_list")
+    (list "Level B x86-64 pointer to secret data negated twice"
+          (irvr-x64 "(61 7) (61 7) (9 \"rt_b_i64_vec_from_list\") (4 0 0) (21)")
+          "xfn_t:0s" "secret list content passed to rt_b_i64_vec_from_list")
+    (list "Level B x86-64 pointer to secret data byte-swapped twice"
+          (irvr-x64 "(207 7) (207 7) (9 \"rt_b_i64_vec_from_list\") (4 0 0) (21)")
+          "xfn_t:0s" "secret list content passed to rt_b_i64_vec_from_list")
+    (list "Level B x86-64 pointer to secret data through adc with a zero carry"
+          (irvr-x64 "(27 0 0) (29 7 0) (9 \"rt_b_i64_vec_from_list\") (4 0 0) (21)")
+          "xfn_t:0s" "secret list content passed to rt_b_i64_vec_from_list")
+    (list "Level B x86-64 setcc into the low byte of a pointer to secret data"
+          (irvr-x64 "(10 7 0) (140 \"e\" 7) (9 \"rt_b_i64_vec_from_list\") (4 0 0) (21)")
+          "xfn_t:0s" "secret list content passed to rt_b_i64_vec_from_list")
+    (list "Level B x86-64 pointer reassembled from movsx halves"
+          (irvr-x64 (cat "(145 32 0 7) (56 0 0) (1 2 7) (35 2 32) (145 32 2 2) (34 2 32) (25 0 2) (1 7 0) "
+                         "(9 \"rt_b_i64_vec_from_list\") (4 0 0) (21)"))
+          "xfn_t:0s" "secret list content passed to rt_b_i64_vec_from_list")
+    (list "Level B x86-64 unaligned gs store leaves no stale known bits in the next word"
+          (irvr-x64 "(4 1 4294967296) (71 292 1) (70 2 296) (31 2 1) (10 2 0) (5 \"e\" 1) (28 7 7) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)")
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B AArch64 unaligned x28 store leaves no stale known bits in the next word"
+          (irvr-a64 "(movz 1 1 2) (stur-x 1 28 292) (ldr-x 2 28 296) (and-bm 2 2 0 0) (cbz 2 1) (cbz 0 2) (lbl 2) (lbl 1) (ret)")
+          "xfn_t:0" "cbz on secret register x0")
+    (list "Level B x86-64 aligned store to a path-tracked gs word still prunes an unreachable secret branch"
+          (irvr-x64 "(4 1 4294967296) (71 216 1) (70 2 216) (31 2 1) (10 2 0) (5 \"e\" 1) (28 7 7) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)")
+          "xfn_t:0" "")
+    (list "Level B AArch64 rewritten value slot low-half reload stays path-sensitive"
+          (irvr-a64 "(ubfm 1 0 61 60) (str-x 1 28 520) (movz 1 8 0) (str-x 1 28 520) (ldr-w 4 28 520) (cbz 4 1) (lbl 1) (ret)")
+          "xfn_t:0" "")
+    (list "Level B x86-64 rewritten value slot low-half reload through a TCB pointer"
+          (irvr-x64 "(34 7 3) (71 512 7) (4 1 8) (71 512 1) (70 0 0) (135 2 0 512) (28 2 2) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+          "xfn_t:0" "")
+    (list "Level B x86-64 16-byte stack reload of public scalars"
+          (irvr-x64 "(20 0) (20 8) (97 0 4 0) (80 7 0) (9 \"rt_b_i64_vec_from_list\") (19 1) (19 1) (4 0 0) (21)")
+          "xfn_t:0s" "")
+    (list "Level B x86-64 sbb mask of a register is not a pointer"
+          (irvr-x64 "(27 0 0) (30 0 0) (1 7 0) (9 \"rt_b_i64_vec_from_list\") (4 0 0) (21)")
+          "xfn_t:0s" "")))
+
+;; Lane 8 CT cases (each passed before): a TCB word read where the path tracks no value or after a store through an
+;; unattributed pointer, a caller's stack address reloaded from an untracked TCB word in a callee, a stack address
+;; xor / eor-laundered with the heap pointer, a stored stack address reassembled from 32-bit halves or reloaded from an
+;; i64 vector, and a pointer reassembled from 32-bit halves of a global and re-attributed by xor / eor; then a twin that
+;; must pass (an untracked word reloaded after a runtime helper call stays public).
+(def- irvr-gs-cases () -> (list (list str))
+  (list
+    (list "Level B x86-64 gs word read before the store the flow-insensitive map joins"
+          (irvr-x64 "(70 2 296) (31 2 1) (10 2 0) (5 \"e\" 1) (28 7 7) (5 \"e\" 2) (0 2) (0 1) (4 1 4294967296) (71 296 1) (4 0 0) (21)")
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B AArch64 x28 word read before the store the flow-insensitive map joins"
+          (irvr-a64 "(ldr-x 2 28 296) (and-bm 2 2 0 0) (cbz 2 1) (cbz 0 2) (lbl 2) (lbl 1) (movz 1 1 2) (str-x 1 28 296) (movz 0 0 0) (ret)")
+          "xfn_t:0" "cbz on secret register x0")
+    (list "Level B x86-64 gs word read after a runtime helper call"
+          (irvr-x64 (cat "(4 1 4294967296) (71 296 1) (18 7) (4 7 64) (9 \"rt_alloc\") (19 7) (70 2 296) (31 2 1) (10 2 0) (5 \"e\" 1) "
+                         "(28 7 7) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)"))
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B x86-64 gs word read before an immediate store"
+          (irvr-x64 "(70 2 296) (31 2 1) (10 2 0) (5 \"e\" 1) (28 7 7) (5 \"e\" 2) (0 2) (0 1) (150 296 0) (4 0 0) (21)")
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B x86-64 value slot read before its store keeps no fixnum tag"
+          (irvr-x64 "(70 2 512) (31 2 7) (10 2 0) (5 \"e\" 1) (28 7 7) (5 \"e\" 2) (0 2) (0 1) (4 1 8) (71 512 1) (4 0 0) (21)")
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B x86-64 gs word stored only on a sibling path"
+          (irvr-x64 (cat "(10 6 0) (5 \"e\" 3) (4 1 4294967296) (71 296 1) (4 0 0) (21) (0 3) (70 2 296) (31 2 1) (10 2 0) "
+                         "(5 \"e\" 1) (28 7 7) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)"))
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B x86-64 callee reloads a caller rsp from an untracked gs word"
+          (irvr-x64-call "(18 7) (71 296 4) (9 \"xfn_c\") (19 1) (4 0 0) (21)"
+                         "(20 0) (70 3 296) (2 0 3 0) (28 0 0) (5 \"e\" 1) (0 1) (19 1) (4 0 0) (21)")
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B AArch64 callee reloads a caller sp from an untracked x28 word"
+          (irvr-a64-call "(sub-i 31 31 16) (str-x 0 31 0) (mov-rr 1 31) (str-x 1 28 296) (bl \"xfn_c\") (add-i 31 31 16) (movz 0 0 0) (ret)"
+                         "(sub-i 31 31 16) (str-x 31 31 0) (ldr-x 1 28 296) (ldr-x 2 1 0) (cbz 2 1) (lbl 1) (add-i 31 31 16) (ret)")
+          "xfn_t:0" "cbz on secret register x2")
+    (list "Level B x86-64 rsp xor-laundered with the heap pointer reads a secret slot"
+          (irvr-x64 "(18 7) (1 3 4) (27 3 12) (27 3 12) (2 0 3 0) (28 0 0) (5 \"e\" 1) (0 1) (19 1) (4 0 0) (21)")
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B AArch64 sp eor-laundered with the heap pointer reads a secret slot"
+          (irvr-a64 (cat "(sub-i 31 31 16) (str-x 0 31 0) (mov-rr 1 31) (eor-r 1 1 27) (eor-r 1 1 27) (ldr-x 2 1 0) (cbz 2 1) (lbl 1) "
+                         "(add-i 31 31 16) (movz 0 0 0) (ret)"))
+          "xfn_t:0" "cbz on secret register x2")
+    (list "Level B x86-64 rsp xor-laundered with the heap pointer writes a public slot"
+          (irvr-x64 "(20 0) (1 3 4) (27 3 12) (27 3 12) (3 3 0 7) (19 1) (28 1 1) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B AArch64 sp eor-laundered with the heap pointer writes a public slot"
+          (irvr-a64 (cat "(sub-i 31 31 16) (str-x 31 31 0) (mov-rr 1 31) (eor-r 1 1 27) (eor-r 1 1 27) (str-x 0 1 0) (ldr-x 2 31 0) "
+                         "(cbz 2 1) (lbl 1) (add-i 31 31 16) (movz 0 0 0) (ret)"))
+          "xfn_t:0" "cbz on secret register x2")
+    (list "Level B x86-64 rsp stored to the heap and reassembled from 32-bit halves"
+          (irvr-x64 (cat "(18 7) (3 12 8 4) (135 3 12 8) (135 1 12 12) (34 1 32) (25 3 1) (27 3 12) (27 3 12) (2 0 3 0) (28 0 0) "
+                         "(5 \"e\" 1) (0 1) (19 1) (4 0 0) (21)"))
+          "xfn_t:0" "secret base address register in memory operand")
+    (list "Level B x86-64 rsp stored to a value slot and reassembled from indexed 32-bit TCB loads"
+          (irvr-x64 (cat "(18 7) (71 512 4) (70 0 0) (4 3 0) (3 0 600 3) (4 2 512) (42 3 0 2 0) (4 2 516) (42 1 0 2 0) (34 1 32) "
+                         "(25 3 1) (27 3 12) (27 3 12) (2 0 3 0) (28 0 0) (5 \"e\" 1) (0 1) (19 1) (4 0 0) (21)"))
+          "xfn_t:0" "secret base address register in memory operand")
+    (list "Level B x86-64 rsp stored into an i64 vector and reloaded as raw data"
+          (irvr-x64 (cat "(18 7) (4 7 4) (4 6 0) (9 \"rt_b_i64_vec_make\") (3 0 11 4) (2 3 0 11) (27 3 12) (27 3 12) (2 1 3 0) (28 1 1) "
+                         "(5 \"e\" 1) (0 1) (19 1) (4 0 0) (21)"))
+          "xfn_t:0" "secret base address register in memory operand")
+    (list "Level B x86-64 store through an unattributed pointer forgets a path-tracked gs word"
+          (irvr-x64 (cat "(4 1 4294967296) (71 216 1) (2 3 12 8) (4 6 1) (3 3 0 6) (70 2 216) (31 2 1) (10 2 0) (5 \"e\" 1) "
+                         "(28 7 7) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)"))
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B AArch64 store through an unattributed pointer forgets a path-tracked x28 word"
+          (irvr-a64 (cat "(movz 1 1 2) (str-x 1 28 216) (ldr-x 3 27 8) (movz 4 1 0) (str-x 4 3 0) (ldr-x 2 28 216) (and-bm 2 2 0 0) "
+                         "(cbz 2 1) (cbz 0 2) (lbl 2) (lbl 1) (ret)"))
+          "xfn_t:0" "cbz on secret register x0")
+    (list "Level B x86-64 object pointer reassembled from global halves and re-attributed by xor"
+          (irvr-x64 (cat "(1 0 12) (14 12 12 32) (4 6 1) (3 0 16 6) (15 2 \"glob_a\") (3 2 0 0) (135 3 2 0) (135 1 2 4) (34 1 32) "
+                         "(25 3 1) (15 5 \"glob_b\") (27 3 5) (27 3 5) (3 3 16 7) (2 1 0 16) (28 1 1) (5 \"e\" 1) (0 1) (4 0 0) (21)"))
+          "xfn_t:0" "secret base address register in memory operand")
+    (list "Level B AArch64 x28 reassembled from global halves and re-attributed by eor"
+          (irvr-a64 (cat "(movz 3 600 0) (str-rx 31 28 3 0) (adr-lbl 6 \"my_glob\") (str-x 28 6 0) (ldr-w 3 6 0) (ldr-w 1 6 4) "
+                         "(orr-r-lsl 3 3 1 32) (eor-r 3 3 27) (eor-r 3 3 27) (str-x 0 3 296) (ldr-x 2 28 296) (cbz 2 1) (lbl 1) (ret)"))
+          "xfn_t:0" "secret base address register in memory operand")
+    (list "Level B x86-64 untracked gs word reloaded after a runtime helper call stays public"
+          (irvr-x64 "(4 1 8) (71 296 1) (4 7 32) (9 \"rt_alloc\") (70 2 296) (10 2 0) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+          "xfn_t:0" "")))
+
+;; Tail of the lane 9 gs:[0] cases: gs:[216] (path-tracked) is set to 0, then read back through `mov rbx, gs:[0]` plus
+;; 216, whose compare prunes the secret branch on rdi only while rbx is really the TCB address.
+(def- irvr-gs0-tail () -> str
+  "(4 1 0) (71 216 1) (70 3 0) (2 0 3 216) (10 0 0) (5 \"e\" 1) (28 7 7) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)")
+
+;; Lane 9 CT cases (each passed before): the x86-64 TCB self-pointer word gs:[0] rewritten (with rsp, with the heap
+;; pointer through op 71, a TCB pointer or an indexed TCB store, through an unattributed pointer that an unaligned
+;; stack reload rebuilt from the TCB address, also in a callee or before a runtime helper call, or through a TCB
+;; pointer laundered via a raw i64 vector), AArch64 stores over [x28, #0] and rewrites of x28, callee stores through an
+;; xor / eor-laundered rsp / sp into a caller slot (a pure leak and a pruned secret branch on both targets), a runtime
+;; helper writing through one, and index registers holding a pointer difference; then twins that must pass.
+(def- irvr-gs0-cases () -> (list (list str))
+  (let ((mix "(70 2 0) (1 3 2) (34 3 32) (1 1 2) (35 1 32) (18 1) (18 3) (2 3 4 4) (3 3 0 12) (19 1) (19 1)")
+        (self "store overlapping the TCB self-pointer word")
+        (gone "TCB self-pointer word [0, 8) read after a store that may have overwritten it"))
+    (list
+      (list "Level B x86-64 rsp stored over gs:[0] and dereferenced as the TCB pointer"
+            (irvr-x64 "(18 7) (71 0 4) (70 3 0) (2 0 3 0) (28 0 0) (5 \"e\" 1) (0 1) (19 1) (4 0 0) (21)") "xfn_t:0" self)
+      (list "Level B x86-64 heap pointer stored over gs:[0] by op 71"
+            (irvr-x64 (cat "(4 1 1) (3 12 216 1) (71 0 12) " (irvr-gs0-tail))) "xfn_t:0" self)
+      (list "Level B x86-64 heap pointer stored over gs:[0] through a TCB pointer"
+            (irvr-x64 (cat "(4 1 1) (3 12 216 1) (70 2 0) (3 2 0 12) " (irvr-gs0-tail))) "xfn_t:0" self)
+      (list "Level B x86-64 heap pointer stored through an indexed TCB pointer, then gs:[0] read"
+            (irvr-x64 (cat "(4 1 1) (3 12 216 1) (70 2 0) (4 3 0) (45 2 3 12 0) " (irvr-gs0-tail))) "xfn_t:0" gone)
+      (list "Level B x86-64 store through the TCB address rebuilt by an unaligned stack reload, then gs:[0] read"
+            (irvr-x64 (cat "(4 1 1) (3 12 216 1) " mix " " (irvr-gs0-tail))) "xfn_t:0" gone)
+      (list "Level B x86-64 callee stores through the rebuilt TCB address, then the caller reads gs:[0]"
+            (irvr-x64-call (cat "(4 1 1) (3 12 216 1) (9 \"xfn_c\") " (irvr-gs0-tail)) (cat mix " (4 0 0) (21)")) "xfn_t:0" gone)
+      (list "Level B x86-64 runtime helper called after a store through the rebuilt TCB address"
+            (irvr-x64 (cat mix " (4 7 32) (9 \"rt_alloc\") (4 0 0) (21)")) "xfn_t:0"
+            "called after a store that may have overwritten the TCB self-pointer")
+      (list "Level B x86-64 TCB pointer laundered through a raw i64 vector rewrites gs:[0]"
+            (irvr-x64 (cat "(4 7 4) (4 6 0) (9 \"rt_b_i64_vec_make\") (70 2 0) (4 1 0) (3 2 296 1) (3 0 11 2) (2 3 0 11) "
+                           "(27 3 12) (27 3 12) (4 1 1) (3 12 216 1) (3 3 0 12) " (irvr-gs0-tail)))
+            "xfn_t:0" "secret base address register in memory operand")
+      (list "Level B AArch64 store over the TCB self-pointer word [x28, #0]"
+            (irvr-a64 "(movz 1 0 0) (str-x 1 28 216) (str-x 27 28 0) (ldr-x 2 28 216) (cbz 2 1) (cbz 0 2) (lbl 2) (lbl 1) (movz 0 0 0) (ret)")
+            "xfn_t:0" self)
+      (list "Level B AArch64 x28 rewritten with sp before a runtime helper call"
+            (irvr-a64 "(sub-i 31 31 16) (str-x 0 31 8) (mov-rr 28 31) (movz 0 64 0) (bl \"rt_alloc\") (add-i 31 31 16) (movz 0 0 0) (ret)")
+            "xfn_t:0" "write to the TCB register x28")
+      (list "Level B x86-64 callee swaps a caller object pointer through an xor-laundered rsp"
+            (irvr-x64-call (cat "(18 7) (4 7 64) (9 \"rt_alloc\") (1 13 0) (4 7 64) (9 \"rt_alloc\") (1 14 0) (19 7) (18 13) (1 6 4) "
+                                "(1 2 14) (9 \"xfn_c\") (19 3) (3 3 16 7) (2 0 14 16) (28 0 0) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+                           "(27 6 12) (27 6 12) (3 6 0 2) (4 0 0) (21)")
+            "xfn_t:0" "secret base address register in memory operand")
+      (list "Level B AArch64 callee swaps a caller object pointer through an eor-laundered sp"
+            (irvr-a64-call (cat "(sub-i 31 31 32) (str-x 0 31 16) (movz 0 64 0) (bl \"rt_alloc\") (mov-rr 19 0) (movz 0 64 0) "
+                                "(bl \"rt_alloc\") (mov-rr 20 0) (ldr-x 0 31 16) (str-x 19 31 0) (mov-rr 1 31) (mov-rr 2 20) (bl \"xfn_c\") "
+                                "(ldr-x 3 31 0) (str-x 0 3 16) (ldr-x 4 20 16) (cbz 4 1) (lbl 1) (add-i 31 31 32) (movz 0 0 0) (ret)")
+                           "(eor-r 1 1 27) (eor-r 1 1 27) (str-x 2 1 0) (ret)")
+            "xfn_t:0" "secret base address register in memory operand")
+      (list "Level B x86-64 callee rewrites a caller constant slot through an xor-laundered rsp"
+            (irvr-x64-call "(20 0) (1 6 4) (9 \"xfn_c\") (19 2) (10 2 0) (5 \"e\" 1) (28 7 7) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)"
+                           "(27 6 12) (27 6 12) (4 1 1) (3 6 0 1) (4 0 0) (21)")
+            "xfn_t:0" "jcc e on secret RFLAGS")
+      (list "Level B AArch64 callee rewrites a caller constant slot through an eor-laundered sp"
+            (irvr-a64-call (cat "(sub-i 31 31 16) (str-x 31 31 0) (mov-rr 1 31) (bl \"xfn_c\") (ldr-x 2 31 0) (cbz 2 1) (cbz 0 2) "
+                                "(lbl 2) (lbl 1) (add-i 31 31 16) (movz 0 0 0) (ret)")
+                           "(eor-r 1 1 27) (eor-r 1 1 27) (movz 2 1 0) (str-x 2 1 0) (ret)")
+            "xfn_t:0" "cbz on secret register x0")
+      (list "Level B x86-64 runtime helper writes a frame slot through an xor-laundered rsp"
+            (irvr-x64 (cat "(1 13 7) (20 0) (1 7 4) (27 7 12) (27 7 12) (4 6 0) (4 2 8) (9 \"rt_b_i64_vec_set\") (19 2) (10 2 0) "
+                           "(5 \"e\" 1) (28 13 13) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)"))
+            "xfn_t:0" "jcc e on secret RFLAGS")
+      (list "Level B x86-64 index register holding rsp - r12 writes a frame slot"
+            (irvr-x64 "(20 0) (1 3 4) (24 3 12) (4 1 1) (45 12 3 1 0) (19 2) (10 2 0) (5 \"e\" 1) (28 7 7) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)")
+            "xfn_t:0" "jcc e on secret RFLAGS")
+      (list "Level B x86-64 index register holding obj - glob writes a secret into an object field"
+            (irvr-x64 (cat "(1 14 7) (4 7 32) (9 \"rt_alloc\") (1 13 0) (4 1 0) (3 13 16 1) (15 5 \"glob_a\") (1 3 13) (24 3 5) "
+                           "(45 5 3 14 16) (2 0 13 16) (10 0 0) (5 \"e\" 1) (0 1) (4 0 0) (21)"))
+            "xfn_t:0" "jcc e on secret RFLAGS")
+      (list "Level B AArch64 index register holding sp - x27 reads a secret frame slot"
+            (irvr-a64 "(sub-i 31 31 16) (str-x 0 31 0) (mov-rr 1 31) (sub-r 1 1 27) (ldr-rx 2 27 1 0) (cbz 2 1) (lbl 1) (add-i 31 31 16) (movz 0 0 0) (ret)")
+            "xfn_t:0" "cbz on secret register x2")
+      (list "Level B x86-64 multi-value marker gs:[224] keeps a frame address"
+            (irvr-x64 "(1 11 4) (71 224 11) (70 3 224) (22 3 11) (5 \"ne\" 1) (0 1) (4 0 0) (21)") "xfn_t:0" "")
+      (list "Level B x86-64 gs:[0] after a runtime helper call and a TCB word store is still the TCB address"
+            (irvr-x64 "(4 7 32) (9 \"rt_alloc\") (70 0 0) (4 1 8) (3 0 1024 1) (2 2 0 1024) (28 2 2) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+            "xfn_t:0" "")
+      (list "Level B x86-64 callee without unattributed stores leaves the caller slot exact"
+            (irvr-x64-call "(20 0) (1 6 4) (9 \"xfn_c\") (19 2) (10 2 0) (5 \"e\" 1) (28 7 7) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)"
+                           "(4 1 1) (4 0 0) (21)")
+            "xfn_t:0" "")
+      (list "Level B AArch64 callee without unattributed stores leaves the caller slot exact"
+            (irvr-a64-call (cat "(sub-i 31 31 16) (str-x 31 31 0) (mov-rr 1 31) (bl \"xfn_c\") (ldr-x 2 31 0) (cbz 2 1) (cbz 0 2) "
+                                "(lbl 2) (lbl 1) (add-i 31 31 16) (movz 0 0 0) (ret)")
+                           "(movz 2 1 0) (ret)")
+            "xfn_t:0" ""))))
+
+;; Lane 10 CT cases (each passed before): TCB words read as their runtime content (laundered onto a global) or through
+;; a TCB pointer at the self-pointer word (exactly, partially, below the block), a builder used after
+;; rt_fbip_strbuf_to_str consumed it (a tracked word, a store through the result, its reused tail, in the caller, and
+;; in AIR-L), and rt_fbip_i64_vec_set through a TCB pointer; then twins that must pass (the two self-pointer reloads
+;; were false rejections before).
+(def- irvr-tcw-cases () -> (list (list str))
+  (let ((sb "(1 14 7) (4 7 64) (9 \"rt_b_strbuf_new\") (1 13 0) (1 7 13) (4 6 65) (9 \"rt_fbip_strbuf_push_byte\") (1 7 13)")
+        (br "(28 1 1) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+        (mk "(4 7 64) (9 \"rt_b_strbuf_new\") (1 7 0) (4 6 65) (9 \"rt_fbip_strbuf_push_byte\") (1 7 0) (9 \"rt_fbip_strbuf_to_str\")"))
+    (list
+      (list "Level B x86-64 TCB pointer reloaded from [gs:[0] + 0] and xor-laundered stores rsp over gs:[0]"
+            (irvr-x64 "(18 7) (70 3 0) (2 0 3 0) (27 0 12) (27 0 12) (3 0 0 4) (70 3 0) (2 0 3 0) (28 0 0) (5 \"e\" 1) (0 1) (19 1) (4 0 0) (21)")
+            "xfn_t:0" "TCB self-pointer word [0, 8) read after a store that may have overwritten it")
+      (list "Level B x86-64 self-pointer word reassembled from gs:[-4] and gs:[4]"
+            (irvr-x64 (cat "(18 7) (70 0 -4) (35 0 32) (70 1 4) (34 1 32) (25 0 1) (27 0 12) (27 0 12) (3 0 0 4) (70 3 0) (2 0 3 0) "
+                           "(28 0 0) (5 \"e\" 1) (0 1) (19 1) (4 0 0) (21)"))
+            "xfn_t:0" "partial or unaligned load of the TCB self-pointer word")
+      (list "Level B AArch64 x28 load below the TCB block"
+            (irvr-a64 "(ldur-x 1 28 -8) (cbz 1 1) (lbl 1) (movz 0 0 0) (ret)") "xfn_t:0" "thread-context load outside the 128 KiB block")
+      (list "Level B AArch64 [x28, #0] reload eor-laundered writes a secret into [x28, #216]"
+            (irvr-a64 "(ldr-x 1 28 0) (eor-r 1 1 27) (eor-r 1 1 27) (str-x 0 1 216) (ldr-x 2 28 216) (cbz 2 1) (lbl 1) (movz 0 0 0) (ret)")
+            "xfn_t:0" "secret store into the thread control block")
+      (list "Level B AArch64 x28 reloaded from [x28, #232] after a store through the laundered [x28, #0]"
+            (irvr-a64 (cat "(sub-i 31 31 16) (str-x 0 31 8) (str-x 28 28 232) (ldr-x 1 28 0) (eor-r 1 1 27) (eor-r 1 1 27) (str-x 31 1 232) "
+                           "(ldr-x 28 28 232) (movz 0 64 0) (bl \"rt_alloc\") (add-i 31 31 16) (movz 0 0 0) (ret)"))
+            "xfn_t:0" "write to the TCB register x28")
+      (list "Level B x86-64 nursery start gs:[16] xor-laundered onto a global reads a secret field"
+            (irvr-x64 (cat "(1 14 7) (4 7 64) (9 \"rt_alloc\") (3 0 16 14) (70 3 16) (15 5 \"glob_a\") (27 3 5) (27 3 5) (2 1 3 16) " br))
+            "xfn_t:0" "jcc e on secret RFLAGS")
+      (list "Level B AArch64 stack limit [x28, #504] eor-laundered onto a global reads a secret slot"
+            (irvr-a64 (cat "(sub-i 31 31 16) (str-x 0 31 0) (ldr-x 3 28 504) (adr-lbl 5 \"glob_a\") (eor-r 3 3 5) (eor-r 3 3 5) (ldr-x 1 3 0) "
+                           "(cbz 1 1) (lbl 1) (add-i 31 31 16) (movz 0 0 0) (ret)"))
+            "xfn_t:0" "cbz on secret register x1")
+      (list "Level B x86-64 rt_fbip_strbuf_to_str rewrites a tracked length word"
+            (irvr-x64 (cat "(1 14 7) (4 7 64) (9 \"rt_alloc\") (1 13 0) (4 1 16592) (3 13 0 1) (4 1 1) (3 13 8 1) (4 1 0) (3 13 16 1) (14 7 13 5) "
+                           "(9 \"rt_fbip_strbuf_to_str\") (2 0 13 16) (10 0 0) (5 \"e\" 1) (28 14 14) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)"))
+            "xfn_t:0" "jcc e on secret RFLAGS")
+      (list "Level B x86-64 secret written through the in-place string read back through its builder"
+            (irvr-x64 (cat sb " (9 \"rt_fbip_strbuf_to_str\") (1 15 0) (3 15 14 14) (2 1 13 19) " br)) "xfn_t:0" "jcc e on secret RFLAGS")
+      (list "Level B AArch64 secret written through the in-place string read back through its builder"
+            (irvr-a64 (cat "(mov-rr 19 0) (movz 0 64 0) (bl \"rt_alloc\") (mov-rr 20 0) (movz 1 16592 0) (str-x 1 20 0) (movz 1 8 0) "
+                           "(str-x 1 20 8) (add-i 0 20 5) (bl \"rt_fbip_strbuf_to_str\") (mov-rr 21 0) (stur-x 19 21 14) (ldr-x 1 20 24) "
+                           "(cbz 1 1) (lbl 1) (movz 0 0 0) (ret)"))
+            "xfn_t:0" "cbz on secret register x1")
+      (list "Level B x86-64 consumed builder's tail reused by the next bump object"
+            (irvr-x64 (cat sb " (9 \"rt_fbip_strbuf_to_str\") (1 0 12) (14 12 12 24) (4 1 0) (3 0 8 1) (3 13 35 14) (2 1 0 8) " br))
+            "xfn_t:0" "jcc e on secret RFLAGS")
+      (list "Level B x86-64 caller reads a builder its callee consumed"
+            (irvr-x64-call (cat "(1 14 7) (4 7 64) (9 \"rt_b_strbuf_new\") (18 0) (1 7 0) (4 6 65) (9 \"rt_fbip_strbuf_push_byte\") (1 7 0) "
+                                "(9 \"xfn_c\") (19 3) (2 1 3 19) " br)
+                           "(9 \"rt_fbip_strbuf_to_str\") (3 0 14 14) (21)")
+            "xfn_t:0" "jcc e on secret RFLAGS")
+      (list "Level B AArch64 caller reads a builder its callee consumed"
+            (irvr-a64-call (cat "(mov-rr 19 0) (sub-i 31 31 16) (movz 0 64 0) (bl \"rt_b_strbuf_new\") (str-x 0 31 0) (movz 1 65 0) "
+                                "(bl \"rt_fbip_strbuf_push_byte\") (bl \"xfn_c\") (ldr-x 3 31 0) (ldur-x 1 3 19) (cbz 1 1) (lbl 1) "
+                                "(add-i 31 31 16) (movz 0 0 0) (ret)")
+                           "(mov-rr 20 30) (bl \"rt_fbip_strbuf_to_str\") (stur-x 19 0 14) (mov-rr 30 20) (ret)")
+            "xfn_t:0" "cbz on secret register x1")
+      (list "Level A rt_fbip_strbuf_to_str rewrites a tracked length word"
+            (cat "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (p ptr) (l.alloc (i 64) (i 16592))) "
+                 "(l.store (type i64) p (i 8) (i 1)) (l.store (type i64) p (i 16) (i 0)) (= (q val) (l.tag p (i 5))) "
+                 "(= (s val) (call.rt (sym rt_fbip_strbuf_to_str) q)) (= (v i64) (l.load (type i64) p (i 16))) (= (c b1) (l.eq v (i 0))) "
+                 "(br c (a) (b))) (block a () (ret (i 0))) (block b () (= (d b1) (l.ne k (i 0))) (br d (x) (y))) (block x () (ret (i 1))) "
+                 "(block y () (ret (i 2)))))")
+            "f:0" "secret branch condition (br d)")
+      (list "Level A secret written through the in-place string read back through its builder"
+            (cat "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (sb val) (call.rt (sym rt_b_strbuf_new) (i 64))) "
+                 "(= (sb2 val) (call.rt (sym rt_fbip_strbuf_push_byte) sb (i 520))) (= (s val) (call.rt (sym rt_fbip_strbuf_to_str) sb2)) "
+                 "(l.store (type i64) s (i 14) k) (= (v i64) (l.load (type i64) sb2 (i 19))) (= (c b1) (l.ne v (i 0))) (br c (a) (b))) "
+                 "(block a () (ret (i 0))) (block b () (ret (i 1)))))")
+            "f:0" "secret buffer length passed to rt_fbip_strbuf_to_str")
+      (list "Level B x86-64 rt_fbip_i64_vec_set through gs:[0] - 16, then gs:[0] read"
+            (irvr-x64 (cat "(1 14 7) (4 1 1) (3 12 216 1) (70 7 0) (12 7 16) (4 6 0) (1 2 12) (9 \"rt_fbip_i64_vec_set\") (4 1 0) (71 216 1) "
+                           "(70 3 0) (2 0 3 216) (10 0 0) (5 \"e\" 1) (28 14 14) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)"))
+            "xfn_t:0" "TCB self-pointer word [0, 8) read after a store that may have overwritten it")
+      (list "Level B AArch64 rt_fbip_i64_vec_set writes a secret through x28 - 16"
+            (irvr-a64 "(sub-i 1 28 16) (mov-rr 2 0) (and-bm 2 2 0 58) (mov-rr 0 1) (movz 1 0 0) (bl \"rt_fbip_i64_vec_set\") (movz 0 0 0) (ret)")
+            "xfn_t:0x" "secret store into the thread control block")
+      (list "Level B x86-64 stack-limit compare and [gs:[0] + 0] reload keep their precision"
+            (irvr-x64 (cat "(4 1 0) (71 216 1) (70 3 504) (22 4 3) (5 \"b\" 3) (0 3) (70 3 0) (2 3 3 0) (2 0 3 216) (10 0 0) (5 \"e\" 1) "
+                           "(28 7 7) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)"))
+            "xfn_t:0" "")
+      (list "Level B AArch64 [x28, #0] reload still reads a path-tracked word"
+            (irvr-a64 "(movz 1 0 0) (str-x 1 28 216) (ldr-x 3 28 0) (ldr-x 2 3 216) (cbz 2 1) (cbz 0 2) (lbl 2) (lbl 1) (movz 0 0 0) (ret)")
+            "xfn_t:0" "")
+      (list "Level B x86-64 strings from a consuming callee and a bump object after it stay public"
+            (irvr-x64-call (cat "(1 14 7) (9 \"xfn_c\") (18 0) (9 \"xfn_c\") (19 7) (9 \"rt_b_len\") (10 0 8) (5 \"e\" 1) (0 1) (1 0 12) "
+                                "(14 12 12 32) (4 1 0) (3 0 8 1) (2 1 0 8) (10 1 0) (5 \"e\" 2) (28 14 14) (5 \"e\" 3) (0 3) (0 2) (4 0 0) (21)")
+                           (cat mk " (21)"))
+            "xfn_t:0" ""))))
+
+;; Lane 11 CT cases (each passed before): a builder stashed in a field of an rt_alloc or inline bump object and consumed
+;; by `rt_fbip_strbuf_to_str` (here or in a callee) is retired in that field too, so a secret written through the result
+;; or the builder's reused tail no longer reads or prunes as public; a TCB pointer at an unknown offset (indexed or
+;; computed) neither reads a stack slot nor rewrites a field or stack slot unseen; and a runtime helper reading through
+;; a TCB pointer reads secret and one writing through it is an unattributed store. Twins that must pass: an unrelated
+;; field pointer stays exact after a consumption, and an exact x28 load after a public indexed store stays public.
+(def- irvr-fld-tcb-cases () -> (list (list str))
+  (let ((bx (cat "(1 14 7) (4 7 64) (9 \"rt_alloc\") (1 13 0) (4 7 64) (9 \"rt_b_strbuf_new\") (1 15 0) (1 7 15) (4 6 65) "
+                 "(9 \"rt_fbip_strbuf_push_byte\") (3 13 16 15) (1 7 15)"))
+        (ba (cat "(mov-rr 19 0) (movz 0 64 0) (bl \"rt_alloc\") (mov-rr 20 0) (movz 0 64 0) (bl \"rt_b_strbuf_new\") (mov-rr 21 0) "
+                 "(movz 1 65 0) (bl \"rt_fbip_strbuf_push_byte\") (str-x 21 20 16) (mov-rr 0 21) (bl \"rt_fbip_strbuf_to_str\")"))
+        (br "(28 1 1) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+        (pr "(5 \"e\" 1) (28 14 14) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)")
+        (ab "(cbz 1 1) (lbl 1) (movz 0 0 0) (ret)")
+        (sec "jcc e on secret RFLAGS"))
+    (list
+      (list "Level B x86-64 secret written through the in-place string read back through an rt_alloc field"
+            (irvr-x64 (cat bx " (9 \"rt_fbip_strbuf_to_str\") (3 0 14 14) (2 3 13 16) (2 1 3 19) " br)) "xfn_t:0" sec)
+      (list "Level B AArch64 secret written through the in-place string read back through an rt_alloc field"
+            (irvr-a64 (cat ba " (stur-x 19 0 14) (ldr-x 3 20 16) (ldur-x 1 3 19) " ab)) "xfn_t:0" "cbz on secret register x1")
+      (list "Level B x86-64 reused tail of a field-stashed builder prunes a secret branch"
+            (irvr-x64 (cat bx " (9 \"rt_fbip_strbuf_to_str\") (1 0 12) (14 12 12 24) (4 1 0) (3 0 8 1) (2 3 13 16) (4 1 1) (3 3 35 1) "
+                           "(2 1 0 8) (10 1 0) " pr))
+            "xfn_t:0" sec)
+      (list "Level B AArch64 reused tail of a field-stashed builder reads a secret"
+            (irvr-a64 (cat ba " (mov-rr 22 27) (add-i 27 27 24) (movz 1 0 0) (str-x 1 22 8) (ldr-x 3 20 16) (stur-x 19 3 35) "
+                           "(ldr-x 1 22 8) " ab))
+            "xfn_t:0" "cbz on secret register x1")
+      (list "Level B x86-64 caller reads a field-stashed builder its callee consumed"
+            (irvr-x64-call (cat bx " (9 \"xfn_c\") (2 3 13 16) (2 1 3 19) " br) "(9 \"rt_fbip_strbuf_to_str\") (3 0 14 14) (21)")
+            "xfn_t:0" sec)
+      (list "Level B x86-64 secret written through the in-place string read back through an inline bump field"
+            (irvr-x64 (cat "(1 14 7) (1 13 12) (14 12 12 32) (4 7 64) (9 \"rt_b_strbuf_new\") (1 15 0) (1 7 15) (4 6 65) "
+                           "(9 \"rt_fbip_strbuf_push_byte\") (3 13 16 15) (1 7 15) (9 \"rt_fbip_strbuf_to_str\") (3 0 14 14) (2 3 13 16) "
+                           "(2 1 3 19) " br))
+            "xfn_t:0" sec)
+      (list "Level B x86-64 computed TCB load reads a secret stack slot"
+            (irvr-x64 "(18 7) (70 3 0) (4 1 0) (3 3 216 1) (23 3 6) (2 0 3 0) (28 0 0) (5 \"e\" 1) (0 1) (19 1) (4 0 0) (21)")
+            "xfn_t:0" sec)
+      (list "Level B x86-64 indexed TCB load below the block"
+            (irvr-x64 "(70 3 0) (4 1 0) (3 3 216 1) (44 0 3 1 -8) (28 0 0) (5 \"e\" 1) (0 1) (4 0 0) (21)") "xfn_t:0" sec)
+      (list "Level B AArch64 indexed x28 load reads a secret stack slot"
+            (irvr-a64 (cat "(sub-i 31 31 16) (str-x 0 31 0) (movz 2 216 0) (str-rx 31 28 2 0) (ldr-rx 3 28 1 0) (cbz 3 1) (lbl 1) "
+                           "(add-i 31 31 16) (movz 0 0 0) (ret)"))
+            "xfn_t:0" "cbz on secret register x3")
+      (list "Level B x86-64 computed TCB store rewrites a field slot"
+            (irvr-x64 (cat "(1 14 7) (1 15 6) (4 7 64) (9 \"rt_alloc\") (1 13 0) (4 1 0) (3 13 8 1) (70 3 0) (23 3 15) (4 1 1) (3 3 0 1) "
+                           "(2 0 13 8) (10 0 0) " pr))
+            "xfn_t:0" sec)
+      (list "Level B x86-64 computed TCB store rewrites a stack slot"
+            (irvr-x64 (cat "(1 14 7) (1 15 6) (4 1 0) (18 1) (70 3 0) (23 3 15) (4 1 1) (3 3 0 1) (19 0) (10 0 0) " pr)) "xfn_t:0" sec)
+      (list "Level B AArch64 indexed x28 store rewrites a field slot"
+            (irvr-a64 (cat "(mov-rr 19 0) (mov-rr 20 1) (movz 0 64 0) (bl \"rt_alloc\") (mov-rr 21 0) (movz 1 0 0) (str-x 1 21 8) "
+                           "(movz 1 1 0) (str-rx 1 28 20 0) (ldr-x 2 21 8) (cbz 2 1) (cbz 19 2) (lbl 2) (lbl 1) (movz 0 0 0) (ret)"))
+            "xfn_t:0" "cbz on secret register x19")
+      (list "Level B x86-64 runtime helper reads through a TCB pointer after a public TCB store"
+            (irvr-x64 (cat "(1 14 7) (34 14 3) (71 512 14) (70 3 0) (4 1 0) (3 3 216 1) (1 7 3) (11 7 496) (4 6 0) "
+                           "(9 \"rt_b_i64_vec_ref\") (28 0 0) (5 \"e\" 1) (0 1) (4 0 0) (21)"))
+            "xfn_t:0" "rt_b_i64_vec_ref on secret content")
+      (list "Level B AArch64 runtime helper reads through x28 after a public indexed store"
+            (irvr-a64 (cat "(ubfm 19 0 61 60) (str-x 19 28 512) (movz 2 216 0) (str-rx 31 28 2 0) (add-i 0 28 496) (movz 1 0 0) "
+                           "(bl \"rt_b_i64_vec_ref\") (cbz 0 1) (lbl 1) (movz 0 0 0) (ret)"))
+            "xfn_t:0" "rt_b_i64_vec_ref on secret content")
+      (list "Level B x86-64 runtime helper writing through a TCB pointer rewrites a stack slot"
+            (irvr-x64 (cat "(1 14 7) (4 1 0) (18 1) (70 3 0) (1 7 3) (11 7 496) (4 6 64) (4 2 8) (9 \"rt_b_i64_vec_set\") (19 0) (10 0 0) "
+                           pr))
+            "xfn_t:0" sec)
+      (list "Level B AArch64 runtime helper writing through x28 rewrites a field slot"
+            (irvr-a64 (cat "(mov-rr 19 0) (movz 0 64 0) (bl \"rt_alloc\") (mov-rr 21 0) (str-x 31 21 8) (add-i 0 28 496) (movz 1 64 0) "
+                           "(movz 2 8 0) (bl \"rt_b_i64_vec_set\") (ldr-x 3 21 8) (cbz 3 1) (cbz 19 2) (lbl 2) (lbl 1) (movz 0 0 0) (ret)"))
+            "xfn_t:0" "cbz on secret register x19")
+      (list "Level B x86-64 consumed builder leaves an unrelated field pointer exact"
+            (irvr-x64 (cat "(1 14 7) (4 7 64) (9 \"rt_alloc\") (1 13 0) (4 7 64) (9 \"rt_alloc\") (1 15 0) (4 1 0) (3 15 8 1) (3 13 16 15) "
+                           "(4 7 64) (9 \"rt_b_strbuf_new\") (1 7 0) (4 6 65) (9 \"rt_fbip_strbuf_push_byte\") (1 7 0) "
+                           "(9 \"rt_fbip_strbuf_to_str\") (2 3 13 16) (2 1 3 8) (10 1 0) " pr))
+            "xfn_t:0" "")
+      (list "Level B AArch64 exact x28 load after a public indexed store stays public"
+            (irvr-a64 "(movz 3 600 0) (str-rx 31 28 3 0) (ldr-x 2 28 40) (cbz 2 1) (lbl 1) (movz 0 0 0) (ret)") "xfn_t:0" ""))))
+
+;; Every CT case of lanes 1, 2 and 6 to 11, in lane order.
+(def- irvr-all-ct-cases () -> (list (list str))
+  (append (irvr-ct-cases)
+          (append (irvr-tcb-cases)
+                  (append (irvr-mem-cases)
+                          (append (irvr-gs-cases) (append (irvr-gs0-cases) (append (irvr-tcw-cases) (irvr-fld-tcb-cases))))))))
 
 ;; Run every CT case through `--air-file` in `tmp`; true when each verdict and reason matches.
 (def- irvr-ct-lane ((cases (list (list str))) (tmp str) (i i64)) -> bool (!io !fs !fs-ro !exec !try)
@@ -205,7 +714,7 @@
   (if (not (sh/exec-p "./build/alien-ir-verify"))
     (progn (print "[FAIL] irv_regress_test requires build/alien-ir-verify (run make)") 1)
     (let* ((tmp (sh/mktemp-dir "irv_regress"))
-           (r1 (irvr-ct-lane (irvr-ct-cases) tmp 0))
+           (r1 (irvr-ct-lane (irvr-all-ct-cases) tmp 0))
            (r2 (irvr-file-lane (list "opus_r107_jtbl_index_copy" "t21c_append_ok" "t21c_push_ok" "t21c_sub_ok"
                                      "t21c_take_drop_tail_ok" "t24_papercuts_borrow_plain_ok")))
            (miss (irvr-clo-missing))
