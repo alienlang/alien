@@ -5243,8 +5243,8 @@ typedef struct {
     bool pooled;
     size_t off;
     int n;
-    uint64_t hs[3];
-    RtSlot views[3];
+    uint64_t hs[4];
+    RtSlot views[4];
 } RtPrLtTmp;
 
 /* Bytes one temporary of n dt elements takes in the scratch (256-byte aligned for cuBLASLt). */
@@ -5266,7 +5266,7 @@ static bool rt_pr_lt_tmp_begin(RtPrLtTmp *t, RtState *st, RtCudaScratch *sc, siz
 
 /* Returns the next temporary (a scratch view or a pooled slot), or NULL with the error set. */
 static RtSlot *rt_pr_lt_tmp_get(RtPrLtTmp *t, RtDtype dt, int64_t n, char *errcode, char *errbuf, size_t errsz) {
-    if (t->n >= 3) {
+    if (t->n >= 4) {
         rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "LT_GEMM temporary overflow");
         return NULL;
     }
@@ -5321,32 +5321,43 @@ static bool rt_pr_lt_cast_into(RtState *st, const RtSlot *src, RtSlot *dst, char
     return rc > 0;
 }
 
-/* Validates POP_LT_GEMM operands against slot metadata before anything is allocated or launched. */
+/* Validates POP_LT_GEMM / LT_GEMM_ACC operands against slot metadata before anything is allocated or launched. */
 static bool rt_pr_lt_gemm_check(RtState *st, RtLtEpilogue ep, RtDtype odt, const RtSlot *a, const RtSlot *b,
-                                const RtSlot *bias, int64_t M, int64_t N, int64_t K,
-                                char *errcode, char *errbuf, size_t errsz) {
+                                const RtSlot *bias, const RtSlot *c_in, const RtSlot *aux,
+                                int64_t M, int64_t N, int64_t K, char *errcode, char *errbuf, size_t errsz) {
     int64_t mk = 0, kn = 0, mn = 0;
     bool dt_ok = a && (a->dtype == DT_F32 || a->dtype == DT_BF16 || a->dtype == DT_F16) &&
                  (odt == DT_F32 || odt == DT_BF16 || odt == DT_F16);
     if (!dt_ok || !b || !a->is_cuda || !b->is_cuda || b->dtype != a->dtype ||
-        (bias && (!bias->is_cuda || (bias->dtype != DT_F32 && bias->dtype != DT_BF16 && bias->dtype != DT_F16))))
+        (bias && (!bias->is_cuda || (bias->dtype != DT_F32 && bias->dtype != DT_BF16 && bias->dtype != DT_F16))) ||
+        (c_in && (!c_in->is_cuda || (c_in->dtype != DT_F32 && c_in->dtype != DT_BF16 && c_in->dtype != DT_F16))))
         return rt_cuda_plan_err(errcode, errbuf, errsz, "BAD_DTYPE", "LT_GEMM needs matching f32 / bf16 / f16 CUDA A and B");
-    if (rt_lt_ep_takes_bias(ep) != (bias != NULL))
-        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "LT_GEMM bias operand does not match the epilogue");
+    bool is_bgrad = ep == RT_LT_BGRADB || ep == RT_LT_DRELU_BGRAD;
+    bool need_aux = ep == RT_LT_DRELU_BGRAD;
+    if (rt_lt_ep_takes_bias(ep) != (bias != NULL) || (c_in && !rt_lt_ep_forward(ep)) ||
+        (need_aux != (aux != NULL)) || (is_bgrad && (bias == a || bias == b || bias == aux)))
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "LT_GEMM operand mismatch or alias");
     if (M <= 0 || N <= 0 || K <= 0 || M > INT_MAX || N > INT_MAX || K > INT_MAX ||
         __builtin_mul_overflow(M, K, &mk) || __builtin_mul_overflow(K, N, &kn) || __builtin_mul_overflow(M, N, &mn) ||
-        a->numel < mk || b->numel < kn || (bias && bias->numel < N))
+        a->numel < mk || b->numel < kn || (bias && bias->numel < N) || (c_in && c_in->numel < mn))
         return rt_cuda_plan_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "LT_GEMM shape mismatch");
+    if (need_aux) {
+        int64_t aux_ld = (N + 127) & ~INT64_C(127);
+        int64_t aux_len = 0;
+        if (!aux->is_cuda || aux->dtype != DT_U8 || __builtin_mul_overflow(M, aux_ld / 8, &aux_len) ||
+            aux->numel < aux_len)
+            return rt_cuda_plan_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "LT_GEMM drelu_bgrad aux mask mismatch");
+    }
     if (!st->cublas.loaded)
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "LT_GEMM on CUDA requires cuBLAS");
     return true;
 }
 
-/* One POP_LT_GEMM evaluation request (operands, shape and the result slot already allocated in odt). */
+/* One POP_LT_GEMM / LT_GEMM_ACC evaluation request (operands, shape and the result slot already allocated in odt). */
 typedef struct {
     RtLtEpilogue ep;
     int tf32;
-    RtSlot *a, *b, *bias, *out;
+    RtSlot *a, *b, *bias, *c_in, *aux, *out;
     int64_t M, N, K;
     bool ta, tb;
     RtCudaScratch *sc;
@@ -5358,13 +5369,23 @@ static int rt_pr_lt_gemm_lt(RtState *st, const RtPrLtReq *q, char *errcode, char
     const char *no_lt = getenv("ALIEN_ML_PLAN_LT_GEMM_NO_LT"); /* unset, "" or "0" keep cuBLASLt on */
     if (st->cu.is_mock || (no_lt && no_lt[0] && strcmp(no_lt, "0") != 0)) return 0;
     RtDtype dt = q->a->dtype;
-    bool cast_bias = q->bias && q->bias->dtype != dt, cast_out = q->out->dtype != dt;
-    size_t need = (cast_bias ? rt_pr_lt_tmp_bytes(dt, q->N) : 0) + (cast_out ? rt_pr_lt_tmp_bytes(dt, q->M * q->N) : 0);
+    /* Route any mixed-dtype C_in (c_in->dtype != a->dtype) to the classic f32 epilogue so C_in
+     * widens to f32 without intermediate narrowing (matching CPU, e.g. f16 A/B + bf16 C_in = 70000). */
+    if (q->c_in && q->c_in->dtype != dt) return 0;
+    bool is_bgrad = q->ep == RT_LT_BGRADB || q->ep == RT_LT_DRELU_BGRAD;
+    /* M1: during CUDA Graph dry warmup, redirect in-place dbias to temp scratch so caller's h: handle is untouched. */
+    bool dry_bgrad = is_bgrad && st->plan_warmup_dry;
+    bool cast_bias = q->bias && (q->bias->dtype != dt || dry_bgrad);
+    bool cast_out = q->out->dtype != dt;
+    size_t need = (cast_bias ? rt_pr_lt_tmp_bytes(dt, q->N) : 0) +
+                  (cast_out ? rt_pr_lt_tmp_bytes(dt, q->M * q->N) : 0);
     RtPrLtTmp t;
     if (!rt_pr_lt_tmp_begin(&t, st, q->sc, need, errcode, errbuf, errsz)) return -1;
     RtSlot *lb = cast_bias ? rt_pr_lt_tmp_get(&t, dt, q->N, errcode, errbuf, errsz) : q->bias;
+    RtSlot *lc = q->c_in;
     RtSlot *d = cast_out ? rt_pr_lt_tmp_get(&t, dt, q->M * q->N, errcode, errbuf, errsz) : q->out;
-    if ((cast_bias && !lb) || !d || (cast_bias && !rt_pr_lt_cast_into(st, q->bias, lb, errcode, errbuf, errsz))) {
+    if ((cast_bias && !lb) || !d ||
+        (cast_bias && !is_bgrad && !rt_pr_lt_cast_into(st, q->bias, lb, errcode, errbuf, errsz))) {
         rt_pr_lt_tmp_end(&t);
         return -1;
     }
@@ -5372,15 +5393,17 @@ static int rt_pr_lt_gemm_lt(RtState *st, const RtPrLtReq *q, char *errcode, char
                    .ep = q->ep, .tf32 = dt == DT_F32 ? q->tf32 : 0};
     bool launched = false;
     char ec[64] = {0}, eb[256] = {0};
-    int rc = rt_cublaslt_exec(st, key, false, q->a, q->b, d, lb, NULL, lb != NULL, false, &launched, ec, eb, sizeof(eb));
+    int rc = lc
+        ? rt_cublaslt_gemm_acc(st, key, false, q->a, q->b, lc, d, lb, lb != NULL, &launched, ec, eb, sizeof(eb))
+        : rt_cublaslt_exec(st, key, false, q->a, q->b, d, lb, q->aux, lb != NULL, q->aux != NULL,
+                           &launched, ec, eb, sizeof(eb));
     if (rc > 0) {
-        bool ok = !cast_out || rt_pr_lt_cast_into(st, d, q->out, errcode, errbuf, errsz);
+        bool ok = (!cast_out || rt_pr_lt_cast_into(st, d, q->out, errcode, errbuf, errsz)) &&
+                  (!(cast_bias && is_bgrad && !dry_bgrad) || rt_pr_lt_cast_into(st, lb, q->bias, errcode, errbuf, errsz));
         rt_pr_lt_tmp_end(&t);
         return ok ? 1 : -1;
     }
     rt_pr_lt_tmp_end(&t);
-    /* A cold shape inside capture, a launched GEMM or a poisoned stream never retries another way; a bias cast
-     * into scratch alone writes no result, so the reference route may still run after it. */
     if (launched || st->poisoned || st->cu.is_capturing) {
         if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : (ec[0] ? ec : "ERR_CUDA"));
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "LT_GEMM: %s", eb);
@@ -5390,33 +5413,39 @@ static int rt_pr_lt_gemm_lt(RtState *st, const RtPrLtReq *q, char *errcode, char
 }
 
 /* Reference route: cuBLAS GEMM in the operand dtype, widened to f32 by the CR9 cast kernels when 16-bit,
- * the f32 bias + activation epilogue kernel in place, then narrowed to the result dtype. */
+ * the f32 bias + residual + activation epilogue kernel in place, then narrowed to the result dtype. */
 static bool rt_pr_lt_gemm_classic(RtState *st, const RtPrLtReq *q, char *errcode, char *errbuf, size_t errsz) {
+    if (q->ep == RT_LT_BGRADB || q->ep == RT_LT_DRELU_BGRAD)
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "LT_GEMM bgradb/drelu_bgrad requires cuBLASLt");
     RtDtype dt = q->a->dtype, odt = q->out->dtype;
     int64_t mn = q->M * q->N;
     RtGemmEpiAct act = rt_pr_lt_epi_act(q->ep);
-    bool epi = q->bias || act != RT_EPI_NONE;
+    bool epi = q->bias || q->c_in || act != RT_EPI_NONE;
     if (epi && !st->cu.fn_pr_gemm_epi)
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CAPTURE", "LT_GEMM epilogue module is not loaded");
     bool g_tmp = dt != odt;                                  /* G cannot be the result buffer */
     bool w_tmp = epi && dt != DT_F32 && odt != DT_F32;      /* f32 work buffer distinct from G and the result */
     bool b_tmp = q->bias && q->bias->dtype != DT_F32;
+    bool c_tmp = q->c_in && q->c_in->dtype != DT_F32;
     size_t need = (g_tmp ? rt_pr_lt_tmp_bytes(dt, mn) : 0) + (w_tmp ? rt_pr_lt_tmp_bytes(DT_F32, mn) : 0) +
-                  (b_tmp ? rt_pr_lt_tmp_bytes(DT_F32, q->N) : 0);
+                  (b_tmp ? rt_pr_lt_tmp_bytes(DT_F32, q->N) : 0) + (c_tmp ? rt_pr_lt_tmp_bytes(DT_F32, mn) : 0);
     RtPrLtTmp t;
     if (!rt_pr_lt_tmp_begin(&t, st, q->sc, need, errcode, errbuf, errsz)) return false;
     RtSlot *g = g_tmp ? rt_pr_lt_tmp_get(&t, dt, mn, errcode, errbuf, errsz) : q->out;
     RtSlot *w = !epi ? NULL : dt == DT_F32 ? g : odt == DT_F32 ? q->out : rt_pr_lt_tmp_get(&t, DT_F32, mn, errcode, errbuf, errsz);
     RtSlot *bf = b_tmp ? rt_pr_lt_tmp_get(&t, DT_F32, q->N, errcode, errbuf, errsz) : q->bias;
-    bool ok = g && (!epi || w) && (!b_tmp || bf);
+    RtSlot *cf = c_tmp ? rt_pr_lt_tmp_get(&t, DT_F32, mn, errcode, errbuf, errsz) : q->c_in;
+    bool ok = g && (!epi || w) && (!b_tmp || bf) && (!c_tmp || cf);
     if (ok && !rt_cublas_gemm(st, q->a, q->b, g, q->M, q->N, q->K, q->ta, q->tb, errbuf, errsz)) {
         if (errcode) strcpy(errcode, "ERR_CUDA");
         ok = false;
     }
     if (ok && epi && w != g) ok = rt_pr_lt_cast_into(st, g, w, errcode, errbuf, errsz);
     if (ok && b_tmp) ok = rt_pr_lt_cast_into(st, q->bias, bf, errcode, errbuf, errsz);
+    if (ok && c_tmp) ok = rt_pr_lt_cast_into(st, q->c_in, cf, errcode, errbuf, errsz);
     if (ok && epi) {
-        CUdeviceptr pc = w->dev_ptr, pb = bf ? bf->dev_ptr : (CUdeviceptr)0, pr = 0, pa = 0, pbb = 0;
+        CUdeviceptr pc = w->dev_ptr, pb = bf ? bf->dev_ptr : (CUdeviceptr)0;
+        CUdeviceptr pr = cf ? cf->dev_ptr : (CUdeviceptr)0, pa = 0, pbb = 0;
         int64_t M = q->M, N = q->N;
         int32_t ai = (int32_t)act;
         void *params[8] = { &pc, &pb, &pr, &M, &N, &ai, &pa, &pbb };
@@ -5429,22 +5458,18 @@ static bool rt_pr_lt_gemm_classic(RtState *st, const RtPrLtReq *q, char *errcode
     return ok;
 }
 
-/* POP_LT_GEMM on CUDA: out = cast_odt(act(op(A) @ op(B) (+ bias))). The first eager run (the pre-capture
- * warm-up included) picks the cuBLASLt / fused SiLU mma route, warming its algorithm cache, graph
- * workspace, kernel modules and scratch, or the cuBLAS + epilogue route; *route records the choice so a
- * capture records the exact route that ran eagerly and never loads, tunes or allocates scratch inside it. */
-static bool rt_cuda_op_lt_gemm(RtState *st, RtLtEpilogue ep, int tf32, RtDtype odt, RtSlot *a, RtSlot *b, RtSlot *bias,
-                               bool has_odt, int64_t M, int64_t N, int64_t K, bool ta, bool tb, int *route,
-                               RtCudaScratch *sc, uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+/* POP_LT_GEMM / LT_GEMM_ACC on CUDA: out = cast_odt(act(op(A) @ op(B) (+ C_in) (+ bias))), or bgradb / drelu_bgrad. */
+static bool rt_cuda_op_lt_gemm(RtState *st, RtLtEpilogue ep, int tf32, RtDtype odt, RtSlot *a, RtSlot *b,
+                               RtSlot *bias, RtSlot *c_in, RtSlot *aux, bool has_odt, int64_t M, int64_t N,
+                               int64_t K, bool ta, bool tb, int *route, RtCudaScratch *sc, uint64_t *out_h,
+                               char *errcode, char *errbuf, size_t errsz) {
     if (!has_odt) odt = a ? a->dtype : DT_F32;
-    if (!rt_pr_lt_gemm_check(st, ep, odt, a, b, bias, M, N, K, errcode, errbuf, errsz)) return false;
-    /* A plan's own capture always follows its warm-up, so *route is set there; a first run inside a caller's
-     * CGRAPH capture tries the routes in order and fails (ERR_CAPTURE) if cuBLASLt is cold. */
+    if (!rt_pr_lt_gemm_check(st, ep, odt, a, b, bias, c_in, aux, M, N, K, errcode, errbuf, errsz)) return false;
     if (!st->cu.is_capturing && !rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz)) return false;
     int slot = rt_alloc_slot(st, odt, M * N, out_h, errbuf, errsz);
     if (slot < 0) return rt_cuda_plan_err(errcode, NULL, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "");
-    RtPrLtReq q = {.ep = ep, .tf32 = tf32, .a = a, .b = b, .bias = bias, .out = &st->slots[slot],
-                   .M = M, .N = N, .K = K, .ta = ta, .tb = tb, .sc = sc};
+    RtPrLtReq q = {.ep = ep, .tf32 = tf32, .a = a, .b = b, .bias = bias, .c_in = c_in, .aux = aux,
+                   .out = &st->slots[slot], .M = M, .N = N, .K = K, .ta = ta, .tb = tb, .sc = sc};
     int rc = *route == 2 ? 0 : rt_pr_lt_gemm_lt(st, &q, errcode, errbuf, errsz);
     if (rc == 0 && st->cu.is_capturing && *route == 1) {
         rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CAPTURE", "LT_GEMM cuBLASLt route changed inside capture");
