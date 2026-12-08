@@ -673,11 +673,14 @@ xa_op_id(Op) ->
                 99 -> xa_op_id_c(Op);
                 100 -> case (Op =:= "div-r") of
                     true -> 65;
-                    false -> case (Op =:= "divsd-xx") of
-                        true -> 89;
-                        false -> case (Op =:= "divpd-xx") of
-                            true -> 208;
-                            false -> xa_op_id_bad(Op)
+                    false -> case (Op =:= "div-r32") of
+                        true -> 238;
+                        false -> case (Op =:= "divsd-xx") of
+                            true -> 89;
+                            false -> case (Op =:= "divpd-xx") of
+                                true -> 208;
+                                false -> xa_op_id_bad(Op)
+                            end
                         end
                     end
                 end;
@@ -2995,7 +2998,7 @@ xa_gcd_regpos(Op) ->
     case Op of
         AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 47; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 191; AlCase_1 =:= 52; AlCase_1 =:= 53; AlCase_1 =:= 54; AlCase_1 =:= 55; AlCase_1 =:= 68; AlCase_1 =:= 75; AlCase_1 =:= 103; AlCase_1 =:= 104; AlCase_1 =:= 105; AlCase_1 =:= 142; AlCase_1 =:= 150; AlCase_1 =:= 186; AlCase_1 =:= 227; AlCase_1 =:= 228; AlCase_1 =:= 229; AlCase_1 =:= 230; AlCase_1 =:= 231; AlCase_1 =:= 232; AlCase_1 =:= 233; AlCase_1 =:= 234; AlCase_1 =:= 237 -> nil;
         AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 37; AlCase_2 =:= 56; AlCase_2 =:= 69; AlCase_2 =:= 77; AlCase_2 =:= 78; AlCase_2 =:= 189; AlCase_2 =:= 139; AlCase_2 =:= 163 -> [1, 2];
-        AlCase_3 when AlCase_3 =:= 4; AlCase_3 =:= 10; AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 13; AlCase_3 =:= 31; AlCase_3 =:= 32; AlCase_3 =:= 33; AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36; AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 67; AlCase_3 =:= 70; AlCase_3 =:= 80; AlCase_3 =:= 84; AlCase_3 =:= 93; AlCase_3 =:= 132; AlCase_3 =:= 137; AlCase_3 =:= 183; AlCase_3 =:= 138; AlCase_3 =:= 207; AlCase_3 =:= 141; AlCase_3 =:= 177; AlCase_3 =:= 178; AlCase_3 =:= 235; AlCase_3 =:= 236 -> [1];
+        AlCase_3 when AlCase_3 =:= 4; AlCase_3 =:= 10; AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 13; AlCase_3 =:= 31; AlCase_3 =:= 32; AlCase_3 =:= 33; AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36; AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 238; AlCase_3 =:= 67; AlCase_3 =:= 70; AlCase_3 =:= 80; AlCase_3 =:= 84; AlCase_3 =:= 93; AlCase_3 =:= 132; AlCase_3 =:= 137; AlCase_3 =:= 183; AlCase_3 =:= 138; AlCase_3 =:= 207; AlCase_3 =:= 141; AlCase_3 =:= 177; AlCase_3 =:= 178; AlCase_3 =:= 235; AlCase_3 =:= 236 -> [1];
         AlCase_4 when AlCase_4 =:= 2; AlCase_4 =:= 14; AlCase_4 =:= 38; AlCase_4 =:= 135; AlCase_4 =:= 143 -> [1];
         AlCase_5 when AlCase_5 =:= 3; AlCase_5 =:= 39; AlCase_5 =:= 136; AlCase_5 =:= 144; AlCase_5 =:= 72; AlCase_5 =:= 73; AlCase_5 =:= 74 -> [3];
         AlCase_6 when AlCase_6 =:= 17; AlCase_6 =:= 71; AlCase_6 =:= 79; AlCase_6 =:= 92; AlCase_6 =:= 140 -> [2];
@@ -3334,7 +3337,7 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
             Ins = al_car(Xs),
             Op = al_car(Ins),
             case Op of
-                AlCase_1 when AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 4; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 63; AlCase_1 =:= 64; AlCase_1 =:= 65; AlCase_1 =:= 66; AlCase_1 =:= 57; AlCase_1 =:= 58; AlCase_1 =:= 67; AlCase_1 =:= 18; AlCase_1 =:= 20; AlCase_1 =:= 70; AlCase_1 =:= 137; AlCase_1 =:= 183; AlCase_1 =:= 138; AlCase_1 =:= 207 -> case ((al_car(al_cdr(Ins)) =:= 5) orelse (not al_null(al_at(St, 5)))) of
+                AlCase_1 when AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 4; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 63; AlCase_1 =:= 64; AlCase_1 =:= 65; AlCase_1 =:= 66; AlCase_1 =:= 238; AlCase_1 =:= 57; AlCase_1 =:= 58; AlCase_1 =:= 67; AlCase_1 =:= 18; AlCase_1 =:= 20; AlCase_1 =:= 70; AlCase_1 =:= 137; AlCase_1 =:= 183; AlCase_1 =:= 138; AlCase_1 =:= 207 -> case ((al_car(al_cdr(Ins)) =:= 5) orelse (not al_null(al_at(St, 5)))) of
                     true -> xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St);
                     false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
                 end;
@@ -4424,6 +4427,7 @@ xa_gas_inst_high(Op, Ins) ->
         212 -> xa_gas_yyy("  vsubpd ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         213 -> xa_gas_yyy("  vdivpd ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         214 -> xa_cat5("  vsqrtpd ", xa_ymm_name(al_nth(1, Ins)), ", ", xa_ymm_name(al_nth(2, Ins)), "\n");
+        238 -> xa_cat3("  div ", xa_reg32_name(al_nth(1, Ins)), "\n");
         186 -> case al_nth(1, Ins) of
             0 -> "  lfence\n";
             1 -> "  sfence\n";

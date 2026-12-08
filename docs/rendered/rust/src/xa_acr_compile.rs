@@ -1780,14 +1780,14 @@ fn xa_acr_lib_free_routines() -> Val {
                 vec![vec![sym("b"), sym("i64"), 0]],
                 vec![
                     sym("while"),
-                    vec![sym("<"), sym("b"), 4],
+                    vec![sym("<"), sym("b"), 6],
                     vec![
                         sym("let*"),
                         vec![
                             vec![
                                 sym("mslot"),
                                 sym("i64"),
-                                vec![sym("+"), sym("tc"), vec![sym("+"), 127536, vec![sym("shl"), sym("b"), 4]]]
+                                vec![sym("+"), sym("tc"), vec![sym("+"), 127792, vec![sym("shl"), sym("b"), 4]]]
                             ],
                             vec![sym("hd"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("mslot")], 0]],
                             vec![sym("sz"), sym("i64"), vec![sym("shl"), 65536, sym("b")]]
@@ -2186,6 +2186,13 @@ fn xa_acr_lib_gate_routines() -> Val {
                 sym("store-rel"),
                 sym("i64"),
                 vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tc_attached"]],
+                0,
+                0
+            ],
+            vec![
+                sym("store-rel"),
+                sym("i64"),
+                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_nur_grown"]],
                 0,
                 0
             ],

@@ -1138,6 +1138,8 @@ func xaBeA64InstWord(ins any, pcVaddr any, lbls any) any {
 		return xaBeA64Dproc2Word(2596277248, a1, a2, a3)
 	case alSym("udiv"):
 		return xaBeA64Dproc2Word(2596276224, a1, a2, a3)
+	case alSym("udiv32"):
+		return xaBeA64Dproc2Word(448792576, a1, a2, a3)
 	case alSym("lslv"):
 		return xaBeA64Dproc2Word(2596282368, a1, a2, a3)
 	case alSym("lsrv"):

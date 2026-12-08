@@ -861,6 +861,7 @@ xa_be_a64_inst_word(Ins, PcVaddr, Lbls) ->
         umulh -> xa_be_a64_dproc2_word(2613083136, A1, A2, A3);
         sdiv -> xa_be_a64_dproc2_word(2596277248, A1, A2, A3);
         udiv -> xa_be_a64_dproc2_word(2596276224, A1, A2, A3);
+        udiv32 -> xa_be_a64_dproc2_word(448792576, A1, A2, A3);
         lslv -> xa_be_a64_dproc2_word(2596282368, A1, A2, A3);
         lsrv -> xa_be_a64_dproc2_word(2596283392, A1, A2, A3);
         asrv -> xa_be_a64_dproc2_word(2596284416, A1, A2, A3);

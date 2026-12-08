@@ -986,10 +986,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(hd, "abi") ||
     al_equal(hd, "fma3") ||
     al_equal(hd, "f16c") ||
-    al_equal(hd, "fpre"));
+    al_equal(hd, "fpre") ||
+    al_equal(hd, "nz") ||
+    al_equal(hd, "u32"));
 }
 
-/// Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`), rejected in parsed input
+/// Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`), rejected in parsed input
 /// as atoms and as list heads since `xa-air-v-has-tag-p` matches both shapes.
 [[nodiscard]] bool xa_air_reserved_fn_attr_p(auto x) {
   const auto k = [&]() -> AlVal {
@@ -1004,7 +1006,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return (al_equal(k, "h-final") ||
     al_equal(k, "wproof-body") ||
     al_equal(k, "wproof-calls") ||
-    al_equal(k, "fpre"));
+    al_equal(k, "fpre") ||
+    al_equal(k, "mod-local"));
 }
 
 /// Rejects (attr k v) keys that have dedicated first-class clause syntax.

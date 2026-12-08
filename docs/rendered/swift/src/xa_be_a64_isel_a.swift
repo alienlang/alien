@@ -1035,15 +1035,24 @@ func xaBeA64EmitShift(_ skind: Any?, _ dty: Any?, _ dstXloc: Any?, _ opA: Any?, 
     }
 }
 
-/// Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; must guard div0!)
-func xaBeA64EmitDivrem(_ opstr: Any?, _ d0Ty: Any?, _ dstXloc: Any?, _ opA: Any?, _ opB: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ dataMap: Any?, _ st: Any?) -> Any? {
+/// Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; guards div0 unless `(attr nz t)`).
+/// Uses 32-bit `udiv32` when `(attr u32 t)` proves both operands fit in [0, 2^32-1], and stages constant operands
+/// in scratch `x16`/`x17` when `not rem-p` to avoid spilling live allocated GPRs.
+func xaBeA64EmitDivrem(_ opstr: Any?, _ d0Ty: Any?, _ dstXloc: Any?, _ opA: Any?, _ opB: Any?, _ attrs: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ dataMap: Any?, _ st: Any?) -> Any? {
     let signedP = (opstr == "l.sdiv" || opstr == "l.srem")
     let remP = (opstr == "l.srem" || opstr == "l.urem")
+    let nzP = xaBeA64AttrFlagP(attrs, "nz")
+    let u32P = (!(signedP != nil) &&
+        !(remP != nil) &&
+        String(d0Ty) == "i64" &&
+        xaBeA64AttrFlagP(attrs, "u32") != nil)
     let wty = String(d0Ty)
+    let sub64P = (wty == "i8" || wty == "i16" || wty == "i32")
     let dg = xaBeA64OpGprId(dstXloc)
     let ag = (xaAirVOpTag(opA) == "var" ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opA), locMap, vmap, fr)) : -1)
     let bg = (xaAirVOpTag(opB) == "var" ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opB), locMap, vmap, fr)) : -1)
-    let needT0 = (remP != nil || ag < 0 || bg < 0)
+    let aConstP = xaAirVOpTag(opA) == "imm-i"
+    let bConstP = xaAirVOpTag(opB) == "imm-i"
     let forb = ({
         let f0 = (dg >= 0 ? [dg] : nil)
         let f1 = (ag >= 0 ? (ag, f0) : f0)
@@ -1057,15 +1066,35 @@ func xaBeA64EmitDivrem(_ opstr: Any?, _ d0Ty: Any?, _ dstXloc: Any?, _ opA: Any?
     let t1 = xaBeA64PickGprTemp((t0, forb))
     let tmp0 = xaBeA64FrTmp0(fr)
     let tmp1 = xaBeA64FrTmp1(fr)
-    let ra = ((ag >= 0 && !(wty == "i8" || wty == "i16" || wty == "i32")) ? ag : t0)
-    let rb = ((bg >= 0 && !(wty == "i8" || wty == "i16" || wty == "i32")) ? bg : t1)
-    let saveT0 = !(ra == ag)
-    let saveT1 = !(rb == bg)
+    let useS16A = (!(remP != nil) && !(sub64P != nil) && ag < 0 && aConstP != nil)
+    let useS17B = (!(remP != nil) && !(sub64P != nil) && bg < 0 && bConstP != nil)
+    let ra = ({
+        if (ag >= 0 && !(sub64P != nil)) {
+            return ag
+        } else if useS16A != nil {
+            return 16
+        } else {
+            return t0
+        }
+    }())
+    let rb = ({
+        if (bg >= 0 && !(sub64P != nil)) {
+            return bg
+        } else if useS17B != nil {
+            return 17
+        } else {
+            return t1
+        }
+    }())
+    let saveT0 = (!(ra == ag) && !(useS16A != nil))
+    let saveT1 = (!(rb == bg) && !(useS17B != nil))
+    let loadA = !(ra == ag)
+    let loadB = !(rb == bg)
     let rD = (dg >= 0 ? dg : 16)
     let s0 = (saveT0 != nil ? xaBeA64EmitStoreOff("x", ra, 29, tmp0, 17, st) : st)
     let s1 = (saveT1 != nil ? xaBeA64EmitStoreOff("x", rb, 29, tmp1, 17, s0) : s0)
     let s2 = ({
-        if saveT0 != nil {
+        if loadA != nil {
             let __th_1 = s1
             let __th_2 = xaBeA64LoadOpGpr(opA, ra, locMap, vmap, fr, nil, dataMap, __th_1)
             return xaBeA64WrapRegWidth(ra, wty, signedP, __th_2)
@@ -1074,7 +1103,7 @@ func xaBeA64EmitDivrem(_ opstr: Any?, _ d0Ty: Any?, _ dstXloc: Any?, _ opA: Any?
         }
     }())
     let s3 = ({
-        if saveT1 != nil {
+        if loadB != nil {
             let __th_1 = s2
             let __th_2 = xaBeA64LoadOpGpr(opB, rb, locMap, vmap, fr, nil, dataMap, __th_1)
             return xaBeA64WrapRegWidth(rb, wty, signedP, __th_2)
@@ -1082,14 +1111,26 @@ func xaBeA64EmitDivrem(_ opstr: Any?, _ d0Ty: Any?, _ dstXloc: Any?, _ opA: Any?
             return s2
         }
     }())
-    let divOp = (signedP != nil ? "sdiv" : "udiv")
-    let lzR = xaBeA64NewLbl(".La_divz_", s3)
-    let ldivz = lzR.0
+    let divOp = ({
+        if signedP != nil {
+            return "sdiv"
+        } else if u32P != nil {
+            return "udiv32"
+        } else {
+            return "udiv"
+        }
+    }())
     let s4 = ({
-        let __th_1 = lzR.1
-        let __th_2 = xaBeA64Emit(["cbz", rb, ldivz], __th_1)
-        let __th_3 = xaBeA64EmitCold(["lbl", ldivz], __th_2)
-        return xaBeA64EmitTrapCallCold("rt_div_zero", fr, __th_3)
+        if nzP != nil {
+            return s3
+        } else {
+            let lzR = xaBeA64NewLbl(".La_divz_", s3)
+            let ldivz = lzR.0
+            let __th_1 = lzR.1
+            let __th_2 = xaBeA64Emit(["cbz", rb, ldivz], __th_1)
+            let __th_3 = xaBeA64EmitCold(["lbl", ldivz], __th_2)
+            return xaBeA64EmitTrapCallCold("rt_div_zero", fr, __th_3)
+        }
     }())
     let s5 = ({
         if remP != nil {

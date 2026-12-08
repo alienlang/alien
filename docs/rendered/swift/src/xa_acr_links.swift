@@ -625,6 +625,11 @@ private func xaAcrLinksLinkApi() -> Any? {
                     ["if", ["and", ["!=", "dst_node", "my_node"], ["!=", "dst_node", 0]], ["ret", ["true"]]],
                     [
                         "let",
+                        [["lf", "i64", ["call", "rt_acr_tbl_alive_lf", "dst_local"]]],
+                        ["if", [">=", "lf", 0], ["ret", ["if", ["!=", "lf", 0], ["true"], [nil]]]]
+                    ],
+                    [
+                        "let",
                         [["target", "i64", ["call", "rt_acr_tbl_lookup", "dst_local"]]],
                         ["if", ["==", "target", 0], ["ret", [nil]]],
                         [

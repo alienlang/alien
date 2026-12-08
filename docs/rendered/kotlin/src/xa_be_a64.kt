@@ -1135,6 +1135,9 @@ fun xaBeA64InstWord(ins: Any?, pcVaddr: Any?, lbls: Any?): Any? {
         "udiv" -> {
             return xaBeA64Dproc2Word(2596276224L, a1, a2, a3)
         }
+        "udiv32" -> {
+            return xaBeA64Dproc2Word(448792576L, a1, a2, a3)
+        }
         "lslv" -> {
             return xaBeA64Dproc2Word(2596282368L, a1, a2, a3)
         }

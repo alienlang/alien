@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 246 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 247 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -594,6 +594,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_enc_imulrr_raw(auto dst, auto src, auto acc);
 [[nodiscard]] AlVal xa_enc_shiftr_raw(auto op, auto dst, auto cnt, auto acc);
 [[nodiscard]] AlVal xa_enc_unary_raw(auto op, auto dst, auto acc);
+[[nodiscard]] AlVal xa_enc_div32_raw(auto dst, auto acc);
 [[nodiscard]] AlVal xa_enc_testri_raw(auto dst, auto imm, auto acc);
 [[nodiscard]] AlVal xa_enc_testri8_raw(auto dst, auto imm, auto acc);
 [[nodiscard]] AlVal xa_enc_aluri_raw(auto op, auto dst, auto imm, auto acc);
@@ -1202,6 +1203,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{163}:
       {
         if ((al_nth(int64_t{1}, ins) >= int64_t{8}) || (al_nth(int64_t{2}, ins) >= int64_t{8})) {
+          return int64_t{3};
+        } else {
+          return int64_t{2};
+        }
+      }
+      case int64_t{238}:
+      {
+        if (al_nth(int64_t{1}, ins) >= int64_t{8}) {
           return int64_t{3};
         } else {
           return int64_t{2};
@@ -3217,6 +3226,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       {
         return al_cons(xa_pk1(int64_t{244}), acc);
       }
+      case int64_t{238}:
+      {
+        return xa_enc_div32_raw(al_nth(int64_t{1}, ins), acc);
+      }
       case int64_t{189}:
       {
         return xa_enc_tzcnt_raw(al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
@@ -4386,6 +4399,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto rex = xa_rex(int64_t{1}, int64_t{0}, int64_t{0}, xa_reg_hi(dst));
   const auto mrm = xa_modrm(int64_t{3}, xa_unary_ext(op), xa_reg_lo(dst));
   return al_cons(xa_pk3(rex, int64_t{247}, mrm), acc);
+}
+
+/// Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX.
+[[nodiscard]] AlVal xa_enc_div32_raw(auto dst, auto acc) {
+  const auto mrm = xa_modrm(int64_t{3}, int64_t{6}, xa_reg_lo(dst));
+  if (dst >= int64_t{8}) {
+    return al_cons(xa_pk3(int64_t{65}, int64_t{247}, mrm), acc);
+  } else {
+    return al_cons(xa_pk2(int64_t{247}, mrm), acc);
+  }
 }
 
 /// Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise.
@@ -8003,6 +8026,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{64}:
       case int64_t{65}:
       case int64_t{66}:
+      case int64_t{238}:
       case int64_t{67}:
       case int64_t{69}:
       case int64_t{70}:

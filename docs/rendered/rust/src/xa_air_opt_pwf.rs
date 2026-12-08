@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 234 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 257 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4240,5 +4240,579 @@ fn xa_air_opt_l_dp_loop_srng_rec(from_b: Val, tid: Val, cfg: Val, srng: Val, cmp
 /// Entry point called by `xa-air-opt-l-dp-push-edge` to seed proven inductive `i64` IV intervals at natural loop `tid`.
 pub fn xa_air_opt_l_dp_loop_srng(from_b: Val, tid: Val, cfg: Val, srng: Val, cmp_m: Val) -> Val {
     xa_air_opt_l_dp_loop_srng_rec(from_b, tid, cfg, srng, cmp_m, 2)
+}
+
+/// Collect Alien function names targeted by `(export-c ...)` declarations into `acc` set.
+// local
+fn xa_air_l_expc_fn_set(exps: Val, acc: Val) -> Val {
+    if exps.is_none() {
+        acc
+    } else {
+        let afn = string_downcase(xa_ffi_exp_alien_fn(head(exps)).to_string());
+        xa_air_l_expc_fn_set(tail(exps), map_put(acc, afn, true))
+    }
+}
+
+/// Build lowercased set of Alien function names targeted by static `ffi-callback` declarations.
+// local
+fn xa_air_l_cb_fn_set(names: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        xa_air_l_cb_fn_set(tail(names), map_put(acc, string_downcase(head(names).to_string()), true))
+    }
+}
+
+/// Attach `"mod-local"` to strictly private `def-` AIR functions (not entry, not hook, not `(export ...)`,
+/// not `(export-c ...)`, not an `ffi-callback` target) so AIR-L may propagate closed-world call-site ranges.
+// local
+fn xa_air_l_tag_mod_locals_loop(fns: Val, locals: Val, exports: Val, expc_m: Val, cb_set: Val, tfn: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        let nm = xa_air_fn_name(fn_).to_string();
+        let dnm = string_downcase(nm);
+        let attrs = xa_air_fn_attrs(fn_);
+        let ok = if al_truthy(&(xa_sb_get_val(nm, locals))) {
+            (
+                (!(nm == tfn)) &&
+                (
+                    (!al_truthy(&(xa_air_l_cw_hook_name_p(nm)))) &&
+                    (
+                        (!(al_truthy(&(xa_sb_has_p(nm, exports))))) &&
+                        (
+                            (!expc_m.contains_key(dnm)) &&
+                            (
+                                (!cb_set.contains_key(dnm)) &&
+                                (
+                                    (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "entry"))))) &&
+                                    (
+                                        (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "ffi-export"))))) &&
+                                        (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "mod-local")))))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        } else {
+            None
+        };
+        let nfn = if al_truthy(&(ok)) {
+            xa_air_mk_fn(
+                xa_air_fn_name(fn_),
+                xa_air_fn_params(fn_),
+                xa_air_fn_rets(fn_),
+                xa_air_fn_effects(fn_),
+                xa_air_fn_caps(fn_),
+                xa_air_fn_blocks(fn_),
+                xa_air_fn_valtbl(fn_),
+                xa_air_fn_valord(fn_),
+                xa_air_fn_blkidx(fn_),
+                cons("mod-local", attrs)
+            )
+        } else {
+            fn_
+        };
+        xa_air_l_tag_mod_locals_loop(tail(fns), locals, exports, expc_m, cb_set, tfn, cons(nfn, acc))
+    }
+}
+
+pub fn xa_air_l_tag_mod_locals(fns: Val, cmod: Val, tfn: Val, cb_map: Val) -> Val {
+    let locals = xa_cmod_xcmlocals(cmod);
+    let exports = xa_air_l_cw_export_set(xa_cmod_xcmexports(cmod), HashMap::new());
+    let exps = tail(xa_ffi_collect_decls(xa_cmod_xcmtops(cmod)));
+    let expc_m = xa_air_l_expc_fn_set(exps, HashMap::new());
+    let cb_set = xa_air_l_cb_fn_set(xa_obj_cb_fn_names(xa_ffi_collect_callbacks(cmod), None), HashMap::new());
+    xa_air_l_tag_mod_locals_loop(fns, locals, exports, expc_m, cb_set, tfn, None)
+}
+
+/// Mark any `imm-sym` in operand worklist `stk` as escaped in `esc-m` (tail-recursive worklist).
+// local
+fn xa_air_opt_kd_mark_esc_ops(stk: Val, esc_m: Val) -> Val {
+    if stk.is_none() {
+        esc_m
+    } else {
+        let a = head(stk);
+        let r = tail(stk);
+        let tg = xa_air_v_op_tag(a);
+        if al_eq(tg, sym("imm-sym")) {
+            xa_air_opt_kd_mark_esc_ops(r, map_put(esc_m, xa_air_v_op_arg1(a).to_string(), true))
+        } else if al_eq(tg, sym("blk-ref")) {
+            xa_air_opt_kd_mark_esc_ops(xa_append_fast(xa_air_v_op_arg2(a), r), esc_m)
+        } else if al_eq(tg, sym("sw-arm")) {
+            xa_air_opt_kd_mark_esc_ops(cons(nth(2, a), r), esc_m)
+        } else {
+            xa_air_opt_kd_mark_esc_ops(r, esc_m)
+        }
+    }
+}
+
+/// Collect constant integer values defined locally in a caller block (respecting destination width and l.fix.word tag masking).
+// local
+fn xa_air_opt_kd_caller_consts(insts: Vec<Val>, i: i64, n: i64, cm: Val) -> Val {
+    if (i >= n) {
+        cm
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let dsts = xa_air_inst_dsts(ins);
+        let dn = (if (pairp(dsts) && tail(dsts).is_none()) { xa_air_v_dst_name(head(dsts)) } else { None });
+        let dty = (if dn.is_none() { "" } else { xa_air_v_dst_type(head(dsts)).to_string() });
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let tag0_p = xa_air_opt_kd_attr_true_p(xa_air_inst_attrs(ins), "tag0");
+        let ncm = (if dn.is_none() { cm } else { (if ((op == "h.const") &&
+            pairp(args) &&
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) &&
+            al_truthy(&(xa_air_l_fixnum_fits(xa_air_v_op_arg1(head(args)))))) { {
+            let w = (8 * xa_air_v_op_arg1(head(args)));
+            map_put(cm, dn, cons(w, w))
+        } } else { (if ((op == "l.add") &&
+            (dty == "i64") &&
+            pairp(args) &&
+            pairp(tail(args)) &&
+            al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-i")) &&
+            (nth(1, args) == vec![sym("imm-i"), 0])) { {
+            let w = xa_air_opt_kb_wrap(xa_air_v_op_arg1(nth(0, args)));
+            map_put(cm, dn, cons(w, w))
+        } } else { (if ((op == "l.fix.word") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-i"))) { {
+            let w0 = xa_air_opt_kb_wrap(xa_air_v_op_arg1(head(args)));
+            let w = (if al_truthy(&(tag0_p)) { w0 } else { xa_air_opt_kb_and(w0, -8) });
+            map_put(cm, dn, cons(w, w))
+        } } else { (if ((op == "l.fix.word") &&
+            pairp(args) &&
+            al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
+            cm.contains_key(xa_air_v_op_arg1(head(args)))) { {
+            let r = cm.get(xa_air_v_op_arg1(head(args)));
+            if al_truthy(&(tag0_p)) {
+                map_put(cm, dn, r)
+            } else if (pairp(r) && (head(r) == tail(r))) {
+                let w = xa_air_opt_kb_and(head(r), -8);
+                map_put(cm, dn, cons(w, w))
+            } else {
+                cm
+            }
+        } } else { (if (((op == "l.val.bits") || (op == "h.refine")) &&
+            pairp(args) &&
+            al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
+            cm.contains_key(xa_air_v_op_arg1(head(args)))) { map_put(cm, dn, cm.get(xa_air_v_op_arg1(head(args)))) } else { cm }) }) }) }) }) });
+        xa_air_opt_kd_caller_consts(insts, al_wrap((i + 1)), n, ncm)
+    }
+}
+
+/// Resolve call argument operands under `cm` into a list of intervals (nil per unknown slot).
+// local
+fn xa_air_opt_kd_eval_cargs(args: Val, cm: Val, acc: Val) -> Val {
+    if args.is_none() {
+        reverse(acc)
+    } else {
+        let a = head(args);
+        let tg = xa_air_v_op_tag(a);
+        let r = (if al_eq(tg, sym("var")) { cm.get(xa_air_v_op_arg1(a)) } else { (if al_eq(tg, sym("imm-i")) { {
+            let w = xa_air_opt_kb_wrap(xa_air_v_op_arg1(a));
+            cons(w, w)
+        } } else { None }) });
+        xa_air_opt_kd_eval_cargs(tail(args), cm, cons(r, acc))
+    }
+}
+
+/// Join two equal-length interval lists elementwise.
+// local
+fn xa_air_opt_kd_join_tuples(a: Val, b: Val, acc: Val) -> Val {
+    if (a.is_none() || b.is_none()) {
+        reverse(acc)
+    } else {
+        let x = head(a);
+        let y = head(b);
+        let j = if (x.is_none() || y.is_none()) {
+            None
+        } else {
+            cons(
+                (if (head(x) < head(y)) { head(x) } else { head(y) }),
+                (if (tail(x) > tail(y)) { tail(x) } else { tail(y) })
+            )
+        };
+        xa_air_opt_kd_join_tuples(tail(a), tail(b), cons(j, acc))
+    }
+}
+
+/// Record one external direct call to `tgt` with evaluated arg tuple `tup` into `seed-m`.
+// local
+fn xa_air_opt_kd_add_seed(tgt: Val, tup: Val, seed_m: Val) -> Val {
+    if (!seed_m.contains_key(tgt)) {
+        map_put(seed_m, tgt, tup)
+    } else {
+        let old = seed_m.get(tgt);
+        if (xa_list_len(old) == xa_list_len(tup)) {
+            map_put(seed_m, tgt, xa_air_opt_kd_join_tuples(old, tup, None))
+        } else {
+            map_put(seed_m, tgt, sym("bad"))
+        }
+    }
+}
+
+/// Scan instructions of caller `self` for escapes and ALL direct calls (including self-calls, which are fresh activations).
+// local
+fn xa_air_opt_kd_scan_call_insts(insts: Vec<Val>, i: i64, n: i64, self_: Val, cm: Val, esc_m: Val, seed_m: Val) -> Val {
+    if (i >= n) {
+        cons(esc_m, seed_m)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        if ((op == "call") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
+            let tgt = xa_air_v_op_arg1(head(args)).to_string();
+            let nesc = xa_air_opt_kd_mark_esc_ops(tail(args), esc_m);
+            let nseed = xa_air_opt_kd_add_seed(tgt, xa_air_opt_kd_eval_cargs(tail(args), cm, None), seed_m);
+            xa_air_opt_kd_scan_call_insts(insts, al_wrap((i + 1)), n, self_, cm, nesc, nseed)
+        } else {
+            xa_air_opt_kd_scan_call_insts(insts, al_wrap((i + 1)), n, self_, cm, xa_air_opt_kd_mark_esc_ops(args, esc_m), seed_m)
+        }
+    }
+}
+
+// local
+fn xa_air_opt_kd_scan_call_blks(blocks: Vec<Val>, b: i64, nb: i64, self_: Val, cm: Val, esc_m: Val, seed_m: Val) -> Val {
+    if (b >= nb) {
+        cons(esc_m, seed_m)
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let insts = xa_air_blk_insts(blk);
+        let cm1 = xa_air_opt_kd_caller_consts(insts, 0, insts.len(), cm);
+        let ir = xa_air_opt_kd_scan_call_insts(insts, 0, insts.len(), self_, cm1, esc_m, seed_m);
+        let term = xa_air_blk_term(blk);
+        let top = (if term.is_none() { "" } else { xa_air_term_op(term).to_string() });
+        let targs = (if term.is_none() { None } else { xa_air_term_args(term) });
+        if ((top == "tailcall") && pairp(targs) && al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))) {
+            let tgt = xa_air_v_op_arg1(head(targs)).to_string();
+            let nesc = xa_air_opt_kd_mark_esc_ops(tail(targs), head(ir));
+            let nseed = xa_air_opt_kd_add_seed(tgt, xa_air_opt_kd_eval_cargs(tail(targs), cm1, None), tail(ir));
+            xa_air_opt_kd_scan_call_blks(blocks, al_wrap((b + 1)), nb, self_, cm1, nesc, nseed)
+        } else {
+            xa_air_opt_kd_scan_call_blks(blocks, al_wrap((b + 1)), nb, self_, cm1, xa_air_opt_kd_mark_esc_ops(targs, head(ir)), tail(ir))
+        }
+    }
+}
+
+// local
+fn xa_air_opt_kd_scan_fns(fns: Val, esc_m: Val, seed_m: Val) -> Val {
+    if fns.is_none() {
+        cons(esc_m, seed_m)
+    } else {
+        let fn_ = head(fns);
+        let blks = xa_air_fn_blocks(fn_);
+        let r = xa_air_opt_kd_scan_call_blks(blks, 0, blks.len(), xa_air_fn_name(fn_).to_string(), HashMap::new(), esc_m, seed_m);
+        xa_air_opt_kd_scan_fns(tail(fns), head(r), tail(r))
+    }
+}
+
+/// Tail-recursively mark any `(sym name)` or `(imm-sym name)` inside module `data` records as escaped.
+// local
+fn xa_air_opt_kd_scan_data_stk(stk: Val, esc_m: Val) -> Val {
+    if stk.is_none() {
+        esc_m
+    } else {
+        let x = head(stk);
+        let r = tail(stk);
+        if (!pairp(x)) {
+            xa_air_opt_kd_scan_data_stk(r, esc_m)
+        } else if ((al_eq(head(x), sym("sym")) || al_eq(head(x), sym("imm-sym"))) && pairp(tail(x))) {
+            xa_air_opt_kd_scan_data_stk(r, map_put(esc_m, head(tail(x)).to_string(), true))
+        } else {
+            xa_air_opt_kd_scan_data_stk(cons(head(x), cons(tail(x), r)), esc_m)
+        }
+    }
+}
+
+// local
+fn xa_air_opt_kd_scan_data(ds: Val, esc_m: Val) -> Val {
+    xa_air_opt_kd_scan_data_stk(ds, esc_m)
+}
+
+// local
+fn xa_air_opt_kd_has_nonnil_p(xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (!head(xs).is_none()) {
+        true
+    } else {
+        xa_air_opt_kd_has_nonnil_p(tail(xs))
+    }
+}
+
+// local
+fn xa_air_opt_kd_mod_local_ok_p(fn_: Val) -> Val {
+    let attrs = xa_air_fn_attrs(fn_);
+    if al_truthy(&(xa_air_v_has_attr_p(attrs, "mod-local"))) {
+        (
+            (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "entry"))))) &&
+            (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "ffi-export")))))
+        )
+    } else {
+        None
+    }
+}
+
+// local
+fn xa_air_opt_kd_apply_mod_fns(fns: Val, esc_m: Val, seed_m: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        let nm = xa_air_fn_name(fn_).to_string();
+        let tup = if (al_truthy(&(xa_air_opt_kd_mod_local_ok_p(fn_))) &&
+                (!esc_m.contains_key(nm)) &&
+                seed_m.contains_key(nm)) {
+            seed_m.get(nm)
+        } else {
+            None
+        };
+        let ok = if pairp(tup) {
+            if (xa_list_len(tup) == xa_list_len(xa_air_fn_params(fn_))) {
+                xa_air_opt_kd_has_nonnil_p(tup)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let fn1 = (if al_truthy(&(ok)) { xa_air_opt_kd_fn_seeded(fn_, tup) } else { fn_ });
+        xa_air_opt_kd_apply_mod_fns(tail(fns), esc_m, seed_m, cons(fn1, acc))
+    }
+}
+
+/// Collect `(esc-m . seed-m)` for closed-world `mod-local` functions once across a module's functions + data.
+pub fn xa_air_opt_kd_collect_seeds(fns: Val, data: Val) -> Val {
+    let esc0 = xa_air_opt_kd_scan_data(data, HashMap::new());
+    xa_air_opt_kd_scan_fns(fns, esc0, HashMap::new())
+}
+
+/// Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`.
+pub fn xa_air_opt_kd_apply_one(fn_: Val, kd_ctx: Val) -> Val {
+    if (kd_ctx.is_none() || (tail(kd_ctx).len() == 0)) {
+        fn_
+    } else {
+        let nm = xa_air_fn_name(fn_).to_string();
+        let esc_m = head(kd_ctx);
+        let seed_m = tail(kd_ctx);
+        let tup = if (al_truthy(&(xa_air_opt_kd_mod_local_ok_p(fn_))) &&
+                (!esc_m.contains_key(nm)) &&
+                seed_m.contains_key(nm)) {
+            seed_m.get(nm)
+        } else {
+            None
+        };
+        let ok = if pairp(tup) {
+            if (xa_list_len(tup) == xa_list_len(xa_air_fn_params(fn_))) {
+                xa_air_opt_kd_has_nonnil_p(tup)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if al_truthy(&(ok)) {
+            xa_air_opt_kd_fn_seeded(fn_, tup)
+        } else {
+            fn_
+        }
+    }
+}
+
+/// Module-level pass: propagate closed-world external call-site constant ranges into non-escaping `mod-local` functions.
+pub fn xa_air_opt_kd_mod_pass(fns: Val, data: Val) -> Val {
+    let sr = xa_air_opt_kd_collect_seeds(fns, data);
+    if (tail(sr).len() == 0) {
+        fns
+    } else {
+        xa_air_opt_kd_apply_mod_fns(fns, head(sr), tail(sr), None)
+    }
+}
+
+/// Helper attaching `"mod-local"` in-memory on selected fixture functions (cannot be parsed from text).
+// local
+fn xa_air_opt_kd_st_tag_local(fns: Val, names: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        let nm = xa_air_fn_name(fn_).to_string();
+        let nfn = if (!(member(nm, names)).is_none()) {
+            xa_air_mk_fn(
+                xa_air_fn_name(fn_),
+                xa_air_fn_params(fn_),
+                xa_air_fn_rets(fn_),
+                xa_air_fn_effects(fn_),
+                xa_air_fn_caps(fn_),
+                xa_air_fn_blocks(fn_),
+                xa_air_fn_valtbl(fn_),
+                xa_air_fn_valord(fn_),
+                xa_air_fn_blkidx(fn_),
+                cons("mod-local", xa_air_fn_attrs(fn_))
+            )
+        } else {
+            fn_
+        };
+        xa_air_opt_kd_st_tag_local(tail(fns), names, cons(nfn, acc))
+    }
+}
+
+/// Unit & IR selftest for range-aware division narrowing (`xa-air-opt-kd-fn`), floor-div sign-adjust elision,
+/// `mod-local` closed-world seeding, soundness guards (seq-loop forward widening, both-point cmp orientation,
+/// self-call arg joining, un-tagged l.fix.word masking, reserved parser rejection of nz/u32/mod-local),
+/// and `l.mul` `2^k +/- 1` / tagged `(y >> 3) * (8 * C)`.
+pub fn xa_air_opt_kd_st_src() -> Val {
+    concat("(air-module kd_st\n", "  (func kd_pos_u32 ((x i64)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((x i64))\n", "      (= (m i64) (l.and x (i 4095)))\n", "      (= (d i64) (l.add m (i 1)))\n", "      (= (q i64) (l.sdiv (i 2000000) d))\n", "      (= (p i64) (l.mul q d))\n", "      (= (r i64) (l.sub (i 2000000) p))\n", "      (= (adj i64) (l.sar r (i 63)))\n", "      (= (out i64) (l.add q adj))\n", "      (ret out)))\n", "  (func kd_signed_keep ((a i64) (b i64)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((a i64) (b i64))\n", "      (= (q i64) (l.sdiv a b))\n", "      (ret q)))\n", "  (func kd_mul_k ((x val (fix))) -> (i64)\n", "    (attrs (effects) loop-opt)\n", "    (block entry ((x val (fix)))\n", "      (= (w i64) (l.val.bits x))\n", "      (= (u i64) (l.sar w (i 3)))\n", "      (= (m1 i64) (l.mul u (i 248)))\n", "      (= (m2 i64) (l.mul u (i 8828121960)))\n", "      (= (r i64) (l.add m1 m2))\n", "      (ret r)))\n", "  (func kd_seq_loops ((k i64)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((k i64)) (jump la (i 1)))\n", "    (block la ((i i64)) (attrs loop-header) (= (ca b1) (l.eq k (i 0))) (br ca (la (i 0)) (lb i (i 0))))\n", "    (block lb ((d i64) (z i64)) (attrs loop-header) (= (cb b1) (l.eq z (i 0))) (br cb (lb d (i 1)) done))\n", "    (block done () (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n", "  (func kd_both_pt_cmp ((x i64) (y i64)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((x i64) (y i64)) (= (c b1) (l.lt x y)) (= (cx b1) (l.eq x (i 0))) (br cx bx done))\n", "    (block bx () (= (cy b1) (l.eq y (i 1))) (br cy by done))\n", "    (block by () (br c bt done))\n", "    (block bt () (= (q i64) (l.sdiv (i 10) x)) (ret q))\n", "    (block done () (ret (i 0))))\n", "  (func kd_self_rec ((a i64)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((a i64)) (= (c b1) (l.eq a (i 1))) (br c r0 d0))\n", "    (block r0 () (= (rv i64) (call (sym kd_self_rec) (i 0))) (ret rv))\n", "    (block d0 () (= (q i64) (l.sdiv (i 10) a)) (ret q)))\n", "  (func kd_self_caller () -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry () (tailcall (sym kd_self_rec) (i 1))))\n", "  (func kd_fix_mask_callee ((v val)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((v val)) (= (w i64) (l.val.bits v)) (= (d i64) (l.sub w (i 8))) (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n", "  (func kd_fix_mask_caller () -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry () (= (v val) (l.fix.word (i 9))) (tailcall (sym kd_fix_mask_callee) v)))\n", "  (func kd_fix_nil_callee ((v val)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((v val)) (= (w i64) (l.val.bits v)) (= (d i64) (l.sub w (i 8))) (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n", "  (func kd_fix_nil_caller () -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry () (= (v val) (l.fix.word (i 9)) (attr tag0 nil) (attr tag0 t)) (tailcall (sym kd_fix_nil_callee) v)))\n", "  (func kd_mod_loop ((i val (fix)) (n val (fix)) (b val (fix))) -> (val)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((i val (fix)) (n val (fix)) (b val (fix)))\n", "      (attrs loop-header)\n", "      (= (iw i64) (l.val.bits i))\n", "      (= (nw i64) (l.val.bits n))\n", "      (= (c b1) (l.ge iw nw))\n", "      (br c done body))\n", "    (block done () (ret b))\n", "    (block body ()\n", "      (= (bw i64) (l.val.bits b))\n", "      (= (bu i64) (l.sar bw (i 3)))\n", "      (= (q i64) (l.sdiv bu (i 10)))\n", "      (= (q8 i64) (l.shl q (i 3)))\n", "      (= (bv val) (l.fix.word q8) (attr tag0 t))\n", "      (= (i2 i64) (l.add iw (i 8)))\n", "      (= (iv val) (l.fix.word i2) (attr tag0 t))\n", "      (jump entry iv n bv)))\n", "  (func kd_caller ((n val (fix))) -> (val)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((n val (fix)))\n", "      (= (z val) (h.const (i 0)))\n", "      (= (b0 val) (h.const (i 1000)))\n", "      (tailcall (sym kd_mod_loop) z n b0))))\n")
+}
+
+pub fn xa_air_opt_kd_selftest() -> Val {
+    let pr = xa_air_parse_str(xa_air_opt_kd_st_src());
+    let p_nz = xa_air_parse_str("(air-module bad (func f ((a i64) (b i64)) -> (i64) (block e ((a i64) (b i64)) (= (q i64) (l.udiv a b) (attr nz t)) (ret q))))");
+    let p_u32 = xa_air_parse_str("(air-module bad (func f ((a i64) (b i64)) -> (i64) (block e ((a i64) (b i64)) (= (q i64) (l.udiv a b) (attr u32 t)) (ret q))))");
+    let p_ml = xa_air_parse_str("(air-module bad (func f ((a i64)) -> (i64) (attrs mod-local) (block e ((a i64)) (ret a))))");
+    if al_truthy(&(xa_air_err_p(pr))) {
+        vec![concat("kd-parse: ", tail(pr).to_string())]
+    } else {
+        let m00 = tail(pr);
+        let m0 = xa_air_mk_mod(
+            xa_air_mod_name(m00),
+            xa_air_mod_data(m00),
+            xa_air_opt_kd_st_tag_local(xa_air_mod_funcs(m00), vec!["kd_mod_loop", "kd_self_rec", "kd_fix_mask_callee", "kd_fix_nil_callee"], None),
+            xa_air_mod_attrs(m00)
+        );
+        let v0 = xa_air_verify_mod_opts(m0, true);
+        let lo = xa_air_opt_l_mod(m0);
+        let m = (if al_truthy(&(xa_air_err_p(lo))) { None } else { tail(lo) });
+        let v1 = (if m.is_none() { vec![None, None] } else { xa_air_verify_mod_opts(m, true) });
+        let f_pos = (if m.is_none() { None } else { xa_air_opt_licm_st_find_fn(m, "kd_pos_u32") });
+        let f_sgn = (if m.is_none() { None } else { xa_air_opt_licm_st_find_fn(m, "kd_signed_keep") });
+        let f_mk = (if m.is_none() { None } else { xa_air_opt_licm_st_find_fn(m, "kd_mul_k") });
+        let f_seq = (if m.is_none() { None } else { xa_air_opt_licm_st_find_fn(m, "kd_seq_loops") });
+        let f_pt = (if m.is_none() { None } else { xa_air_opt_licm_st_find_fn(m, "kd_both_pt_cmp") });
+        let f_sr = (if m.is_none() { None } else { xa_air_opt_licm_st_find_fn(m, "kd_self_rec") });
+        let f_fm = (if m.is_none() { None } else { xa_air_opt_licm_st_find_fn(m, "kd_fix_mask_callee") });
+        let f_fn = (if m.is_none() { None } else { xa_air_opt_licm_st_find_fn(m, "kd_fix_nil_callee") });
+        let f_ml = (if m.is_none() { None } else { xa_air_opt_licm_st_find_fn(m, "kd_mod_loop") });
+        xa_air_opt_licm_st_fails(
+            vec![
+                xa_air_opt_licm_st_check(xa_air_err_p(p_nz), "kd-parse-reject-nz"),
+                xa_air_opt_licm_st_check(xa_air_err_p(p_u32), "kd-parse-reject-u32"),
+                xa_air_opt_licm_st_check(xa_air_err_p(p_ml), "kd-parse-reject-mod-local"),
+                xa_air_opt_licm_st_check((!head(v0).is_none()), "kd-in-verify"),
+                xa_air_opt_licm_st_check((!head(v1).is_none()), "kd-out-verify"),
+                xa_air_opt_licm_st_check(
+                    if al_truthy(&(f_pos)) {
+                        (
+                            (xa_air_opt_loop_st_n(m, "kd_pos_u32", "l.udiv") == 1) &&
+                            (
+                                (xa_air_opt_loop_st_n(m, "kd_pos_u32", "l.sdiv") == 0) &&
+                                (xa_air_opt_loop_st_n(m, "kd_pos_u32", "l.mul") == 0)
+                            )
+                        )
+                    } else {
+                        None
+                    },
+                    "kd-pos-u32-div-and-rem-elided"
+                ),
+                xa_air_opt_licm_st_check(
+                    if al_truthy(&(f_sgn)) {
+                        (
+                            (xa_air_opt_loop_st_n(m, "kd_signed_keep", "l.sdiv") == 1) &&
+                            (xa_air_opt_loop_st_n(m, "kd_signed_keep", "l.udiv") == 0)
+                        )
+                    } else {
+                        None
+                    },
+                    "kd-signed-div-preserved"
+                ),
+                xa_air_opt_licm_st_check(
+                    if al_truthy(&(f_mk)) {
+                        (
+                            (xa_air_opt_loop_st_n(m, "kd_mul_k", "l.sar") == 0) &&
+                            (
+                                (xa_air_opt_loop_st_n(m, "kd_mul_k", "l.shl") == 1) &&
+                                (xa_air_opt_loop_st_n(m, "kd_mul_k", "l.mul") == 1)
+                            )
+                        )
+                    } else {
+                        None
+                    },
+                    "kd-mul-k-and-tag0-sar-elided"
+                ),
+                xa_air_opt_licm_st_check(
+                    if al_truthy(&(f_seq)) {
+                        (
+                            (xa_air_opt_loop_st_n(m, "kd_seq_loops", "l.udiv") == 0) &&
+                            (xa_air_opt_loop_st_n(m, "kd_seq_loops", "l.sdiv") == 1)
+                        )
+                    } else {
+                        None
+                    },
+                    "kd-seq-loop-fwd-edge-sound"
+                ),
+                xa_air_opt_licm_st_check(
+                    if al_truthy(&(f_pt)) {
+                        (
+                            (xa_air_opt_loop_st_n(m, "kd_both_pt_cmp", "l.udiv") == 0) &&
+                            (xa_air_opt_loop_st_n(m, "kd_both_pt_cmp", "l.sdiv") == 1)
+                        )
+                    } else {
+                        None
+                    },
+                    "kd-both-pt-cmp-orient-sound"
+                ),
+                xa_air_opt_licm_st_check(
+                    if al_truthy(&(f_sr)) {
+                        (
+                            (xa_air_opt_loop_st_n(m, "kd_self_rec", "l.udiv") == 0) &&
+                            (xa_air_opt_loop_st_n(m, "kd_self_rec", "l.sdiv") == 1)
+                        )
+                    } else {
+                        None
+                    },
+                    "kd-self-rec-call-sound"
+                ),
+                xa_air_opt_licm_st_check(
+                    if al_truthy(&(f_fm)) {
+                        (
+                            (xa_air_opt_loop_st_n(m, "kd_fix_mask_callee", "l.udiv") == 0) &&
+                            (xa_air_opt_loop_st_n(m, "kd_fix_mask_callee", "l.sdiv") == 1)
+                        )
+                    } else {
+                        None
+                    },
+                    "kd-fix-word-untagged-mask-sound"
+                ),
+                xa_air_opt_licm_st_check(
+                    if al_truthy(&(f_fn)) {
+                        (
+                            (xa_air_opt_loop_st_n(m, "kd_fix_nil_callee", "l.udiv") == 0) &&
+                            (xa_air_opt_loop_st_n(m, "kd_fix_nil_callee", "l.sdiv") == 1)
+                        )
+                    } else {
+                        None
+                    },
+                    "kd-fix-word-tag0-nil-sound"
+                ),
+                xa_air_opt_licm_st_check(
+                    if al_truthy(&(f_ml)) {
+                        (
+                            (xa_air_opt_loop_st_n(m, "kd_mod_loop", "l.umulh") >= 1) &&
+                            (
+                                (xa_air_opt_loop_st_n(m, "kd_mod_loop", "l.mulh") == 0) &&
+                                (xa_air_opt_loop_st_n(m, "kd_mod_loop", "l.sdiv") == 0)
+                            )
+                        )
+                    } else {
+                        None
+                    },
+                    "kd-mod-local-seed-umulh"
+                )
+            ],
+            None
+        )
+    }
 }
 

@@ -950,6 +950,8 @@ func xaBeA64InstWord(_ ins: Any?, _ pcVaddr: Any?, _ lbls: Any?) -> Any? {
         return xaBeA64Dproc2Word(2596277248, a1, a2, a3)
     case "udiv":
         return xaBeA64Dproc2Word(2596276224, a1, a2, a3)
+    case "udiv32":
+        return xaBeA64Dproc2Word(448792576, a1, a2, a3)
     case "lslv":
         return xaBeA64Dproc2Word(2596282368, a1, a2, a3)
     case "lsrv":

@@ -4354,14 +4354,14 @@ pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
     } else {
         f1
     };
-    xa_air_wproof_l_check(xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2))))))
+    xa_air_wproof_l_check(xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2)))))))
 }
 
 /// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 /// strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 /// reduction folds the branches they decide.
 pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
-    let fn_ = xa_air_opt_l_dom_prop_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0))));
+    let fn_ = xa_air_opt_l_dom_prop_fn(xa_air_opt_kd_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0)))));
     let blocks0 = xa_air_fn_blocks(fn_);
     let valtbl0 = xa_air_fn_valtbl(fn_);
     let blkidx0 = xa_air_fn_blkidx(fn_);
@@ -4527,7 +4527,8 @@ pub fn xa_air_opt_l_mod(lmod: Val) -> Val {
     if (!(pairp(lmod) && al_eq(head(lmod), sym("air-mod")))) {
         xa_air_err("xa-air-opt-l-mod: expected air-mod record")
     } else {
-        let fns1 = xa_air_opt_l_fns_loop(xa_air_mod_funcs(lmod), None);
+        let fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(lmod), xa_air_mod_data(lmod));
+        let fns1 = xa_air_opt_l_fns_loop(fns0, None);
         let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged");
         let fns = xa_air_l_fix_effects_opts(fns1, priv_p);
         xa_air_ok(xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns, xa_air_mod_attrs(lmod)))

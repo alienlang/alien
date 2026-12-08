@@ -1289,6 +1289,10 @@ export function xaBeA64InstWord(ins: unknown, pcVaddr: unknown, lbls: unknown): 
     {
       return xaBeA64Dproc2Word(2596276224n, a1, a2, a3);
     }
+    case sym("udiv32"):
+    {
+      return xaBeA64Dproc2Word(448792576n, a1, a2, a3);
+    }
     case sym("lslv"):
     {
       return xaBeA64Dproc2Word(2596282368n, a1, a2, a3);

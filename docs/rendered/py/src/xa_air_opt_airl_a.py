@@ -1487,6 +1487,30 @@ def xa_air_opt_l_sr_binop_bits(insts: list[Any], i: int, n: int, valtbl, blocks,
         ntag0 = (map_put(tag0_m, d0, True) if al_truthy(is_t0) else tag0_m)
         ndef = map_put(def_m, d0, [sym("shl"), x_op, k])
         return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, ntag0, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
+    elif (not (xa_air_opt_l_match_mul_k(opstr, a0, a1, ca, cb, def_m, tag0_m) is None)):
+        return xa_air_opt_l_sr_mul_k(
+            insts,
+            i,
+            n,
+            valtbl,
+            blocks,
+            tag0_m,
+            ci64_m,
+            cb1_m,
+            not_b1_m,
+            def_m,
+            subst,
+            ext1,
+            tmp_id,
+            acc,
+            chg,
+            d0,
+            dsts,
+            facts,
+            isrc,
+            attrs,
+            xa_air_opt_l_match_mul_k(opstr, a0, a1, ca, cb, def_m, tag0_m)
+        )
     elif (not (xa_air_opt_l_match_bit_reassoc(opstr, a0, a1, ca, cb, def_m, tag0_m) is None)):
         br = xa_air_opt_l_match_bit_reassoc(opstr, a0, a1, ca, cb, def_m, tag0_m)
         bk = head(br)

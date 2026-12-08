@@ -646,10 +646,12 @@ func xaAirReservedClauseP(hd any) bool {
 		alEqual(hd, "abi") ||
 		alEqual(hd, "fma3") ||
 		alEqual(hd, "f16c") ||
-		alEqual(hd, "fpre"))
+		alEqual(hd, "fpre") ||
+		alEqual(hd, "nz") ||
+		alEqual(hd, "u32"))
 }
 
-// Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`), rejected in parsed input
+// Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`), rejected in parsed input
 // as atoms and as list heads since `xa-air-v-has-tag-p` matches both shapes.
 func xaAirReservedFnAttrP(x any) bool {
 	k := func() any {
@@ -664,7 +666,8 @@ func xaAirReservedFnAttrP(x any) bool {
 	return (alEqual(k, "h-final") ||
 		alEqual(k, "wproof-body") ||
 		alEqual(k, "wproof-calls") ||
-		alEqual(k, "fpre"))
+		alEqual(k, "fpre") ||
+		alEqual(k, "mod-local"))
 }
 
 // Rejects (attr k v) keys that have dedicated first-class clause syntax.

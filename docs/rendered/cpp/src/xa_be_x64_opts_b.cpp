@@ -1649,6 +1649,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{64}:
       case int64_t{65}:
       case int64_t{66}:
+      case int64_t{238}:
       case int64_t{68}:
       {
         return int64_t{5};
@@ -1955,6 +1956,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{64}:
       case int64_t{65}:
       case int64_t{66}:
+      case int64_t{238}:
       case int64_t{67}:
       case int64_t{138}:
       case int64_t{207}:
@@ -5983,6 +5985,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               case int64_t{64}:
               case int64_t{65}:
               case int64_t{66}:
+              case int64_t{238}:
               case int64_t{67}:
               case int64_t{137}:
               case int64_t{138}:
@@ -6165,6 +6168,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           case int64_t{64}:
           case int64_t{65}:
           case int64_t{66}:
+          case int64_t{238}:
           case int64_t{67}:
           case int64_t{137}:
           case int64_t{138}:

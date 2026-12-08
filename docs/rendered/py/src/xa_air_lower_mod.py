@@ -4100,7 +4100,7 @@ def xa_air_l_lower_mod_cmod_opts(cmod, top_fn, opts):
         else:
             fns0 = head(tail(lr))
             data = tail(tail(lr))
-            fns = xa_air_l_fix_effects_opts(fns0, has_ext)
+            fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(fns0, has_ext), cmod, tfn, cb_map)
             mattrs = (["target-independent", "privileged"] if al_truthy(has_ext) else ["target-independent"])
             return xa_air_ok(xa_air_mk_mod(mn, data, fns, mattrs))
 

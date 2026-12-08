@@ -550,10 +550,12 @@ fun xaAirReservedClauseP(hd: Any?): Boolean {
         hd == "abi" ||
         hd == "fma3" ||
         hd == "f16c" ||
-        hd == "fpre")
+        hd == "fpre" ||
+        hd == "nz" ||
+        hd == "u32")
 }
 
-// Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`), rejected in parsed input
+// Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`), rejected in parsed input
 // as atoms and as list heads since `xa-air-v-has-tag-p` matches both shapes.
 fun xaAirReservedFnAttrP(x: Any?): Boolean {
     val k = run {
@@ -569,7 +571,7 @@ fun xaAirReservedFnAttrP(x: Any?): Boolean {
             }
         }
     }
-    return (k == "h-final" || k == "wproof-body" || k == "wproof-calls" || k == "fpre")
+    return (k == "h-final" || k == "wproof-body" || k == "wproof-calls" || k == "fpre" || k == "mod-local")
 }
 
 // Rejects (attr k v) keys that have dedicated first-class clause syntax.

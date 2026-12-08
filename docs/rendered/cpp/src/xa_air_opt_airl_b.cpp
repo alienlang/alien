@@ -6262,14 +6262,14 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       return f1;
     }
   }();
-  return xa_air_wproof_l_check(xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2))))));
+  return xa_air_wproof_l_check(xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2)))))));
 }
 
 /// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 /// strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 /// reduction folds the branches they decide.
 [[nodiscard]] AlVal xa_air_opt_l_fn_core(auto fn0) {
-  const auto fn = xa_air_opt_l_dom_prop_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0))));
+  const auto fn = xa_air_opt_l_dom_prop_fn(xa_air_opt_kd_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0)))));
   const auto blocks0 = xa_air_fn_blocks(fn);
   const auto valtbl0 = xa_air_fn_valtbl(fn);
   const auto blkidx0 = xa_air_fn_blkidx(fn);
@@ -6411,7 +6411,8 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   if (!(al_is_pair(lmod) && al_eq(al_head(lmod), al_sym("air-mod")))) {
     return xa_air_err("xa-air-opt-l-mod: expected air-mod record");
   } else {
-    const auto fns1 = xa_air_opt_l_fns_loop(xa_air_mod_funcs(lmod), nullptr);
+    const auto fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(lmod), xa_air_mod_data(lmod));
+    const auto fns1 = xa_air_opt_l_fns_loop(fns0, nullptr);
     const auto priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged");
     const auto fns = xa_air_l_fix_effects_opts(fns1, priv_p);
     return xa_air_ok(xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns, xa_air_mod_attrs(lmod)));

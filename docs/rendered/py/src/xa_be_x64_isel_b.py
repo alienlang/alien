@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 103 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 104 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3963,6 +3963,7 @@ def xa_be_x64_lower_inst_op_lu(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
             d0_xloc,
             nth(0, args),
             nth(1, args),
+            xa_air_inst_attrs(ins),
             loc_map,
             vmap,
             fr,
@@ -3984,6 +3985,86 @@ def xa_be_x64_lower_inst_op_lu(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
         )
     else:
         raise RuntimeError(("Unsupported AIR-L instruction in xa_be_x64: " + opstr))
+
+# Signed x86-64 idiv body with INT64_MIN/-1 guard (skipped only for i64 with a non-INT64_MIN normalized immediate).
+def xa_be_x64_emit_divrem_signed(rem_p, wty, dst_xloc, op_a, st1):
+    res_r = (2 if al_truthy(rem_p) else 0)
+    no_min_ovf = (
+        al_equal(wty, "i64") and
+        (
+            al_eq(xa_air_v_op_tag(op_a), sym("imm-i")) and
+            (
+                numberp(xa_air_v_op_arg1(op_a)) and
+                (
+                    al_bool((not f64p(xa_air_v_op_arg1(op_a)))) and
+                    al_bool((not al_num_eq(xa_air_opt_kb_wrap(xa_air_v_op_arg1(op_a)), -9223372036854775808)))
+                )
+            )
+        )
+    )
+    st2 = (
+        (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                xa_be_x64_wrap_reg_width(res_r, wty, True, __th_3)
+                        )(xa_be_x64_emit([66, 11], __th_2))
+                )(xa_be_x64_emit([52], __th_1))
+        )(st1)
+        if al_truthy(no_min_ovf)
+        else (
+            lambda l1:
+                (
+                    lambda lok:
+                        (
+                            lambda l2:
+                                (
+                                    lambda ldn:
+                                        (
+                                            lambda __th_1:
+                                                (
+                                                    lambda __th_2:
+                                                        (
+                                                            lambda __th_3:
+                                                                (
+                                                                    lambda __th_4:
+                                                                        (
+                                                                            lambda __th_5:
+                                                                                (
+                                                                                    lambda __th_6:
+                                                                                        (
+                                                                                            lambda __th_7:
+                                                                                                (
+                                                                                                    lambda __th_8:
+                                                                                                        (
+                                                                                                            lambda __th_9:
+                                                                                                                (
+                                                                                                                    lambda __th_10:
+                                                                                                                        (
+                                                                                                                            lambda __th_11:
+                                                                                                                                (
+                                                                                                                                    lambda __th_12:
+                                                                                                                                        xa_be_x64_wrap_reg_width(res_r, wty, True, __th_12)
+                                                                                                                                )(xa_be_x64_emit([0, ldn], __th_11))
+                                                                                                                        )(xa_be_x64_emit([66, 11], __th_10))
+                                                                                                                )(xa_be_x64_emit([52], __th_9))
+                                                                                                        )(xa_be_x64_emit([0, lok], __th_8))
+                                                                                                )(xa_be_x64_emit([7, ldn], __th_7))
+                                                                                        )(xa_be_x64_emit([4, res_r, (0 if al_truthy(rem_p) else -9223372036854775808)], __th_6))
+                                                                                )(xa_be_x64_emit([5, "ne", lok], __th_5))
+                                                                        )(xa_be_x64_emit([22, 0, 2], __th_4))
+                                                                )(xa_be_x64_emit([4, 2, -9223372036854775808], __th_3))
+                                                        )(xa_be_x64_emit([5, "ne", lok], __th_2))
+                                                )(xa_be_x64_emit([10, 11, -1], __th_1))
+                                        )(tail(l2))
+                                )(head(l2))
+                        )(xa_be_x64_new_lbl(".Ldivdn_", tail(l1)))
+                )(head(l1))
+        )(xa_be_x64_new_lbl(".Ldivok_", st1))
+    )
+    return xa_be_x64_store_gpr(dst_xloc, res_r, st2)
 
 # `l.p*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
 def xa_be_x64_lower_inst_op_lp(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, dsts, data_map, loc_map, vmap, fr, valtbl, has_d0, d0, d0_ty, d0_xloc):
@@ -4211,6 +4292,7 @@ def xa_be_x64_lower_inst_op_ls(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
             d0_xloc,
             nth(0, args),
             nth(1, args),
+            xa_air_inst_attrs(ins),
             loc_map,
             vmap,
             fr,

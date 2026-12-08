@@ -894,7 +894,10 @@
                   (call-void "rt_acr_slab_reclaim_idle" w wseq_s min_dl)
                   ;; A message-pool trim deferred by its idle hysteresis still runs: wake once it is due.
                   (let ((td i64 (call "rt_acr_msg_trim_due")))
-                    (if (and (> td 0) (or (== min_dl 0) (< td min_dl))) (set! min_dl td)))))
+                    (if (and (> td 0) (or (== min_dl 0) (< td min_dl))) (set! min_dl td)))
+                  ;; So does a deferred old-gen pool trim.
+                  (let ((tdo i64 (call "rt_acr_old_trim_due")))
+                    (if (and (> tdo 0) (or (== min_dl 0) (< tdo min_dl))) (set! min_dl tdo)))))
               (set! ran 0)
               (if (== smode 2)
                 (impl (acr-no-reactor (progn)) (portable
@@ -1519,6 +1522,9 @@
                (sim_seed i64 (call "rt_acr_parse_sim_seed"))
                (nw_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_workers")) 18 def_w 1 64))
                (nw i64 (if (!= sim_seed 0) 1 nw_env))
+               ;; Budget of GC-grown nurseries under the automatic policy (rt_acr_nursery_auto): 4 MiB per worker,
+               ;; at least 32 MiB (at most 256 MiB at the 64-worker maximum).
+               (nur_budget i64 (if (< nw 8) 33554432 (* nw 4194304)))
                (budget i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_budget")) 17 2000 1 100000000))
                (stk_kb i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_stack_kb")) 19 256 64 2048))
                ;; Guard margin below the TC+504 stack limit: the 4 KiB PROT_NONE page, 256 KiB headroom for the stock
@@ -1584,6 +1590,7 @@
           (store-rel i64 (i64->ptr (sym-addr "acr_pool_cap")) 0 pool_cap)
           (store-rel i64 (i64->ptr (sym-addr "acr_steal_enabled")) 0 steal_en)
           (store-rel i64 (i64->ptr (sym-addr "acr_nworkers")) 0 nw)
+          (store-rel i64 (i64->ptr (sym-addr "acr_nur_budget")) 0 nur_budget)
           (store-rel i64 (i64->ptr (sym-addr "acr_slice_budget")) 0 budget)
           (store-rel i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0 stk_bytes)
           (store-rel i64 (i64->ptr (sym-addr "acr_guard_bytes")) 0 guard_bytes)
@@ -1860,7 +1867,11 @@
                 (store i64 (i64->ptr (+ tc1 122968)) 0 ns)
                 (progn
                   (store i64 (i64->ptr (+ tc1 122968)) 0 0)
-                  (if (and (!= ns 0) (> nsz 0)) (sys-void munmap ns nsz))))
+                  (if (and (!= ns 0) (> nsz 0))
+                    (progn
+                      (sys-void munmap ns nsz)
+                      ;; A slab actor's external nursery is a GC-grown one rt_acr_nursery_grow counted.
+                      (if (!= slab1 0) (xadd i64 (i64->ptr (sym-addr "acr_nur_grown")) 0 (- 0 nsz)))))))
               (if (!= keep_rb 0)
                 (store i64 (i64->ptr (+ tc1 122976)) 0 rb)
                 (progn

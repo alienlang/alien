@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 104 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3825,12 +3825,71 @@ function xaBeX64LowerInstOpLu(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
   } else if (al_equal(opstr, "l.uge")) {
     return xaBeX64EmitCmpB1("ae", d0Xloc, nth(0n, args), nth(1n, args), locMap, vmap, fr, dataMap, st);
   } else if ((al_equal(opstr, "l.udiv") || al_equal(opstr, "l.urem"))) {
-    return xaBeX64EmitDivrem(opstr, d0Ty, d0Xloc, nth(0n, args), nth(1n, args), locMap, vmap, fr, dataMap, st);
+    return xaBeX64EmitDivrem(
+      opstr,
+      d0Ty,
+      d0Xloc,
+      nth(0n, args),
+      nth(1n, args),
+      xaAirInstAttrs(ins),
+      locMap,
+      vmap,
+      fr,
+      dataMap,
+      st
+    );
   } else if (al_equal(opstr, "l.umulh")) {
     return xaBeX64EmitMulWide(63n, nth(0n, args), nth(1n, args), null, d0Xloc, locMap, vmap, fr, dataMap, st);
   } else {
     throw new Error(("Unsupported AIR-L instruction in xa_be_x64: " + opstr));
   }
+}
+
+/** Signed x86-64 idiv body with INT64_MIN/-1 guard (skipped only for i64 with a non-INT64_MIN normalized immediate). */
+function xaBeX64EmitDivremSigned(remP, wty, dstXloc, opA, st1) {
+  const resR = (al_truthy(remP) ? 2n : 0n);
+  const noMinOvf = (
+    al_equal(wty, "i64") &&
+    (
+      al_eq(xaAirVOpTag(opA), sym("imm-i")) &&
+      (
+        numberp(xaAirVOpArg1(opA)) &&
+        (
+          al_bool((!f64p(xaAirVOpArg1(opA)))) &&
+          al_bool((!(xaAirOptKbWrap(xaAirVOpArg1(opA)) === -9223372036854775808n)))
+        )
+      )
+    )
+  );
+  const st2 = (
+    al_truthy(noMinOvf)
+      ? (() => {
+        const __th_1 = st1;
+        const __th_2 = xaBeX64Emit([52n], __th_1);
+        const __th_3 = xaBeX64Emit([66n, 11n], __th_2);
+        return xaBeX64WrapRegWidth(resR, wty, true, __th_3);
+      })()
+      : (() => {
+        const l1 = xaBeX64NewLbl(".Ldivok_", st1);
+        const lok = head(l1);
+        const l2 = xaBeX64NewLbl(".Ldivdn_", tail(l1));
+        const ldn = head(l2);
+        const __th_1 = tail(l2);
+        const __th_2 = xaBeX64Emit([10n, 11n, -1n], __th_1);
+        const __th_3 = xaBeX64Emit([5n, "ne", lok], __th_2);
+        const __th_4 = xaBeX64Emit([4n, 2n, -9223372036854775808n], __th_3);
+        const __th_5 = xaBeX64Emit([22n, 0n, 2n], __th_4);
+        const __th_6 = xaBeX64Emit([5n, "ne", lok], __th_5);
+        const __th_7 = xaBeX64Emit([4n, resR, (al_truthy(remP) ? 0n : -9223372036854775808n)], __th_6);
+        const __th_8 = xaBeX64Emit([7n, ldn], __th_7);
+        const __th_9 = xaBeX64Emit([0n, lok], __th_8);
+        const __th_10 = xaBeX64Emit([52n], __th_9);
+        const __th_11 = xaBeX64Emit([66n, 11n], __th_10);
+        const __th_12 = xaBeX64Emit([0n, ldn], __th_11);
+        return xaBeX64WrapRegWidth(resR, wty, true, __th_12);
+      })()
+  );
+  return xaBeX64StoreGpr(dstXloc, resR, st2);
 }
 
 /** `l.p*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap. */
@@ -4064,7 +4123,19 @@ function xaBeX64LowerInstOpLs(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
       st
     );
   } else if ((al_equal(opstr, "l.sdiv") || al_equal(opstr, "l.srem"))) {
-    return xaBeX64EmitDivrem(opstr, d0Ty, d0Xloc, nth(0n, args), nth(1n, args), locMap, vmap, fr, dataMap, st);
+    return xaBeX64EmitDivrem(
+      opstr,
+      d0Ty,
+      d0Xloc,
+      nth(0n, args),
+      nth(1n, args),
+      xaAirInstAttrs(ins),
+      locMap,
+      vmap,
+      fr,
+      dataMap,
+      st
+    );
   } else if ((al_equal(opstr, "l.store.rel") || al_equal(opstr, "l.store.sc"))) {
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
     const mty = (al_truthy(hasTy) ? al_str(xaAirVOpArg1(head(args))) : "i64");
