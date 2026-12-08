@@ -201,18 +201,36 @@
 ;; A browser: cookie jar and the CSRF token.
 (struct Br (c http/MvcHttpClient) (csrf str))
 
-;; App account actor: owner@example.com belongs to uid 40. CreateAccount publishes fixture accounts under the SID pins.
-(def- accounts-loop ((repo mdl/MvcRepo) (c (pid IdpLog)) (next i64)) -> bool (!io !actors !try)
+;; Pause in a dedicated actor until the test releases the rendezvous gate.
+(def- gate-wait ((gate (pid TokenGate))) -> bool !actors
+  (let (((me (pid TokenGate)) (self)))
+    (send gate (TokenInFlight me))
+    (recv-match ((TokenResume) t) ((:after 5000) nil))))
+
+;; App account actor: owner@example.com (and gated-owner@example.com after a rendezvous) belong to uid 40.
+;; CreateAccount publishes fixture accounts under the SID pins (and gated-create@example.com pauses before writing).
+(def- accounts-loop ((repo mdl/MvcRepo) (c (pid IdpLog)) (gate (pid TokenGate)) (next i64)) -> bool (!io !actors !try)
   (recv-match
     ((as/AppEmailOwner ref _ email _ reply)
      (send c (JwksHit "email-owner"))
-     (xa-try (lambda () (send reply (as/HookUid ref (if (equal email "owner@example.com") 40 nil)))))
-     (accounts-loop repo c next))
+     (if (equal email "gated-owner@example.com")
+       (spawn (lambda () (gate-wait gate) (xa-try (lambda () (send reply (as/HookUid ref 40))))) nil)
+       (xa-try (lambda () (send reply (as/HookUid ref (if (equal email "owner@example.com") 40 nil))))))
+     (accounts-loop repo c gate next))
     ((as/AppCreateAccount ref _ _ email pre _ reply)
      (send c (CreateSeen email))
-     (match (mdl/repo-write-batch-sync repo pre (list (mdl/OpSetUserRole next "user")))
-       ((res/Err _) (xa-try (lambda () (send reply (as/HookUid ref nil)))) (accounts-loop repo c next))
-       ((res/Ok _) (xa-try (lambda () (send reply (as/HookUid ref next)))) (accounts-loop repo c (fx+ next 1)))))))
+     (if (equal email "gated-create@example.com")
+       (progn
+         (spawn (lambda ()
+                  (gate-wait gate)
+                  (match (mdl/repo-write-batch-sync repo pre (list (mdl/OpSetUserRole next "user")))
+                    ((res/Err _) (xa-try (lambda () (send reply (as/HookUid ref nil)))))
+                    ((res/Ok _) (xa-try (lambda () (send reply (as/HookUid ref next)))))))
+           nil)
+         (accounts-loop repo c gate (fx+ next 1)))
+       (match (mdl/repo-write-batch-sync repo pre (list (mdl/OpSetUserRole next "user")))
+         ((res/Err _) (xa-try (lambda () (send reply (as/HookUid ref nil)))) (accounts-loop repo c gate next))
+         ((res/Ok _) (xa-try (lambda () (send reply (as/HookUid ref next)))) (accounts-loop repo c gate (fx+ next 1))))))))
 
 ;; Hook actor acknowledging every revocation.
 (def- hook-loop () -> bool (!actors !try)
@@ -230,7 +248,7 @@
          ((gate (pid TokenGate)) (self))
          (ws (must "idp" (srv/web-server-start 0 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (idp counter gate req env)))))
          (port (srv/web-server-port ws)) (base (cat "http://127.0.0.1:" (str port))) (origin (app/mvc-app-origin h))
-         ((accts (pid as/AuthAppMsg)) (spawn (lambda () (accounts-loop (app/mvc-app-repo h) counter 50)) nil))
+         ((accts (pid as/AuthAppMsg)) (spawn (lambda () (accounts-loop (app/mvc-app-repo h) counter gate 50)) nil))
          ((hook (pid as/AuthRevokeMsg)) (spawn (lambda () (hook-loop)) nil))
          (ps (list (provider base origin "idp" "/token" "/jwks" (list "EdDSA") t) (provider base origin "idp302" "/token302" "/jwks" (list "EdDSA") t)
                    (provider base origin "idprs" "/token" "/jwks" (list "RS256") t) (provider base origin "idp2" "/token" "/jwks2" (list "EdDSA") t)
@@ -485,6 +503,26 @@
       (chk "revoked callback never reached either app hook" (and (fx= cr0 (len (created c))) (fx= lookup0 (jwks-hits c "email-owner"))))
       (chk "revoked callback committed no identity or epoch change" (and (null rows) (equal ep0 ep1))))))
 
+;; Logout after app-hook dispatch and before link-identity / account-creation commit; SID pins reject the write.
+(def- test-hook-revocation ((e Env) (subject str) (email str)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((repo (app/mvc-app-repo (env-h e))) (c (env-counter e))
+         (f (start e (browser e) "idp" "login")) (lookup0 (jwks-hits c "email-owner"))
+         (ep0 (must "owner epoch" (mdl/repo-get repo (mig/MVC-TBL-USER-EPOCHS) 40)))
+         ((me (pid GatedCallback)) (self)))
+    (chk "hook-gated flow starts" (fx= (flow-status f) 303))
+    (spawn (lambda () (send me (GatedDone (callback e f "idp" subject email t "aw8-client" nil nil nil)))) nil)
+    (let ((hold (recv-match ((TokenInFlight r) r) ((:after 4000) (error "FAIL: app hook did not start")))))
+      (chk "logout after hook dispatch" (fx= (st (post e (flow-b f) "/auth/logout" "{}")) 200))
+      (send hold (TokenResume)))
+    (let* ((cb (recv-match ((GatedDone out) out) ((:after 5000) (error "FAIL: hook-gated callback did not finish"))))
+           (hash (must "identity hash" (ac/auth-id-hash (env-base e) subject)))
+           (rows (must "identity rows" (mdl/repo-index-eq repo 904 "auth_identity_id-hash" (dbt/DbText hash) 1)))
+           (ep1 (must "owner epoch after hook" (mdl/repo-get repo (mig/MVC-TBL-USER-EPOCHS) 40))))
+      (chk "hook was actually dispatched before revocation" (fx> (jwks-hits c "email-owner") lookup0))
+      (chk (cat "revoked callback is rejected before commit: " (http/httpreply-body (cdr cb)))
+        (and (member (st cb) '(401 403 409)) (null (http/http-header (cdr cb) "set-cookie"))))
+      (chk "revoked callback committed no identity or epoch change" (and (null rows) (equal ep0 ep1))))))
+
 ;; B-H2: AppCreateAccount sees only a verified email of an authoritative issuer; an unverified claim or a
 ;; non-authoritative issuer creates the account with "".
 (def- test-create-email ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
@@ -536,6 +574,8 @@
     (test-revoked-anon e)
     (test-exchange-revocation e "sub-revoked-link" "owner@example.com")
     (test-exchange-revocation e "sub-revoked-create" "fresh@example.com")
+    (test-hook-revocation e "sub-revoked-hook-link" "gated-owner@example.com")
+    (test-hook-revocation e "sub-revoked-hook-create" "gated-create@example.com")
     (test-create-email e)
     (test-jwks-invalid e)
     (test-jwks-refresh-expiry)
