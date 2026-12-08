@@ -705,6 +705,37 @@
     (mdl/mvc-repo-stop repo)
     t))
 
+;; Fetch one durable cache row by key for deadline checks against the authoritative Writer clock.
+(def- durable-cache-row ((repo mdl/MvcRepo) (k cc/CacheKey)) -> (? dbt/DbRow) (!io !actors)
+  (match (mdl/repo-compound-read-writer repo (list (mdl/SubIndexEq 10 "_cache_ckey" (dbt/DbBytes (cc/cache-key-encode k)) 1)))
+    ((res/Ok vs) (match (car vs) ((mdl/ValRows rs) (if (null rs) nil (car rs))) (_ (error "FAIL: bad cache row reply"))))
+    ((res/Err _) (error "FAIL: cache row read"))))
+
+;; A delayed flush must not renew a live TTL or write an expired insert. A delayed shard install must also skip expiry.
+(def- test-absolute-ttl ((root str)) -> bool (!io !actors !fs !fs-ro !try)
+  (let* ((meta (must-meta 10)) (migs (list (mk-mig 1 "c10" (mdl/tablemeta-schema meta))))
+         (repo (open-repo-at (cat root "/absolute-ttl") (mig/DurableTier2Sync) t migs (list meta)))
+         (h (start-persist-cache 1 2 262144 4096 4096 t (salt-a)))
+         (rh (match (cr/cache-repo-start (cr/make-cacherepocfg 10 t 100 350 3000 200) repo h)
+               ((res/Ok r) r) ((res/Err e) (error (cat "FAIL: deadline cache start: " e)))))
+         (short (cc/make-cachekey "" "ttl" "short")) (live (cc/make-cachekey "" "ttl" "live"))
+         (warm (cc/make-cachekey "" "ttl" "warm")))
+    (chk "buffered short put accepted" (match (wc/cache-put! h short "short" 15 t) ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+    (chk "buffered live put accepted" (match (wc/cache-put! h live "live" 60000 t) ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+    (let ((up-to (match (mdl/repo-now-ms repo) ((res/Ok ms) (fx+ ms 60000)) (_ (error "FAIL: Writer clock")))))
+      (sleep-ms 600)
+      (chk "the flushed live row retained its original expiry"
+        (let ((row (durable-cache-row repo live)))
+          (and (not (null row)) (match (at (dbt/dbrow-vals row) 4) ((dbt/DbInt expiry) (fx<= expiry up-to)) (_ nil)))))
+      (chk "expired buffered put did not produce a durable row" (null (durable-cache-row repo short))))
+    (chk "stall shard before warm-load" (wc/cache-test-stall-shard! h 0 300))
+    (chk "shard acknowledged expired warm-load" (wc/cache-warm-load! h 0 warm "expired" 25))
+    (chk "a queued warm-load cannot renew the TTL" (match (wc/cache-get! h warm) ((wc/CacheGetMiss) t) (_ nil)))
+    (cr/cache-repo-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))
+    (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000))
+    (mdl/mvc-repo-stop repo)
+    t))
+
 ;; Run all Wave 7 §4.5 & §9.2 durable persistence adapter tests.
 (def main () -> i64 (!io !actors !fs !fs-ro !try)
   (let ((root (test-root)))
@@ -713,4 +744,5 @@
     (test-faults-and-pk-bounds root)
     (test-m4-protocol-and-warm-vectors root)
     (test-bm1-order-compaction-and-flush-deadline root)
+    (test-absolute-ttl root)
     42))

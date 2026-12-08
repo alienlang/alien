@@ -151,13 +151,19 @@
 ;; A browser: cookie jar and the CSRF token read from GET /auth/session.
 (struct Br (c http/MvcHttpClient) (csrf str))
 
-;; One in-process request through the routes, assembling the AuthRt inside the request.
+;; Model a host that booted one second ago without changing the request's Unix clock.
+(def- early-boot-ctx ((ctx mvc/MvcCtx)) -> mvc/MvcCtx
+  (let ((e (mvc/mvcctx-env ctx)))
+    (mvc/mvcctx-with-env ctx (wt/make-reqenv (wt/reqenv-now-unix e) 1000 (wt/reqenv-nonce e)
+                              (wt/reqenv-authenticated e) (wt/reqenv-principal e) (wt/reqenv-tenant e)))))
+
+;; One in-process request through the routes, assembling the AuthRt inside the request at low uptime.
 (def- call ((e Env) (c http/MvcHttpClient) (method str) (target str) (hs (list (pair str str))) (body str)) -> http/HttpReply
     (!io !actors !try !fs-ro !fs)
   (let ((acfg (env-acfg e)) (keys (env-keys e)) (svc (env-svc e)))
     (http/test-local-request (env-h e) c method target hs body
       (lambda ((s app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-        (app-routes-dispatch (make-appdeps s (af/auth-rt acfg keys svc)) id ctx)))))
+        (app-routes-dispatch (make-appdeps s (af/auth-rt acfg keys svc)) id (early-boot-ctx ctx))))))
 
 ;; String member of a JSON body.
 (def- jget ((body str) (k str)) -> str
@@ -352,7 +358,7 @@
     (and (equal js file) (fx<= (len js) 2048) (not (has-p js "eval")) (has-p js "if(r.userHandle&&r.userHandle.byteLength)") (not (has-p js "innerHTML")) (not (has-p js "Function("))
          (fx= (len (af/auth-compress-routes)) 1) (equal (af/auth-log-redact "/auth/oidc/x/callback" "code=c&state=s") "/auth/oidc/x/callback"))))
 
-;; Step-up, TOTP enrollment under assurance 2, MFA completion, replay and recovery single use.
+;; Step-up, TOTP enrollment and MFA completion by TOTP and recovery all work at 1 s of host uptime.
 (def- test-totp ((e Env) (b Br)) -> (pair str (list str)) (!io !actors !try !fs-ro !fs)
   (let* ((deny (post e b "/auth/totp/enroll/begin" "{}"))
          (sb (post e b "/auth/stepup/begin" "{}"))
@@ -424,20 +430,30 @@
     (chk "the lockout denied at least once (429)" (fx>= (count-of sts 429 0) 1))
     (chk "no attempt succeeded" (fx= (count-of sts 200 0) 0))))
 
-;; Two concurrent regenerations leave exactly 10 codes.
+;; Every stored recovery code must belong to the single current generation after concurrent regeneration.
+(def- rc-generation-p ((rows (list dbt/DbRow)) (gen i64)) -> bool
+  (or (null rows) (and (fx= (mf/dv-int (car rows) (mf/RK-GEN)) gen) (rc-generation-p (cdr rows) gen))))
+
+;; Two concurrent regenerations serialize or conflict; each commit replaces the complete code set.
 (def- test-regen ((e Env) (code str)) -> bool (!io !actors !try !fs-ro !fs)
-  (let* ((m (post e (browser e) "/login" "{\"uid\":\"7\"}"))
+  (let* ((repo (app/mvc-app-repo (env-h e)))
+         (s (af/authrt-store (af/auth-rt (env-acfg e) (env-keys e) (env-svc e))))
+         (m (post e (browser e) "/login" "{\"uid\":\"7\"}"))
          (v (post e (car m) "/auth/mfa/verify" (cat "{\"kind\":\"recovery\",\"code\":" (json/quote-str code) "}")))
          (sb (post e (car v) "/auth/stepup/begin" "{}"))
          (sf (post e (car sb) "/auth/stepup/finish" (get-response e (authn "k1") (bd sb) 40 nil ",\"kind\":\"passkey\"")))
+         (gen0 (mf/userrow-rcgen (must "user before regen" (as/st-user s 7))))
          ((me (pid Par)) (self))
          (_f (flood e (car sf) "/auth/recovery/regenerate" "{}" 2 me))
-         (sts (collect 2 nil))
-         (rows (must "rc rows" (mdl/repo-index-range-asc (app/mvc-app-repo (env-h e)) 903 "auth_recovery_uid" (dbt/DbInt 7) (dbt/DbInt 7) 50))))
+         (sts (collect 2 nil)) (wins (count-of sts 200 0))
+         (gen1 (mf/userrow-rcgen (must "user after regen" (as/st-user s 7))))
+         (rows (must "rc rows" (mdl/repo-index-range-asc repo 903 "auth_recovery_uid" (dbt/DbInt 7) (dbt/DbInt 7) 50))))
     (chk (cat "verify before regeneration: " (bd v)) (fx= (st v) 200))
-    (chk "regenerations: exactly one commits" (fx= (count-of sts 200 0) 1))
-    (chk (cat "exactly 10 recovery rows: " (str (len rows))) (fx= (len rows) 10))
-    t))
+    (chk (cat "step-up before regeneration: " (bd sf)) (fx= (st sf) 200))
+    (chk (cat "regenerations serialize or refuse a stale write: " (str sts))
+      (and (fx= (len sts) 2) (fx>= wins 1) (fx= (fx+ wins (count-of sts 409 (count-of sts 403 0))) 2)))
+    (chk "each successful regeneration advanced the generation" (fx= gen1 (fx+ gen0 wins)))
+    (chk "exactly ten recovery rows at the final generation" (and (fx= (len rows) 10) (rc-generation-p rows gen1)))))
 
 ;; Row 4 across rotations (section 5.7): a sid without a login record keeps none through a step-up or privilege
 ;; rotation. A master-key rotation makes every earlier sid slotless (slot pks use only the current key), so without
@@ -948,11 +964,51 @@
     (chk (cat "register/begin refuses at 32 passkeys (409): " (bd rb-cap)) (fx= (st rb-cap) 409))
     (chk (cat "credential count stays capped at 32: " (str (len rows))) (fx= (len rows) 32))))
 
+;; Deliver a real passkey finish to the two production phases with an intervening Writer authority change.
+(def- stale-passkey-finish ((e Env) (rt af/AuthRt) (b Br) (body str) (r dbt/DbRow) (change sym)) -> http/HttpReply
+    (!io !actors !try !fs-ro !fs)
+  (let* ((h (env-h e)) (repo (app/mvc-app-repo h)) (uid (mf/dv-int r (mf/CC-UID))))
+    (http/test-local-request h (br-c b) "POST" "/auth/passkey/login/finish"
+      (list (cons "Content-Type" "application/json") (cons "Origin" (app/mvc-app-origin h)) (cons "X-CSRF-Token" (br-csrf b))) body
+      (lambda ((_s app/MvcServices) (_id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+        (let ((proof (must "verify passkey before authority change" (af/auth-passkey-login-prepare rt ctx))))
+          (if (not (eq change 'epoch))
+            (progn (must "remove credential" (mdl/repo-write-batch-sync repo nil (list (mdl/OpDelRow 901 (dbt/dbrow-pk r))))) t) t)
+          (if (not (eq change 'credential)) (progn (must "bump epoch" (mdl/repo-bump-user-epoch! repo uid "")) t) t)
+          (af/auth-passkey-login-use rt ctx proof))))))
+
+;; Verified passkeys cannot cross a credential deletion, an epoch bump, or both, and never return a replacement SID.
+(def- test-passkey-authority ((e Env) (rt af/AuthRt) (uid i64) (change sym)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((repo (app/mvc-app-repo (env-h e))) (key (authn (cat "pin-" (str uid))))
+         (l (post e (browser e) "/login" (cat "{\"uid\":\"" (str uid) "\"}")))
+         (rb (post e (car l) "/auth/passkey/register/begin" "{}"))
+         (rf (post e (car rb) "/auth/passkey/register/finish" (reg-response e key (bd rb))))
+         (_ok (chk (cat "passkey registered for pin test: " (bd rf)) (fx= (st rf) 200)))
+         (u (must "registered user" (as/st-user (af/authrt-store rt) uid)))
+         (r (or (cred-of-raw repo uid (authn-raw key)) (error "FAIL: registered credential not found")))
+         (gb (post e (browser e) "/auth/passkey/login/begin" "{}"))
+         (out (stale-passkey-finish e rt (car gb) (get-response e key (bd gb) 10 (b64 (mf/userrow-handle u)) "") r change)))
+    (chk (cat "passkey authority lost (" (str change) "): " (http/httpreply-body out))
+      (and (member (http/httpreply-status out) '(401 409)) (null (http/http-header out "set-cookie"))))))
+
+;; A forced logout after the Batch A epoch is captured still completes repair without granting a rotation epoch.
+(def- test-privilege-epoch ((e Env) (rt af/AuthRt)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((repo (app/mvc-app-repo (env-h e))) (s (af/authrt-store rt)) (uid 88)
+         (ep (must "Batch A epoch" (as/st-epoch-ensure s uid))))
+    (put-user repo uid 0 -1 nil 0 0 1 nil 0 1)
+    (must "forced logout" (mdl/repo-bump-user-epoch! repo uid ""))
+    (chk "Barrier B does not return an epoch for a replacement session" (null (must "Barrier B repairs" (as/st-privilege-barrier s uid 1 ep))))
+    (chk "Barrier B cleared the durable dirty generation" (fx= (mf/userrow-dirty (must "repaired user" (as/st-user s uid))) 0))))
+
 ;; Run every section; 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (let* ((e (boot nil)) (rt (af/auth-rt (env-acfg e) (env-keys e) (env-svc e)))
          (pk (test-passkeys e)))
     (test-aba e rt)
+    (test-passkey-authority e rt 78 'both)
+    (test-passkey-authority e rt 79 'epoch)
+    (test-passkey-authority e rt 80 'credential)
+    (test-privilege-epoch e rt)
     (let ((tt (test-totp e (car pk))))
       (test-lockout e)
       (test-logout-races e rt)
