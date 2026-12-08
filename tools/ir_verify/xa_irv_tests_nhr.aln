@@ -734,3 +734,165 @@
           ("xfn_s1p27_g" 0 80 t ((0 "xfn_s1p27_g") (28 7 7) (5 "ne" 92) (4 0 7) (21) (0 92) (18 5) (1 5 4)
                                  (20 1515870752) (12 4 8) (3 5 -16 12) (4 12 3) (1 0 12) (2 12 5 -16) (1 4 5) (19 5)
                                  (21))))))))
+
+;; Every case of `cases` twice, its strict flag ignored: in Tier A, and as `<name>-strict` in Tier B (--strict-unpriv).
+(def- xav-pol-both-tiers ((cases list) (acc list)) -> list
+  (if (null cases)
+    (reverse acc)
+    (let ((c (car cases)))
+      (xav-pol-both-tiers (cdr cases)
+        (cons (list (cat (nth 0 c) "-strict") t (nth 2 c) (nth 3 c))
+              (cons (list (nth 0 c) nil (nth 2 c) (nth 3 c)) acc))))))
+
+;; Body of function `fname` whose balanced `sub rsp; ...; add rsp` prefix (the shape of nhr-pos-shrink-prefix-moves-rsp)
+;; plants a `0x5A5A5A23` header and forged r12/r13 words at [entry-16..entry-32), the frame's `[rbp-8]`, `[rbp-16]` and
+;; `[rbp-24]` once `push rbp; mov rbp, rsp` runs, followed by `tail`.
+(def- xav-pol-fphdr-plant-insts ((fname str) (tail list)) -> list
+  (append (list (list 0 fname) (list 12 4 32) (list 4 0 3735928559) (list 3 4 0 0) (list 3 4 8 0)
+                (list 4 0 1515870755) (list 3 4 16 0) (list 11 4 32) (list 18 5) (list 1 5 4))
+          tail))
+
+;; Neon-Rev R225 CRIT-1 seals: rt_restore_heap_regs reloads r12/r13 as the `[rbp-8]` word of every frame on the rbp
+;; chain names, so no trap may be reached while rbp names this frame but `[rbp-8]` holds a word earlier code left
+;; there: after `mov rbp, rsp` until the prologue push-i writes it (Way A plants the word before `push rbp`, Way B
+;; between `push rbp` and `mov rbp, rsp`) only a call of a trap, whose return address overwrites the word, may run,
+;; and after `mov rsp, rbp` frees it nothing may until `pop rbp` (xav-amir-fp-hdr-err).
+(def- xav-pol-neg-s1-nhr-fphdr-cases () -> list
+  (let ((v " R4 violation: call/trap ")
+        (bh " before the prologue push-i writes the frame header [rbp-8]")
+        (ah " after mov rsp, rbp freed the frame header [rbp-8] that rbp still names"))
+    (xav-pol-both-tiers
+      (list
+        ;; S1-N125 / S1-N126 / S1-N128 (Way A): jmp to a trap, jcc to a trap in a GC function that falls through to
+        ;; its push-i, and call of a local callee that traps (no return address of a trap call fills the word)
+        (list "s1-neg-fphdr-way-a-jmp-trap" nil
+          (xav-pol-dump "xfn_s1n125" 0 (xav-pol-fphdr-plant-insts "xfn_s1n125" '((7 "rt_err_type"))))
+          (cat "xfn_s1n125@10:" v "rt_err_type" bh))
+        (list "s1-neg-fphdr-way-a-jcc-trap-gc" nil
+          (xav-pol-dump "xfn_s1n126" 1
+            (xav-pol-fphdr-plant-insts "xfn_s1n126"
+              '((10 7 0) (5 "ne" "rt_err_type") (20 1) (12 4 8) (4 0 7) (3 5 -16 0) (1 4 5) (19 5) (21))))
+          (cat "xfn_s1n126@11:" v "rt_err_type" bh))
+        (list "s1-neg-fphdr-way-a-call-trapping-callee" nil
+          (xav-pol-fns-dump
+            (list (list "xfn_s1n128" 0 80 t
+                    (xav-pol-fphdr-plant-insts "xfn_s1n128" '((9 "xfn_s1n128_t") (20 0) (4 0 7) (1 4 5) (19 5) (21))))
+                  '("xfn_s1n128_t" 0 80 t ((0 "xfn_s1n128_t") (7 "rt_err_type")))))
+          (cat "xfn_s1n128@10:" v "xfn_s1n128_t" bh))
+        ;; S1-N129 / S1-N130 (Way B): the header and forged words pushed after `push rbp`, popped by `add rsp, 24`,
+        ;; then `mov rbp, rsp` and a jmp to a trap, or a jcc to one in a GC function that falls through to its push-i
+        (list "s1-neg-fphdr-way-b-jmp-trap" nil
+          (xav-pol-dump "xfn_s1n129" 0
+            '((0 "xfn_s1n129") (18 5) (20 1515870755) (4 0 3735928559) (18 0) (18 0) (11 4 24) (1 5 4)
+              (7 "rt_err_type")))
+          (cat "xfn_s1n129@8:" v "rt_err_type" bh))
+        (list "s1-neg-fphdr-way-b-jcc-trap-gc" nil
+          (xav-pol-dump "xfn_s1n130" 1
+            '((0 "xfn_s1n130") (18 5) (20 1515870755) (4 0 3735928559) (18 0) (18 0) (11 4 24) (1 5 4) (10 7 0)
+              (5 "ne" "rt_err_type") (20 1) (12 4 8) (4 0 7) (3 5 -16 0) (1 4 5) (19 5) (21)))
+          (cat "xfn_s1n130@9:" v "rt_err_type" bh))
+        ;; S1-N132 / S1-N133 / S1-N134: after `mov rsp, rbp` the words are pushed (or stored after `sub rsp`) where
+        ;; [rbp-8] still points, then a jmp, call (GC function) or jcc reaches a trap before `pop rbp`
+        (list "s1-neg-fphdr-epilogue-jmp-trap" nil
+          (xav-pol-dump "xfn_s1n132" 0
+            '((0 "xfn_s1n132") (18 5) (1 5 4) (20 0) (1 4 5) (20 1515870755) (4 0 3735928559) (18 0) (18 0)
+              (7 "rt_err_type")))
+          (cat "xfn_s1n132@9:" v "rt_err_type" ah))
+        (list "s1-neg-fphdr-epilogue-call-trap-gc" nil
+          (xav-pol-dump "xfn_s1n133" 1
+            '((0 "xfn_s1n133") (18 5) (1 5 4) (20 1) (12 4 8) (4 0 7) (3 5 -16 0) (1 4 5) (20 1515870755)
+              (4 0 3735928559) (18 0) (18 0) (9 "rt_err_type")))
+          (cat "xfn_s1n133@12:" v "rt_err_type" ah))
+        (list "s1-neg-fphdr-epilogue-sub-store-jcc" nil
+          (xav-pol-dump "xfn_s1n134" 0
+            '((0 "xfn_s1n134") (18 5) (1 5 4) (20 0) (1 4 5) (12 4 24) (4 0 1515870755) (3 4 16 0) (4 0 3735928559)
+              (3 4 8 0) (3 4 0 0) (10 7 0) (5 "ne" "rt_err_type") (11 4 24) (19 5) (4 0 7) (21)))
+          (cat "xfn_s1n134@12:" v "rt_err_type" ah))
+        ;; S1-N135 / S1-N136: a second `mov rbp, rsp` over the pushed words, and a join of a prologue path with an
+        ;; epilogue path (the freed-header flag joins by union), each before a trap
+        (list "s1-neg-fphdr-epilogue-reframe-trap" nil
+          (xav-pol-dump "xfn_s1n135" 0
+            '((0 "xfn_s1n135") (18 5) (1 5 4) (20 0) (1 4 5) (20 1515870755) (4 0 3735928559) (18 0) (18 0)
+              (11 4 24) (1 5 4) (7 "rt_err_type")))
+          (cat "xfn_s1n135@11:" v "rt_err_type" bh))
+        (list "s1-neg-fphdr-epilogue-join-trap" nil
+          (xav-pol-dump "xfn_s1n136" 0
+            '((0 "xfn_s1n136") (18 5) (13 7 7) (5 "ne" 96) (1 5 4) (20 0) (4 0 7) (1 4 5) (0 96) (13 6 7)
+              (5 "ne" "rt_err_type") (19 5) (4 0 7) (21)))
+          (cat "xfn_s1n136@10:" v "rt_err_type" ah)))
+      nil)))
+
+;; Neon-Rev R225 HIGH-1 seals: a flag-only cmp/test (op 10, 13, 22, 28) of r12 or r13 in a mir-nhr function steps
+;; through xav-amir-nhr-read-err instead of the xav-amir-exec-blk fast path (xav-amir-nhr-flag-read-p).
+(def- xav-pol-neg-s1-nhr-cmp-cases () -> list
+  (let ((r12 " R4 violation: read of unsaved/uninitialized heap reg r12")
+        (r13 " R4 violation: read of unsaved/uninitialized heap reg r13"))
+    (xav-pol-both-tiers
+      (list
+        ;; S1-N137 (R225 oracle): 64 rounds of `test r13, r10; je; or r9, r10` rebuild the caller's r13 in r9
+        ;; before the 0x5A5A5A02 frame; the fixnum-guarded copy is returned to a GC caller that roots it across
+        ;; rt_b_cons
+        (list "s1-neg-nhr-cmp-test-r13-oracle" nil
+          (xav-pol-fns-dump
+            '(("xfn_s1n137" 2 80 t ((0 "xfn_s1n137") (18 5) (1 5 4) (20 2) (12 4 24) (4 0 7) (3 5 -16 0) (3 5 -24 0)
+                                    (9 "xfn_s1n137_leak") (3 5 -16 0) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 0 5 -16)
+                                    (1 4 5) (19 5) (21)))
+              ("xfn_s1n137_leak" 0 80 t ((0 "xfn_s1n137_leak") (4 9 0) (4 10 1) (0 9500) (28 13 10) (5 "e" 9501)
+                                         (25 9 10) (0 9501) (23 10 10) (5 "ne" 9500) (1 0 9) (13 0 7)
+                                         (5 "ne" "rt_err_type") (18 5) (1 5 4) (20 1515870722) (12 4 8) (3 5 -16 13)
+                                         (4 13 0) (2 13 5 -16) (1 4 5) (19 5) (21)))))
+          (cat "xfn_s1n137_leak@4:" r13))
+        ;; S1-N138 (R225 y05): `cmp rsi, r12` after the header, before the save, then setcc + movzx of the flags
+        (list "s1-neg-nhr-cmp-r12-before-save-setcc" nil
+          (xav-pol-dump "xfn_s1n138" 0
+            '((0 "xfn_s1n138") (18 5) (1 5 4) (20 1515870752) (12 4 8) (22 6 12) (140 "l" 0) (141 0) (3 5 -16 12)
+              (4 12 1) (2 12 5 -16) (1 4 5) (19 5) (21)))
+          (cat "xfn_s1n138@5:" r12))
+        ;; S1-N139 / S1-N140 / S1-N141: `cmp r12, 0` in the prefix, `test r13, 1` after the save before any write,
+        ;; and `cmp r13, rsi` in the prefix (the other operand forms)
+        (list "s1-neg-nhr-cmp-imm-r12-prefix" nil
+          (xav-pol-dump "xfn_s1n139" 0
+            '((0 "xfn_s1n139") (10 12 0) (5 "ge" 9400) (18 5) (1 5 4) (20 1515870752) (12 4 8) (3 5 -16 12) (4 12 1)
+              (2 12 5 -16) (1 4 5) (19 5) (21) (0 9400) (4 0 7) (21)))
+          (cat "xfn_s1n139@1:" r12))
+        (list "s1-neg-nhr-test-imm-r13-saved-unwritten" nil
+          (xav-pol-dump "xfn_s1n140" 0
+            '((0 "xfn_s1n140") (18 5) (1 5 4) (20 1515870722) (12 4 8) (3 5 -16 13) (13 13 1) (5 "e" 9401) (4 13 1)
+              (0 9401) (2 13 5 -16) (1 4 5) (19 5) (4 0 7) (21)))
+          (cat "xfn_s1n140@6:" r13))
+        (list "s1-neg-nhr-cmp-r13-rsi-prefix" nil
+          (xav-pol-dump "xfn_s1n141" 0
+            '((0 "xfn_s1n141") (22 13 6) (5 "ge" 9400) (18 5) (1 5 4) (20 1515870722) (12 4 8) (3 5 -16 13) (4 13 1)
+              (2 13 5 -16) (1 4 5) (19 5) (21) (0 9400) (4 0 7) (21)))
+          (cat "xfn_s1n141@1:" r13)))
+      nil)))
+
+;; Positive twins: a mir-nhr function compares its saved, fully written r12 in every cmp/test form, a GC function's
+;; nursery compares keep the fast path, a trap while rbp still names the caller's frame (after `push rbp`) or after the
+;; second prologue's push-i, a prologue path joining an epilogue path at `pop rbp`, and the compiler's trap frame
+;; `push rbp; mov rbp, rsp; call trap`, whose return address fills `[rbp-8]` (over a planted word too), still verify.
+(def- xav-pol-pos-s1-nhr-fphdr-cases () -> list
+  (list
+    (list "s1-pos-fphdr-leaf-trap-frame" t
+      (xav-pol-dump "xfn_s1p34" 0
+        '((0 "xfn_s1p34") (13 7 7) (5 "ne" 97) (1 0 7) (21) (0 97) (18 5) (1 5 4) (9 "rt_err_not_num") (75))))
+    (list "s1-pos-fphdr-trap-call-overwrites-planted-word" t
+      (xav-pol-dump "xfn_s1p35" 0 (xav-pol-fphdr-plant-insts "xfn_s1p35" '((9 "rt_err_type") (75)))))
+    (list "s1-pos-nhr-cmp-saved-written-r12" t
+      (xav-pol-dump "xfn_s1p29" 0
+        '((0 "xfn_s1p29") (18 5) (1 5 4) (20 1515870752) (12 4 8) (3 5 -16 12) (1 12 7) (22 12 6) (28 12 12)
+          (10 12 5) (13 12 1) (5 "e" 93) (4 0 7) (0 93) (2 12 5 -16) (4 0 7) (1 4 5) (19 5) (21))))
+    (list "s1-pos-gc-nursery-cmp-r12-r13" t
+      (xav-pol-dump "xfn_s1p30" 1
+        '((0 "xfn_s1p30") (18 5) (1 5 4) (20 1) (12 4 8) (4 0 7) (3 5 -16 0) (22 12 13) (28 13 13) (10 13 0)
+          (13 12 7) (4 0 7) (1 4 5) (19 5) (21))))
+    (list "s1-pos-fphdr-trap-after-push-rbp" t
+      (xav-pol-dump "xfn_s1p31" 0
+        '((0 "xfn_s1p31") (18 5) (13 7 7) (5 "ne" "rt_err_type") (1 5 4) (20 0) (4 0 7) (1 4 5) (19 5) (21))))
+    (list "s1-pos-fphdr-trap-after-reframe-push-i" t
+      (xav-pol-dump "xfn_s1p32" 0
+        '((0 "xfn_s1p32") (18 5) (1 5 4) (20 0) (1 4 5) (1 5 4) (20 0) (13 7 7) (5 "ne" "rt_err_type") (4 0 7)
+          (1 4 5) (19 5) (21))))
+    (list "s1-pos-fphdr-epilogue-join-pop-rbp" t
+      (xav-pol-dump "xfn_s1p33" 0
+        '((0 "xfn_s1p33") (18 5) (13 7 7) (5 "ne" 96) (1 5 4) (20 0) (4 0 7) (1 4 5) (0 96) (19 5) (4 0 7) (21))))))
