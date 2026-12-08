@@ -8990,7 +8990,7 @@
                   (list "alienfs-extract" 'flag nil nil
                         (cat "Regenerate the checked-in extracted AlienOS modules under bench/verify/os/ "
                              "(OsAccessExtracted.lean from lib/os_access.aln, OsBootAccessExtracted.lean from "
-                             "lib/os_boot_access.aln)"))
+                             "lib/os_boot_access.aln, OsDevAccessExtracted.lean from lib/os_dev_access.aln)"))
                   (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os_dev_access.aln")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
