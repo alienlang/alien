@@ -2024,7 +2024,9 @@
 ;; Directionally checks that actual type `ta` satisfies expected type `tk`: scalar/safe-struct refined rigid parameters
 ;; upcast to `rk`, polymorphic container refinements (`pair`/`vec`/`map`/`pvec`/`future`) unify through an opaque
 ;; rigid-element structural view (preventing `any` erasure and concrete element forging), and `"fn"` matches only bare
-;; `"fn"`, never unifying in reverse or letting a concrete value forge `a`.
+;; `"fn"`, never unifying in reverse or letting a concrete value forge `a`. A container or callable refinement whose
+;; instance owes a negative effect obligation (a generic re-check marks it) meets neither: a bare `fn`, a bare container
+;; or one of `any` elements would drop the obligation.
 (def xa-gtyp-compat-one (ta tk dyn)
   (let* ((subst (car dyn))
          (da (xa-gtyp-deref ta subst))
@@ -2043,6 +2045,7 @@
            ((car ur) ur)
            ((xa-gtyp-tp-scalar-ref-p rk)
             (xa-gtyp-unify-one rk dk dyn))
+           ((xa-gtyp-eff-claim-neg-p da subst) (cons nil dyn))
            ((equal rk "fn")
             (if (equal dk0 "fn") (cons t dyn) (cons nil dyn)))
            ((xa-gtyp-tp-poly-ref-p rk)
