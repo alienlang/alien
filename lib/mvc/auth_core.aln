@@ -13,7 +13,7 @@
     auth-env-header auth-env-seal auth-env-open auth-env-kid
     auth-totp-aad auth-totp-enroll-aad auth-oidc-aad auth-totp-seal auth-totp-open auth-totp-enroll-seal
     auth-totp-enroll-open auth-oidc-seal auth-oidc-open
-    auth-chal-pk auth-chal-owner auth-chal-bind auth-chal-bind-ok-p auth-rv-from-bytes auth-chal-hash
+    auth-chal-pk auth-chal-pk-for auth-chal-owner auth-chal-owner-for auth-chal-bind auth-chal-bind-ok-p auth-rv-from-bytes auth-chal-hash
     auth-chal-hash-ok-p auth-shard auth-id-hash auth-cred-hash
     WaFlow make-waflow waflow-rp-id waflow-origin waflow-uv-required waflow-algs waflow-purpose waflow-uid
     waflow-epoch wa-flow-encode wa-flow-decode wa-origin-rp-ok-p
@@ -64,11 +64,12 @@
     (let ((n (if (fx> (len s) 65535) 65535 (len s))))
       (cat (u16be n) (if (fx= n (len s)) s (sub s 0 n)))))
 
-  ;; Read a u16be-prefixed field at off: (field . next-off), or nil when truncated.
+  ;; Read a u16be-prefixed field at off: (field . next-off), or nil when out of bounds or truncated.
   (def lp-read ((s str) (off i64)) -> (? (pair str i64))
-    (if (fx> (fx+ off 2) (len s)) nil
-      (let ((n (bytes-u16be-at s off)))
-        (if (fx> (fx+ (fx+ off 2) n) (len s)) nil (cons (sub s (fx+ off 2) (fx+ (fx+ off 2) n)) (fx+ (fx+ off 2) n))))))
+    (let ((n (len s)))
+      (if (or (fx< off 0) (fx> off n) (fx< (fx- n off) 2)) nil
+        (let ((k (bytes-u16be-at s off)) (p (fx+ off 2)))
+          (if (fx> k (fx- n p)) nil (cons (sub s p (fx+ p k)) (fx+ p k)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Key schedule (D1): six domain-separated 32-byte subkeys per live master key
@@ -214,14 +215,22 @@
   ;; Length-prefixed purpose and sid (purpose clamped at 255 bytes, sid clamped at 65,535 bytes by lp8/lp16).
   (def- slot-input ((p str) (sid str)) -> str (cat (lp8 p) (lp16 sid)))
 
+  ;; Slot primary key 1 + u56(HMAC(k_pk, "aw8/chal-pk/v1" || lp8 p || lp16 sid)) under key set set, in [1, 2^56].
+  (def auth-chal-pk-for ((set AuthKeySet) (p str) (sid str)) -> i64
+    (let ((m (crypto/hmac-sha256 (authkeyset-pk set) (cat "aw8/chal-pk/v1" (slot-input p sid)))))
+      (fx+ 1 (fxor (fxshl (bytes-u32be-at m 0) 24) (fxor (fxshl (bytes-u16be-at m 4) 8) (byte m 6))))))
+
   ;; Slot primary key 1 + u56(HMAC(k_pk, "aw8/chal-pk/v1" || lp8 p || lp16 sid)), in [1, 2^56].
   (def auth-chal-pk ((ks AuthKeys) (p str) (sid str)) -> i64
-    (let ((m (crypto/hmac-sha256 (authkeyset-pk (authkeys-cur ks)) (cat "aw8/chal-pk/v1" (slot-input p sid)))))
-      (fx+ 1 (fxor (fxshl (bytes-u32be-at m 0) 24) (fxor (fxshl (bytes-u16be-at m 4) 8) (byte m 6))))))
+    (auth-chal-pk-for (authkeys-cur ks) p sid))
+
+  ;; Owner tag HMAC(k_bind, "aw8/chal-own/v1" || lp8 p || lp16 sid) under key set set, stable per (sid, purpose).
+  (def auth-chal-owner-for ((set AuthKeySet) (p str) (sid str)) -> str
+    (crypto/hmac-sha256 (authkeyset-bind set) (cat "aw8/chal-own/v1" (slot-input p sid))))
 
   ;; Owner tag HMAC(k_bind, "aw8/chal-own/v1" || lp8 p || lp16 sid), stable per (sid, purpose).
   (def auth-chal-owner ((ks AuthKeys) (p str) (sid str)) -> str
-    (crypto/hmac-sha256 (authkeyset-bind (authkeys-cur ks)) (cat "aw8/chal-own/v1" (slot-input p sid))))
+    (auth-chal-owner-for (authkeys-cur ks) p sid))
 
   ;; Binding tag HMAC(k_bind, "aw8/chal-bind/v2" || lp8 p || lp16 sid || nonce16 || u64be rv) of one incarnation.
   (def auth-chal-bind ((ks AuthKeys) (p str) (sid str) (nonce str) (rv i64)) -> str
