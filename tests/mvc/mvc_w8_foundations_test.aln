@@ -5,7 +5,7 @@
 ;;; stream-broker-enable-live-ns! (pre-enable purge, second-call refusal, option validation, default-broker
 ;;; golden parity, pre-enable lv: grants freeing their quota, NUL-delimited ALIEN_ACR_MAX_MBOX parsing), the live lane
 ;;; (records, live grants, whole-batch publishes and credits, the aggregate credit after a Case D attach, the batch byte
-;;; cap, quiescent tombstones),
+;;; cap, quiescent tombstones, ledger-checked registers, orphaned-record reclaim and broker-forwarded sid pruning),
 ;;; mvc-serve-prod-wrapped (boot context and Err rollback) and the minimal S-8 H1 BootCell SSE fixture that reads a
 ;;; live-patch frame from a real GET /mvc/stream socket.
 ;;; Run with:
@@ -464,7 +464,7 @@
     (chk "generic mint refuses lv: on a live-ns broker" (not (ms/stream-grant-mint b (grant 14 7 1 "sid-old" "lv:old:cccc" 0) 1700000000)))
     (chk "generic mint keeps non-lv channels" (ms/stream-grant-mint b (grant 15 7 1 "sid-old" "plain" 0) 1700000000))
     (chk "stream-broker-start-opts enables live-ns" (not (null (ms/stream-broker-live-lane b2))))
-    (chk "the lane inherits the broker's revocation ledger" (and pre-rv (eq preg 'ok) (not pmint)))
+    (chk "the lane inherits the broker's revocation ledger (a revoked record never registers)" (and pre-rv (eq preg 'refused) (not pmint)))
     (ms/stream-broker-stop b)
     (ms/stream-broker-stop b2)
     t))
@@ -719,6 +719,20 @@
 (def- s8-authz ((_svc app/MvcServices) (_s mt/SessionData) (ch str)) -> bool
   (string-eq-at ch 0 "lv:s8:"))
 
+;; Answer of a record owner's LsRegister.
+(data OwnerMsg (OwnerReg (r sym)))
+
+;; Register rec on ch from a fresh owner actor that reports the result and then lives hold-ms more (a lane record is
+;; retired once the actor that registered it exits).
+(def- reg-owner ((lane ms/StreamLiveLane) (ch str) (rec ms/StreamLiveRecord) (hold-ms i64)) -> sym (!io !actors !try)
+  (let (((me (pid OwnerMsg)) (self)))
+    (spawn (lambda () -> bool (progn (send me (OwnerReg (msl/stream-live-register lane 1 ch rec (dl2)))) (sleep-ms hold-ms))) nil)
+    (recv-match ((OwnerReg r) r) ((:after 3000) 'timeout))))
+
+;; reg-owner whose owner outlives the S-8 request that registers the record.
+(def- owned-register ((lane ms/StreamLiveLane) (ch str) (rec ms/StreamLiveRecord)) -> sym (!io !actors !try)
+  (reg-owner lane ch rec 30000))
+
 ;; Register the session's record, mint a live grant at seq 0 and publish one batch (seq 1); JSON grant reply.
 (def- s8-arm ((lane ms/StreamLiveLane) (ctx mt/MvcCtx)) -> mt/MvcResp (!io !actors !fs-ro !try)
   (let* ((s (mt/mvcctx-session ctx)) (sid (mt/sessiondata-sid s)) (ch (s8-channel sid))
@@ -726,7 +740,7 @@
          (now-u (wt/reqenv-now-unix (mt/mvcctx-env ctx)))
          (g (must "s8 grant" (ms/stream-grant-make (crypto/base64url-nopad-encode (sys-random-bytes 18)) (mt/sessiondata-uid s)
                                (mt/sessiondata-epoch s) sid ch 0 now-u 60)))
-         (reg (msl/stream-live-register lane 1 ch rec (dl2)))
+         (reg (owned-register lane ch rec))
          (minted (and (eq reg 'ok) (msl/stream-grant-mint-live lane g "t1" 0 now-u 2 (dl2))))
          (pub (if minted (msl/stream-publish-live lane ch (list (op-at ch 1)) 3 (dl2)) 'skipped)))
     (if (eq pub 'applied)
@@ -819,6 +833,66 @@
     (chk "a-m1 expired sid fenced before lane-tick" (not m-pre))
     (chk "a-m1 expired sid pruned by lane-tick so mint succeeds" m-post)
     (chk "a-m1 unexpired sid remains fenced after lane-tick" (not m-keep))
+    (ms/stream-broker-stop b)
+    t))
+
+;; Record of the R2 lane fixtures: mount r2, uid 7, tenant t1, the given sid and auth-epoch.
+(def- r2-rec ((sid str) (ep i64)) -> ms/StreamLiveRecord
+  (ms/make-streamliverecord "r2" sid "0123456789abcdef" 7 "t1" ep 0 'active))
+
+;; R2 lane channel lv:r2:<inst>:<24 x c>.
+(def- r2-ch ((c str)) -> str (cat "lv:r2:0123456789abcdef:" (sub (cat c c c c c c c c c c c c c c c c c c c c c c c c) 0 24)))
+
+;; True iff probe answer pr is (-1 . 'gone).
+(def- gone-p ((pr (? (pair i64 sym)))) -> bool (and (not (null pr)) (fx= (car pr) -1) (eq (cdr pr) 'gone)))
+
+;; A2-H2 / A2-M1 / A2-M2 on a one-record lane: LsRegister consults the revocation ledger; an 'active record whose
+;; registering session exited is reclaimed on demand while a live owner's record is kept; a broker StreamPrune
+;; prunes expired revoked sids from the lane ledger with zero live mints, keeping unexpired ones.
+(def- test-r2-lane () -> bool (!io !actors !fs-ro !try)
+  (let* ((b (ms/stream-broker-start 4 16))
+         (_e (must "r2 enable" (msl/stream-broker-enable-live-ns! b (ms/streambrokeropts-with-live-max-records (msl/stream-broker-opts-live-default) 1))))
+         (lane (let ((l (ms/stream-broker-live-lane b))) (if (null l) (error "FAIL: r2 no lane") l)))
+         (rv-uid (ms/stream-revoke b 7 3 nil 0))
+         (r-old (msl/stream-live-register lane 1 (r2-ch "a") (r2-rec "sid-r2" 2) (dl2)))
+         (rv-x (ms/stream-revoke b 0 0 "sid-r2-x" 1700000100))
+         (rv-k (ms/stream-revoke b 0 0 "sid-r2-k" 1900000000))
+         (r-sid (msl/stream-live-register lane 1 (r2-ch "a") (r2-rec "sid-r2-x" 3) (dl2)))
+         (r-orph (reg-owner lane (r2-ch "a") (r2-rec "sid-r2" 3) 0))
+         (_w (sleep-ms 100))
+         (r-b (msl/stream-live-register lane 1 (r2-ch "b") (r2-rec "sid-r2" 3) (dl2)))
+         (p-a (msl/stream-live-probe lane (r2-ch "a") 1 (dl2)))
+         (r-c (msl/stream-live-register lane 1 (r2-ch "c") (r2-rec "sid-r2" 3) (dl2)))
+         (t-b (msl/stream-live-tombstone lane 2 (r2-ch "b") "0123456789abcdef" (dl2)))
+         (_pr (ms/stream-broker-prune b 1700000200))
+         (_sync (ms/stream-broker-info b "plain" 0))
+         (r-k (msl/stream-live-register lane 1 (r2-ch "c") (r2-rec "sid-r2-k" 3) (dl2)))
+         (r-x (msl/stream-live-register lane 1 (r2-ch "c") (r2-rec "sid-r2-x" 3) (dl2))))
+    (chk "r2 revocations acked" (and rv-uid rv-x rv-k))
+    (chk "r2 a record below the ledger's min epoch never registers" (eq r-old 'refused))
+    (chk "r2 a record of a revoked sid never registers" (eq r-sid 'refused))
+    (chk "r2 an orphaned 'active record is reclaimed on demand"
+      (and (eq r-orph 'ok) (eq r-b 'ok) (gone-p p-a)))
+    (chk "r2 a live owner's 'active record keeps its slot" (eq r-c 'refused))
+    (chk "r2 StreamPrune prunes expired sids with zero live mints, keeping unexpired ones"
+      (and (eq t-b 'quiesced) (eq r-k 'refused) (eq r-x 'ok)))
+    (ms/stream-broker-stop b)
+    (test-r2-orphan-tick)))
+
+;; A2-M1 tick path: within one lane tick an orphaned 'active record (its session exited without LsTombstone) is
+;; retired and pruned, while the record of a live owner stays 'active.
+(def- test-r2-orphan-tick () -> bool (!io !actors !fs-ro !try)
+  (let* ((b (ms/stream-broker-start 4 16))
+         (_e (must "r2 tick enable" (msl/stream-broker-enable-live-ns! b (msl/stream-broker-opts-live-default))))
+         (lane (let ((l (ms/stream-broker-live-lane b))) (if (null l) (error "FAIL: r2 tick no lane") l)))
+         (r-d (reg-owner lane (r2-ch "d") (r2-rec "sid-r2-d" 1) 0))
+         (r-e (msl/stream-live-register lane 1 (r2-ch "e") (r2-rec "sid-r2-e" 1) (dl2)))
+         (_w (sleep-ms 1300))
+         (p-d (msl/stream-live-probe lane (r2-ch "d") 1 (dl2)))
+         (p-e (msl/stream-live-probe lane (r2-ch "e") 1 (dl2))))
+    (chk "r2 tick: both records registered" (and (eq r-d 'ok) (eq r-e 'ok)))
+    (chk "r2 tick: the orphaned record is retired and pruned" (gone-p p-d))
+    (chk "r2 tick: the live owner's record stays active" (and (not (null p-e)) (fx= (car p-e) 1) (eq (cdr p-e) 'ok)))
     (ms/stream-broker-stop b)
     t))
 
@@ -933,6 +1007,7 @@
   (test-lane)
   (test-lane-qbytes)
   (test-lane-revoked-prune)
+  (test-r2-lane)
   (test-sse-idle-credit-return)
   (test-prod-wrapped)
   (test-s8)

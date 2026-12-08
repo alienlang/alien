@@ -424,7 +424,14 @@
                 (_ ss)
                 ((:after (wait-ms ss)) ss))))))))
 
-  ;; Session actor body: wait for LsBound (5 s), register the active-incarnation record (1 s), then serve.
+  ;; Best-effort LsTombstone (call 2) after an LsRegister that timed out: it follows that register in this actor's
+  ;; FIFO order, so a late-applied register is retired at once instead of waiting for the lane's orphan probe.
+  (def- tomb-late ((env SessEnv) (ch str)) -> bool (!actors !try)
+    (let (((me (pid ms/StreamReply)) (self)))
+      (safe-tell (lr/liveregistry-lane (sessenv-reg env)) (ms/LsTombstone 2 ch (sessenv-inst env) me))))
+
+  ;; Session actor body: wait for LsBound (5 s), register the active-incarnation record (1 s, a timed-out register
+  ;; is tombstoned before exit), then serve.
   (def (live-session-run s) ((v (LiveSpec s)) (cm (fn (app/MvcServices mt/MvcCtx s s) (res/Result s str) (!io !actors !try !fs-ro !fs))) (env SessEnv) (st0 s) (snap0 lc/LiveSnap)) -> bool (!io !actors !try !fs-ro !fs)
     (let ((core (lr/liveregistry-core (sessenv-reg env))) (g (sessenv-gen env)) (b (sessenv-bind env)))
       (recv-match
@@ -432,7 +439,7 @@
          (let ((reg (msl/stream-live-register (lr/liveregistry-lane (sessenv-reg env)) 1 ch
                       (ms/make-streamliverecord (livespec-mount v) (sessenv-sid env) (sessenv-inst env) (lc/livebinding-uid b)
                         (lc/livebinding-tenant b) (lc/livebinding-auth-epoch b) 0 'active) (dl-ms 1000))))
-           (if (not (eq reg 'ok)) (progn (safe-tell core (lr/LrGone (sessenv-key env) g)) nil)
+           (if (not (eq reg 'ok)) (progn (if (eq reg 'timeout) (tomb-late env ch) nil) (safe-tell core (lr/LrGone (sessenv-key env) g)) nil)
              (sess-loop v cm env (make-sess st0 (lc/make-livestate 0 0 0 snap0 (lc/livebinding-with-inst b (sessenv-inst env)) nil) ch 1 -1 0 0 nil 0 0 nil nil
                                 (dl-ms (lr/liveregistry-idle-ms (sessenv-reg env))) (dl-ms (lr/liveregistry-unatt-ms (sessenv-reg env)))
                                 (dl-ms 1000) nil nil)))))
