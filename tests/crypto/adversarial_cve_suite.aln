@@ -223,7 +223,38 @@
          (n (chk n "x509 parses critical SKI cert with notBefore >= 0"
               (not (is-err (x509/x509-parse-der crit-ski-der)))))
          (n (chk n "acr_tls_asn1 fails closed on unhandled critical SKI extension (notBefore >= 0)"
-              (null (tlsa/x509-parse-list (list crit-ski-der) nil)))))
+              (null (tlsa/x509-parse-list (list crit-ski-der) nil))))
+         ;; Domain C regressions: CN fallback suppressed when non-DNS SAN present, IPv4-mapped IPv6 NameConstraints,
+         ;; strict email/URI exact-host NameConstraints, PKCS#8 v1 tail/wrong-pub, PkRsaPss rejects PKCS#1 v1.5.
+         (uri-san-spec (x509/make-certbuildspec 13 (list (cons "CN" "victim.com")) root-dn 1700000000 1850000000 nil nil 0
+                         (xext/ku-digital-signature) nil nil nil nil (list "spiffe://corp/x") nil nil nil nil))
+         (uri-san-c (need (x509/x509-parse-der (need (x509/x509-build-cert uri-san-spec inter-pub root-k) "build-uri-san")) "parse-uri-san"))
+         (n (chk n "X509 suppresses CN fallback when URI SAN is present"
+              (match (xext/x509-verify-host uri-san-c "victim.com" nil) ((r/Ok b) (not b)) ((r/Err _) nil))))
+         (v6m-spec (x509/make-certbuildspec 14 (list (cons "CN" "v6m")) root-dn 1700000000 1850000000 nil nil 0
+                     (xext/ku-digital-signature) nil nil (list "::ffff:10.0.0.1") nil nil nil nil nil nil))
+         (v6m-c (need (x509/x509-parse-der (need (x509/x509-build-cert v6m-spec inter-pub root-k) "build-v6m")) "parse-v6m"))
+         (nc-v4-excl (xext/make-nameconstraints t t nil nil nil (list (xext/make-ipsubtree (hx "0a000000") (hx "ff000000"))) nil nil nil nil nil))
+         (n (chk n "X509 NameConstraints IPv4 exclusion blocks IPv4-mapped IPv6 ::ffff:10.0.0.1"
+              (is-err (xext/x509-check-name-constraints nc-v4-excl v6m-c))))
+         (em-sub-spec (x509/make-certbuildspec 15 (list (cons "CN" "em")) root-dn 1700000000 1850000000 nil nil 0
+                        (xext/ku-digital-signature) nil nil nil (list "a@evil.example.com") nil nil nil nil nil))
+         (em-sub-c (need (x509/x509-parse-der (need (x509/x509-build-cert em-sub-spec inter-pub root-k) "build-ems")) "parse-ems"))
+         (nc-em-exact (xext/make-nameconstraints t t nil nil nil nil (list "example.com") nil nil nil nil))
+         (n (chk n "X509 NameConstraints email without leading dot rejects subdomain"
+              (is-err (xext/x509-check-name-constraints nc-em-exact em-sub-c))))
+         (ed-seed (seed32 "cve-pk8-tail"))
+         (ed-pub (need (c/ed25519-public-key ed-seed) "pk8-ed-pub"))
+         (pk8-bad-pub (tlsc/der-seq (cat (hx "020101") (hx "300506032b6570")
+                                         (tlsc/der-wrap 4 (tlsc/der-wrap 4 ed-seed))
+                                         (tlsc/der-wrap 129 (cat (bytes-byte 0) (flip-byte ed-pub 0 1))))))
+         (pk8-trail (tlsc/der-seq (cat (hx "020100") (hx "300506032b6570")
+                                       (tlsc/der-wrap 4 (tlsc/der-wrap 4 ed-seed)) (hx "0500"))))
+         (n (chk n "X509 PKCS#8 v1 rejects mismatched [1] publicKey" (is-err (x509/pkcs8-parse-der pk8-bad-pub))))
+         (n (chk n "X509 PKCS#8 v0 rejects trailing bytes" (is-err (x509/pkcs8-parse-der pk8-trail))))
+         (n (chk n "X509 PkRsaPss rejects PKCS#1 v1.5 rsa-sha256 signature"
+              (is-err (xver/x509-verify-signature "tbs" (xext/make-sigalg "1.2.840.113549.1.1.11" 'rsa-sha256 nil)
+                        "sig" (xext/PkRsaPss 12345 65537 2048 nil) 2048 nil)))))
     n))
 
 ;; Test X.509 hostname wildcard bypasses, null-byte CN injection, and CurveBall explicit EC params.

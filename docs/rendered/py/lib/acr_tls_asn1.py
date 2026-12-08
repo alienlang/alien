@@ -345,6 +345,8 @@ def acr_tls_asn1__map_spki(pk: xext.X509publickey) -> AcrTlsAsn1__X509PublicKey 
             else:
                 return acr_tls_asn1__make_x509publickey(sym("rsa"), nb, ei)
     elif False:
+        return None
+    elif False:
         if al_num_eq(al_len(k), pqc.mldsa_pk_len(lvl)):
             return acr_tls_asn1__make_x509publickey(pqc.mldsa_kind(lvl), k, 0)
         else:
@@ -394,11 +396,21 @@ def acr_tls_asn1__x509_parse_certificate(der: str) -> AcrTlsAsn1__X509Certificat
         na = xext.x509cert_not_after_unix(c)
         ext = xext.x509cert_extensions(c)
         nc = xext.x509extensions_name_constraints(ext)
+        mldsa_ku_bad = (lambda __xar_m_2: (
+            (
+                al_bool((not al_truthy(pqc.mldsa_ku_allowed_p(xext.x509extensions_key_usage_bits(ext)))))
+                if al_truthy(xext.x509extensions_has_key_usage_p(ext))
+                else None
+            )
+            if False
+            else None
+        ))(xext.x509cert_spki(c))
         if ((kind is None) or
             (key is None) or
             (nb < 0) or
             (na < 0) or
             (nb > na) or
+            al_truthy(mldsa_ku_bad) or
             al_truthy(xext.nameconstraints_present_p(nc)) or
             al_truthy(acr_tls_asn1__has_unhandled_critical_ext(xext.x509extensions_all_extensions(ext)))):
             return None
