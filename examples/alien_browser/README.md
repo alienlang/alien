@@ -28,8 +28,8 @@ python3 -m http.server 8088 --directory examples/alien_browser/web
 ```
 
 Two additional stripped zero-import Wasm32 profiles are also provided:
-- **Slim AML+Paint (`browser_wasm_slim.aln`):** `1.05 MB` raw (`427 KiB` gz), 3 exports.
-- **Ultra-Slim Binary AML & Security Core (`browser_wasm_core.aln`):** `566 KiB` raw (`228 KiB` gz), 4 exports.
+- **Slim AML+Paint (`browser_wasm_slim.aln`):** `1.04 MiB` raw (`420 KiB` gz), 3 exports.
+- **Ultra-Slim Binary AML & Security Core (`browser_wasm_core.aln`):** `534 KiB` raw (`220 KiB` gz), 4 exports.
 
 ## 1. Native CLI (`browser_cli.aln`)
 
