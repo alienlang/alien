@@ -71,6 +71,10 @@
 ;;;      the caller's frame pointer still verify. On AArch64 a reload of that marker [x28 + 224] (or of the sandbox
 ;;;      unwind record) through an FP/SIMD, acquire or register-offset load is refused or such an address too, while
 ;;;      plain-data TC words still load.
+;;;  13. Raw-pointer vector soft helpers (`rt_fma_soft_v2f64`, `rt_fma_soft_v4f32`, `rt_f16_widen_v`, `rt_f16_narrow_v`),
+;;;      3-arg boxed FMA (`rt_b_f64_fma`, `rt_b_f32_fma`), and returning pseudo-trap `rt_err_i64_msg` under --strict-unpriv:
+;;;      arbitrary integer/TC/retaddr/uninit pointers, OOB `rt_f16_widen_v` half selectors, and `rt_err_i64_msg` fail closed,
+;;;      while valid stack-scratch calls and compiled -O1/-O2 vectorized FMA programs pass with zero false rejects.
 ;;; Usage: ./tests/multi_target/irv_regress_test.aln (from the repository root, after make)
 
 (import sh :as sh)
@@ -646,7 +650,55 @@
             (funcall fr "(ldr-x 9 28 344) (movz 0 4096 0) (str-x 0 9 8)") "aarch64"
             "store through unknown-offset frame/TC pointer x9")
       (list "AArch64 plain-data TC words load into GPR and FP/SIMD registers"
-            (funcall fr "(ldr-d 0 28 232) (add-i 10 28 512) (ldar-x 9 10) (str-x 9 0 0)") "aarch64" ""))))
+            (funcall fr "(ldr-d 0 28 232) (add-i 10 28 512) (ldar-x 9 10) (str-x 9 0 0)") "aarch64" "")
+      (list "x86-64 rt_fma_soft_v2f64 forged integer pointer"
+            (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 80 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 0) "
+                 "(4 7 4096) (9 \"rt_fma_soft_v2f64\") (4 0 7) (1 4 5) (19 5) (21)))))")
+            "x86-64" "is not a known-offset frame pointer for rt_fma_soft_v2f64")
+      (list "x86-64 rt_fma_soft_v4f32 return-address overlap"
+            (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 80 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 0) "
+                 "(14 7 5 8) (9 \"rt_fma_soft_v4f32\") (4 0 7) (1 4 5) (19 5) (21)))))")
+            "x86-64" "overlaps protected frame header for rt_fma_soft_v4f32")
+      (list "x86-64 rt_f16_narrow_v thread-context pointer"
+            (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 80 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 0) "
+                 "(70 7 0) (9 \"rt_f16_narrow_v\") (4 0 7) (1 4 5) (19 5) (21)))))")
+            "x86-64" "thread-context pointer passed in rdi to rt_f16_narrow_v")
+      (list "x86-64 rt_f16_widen_v OOB half selector"
+            (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 80 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 0) (12 4 32) "
+                 "(14 7 5 -32) (98 7 0 0) (4 6 2) (9 \"rt_f16_widen_v\") (4 0 7) (1 4 5) (19 5) (21)))))")
+            "x86-64" "rt_f16_widen_v half selector in rsi is not proven in {0, 1}")
+      (list "x86-64 rt_fma_soft_v2f64/v4f32 and rt_f16_narrow_v valid stack scratch"
+            (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 80 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 0) (12 4 64) "
+                 "(14 7 5 -64) (98 7 0 0) (98 7 16 0) (98 7 32 0) (9 \"rt_fma_soft_v2f64\") (1 6 0) (97 0 6 0) "
+                 "(14 7 5 -64) (98 7 0 0) (98 7 16 0) (98 7 32 0) (9 \"rt_fma_soft_v4f32\") (97 0 0 0) "
+                 "(14 7 5 -64) (98 7 0 0) (98 7 16 0) (9 \"rt_f16_narrow_v\") (97 0 0 0) (4 0 7) (1 4 5) (19 5) (21)))))")
+            "x86-64" "")
+      (list "x86-64 rt_fma_soft_v2f64 returned rax retaddr overwrite rejected"
+            (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 80 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 0) (12 4 64) "
+                 "(14 7 5 -64) (98 7 0 0) (98 7 16 0) (98 7 32 0) (9 \"rt_fma_soft_v2f64\") (4 1 4702111234474983745) "
+                 "(3 0 72 1) (4 0 7) (1 4 5) (19 5) (21)))))")
+            "x86-64" "overlaps protected frame header/retaddr")
+      (list "x86-64 rt_fma_soft_v2f64 heap-pointer input lane rejected"
+            (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 1 80 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 1) (20 7) (12 4 96) "
+                 "(4 7 7) (4 6 7) (9 \"rt_b_cons\") (31 0 -8) (14 7 5 -80) (98 7 0 0) (98 7 16 0) (98 7 32 0) (3 5 -48 0) "
+                 "(9 \"rt_fma_soft_v2f64\") (4 0 7) (1 4 5) (19 5) (21)))))")
+            "x86-64" "reads an address spill into unmarked raw output for rt_fma_soft_v2f64")
+      (list "AArch64 rt_fma_soft_v2f64 x86-64-only scratch helper rejected"
+            (funcall fr "(add-i 0 29 0) (bl \"rt_fma_soft_v2f64\")") "aarch64"
+            "x86-64-only scratch helper on AArch64: rt_fma_soft_v2f64")
+      (list "x86-64 rt_f16_widen_v valid stack scratch + half 0/1"
+            (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 80 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 0) (12 4 32) "
+                 "(14 7 5 -32) (98 7 0 0) (163 6 6) (9 \"rt_f16_widen_v\") (14 7 5 -32) (98 7 0 0) (4 6 1) "
+                 "(9 \"rt_f16_widen_v\") (4 0 7) (1 4 5) (19 5) (21)))))")
+            "x86-64" "")
+      (list "x86-64 returning pseudo-trap rt_err_i64_msg rejected"
+            (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 80 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 0) "
+                 "(4 7 0) (9 \"rt_err_i64_msg\") (70 11 0) (4 0 999) (3 11 328 0) (1 4 5) (19 5) (21)))))")
+            "x86-64" "non-user-callable runtime routine: rt_err_i64_msg")
+      (list "x86-64 rt_b_f64_fma TC pointer in rdx rejected"
+            (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 80 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 0) "
+                 "(4 7 7) (4 6 7) (70 2 0) (9 \"rt_b_f64_fma\") (1 4 5) (19 5) (21)))))")
+            "x86-64" "thread-context pointer passed in rdx to rt_b_f64_fma"))))
 
 ;; Run every frame-link case through `--air-file --strict-unpriv` in `tmp`; true when each verdict and reason matches.
 (def- irvr-frame-lane ((cases (list (list str))) (tmp str) (i i64)) -> bool (!io !fs !fs-ro !exec !try)
@@ -713,7 +765,14 @@
                "  (if (fx>= i n) o (m32 (f32-vec-set o i (f32-fma (f32-vec-ref a i) 2.0 0.25)) a (fx+ i 1) n)))\n"
                "(def main () -> f64\n"
                "  (f64+ (f64-vec-ref (m64 (f64-vec-make 9 0.0) (f64-vec-make 9 1.5) (f64-vec-make 9 2.0) 0 9) 8)\n"
-               "        (f32-vec-ref (m32 (f32-vec-make 9 0.0) (f32-vec-make 9 1.5) 0 9) 8)))\n"))))
+               "        (f32-vec-ref (m32 (f32-vec-make 9 0.0) (f32-vec-make 9 1.5) 0 9) 8)))\n"))
+    (cons "f64-fma and f32-fma direct and first-class builtins"
+          (cat "(def- via3 ((f (fn (f64 f64 f64) f64)) (a f64) (b f64) (c f64)) -> f64 (funcall f a b c))\n"
+               "(def- sf64 ((a f64) (b f64) (c f64)) -> f64 (f64-fma a b c))\n"
+               "(def- sf32 ((a f64) (b f64) (c f64)) -> f64 (f32-fma a b c))\n"
+               "(def main () -> i64\n"
+               "  (fx+ (int (sf64 2.0 3.0 4.0)) (fx+ (int (sf32 2.0 3.0 4.0))\n"
+               "       (fx+ (int (via3 f64-fma 2.0 3.0 4.0)) (int (via3 f32-fma 2.0 3.0 4.0))))))\n"))))
 
 ;; `alien-ir-verify --file` (plus `--arch aarch64`) accepts each inline source of `cases`, written into `tmp`.
 (def- irvr-src-lane ((cases (list (pair str str))) (tmp str) (i i64)) -> bool (!io !fs !exec)
