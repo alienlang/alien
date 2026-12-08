@@ -901,8 +901,11 @@ pub fn xa_mpat_rev_items(stk0: Val, stk: Val) -> Val {
     }
 }
 
-/// Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field.
-pub fn xa_mpat_pc_nominal(p: Val, v: Val, sdx: Val, rem: Val, steps: Val, gid: Val, ctx: Val) -> Val {
+/// Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field. The fields read a
+/// value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
+/// checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
+/// newtype over the nominal); a struct's fields then read that narrowed value.
+pub fn xa_mpat_pc_nominal(p: Val, v: Val, sdx: Val, apri: Val, rem: Val, steps: Val, gid: Val, ctx: Val) -> Val {
     let stbl = nth(3, ctx);
     let hn = xa_mpat_hn(p);
     let args = tail(p);
@@ -918,9 +921,16 @@ pub fn xa_mpat_pc_nominal(p: Val, v: Val, sdx: Val, rem: Val, steps: Val, gid: V
         let gp = xa_mac_gensym(tail(hr));
         let rds = xa_mpat_vref_reads(nf, 1, v, None);
         let sds = if shit.is_none() {
-            xa_mpat_var_sds(nf, 1, head(gp), xa_mpat_mark(sdx, vec![sym("__xa_mty"), string_to_symbol(nth(0, vrec)), None, sym("variant")]), hn, stbl, None)
+            xa_mpat_var_sds(nf, 1, head(gp), xa_mpat_mark(sdx, vec![
+                sym("__xa_mty"),
+                string_to_symbol(nth(0, vrec)),
+                None,
+                sym("variant"),
+                string_to_symbol(hn),
+                apri
+            ]), hn, stbl, None)
         } else {
-            xa_mpat_vref_reads(nf, 1, sdx, None)
+            xa_mpat_vref_reads(nf, 1, xa_mpat_mark(sdx, vec![sym("__xa_mty"), string_to_symbol(hn), None, sym("struct"), string_to_symbol(hn), apri]), None)
         };
         let r = xa_mpat_pc_slots(args, 1, v, sdx, rds, sds, None, steps1, tail(gp));
         vec![xa_mpat_rev_items(nth(0, r), rem), nth(1, r), nth(2, r)]
@@ -1399,7 +1409,7 @@ pub fn xa_mpat_pc_pat(it: Val, rem: Val, steps: Val, outs: Val, gid: Val, ctx: V
     } else if (hn == "or") {
         panic!("{}", "Match error: internal: or pattern reached the probe compiler");
     } else {
-        let r = xa_mpat_pc_nominal(p, v, sdx, rem, steps, gid, ctx);
+        let r = xa_mpat_pc_nominal(p, v, sdx, (if al_truthy(&(top)) { nth(1, ctx) } else { None }), rem, steps, gid, ctx);
         vec![nth(0, r), nth(1, r), outs, nth(2, r)]
     }
 }

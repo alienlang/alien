@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 71 fns, 6 structs | 0 effectful]
+// [Alien pure view (rust) | 77 fns, 6 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -18,7 +18,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_h3_qpack {
-    // export: qpackentry, make-qpackentry, qpackentry-abs-idx, qpackentry-name, qpackentry-value, qpackentry-size, qpacksecref, make-qpacksecref, qpacksecref-ric, qpacksecref-min-ref, qpacktable, make-qpacktable, qpacktable-max-cap, qpacktable-peer-max-cap, qpacktable-cap, qpacktable-size, qpacktable-insert-count, qpacktable-dropped-count, qpacktable-known-received, qpacktable-max-blocked, qpacktable-entries, qpacktable-unacked, qpacktable-unacked-count, qpacktable-huff, qpackstreamres, qpackstreamres-tbl, qpackstreamres-rest, qpackstreamres-err, qpackencres, qpackencres-tbl, qpackencres-enc-insts, qpackencres-block, qpackencres-ric, qpackdecres, qpackdecres-status, qpackdecres-fields, qpackdecres-ric, qpackdecres-err, qpack-static-count, qpack-static-name, qpack-static-val, qpack-static-entry, qpack-static-find, qpack-encode-int, qpack-decode-int, qpack-encode-str, qpack-decode-str, qpack-entry-size, qpack-table-new, qpack-table-new-encoder, qpack-table-set-cap, qpack-table-insert, qpack-table-get-abs, qpack-table-find, qpack-table-blocked-count, qpack-encode-ric, qpack-decode-ric, qpack-enc-set-cap, qpack-enc-insert-name-ref, qpack-enc-insert-literal, qpack-enc-duplicate, qpack-enc-section-ack, qpack-enc-stream-cancel, qpack-enc-ic-inc, qpack-apply-encoder-stream, qpack-apply-decoder-stream, qpack-encode-field-section-static, qpack-decode-field-section-static, qpack-encode-section-dyn, qpack-encode-section-stream, qpack-decode-section-dyn
+    // export: qpackentry, make-qpackentry, qpackentry-abs-idx, qpackentry-name, qpackentry-value, qpackentry-size, qpacksecref, make-qpacksecref, qpacksecref-ric, qpacksecref-min-ref, qpacktable, make-qpacktable, qpacktable-max-cap, qpacktable-peer-max-cap, qpacktable-cap, qpacktable-size, qpacktable-insert-count, qpacktable-dropped-count, qpacktable-known-received, qpacktable-max-blocked, qpacktable-entries, qpacktable-unacked, qpacktable-unacked-count, qpacktable-huff, qpackstreamres, qpackstreamres-tbl, qpackstreamres-rest, qpackstreamres-err, qpackencres, qpackencres-tbl, qpackencres-enc-insts, qpackencres-block, qpackencres-ric, qpackdecres, qpackdecres-status, qpackdecres-fields, qpackdecres-ric, qpackdecres-err, qpack-static-count, qpack-static-name, qpack-static-val, qpack-static-entry, qpack-static-find, qpack-encode-int, qpack-decode-int, qpack-encode-str, qpack-decode-str, qpack-entry-size, qpack-table-new, qpack-table-new-encoder, qpack-table-set-cap, qpack-table-insert, qpack-table-get-abs, qpack-table-find, qpack-table-blocked-count, qpack-encode-ric, qpack-decode-ric, qpack-enc-set-cap, qpack-enc-insert-name-ref, qpack-enc-insert-literal, qpack-enc-duplicate, qpack-enc-section-ack, qpack-enc-stream-cancel, qpack-enc-ic-inc, qpack-enc-stream-need, qpack-apply-encoder-stream, qpack-apply-decoder-stream, qpack-encode-field-section-static, qpack-decode-field-section-static, qpack-encode-section-dyn, qpack-encode-section-stream, qpack-decode-section-dyn
 
     use acr_huff as huff;
 
@@ -1083,50 +1083,262 @@ pub mod acr_h3_qpack {
         qpack_encode_int(0, 6, inc)
     }
 
-    /// True when a prefix integer starting at off is merely truncated (more stream bytes may complete it).
+    /// Walk continuation bytes to distinguish truncation from shift overflow or value > max-val.
     // local
-    fn int_truncated_p(s: String, off: i64, n: i64) -> bool {
-        let lim = s.len();
-        if (off >= lim) {
-            true
-        } else {
-            let maxp = al_wrap((al_wrap((1 << (n & 63))) - 1));
-            if ((al_at(s, off) & maxp) < maxp) {
-                None
-            } else {
-                int_trunc_loop(s, al_wrap((off + 1)), 0)
-            }
-        }
-    }
-
-    /// Walk continuation bytes to distinguish truncation from shift/value overflow.
-    // local
-    fn int_trunc_loop(s: String, off: i64, shift: i64) -> bool {
-        if (shift > 49) {
+    fn int_trunc_loop(s: String, off: i64, acc: i64, shift: i64, max_val: i64) -> bool {
+        if ((shift > 49) || (acc > max_val)) {
             None
         } else if (off >= s.len()) {
             true
         } else if (al_at(s, off) < 128) {
             None
         } else {
-            int_trunc_loop(s, al_wrap((off + 1)), al_wrap((shift + 7)))
+            let next_acc = al_wrap((acc + al_wrap(((al_at(s, off) & 127) << (shift & 63)))));
+            if ((next_acc < 0) || (next_acc > max_val)) {
+                None
+            } else {
+                int_trunc_loop(s, al_wrap((off + 1)), next_acc, al_wrap((shift + 7)), max_val)
+            }
         }
     }
 
-    /// True when a string literal starting at off is merely truncated (header or payload incomplete).
+    /// True when a prefix integer starting at off is truncated and can still decode <= max-val.
     // local
-    fn str_truncated_p(s: String, off: i64, n: i64) -> bool {
-        if (off >= s.len()) {
+    fn int_truncated_bounded_p(s: String, off: i64, n: i64, max_val: i64) -> bool {
+        let lim = s.len();
+        if (max_val < 0) {
+            None
+        } else if (off >= lim) {
+            true
+        } else {
+            let maxp = al_wrap((al_wrap((1 << (n & 63))) - 1));
+            if (((al_at(s, off) & maxp) < maxp) || (maxp > max_val)) {
+                None
+            } else {
+                int_trunc_loop(s, al_wrap((off + 1)), maxp, 0, max_val)
+            }
+        }
+    }
+
+    /// True when a prefix integer starting at off is merely truncated (more stream bytes may complete it).
+    // local
+    fn int_truncated_p(s: String, off: i64, n: i64) -> bool {
+        int_truncated_bounded_p(s, off, n, qint_max())
+    }
+
+    /// True when a string literal starting at off is truncated and its declared length fits in max-len.
+    // local
+    fn str_truncated_p(s: String, off: i64, n: i64, max_len: i64) -> bool {
+        if (max_len < 0) {
+            None
+        } else if (off >= s.len()) {
             true
         } else {
             let r = qpack_decode_int(s, off, n);
             if r.is_none() {
-                int_truncated_p(s, off, n)
+                int_truncated_bounded_p(s, off, n, max_len)
             } else {
-                (
-                    (head(r) >= 0) &&
-                    ((head(r) <= hard_max_table_cap()) && (head(r) > al_wrap((s.len() - tail(r)))))
+                ((head(r) >= 0) && ((head(r) <= max_len) && (head(r) > al_wrap((s.len() - tail(r))))))
+            }
+        }
+    }
+
+    /// Resolve a QPACK encoder name reference: fixed table when is-st, else relative dynamic index; nil if invalid.
+    // local
+    fn enc_ref_name(tbl: QpackTable, is_st: bool, idx: i64) -> Option<String> {
+        if al_truthy(&(is_st)) {
+            if ((idx < 0) || (idx >= 99)) {
+                None
+            } else {
+                qpack_static_name(idx)
+            }
+        } else {
+            let e = qpack_table_get_abs(tbl, al_wrap((al_wrap((qpacktable_insert_count(tbl) - 1)) - idx)));
+            if e.is_none() {
+                None
+            } else {
+                qpackentry_name(e)
+            }
+        }
+    }
+
+    /// Minimum total buffer length needed for a string literal at off (plus tail following bytes),
+    /// 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+    // local
+    fn str_need_bytes(s: String, off: i64, n: i64, max_len: i64, tail_2: i64) -> i64 {
+        let slen = s.len();
+        if (max_len < 0) {
+            -1
+        } else if (off >= slen) {
+            al_wrap((off + al_wrap((1 + tail_2))))
+        } else {
+            let r = qpack_decode_int(s, off, n);
+            if r.is_none() {
+                if al_truthy(&(int_truncated_bounded_p(s, off, n, max_len))) {
+                    al_wrap((slen + 1))
+                } else {
+                    -1
+                }
+            } else {
+                let dlen = head(r);
+                let start = tail(r);
+                if ((dlen < 0) || (dlen > max_len)) {
+                    -1
+                } else {
+                    let need = al_wrap((al_wrap((start + dlen)) + tail_2));
+                    if (need > slen) {
+                        need
+                    } else {
+                        0
+                    }
+                }
+            }
+        }
+    }
+
+    /// Minimum total bytes required before the pending encoder stream instruction at offset 0 of buf
+    /// can complete: returns > len(buf) when more bytes are needed, 0 when ready to decode, or -1 on error 513.
+    pub fn qpack_enc_stream_need(tbl: QpackTable, buf: String) -> i64 {
+        let slen = buf.len();
+        if (slen == 0) {
+            0
+        } else {
+            let b = al_at(buf, 0);
+            let cap = qpacktable_cap(tbl);
+            if ((b & 128) == 128) {
+                if (cap < 32) {
+                    -1
+                } else {
+                    let is_st = ((b & 64) == 64);
+                    let ri = qpack_decode_int(buf, 0, 6);
+                    if ri.is_none() {
+                        if al_truthy(&(int_truncated_bounded_p(buf, 0, 6, (if al_truthy(&(is_st)) { 98 } else { al_wrap((qpacktable_insert_count(tbl) - 1)) })))) {
+                            al_wrap((slen + 1))
+                        } else {
+                            -1
+                        }
+                    } else {
+                        let nm = enc_ref_name(tbl, is_st, head(ri));
+                        if nm.is_none() {
+                            -1
+                        } else {
+                            str_need_bytes(buf, tail(ri), 7, al_wrap((al_wrap((cap - 32)) - nm.len())), 0)
+                        }
+                    }
+                }
+            } else if ((b & 192) == 64) {
+                let name_max = al_wrap((cap - 32));
+                let nn = str_need_bytes(buf, 0, 5, name_max, 1);
+                if (!(nn == 0)) {
+                    nn
+                } else {
+                    let rn = qpack_decode_str(buf, 0, 5, true, qpacktable_huff(tbl), name_max);
+                    if rn.is_none() {
+                        -1
+                    } else {
+                        str_need_bytes(buf, tail(rn), 7, al_wrap((name_max - head(rn).len())), 0)
+                    }
+                }
+            } else if ((b & 224) == 32) {
+                let rc = qpack_decode_int(buf, 0, 5);
+                if rc.is_none() {
+                    if al_truthy(&(int_truncated_bounded_p(buf, 0, 5, qpacktable_max_cap(tbl)))) {
+                        al_wrap((slen + 1))
+                    } else {
+                        -1
+                    }
+                } else if ((head(rc) < 0) || (head(rc) > qpacktable_max_cap(tbl))) {
+                    -1
+                } else {
+                    0
+                }
+            } else {
+                let rd = qpack_decode_int(buf, 0, 5);
+                if rd.is_none() {
+                    if al_truthy(&(int_truncated_bounded_p(buf, 0, 5, al_wrap((qpacktable_insert_count(tbl) - 1))))) {
+                        al_wrap((slen + 1))
+                    } else {
+                        -1
+                    }
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// Apply Insert With Name Reference (1Txxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+    // local
+    fn enc_inst_name_ref(tbl: QpackTable, s: String, off: i64, is_st: bool) -> (i64, (QpackTable, i64)) {
+        let cap = qpacktable_cap(tbl);
+        let ht = qpacktable_huff(tbl);
+        if (cap < 32) {
+            cons(2, cons(tbl, off))
+        } else {
+            let ri = qpack_decode_int(s, off, 6);
+            if ri.is_none() {
+                cons(
+                    if al_truthy(&(int_truncated_bounded_p(s, off, 6, (if al_truthy(&(is_st)) { 98 } else { al_wrap((qpacktable_insert_count(tbl) - 1)) })))) {
+                        1
+                    } else {
+                        2
+                    },
+                    cons(tbl, off)
                 )
+            } else {
+                let nm = enc_ref_name(tbl, is_st, head(ri));
+                if nm.is_none() {
+                    cons(2, cons(tbl, off))
+                } else {
+                    let val_max = al_wrap((al_wrap((cap - 32)) - nm.len()));
+                    if (val_max < 0) {
+                        cons(2, cons(tbl, off))
+                    } else {
+                        let rv = qpack_decode_str(s, tail(ri), 7, true, ht, val_max);
+                        if rv.is_none() {
+                            cons((if al_truthy(&(str_truncated_p(s, tail(ri), 7, val_max))) { 1 } else { 2 }), cons(tbl, off))
+                        } else {
+                            let t2 = qpack_table_insert(tbl, nm, head(rv));
+                            if t2.is_none() {
+                                cons(2, cons(tbl, off))
+                            } else {
+                                cons(0, cons(t2, tail(rv)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply Insert With Literal Name (01Hxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+    // local
+    fn enc_inst_lit_name(tbl: QpackTable, s: String, off: i64) -> (i64, (QpackTable, i64)) {
+        let name_max = al_wrap((qpacktable_cap(tbl) - 32));
+        let ht = qpacktable_huff(tbl);
+        if (name_max < 0) {
+            cons(2, cons(tbl, off))
+        } else {
+            let rn = qpack_decode_str(s, off, 5, true, ht, name_max);
+            if rn.is_none() {
+                cons((if al_truthy(&(str_truncated_p(s, off, 5, name_max))) { 1 } else { 2 }), cons(tbl, off))
+            } else {
+                let val_max = al_wrap((name_max - head(rn).len()));
+                if (val_max < 0) {
+                    cons(2, cons(tbl, off))
+                } else {
+                    let rv = qpack_decode_str(s, tail(rn), 7, true, ht, val_max);
+                    if rv.is_none() {
+                        cons((if al_truthy(&(str_truncated_p(s, tail(rn), 7, val_max))) { 1 } else { 2 }), cons(tbl, off))
+                    } else {
+                        let t2 = qpack_table_insert(tbl, head(rn), head(rv));
+                        if t2.is_none() {
+                            cons(2, cons(tbl, off))
+                        } else {
+                            cons(0, cons(t2, tail(rv)))
+                        }
+                    }
+                }
             }
         }
     }
@@ -1136,63 +1348,17 @@ pub mod acr_h3_qpack {
     // local
     fn enc_inst_step(tbl: QpackTable, s: String, off: i64) -> (i64, (QpackTable, i64)) {
         let b = al_at(s, off);
-        let ht = qpacktable_huff(tbl);
-        let cap = qpacktable_cap(tbl);
         if ((b & 128) == 128) {
-            let is_st = ((b & 64) == 64);
-            let ri = qpack_decode_int(s, off, 6);
-            if ri.is_none() {
-                cons((if al_truthy(&(int_truncated_p(s, off, 6))) { 1 } else { 2 }), cons(tbl, off))
-            } else {
-                let rv = qpack_decode_str(s, tail(ri), 7, true, ht, cap);
-                if rv.is_none() {
-                    cons((if al_truthy(&(str_truncated_p(s, tail(ri), 7))) { 1 } else { 2 }), cons(tbl, off))
-                } else {
-                    let nm = if al_truthy(&(is_st)) {
-                        (if ((head(ri) < 0) || (head(ri) >= 99)) { None } else { qpack_static_name(head(ri)) })
-                    } else {
-                        {
-                            let e = qpack_table_get_abs(tbl, al_wrap((al_wrap((qpacktable_insert_count(tbl) - 1)) - head(ri))));
-                            if e.is_none() {
-                                None
-                            } else {
-                                qpackentry_name(e)
-                            }
-                        }
-                    };
-                    if nm.is_none() {
-                        cons(2, cons(tbl, off))
-                    } else {
-                        let t2 = qpack_table_insert(tbl, nm, head(rv));
-                        if t2.is_none() {
-                            cons(2, cons(tbl, off))
-                        } else {
-                            cons(0, cons(t2, tail(rv)))
-                        }
-                    }
-                }
-            }
+            enc_inst_name_ref(tbl, s, off, ((b & 64) == 64))
         } else if ((b & 192) == 64) {
-            let rn = qpack_decode_str(s, off, 5, true, ht, cap);
-            if rn.is_none() {
-                cons((if al_truthy(&(str_truncated_p(s, off, 5))) { 1 } else { 2 }), cons(tbl, off))
-            } else {
-                let rv = qpack_decode_str(s, tail(rn), 7, true, ht, cap);
-                if rv.is_none() {
-                    cons((if al_truthy(&(str_truncated_p(s, tail(rn), 7))) { 1 } else { 2 }), cons(tbl, off))
-                } else {
-                    let t2 = qpack_table_insert(tbl, head(rn), head(rv));
-                    if t2.is_none() {
-                        cons(2, cons(tbl, off))
-                    } else {
-                        cons(0, cons(t2, tail(rv)))
-                    }
-                }
-            }
+            enc_inst_lit_name(tbl, s, off)
         } else if ((b & 224) == 32) {
             let rc = qpack_decode_int(s, off, 5);
             if rc.is_none() {
-                cons((if al_truthy(&(int_truncated_p(s, off, 5))) { 1 } else { 2 }), cons(tbl, off))
+                cons(
+                    (if al_truthy(&(int_truncated_bounded_p(s, off, 5, qpacktable_max_cap(tbl)))) { 1 } else { 2 }),
+                    cons(tbl, off)
+                )
             } else {
                 let t2 = qpack_table_set_cap(tbl, head(rc));
                 if t2.is_none() {
@@ -1204,7 +1370,14 @@ pub mod acr_h3_qpack {
         } else {
             let rd = qpack_decode_int(s, off, 5);
             if rd.is_none() {
-                cons((if al_truthy(&(int_truncated_p(s, off, 5))) { 1 } else { 2 }), cons(tbl, off))
+                cons(
+                    if al_truthy(&(int_truncated_bounded_p(s, off, 5, al_wrap((qpacktable_insert_count(tbl) - 1))))) {
+                        1
+                    } else {
+                        2
+                    },
+                    cons(tbl, off)
+                )
             } else {
                 let e = qpack_table_get_abs(tbl, al_wrap((al_wrap((qpacktable_insert_count(tbl) - 1)) - head(rd))));
                 if e.is_none() {

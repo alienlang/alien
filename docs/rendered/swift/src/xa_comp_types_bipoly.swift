@@ -76,7 +76,7 @@ private func xaGtypEvalBiPolyActor(_ hn: Any?, _ argc: Any?, _ arg_vals: Any?, _
         if (t0 == nil || t0 == "__err__" || t0 == "future") {
             return (nil, dyn)
         } else if xaGtypTpRefKind(t0) == "future" {
-            return ((state[10] != nil ? xaGtypTpElem(t0, "#v") : nil), dyn)
+            return xaGtypVecrefNegChk(hn, t0, nil, state, ((state[10] != nil ? xaGtypTpElem(t0, "#v") : nil), dyn))
         } else if (pairp(t0) && t0.0 == "g" && nth(1, t0) == "future" && xaListLen(nth(2, t0)) == 1) {
             return (xaGtypResolveEval((nth(2, t0)).0, dyn.0, nil), dyn)
         } else if (pairp(t0) && t0.0 == "uv") {
@@ -378,7 +378,13 @@ private func xaGtypEvalBiPolyCaar(_ hn: Any?, _ argc: Any?, _ arg_vals: Any?, _ 
         if xaGtypTpRefKind(t1) == "nil" {
             return ("nil", dyn)
         } else {
-            return ((state[10] != nil ? xaGtypMkOpt(xaGtypTpElem(t1, "#0")) : nil), dyn)
+            return xaGtypVecrefNegChk(
+                hn,
+                t1,
+                nil,
+                state,
+                ((state[10] != nil ? xaGtypMkOpt(xaGtypTpElem(t1, "#0")) : nil), dyn)
+            )
         }
     } else if (hn == "member" &&
         argc == 2 &&
@@ -390,7 +396,13 @@ private func xaGtypEvalBiPolyCaar(_ hn: Any?, _ argc: Any?, _ arg_vals: Any?, _ 
         if xaGtypTpRefKind(t1) == "nil" {
             return ("nil", dyn)
         } else {
-            return ((state[10] != nil ? xaGtypMkOpt(xaGtypTpDerived(t1, "#m", "pair")) : nil), dyn)
+            return xaGtypVecrefNegChk(
+                hn,
+                t1,
+                nil,
+                state,
+                ((state[10] != nil ? xaGtypMkOpt(xaGtypTpDerived(t1, "#m", "pair")) : nil), dyn)
+            )
         }
     } else {
         return nil
@@ -535,7 +547,7 @@ private func xaGtypEvalBiPolyMap(_ hn: Any?, _ argc: Any?, _ args_orig: Any?, _ 
     } else if ((hn == "map-get" || hn == "get") && argc == 2) {
         let tm = xaGtypDeref(nth(0, arg_vals), dyn.0)
         if xaGtypTpRefKind(tm) == "map" {
-            return ((state[10] != nil ? xaGtypTpElem(tm, "#v") : nil), dyn)
+            return xaGtypVecrefNegChk(hn, tm, nil, state, ((state[10] != nil ? xaGtypTpElem(tm, "#v") : nil), dyn))
         } else if (pairp(tm) && tm.0 == "m" && nth(1, tm) == "map" && xaListLen(nth(2, tm)) == 2) {
             let mk0 = xaGtypDeref(nth(0, nth(2, tm)), dyn.0)
             let ek = (mk0 == "__het__" ? nil : mk0)
@@ -595,6 +607,7 @@ private func xaGtypEvalBiPolyMap(_ hn: Any?, _ argc: Any?, _ args_orig: Any?, _ 
         let dyn2 = xaGtypChkArgPairs(hn, arg_vals, [mexp], state, dyn1)
         let rk = xaGtypResolveEval(uk, dyn2.0, nil)
         if ((xaGtypOwnUvOrNil(rk, gid)) == nil || rk == "__het__") {
+            let _n = xaGtypVecrefNegChk(hn, xaGtypDeref(arg_vals.0, dyn.0), nil, state, (nil, dyn2))
             return ("list", dyn2)
         } else {
             return (["g", "list", [rk]], dyn2)
@@ -2962,6 +2975,7 @@ func xaGtypBindMvletSlots(_ vars: Any?, _ ts: Any?, _ env: Any?, _ state: Any?, 
                 return xaGtypBindMvletSlots(vars.1, rts, xaGtypEnvPut(nm, declt, env), state, dyn)
             } else {
                 let _bc = xaGtrecChkBinderCast(st, declt, dyn.0, "bind binder")
+                let _nt = xaNtGchkRefined(st, declt, state, dyn)
                 let ur = xaGtypUnifyOne(st, declt, dyn)
                 if ur.0 != nil {
                     let dyn1 = ur.1
@@ -3003,6 +3017,7 @@ func xaGtypBindMvletAny(_ vars: Any?, _ prod: Any?, _ env: Any?, _ state: Any?, 
             let _v = xaGtypValidateBinderType(rawt, state)
             let declt = xaGtypRawEval(rawt, state[7], st0, nil)
             let _rc = (prod == "__err__" ? true : xaGtrecChkBinderCast(nil, declt, dyn.0, "bind binder"))
+            let _nt = (prod == "__err__" ? true : xaNtGchkRefined(nil, declt, state, dyn))
             let _c = ((!(prod == "__err__") && xaGtypEffCastBadP(declt, dyn.0) != nil) ? fatalError("Type error in " + state[0] + ": bind/mv-let binder " + nm + " expected " + xaGtypFmtEval(declt, dyn.0, nil) + ", got any") : true)
             return xaGtypBindMvletAny(vars.1, prod, xaGtypEnvPut(nm, declt, env), state, dyn)
         } else {
@@ -3173,7 +3188,8 @@ func xaGtypScopeEvars(_ state: Any?) -> Any? {
 /// Checks a higher-order call (`funcall`, local fn variable, or direct expression call) against a callee type: exact
 /// arity for every `("fn" ...)` term, argument types (fitting list/vector literals as direct calls do via
 /// `xa-gtyp-lit-args`), effect bounds, and bidirectional checking of literal lambda arguments. An unknown or bare `fn`
-/// callee checks nothing, so an argument owing a negative effect obligation is refused (`xa-gtyp-chk-any-args`).
+/// callee checks nothing, so an argument owing a negative effect obligation is refused (`xa-gtyp-chk-any-args`), and a
+/// `functionp`-refined type parameter whose instance owes one is not called at all (`xa-gtyp-tp-fn-neg-chk`).
 func xaGtypCallFnType(_ callee: Any?, _ ftype: Any?, _ arg_vals: Any?, _ args_orig: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     let ft = xaGtypDeref(ftype, dyn.0)
     if (ft == nil || ft == "fn" || ft == "__err__") {
@@ -3187,6 +3203,7 @@ func xaGtypCallFnType(_ callee: Any?, _ ftype: Any?, _ arg_vals: Any?, _ args_or
         if (state[10] != nil && pairp(arg_vals)) {
             fatalError("Type error in " + state[0] + ": cannot call functionp-refined type parameter " + callee + " of type " + xaGtypFmtEval(ft, dyn.0, nil) + " with arguments under --strict-types")
         } else {
+            let _ng = xaGtypTpFnNegChk(callee, ft, state, dyn.0)
             let _sl = xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
             return ((state[10] != nil ? xaGtypTpElem(ft, "#r") : nil), xaGtypChkAnyArgs(callee, arg_vals, state, dyn))
         }
@@ -3557,15 +3574,17 @@ func xaGtypChkPureHoIdxs(_ hn: Any?, _ pidxs: Any?, _ arg_vals: Any?, _ state: A
     }
 }
 
-/// Checks the arguments `avs` (source forms `aos`) of `(apply f a1 ... an xs)` against `f`'s parameter types `ps` as a
-/// direct call would (`xa-gtyp-chk-apply-each-claim`): `apply` hands them over unchecked and its result is typed from
-/// `ps` themselves, so a positional argument meets the parameter it fills, and every element the spread list `xs`
-/// may hold meets each parameter it may fill (`xa-gtyp-chk-apply-rest-claims`). Returns the updated `dyn`.
-func xaGtypChkApplyClaims(_ avs: Any?, _ aos: Any?, _ ps: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
+/// Checks the arguments `avs` (source forms `aos`) of `(apply f a1 ... an xs)`, or of `(spawn f xs)`, against `f`'s
+/// parameter types `ps` as a direct call would (`xa-gtyp-chk-apply-each-claim`): builtin `hn` hands them over
+/// unchecked (`apply` types its result from `ps` themselves), so a positional argument meets the parameter it fills, and
+/// every element the spread list `xs` may hold meets each parameter it may fill (`xa-gtyp-chk-apply-rest-claims`).
+/// Returns the updated `dyn`.
+func xaGtypChkApplyClaims(_ hn: Any?, _ avs: Any?, _ aos: Any?, _ ps: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     if (avs == nil || ps == nil) {
         return dyn
     } else if avs.1 == nil {
         return xaGtypChkApplyRestClaims(
+            hn,
             xaGtypDeref(avs.0, dyn.0),
             (pairp(aos) ? aos.0 : nil),
             ps,
@@ -3575,20 +3594,21 @@ func xaGtypChkApplyClaims(_ avs: Any?, _ aos: Any?, _ ps: Any?, _ env: Any?, _ s
         )
     } else {
         return xaGtypChkApplyClaims(
+            hn,
             avs.1,
             (pairp(aos) ? aos.1 : nil),
             ps.1,
             env,
             state,
-            xaGtypChkClaimArg(avs.0, ps.0, state, dyn)
+            xaGtypChkClaimArg(hn, avs.0, ps.0, state, dyn)
         )
     }
 }
 
-/// Checks one `apply` argument type `ta` (nil when unknown) against the parameter type `tk` it fills
+/// Checks one argument type `ta` (nil when unknown) that builtin `hn` passes to the parameter type `tk` it fills
 /// (`xa-gtyp-chk-apply-each-claim`).
-func xaGtypChkClaimArg(_ ta: Any?, _ tk: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
-    return xaGtypChkApplyEachClaim([ta], tk, state, dyn)
+func xaGtypChkClaimArg(_ hn: Any?, _ ta: Any?, _ tk: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
+    return xaGtypChkApplyEachClaim(hn, [ta], tk, state, dyn)
 }
 
 /// `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
@@ -3596,87 +3616,116 @@ func xaGtypChkClaimArg(_ ta: Any?, _ tk: Any?, _ state: Any?, _ dyn: Any?) -> An
 /// `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
 /// recorded element types may put any of them anywhere, an element-less one owing obligations (slot 3) may put any of
 /// them or an unknown value anywhere, a union or `(? L)` may be any of its lists, and any other list holds elements of
-/// unknown type.
-func xaGtypChkApplyRestClaims(_ lt: Any?, _ lo: Any?, _ ps: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
+/// unknown type (a refined type parameter owing an obligation is refused there, `xa-gtyp-vecref-neg-chk`).
+func xaGtypChkApplyRestClaims(_ hn: Any?, _ lt: Any?, _ lo: Any?, _ ps: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     if (ps == nil || lt == "nil" || xaGtypTpRefKind(lt) == "nil") {
         return dyn
     } else if xaGtypOrP(lt) != nil {
-        return xaGtypChkApplyRestOr(nth(1, lt), ps, env, state, dyn)
+        return xaGtypChkApplyRestOr(hn, nth(1, lt), ps, env, state, dyn)
     } else if (pairp(lt) && lt.0 == "?") {
-        return xaGtypChkApplyRestClaims(xaGtypDeref(nth(1, lt), dyn.0), nil, ps, env, state, dyn)
+        return xaGtypChkApplyRestClaims(hn, xaGtypDeref(nth(1, lt), dyn.0), nil, ps, env, state, dyn)
     } else if (pairp(lo) &&
         symbolp(lo.0) &&
         xaBiName(String(lo.0)) == "list" &&
         xaGtypBuiltinHeadP(String(lo.0), env, state) != nil &&
         xaProperListP(lo) != nil) {
-        return xaGtypChkApplyLitClaims(lo.1, ps, env, state, dyn)
+        return xaGtypChkApplyLitClaims(hn, lo.1, ps, env, state, dyn)
     } else if (pairp(lt) && lt.0 == "tp") {
-        return xaGtypChkApplySameClaims([(state[10] != nil ? xaGtypTpElem(lt, "#e") : nil)], ps, state, dyn)
+        let _n = (state[10] != nil ? true : xaGtypVecrefNegChk(hn, lt, nil, state, (nil, dyn)))
+        return xaGtypChkApplySameClaims(
+            hn,
+            [(state[10] != nil ? xaGtypTpElem(lt, "#e") : nil)],
+            ps,
+            state,
+            dyn
+        )
     } else if (pairp(lt) && lt.0 == "g" && nth(1, lt) == "pair" && xaListLen(nth(2, lt)) == 2) {
-        let dyn1 = xaGtypChkClaimArg(nth(0, nth(2, lt)), ps.0, state, dyn)
-        return xaGtypChkApplyRestClaims(xaGtypDeref(nth(1, nth(2, lt)), dyn1.0), nil, ps.1, env, state, dyn1)
+        let dyn1 = xaGtypChkClaimArg(hn, nth(0, nth(2, lt)), ps.0, state, dyn)
+        return xaGtypChkApplyRestClaims(
+            hn,
+            xaGtypDeref(nth(1, nth(2, lt)), dyn1.0),
+            nil,
+            ps.1,
+            env,
+            state,
+            dyn1
+        )
     } else if (pairp(lt) && lt.0 == "g" && nth(1, lt) == "list" && xaListLen(nth(2, lt)) == 1) {
-        return xaGtypChkApplySameClaims([(nth(2, lt)).0], ps, state, dyn)
+        return xaGtypChkApplySameClaims(hn, [(nth(2, lt)).0], ps, state, dyn)
     } else if (pairp(lt) && lt.0 == "h" && nth(1, lt) == "list" && pairp(xaNthSafe(2, lt))) {
-        return xaGtypChkApplySameClaims(nth(2, lt), ps, state, dyn)
+        return xaGtypChkApplySameClaims(hn, nth(2, lt), ps, state, dyn)
     } else if (pairp(lt) && lt.0 == "h" && pairp(xaGtypHetObl(lt))) {
-        return xaGtypChkApplySameClaims((nil, xaGtypHetObl(lt)), ps, state, dyn)
+        return xaGtypChkApplySameClaims(hn, (nil, xaGtypHetObl(lt)), ps, state, dyn)
     } else {
-        return xaGtypChkApplySameClaims([nil], ps, state, dyn)
+        return xaGtypChkApplySameClaims(hn, [nil], ps, state, dyn)
     }
 }
 
-/// `xa-gtyp-chk-apply-rest-claims` for each member type of a spread list union `ms`, any of which `apply` may spread.
-func xaGtypChkApplyRestOr(_ ms: Any?, _ ps: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
+/// `xa-gtyp-chk-apply-rest-claims` for each member type of a spread list union `ms`, any of which `hn` may spread.
+func xaGtypChkApplyRestOr(_ hn: Any?, _ ms: Any?, _ ps: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     if ms == nil {
         return dyn
     } else {
         return xaGtypChkApplyRestOr(
+            hn,
             ms.1,
             ps,
             env,
             state,
-            xaGtypChkApplyRestClaims(xaGtypDeref(ms.0, dyn.0), nil, ps, env, state, dyn)
+            xaGtypChkApplyRestClaims(hn, xaGtypDeref(ms.0, dyn.0), nil, ps, env, state, dyn)
         )
     }
 }
 
 /// Types each element form of a literal spread list in `env` and checks it against the parameter it fills.
-func xaGtypChkApplyLitClaims(_ es: Any?, _ ps: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
+func xaGtypChkApplyLitClaims(_ hn: Any?, _ es: Any?, _ ps: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     if (es == nil || ps == nil) {
         return dyn
     } else {
         let er = xaGtypEval(es.0, env, nil, state, dyn)
-        return xaGtypChkApplyLitClaims(es.1, ps.1, env, state, xaGtypChkClaimArg(er.0, ps.0, state, er.1))
+        return xaGtypChkApplyLitClaims(
+            hn,
+            es.1,
+            ps.1,
+            env,
+            state,
+            xaGtypChkClaimArg(hn, er.0, ps.0, state, er.1)
+        )
     }
 }
 
 /// Checks every possible spread-list element type in `ets` (nil when unknown) against every parameter in `ps`.
-func xaGtypChkApplySameClaims(_ ets: Any?, _ ps: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
+func xaGtypChkApplySameClaims(_ hn: Any?, _ ets: Any?, _ ps: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     if ps == nil {
         return dyn
     } else {
-        return xaGtypChkApplySameClaims(ets, ps.1, state, xaGtypChkApplyEachClaim(ets, ps.0, state, dyn))
+        return xaGtypChkApplySameClaims(
+            hn,
+            ets,
+            ps.1,
+            state,
+            xaGtypChkApplyEachClaim(hn, ets, ps.0, state, dyn)
+        )
     }
 }
 
-/// Checks the possible types `ets` (nil when unknown) of the value `apply` passes to a parameter of type `tk`, as a
-/// direct call checks its argument. A parameter making a definite effect claim (`xa-gtyp-eff-claim-p`), or under
+/// Checks the possible types `ets` (nil when unknown) of the value builtin `hn` passes to a parameter of type `tk`, as
+/// a direct call checks its argument. A parameter making a definite effect claim (`xa-gtyp-eff-claim-p`), or under
 /// `--strict-types` carrying a typed `(pid M)` protocol (`xa-gtyp-type-has-typed-pid-p`, including through generic
 /// struct/ADT fields) or a `fn` type (`xa-gtyp-type-has-fn-p`), is unified with each of them and raises the direct
 /// call's type error on a mismatch, and so is every one of them that owes a negative effect obligation
 /// (`xa-gtyp-eff-claim-neg-p`). Any other value is unified with the parameter in turn (`xa-gtyp-apply-soft-loop`),
 /// so its open variables, such as the `A` of `(def (id A) ((x A)) -> A x)`, are bound to the types they receive:
 /// `(apply id (list r))` then types as `r` does, never as an open variable a later use could claim as `(Router !pure)`.
-func xaGtypChkApplyEachClaim(_ ets: Any?, _ tk: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
-    let _bs = xaGtypChkApplySinks(ets, tk, state, dyn)
+func xaGtypChkApplyEachClaim(_ hn: Any?, _ ets: Any?, _ tk: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
+    let _bs = xaGtypChkApplySinks(hn, ets, tk, state, dyn)
     let sp = state[10]
     if (xaGtypEffClaimP([tk], dyn.0, 0) != nil ||
         (sp != nil && (xaGtypTypeHasTypedPidP(tk, dyn.0) != nil || xaGtypTypeHasFnP(tk, dyn.0) != nil))) {
-        return xaGtypChkApplyHardLoop(ets, tk, state, dyn)
+        return xaGtypChkApplyHardLoop(hn, ets, tk, state, dyn)
     } else {
         let neg = xaGtypApplyNegEts(ets, dyn.0, true, nil)
-        let dyn1 = (neg == nil ? dyn : xaGtypChkApplyHardLoop(neg, tk, state, dyn))
+        let dyn1 = (neg == nil ? dyn : xaGtypChkApplyHardLoop(hn, neg, tk, state, dyn))
         let rest = (neg == nil ? ets : xaGtypApplyNegEts(ets, dyn.0, nil, nil))
         return xaGtypApplySoftLoop(rest, tk, dyn1, dyn1, sp)
     }
@@ -3696,19 +3745,19 @@ func xaGtypApplyNegEts(_ ets: Any?, _ subst: Any?, _ want: Any?, _ acc: Any?) ->
     }
 }
 
-/// Rejects an `apply` value of `ets` that would fill a bottom slot of the parameter type `tk`
+/// Rejects a value of `ets` that builtin `hn` would pass into a bottom slot of the parameter type `tk`
 /// (`xa-gtyp-chk-bot-sinks`); returns nil when none does.
-func xaGtypChkApplySinks(_ ets: Any?, _ tk: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
+func xaGtypChkApplySinks(_ hn: Any?, _ ets: Any?, _ tk: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     if ets == nil {
         return nil
     } else {
-        let _bs = xaGtypChkBotSinks("apply", [ets.0], [tk], state, dyn)
-        return xaGtypChkApplySinks(ets.1, tk, state, dyn)
+        let _bs = xaGtypChkBotSinks(hn, [ets.0], [tk], state, dyn)
+        return xaGtypChkApplySinks(hn, ets.1, tk, state, dyn)
     }
 }
 
 /// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`.
-func xaGtypChkApplyHardLoop(_ ets: Any?, _ tk: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
+func xaGtypChkApplyHardLoop(_ hn: Any?, _ ets: Any?, _ tk: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     if ets == nil {
         return dyn
     } else {
@@ -3716,9 +3765,9 @@ func xaGtypChkApplyHardLoop(_ ets: Any?, _ tk: Any?, _ state: Any?, _ dyn: Any?)
         if (ta == nil &&
             state[10] != nil &&
             (xaGtypTypeHasTypedPidP(tk, dyn.0) != nil || xaGtypTypeHasFnP(tk, dyn.0) != nil)) {
-            fatalError("Type error in " + state[0] + ": argument to apply expected " + xaGtypFmtEval(tk, dyn.0, nil) + ", got any")
+            fatalError("Type error in " + state[0] + ": argument to " + hn + " expected " + xaGtypFmtEval(tk, dyn.0, nil) + ", got any")
         } else {
-            return xaGtypChkApplyHardLoop(ets.1, tk, state, xaGtypChkArgPairs("apply", [ta], [tk], state, dyn))
+            return xaGtypChkApplyHardLoop(hn, ets.1, tk, state, xaGtypChkArgPairs(hn, [ta], [tk], state, dyn))
         }
     }
 }
