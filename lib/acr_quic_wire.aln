@@ -374,19 +374,19 @@
   (def take-ranges ((rs (list (pair i64 i64))) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (or (null rs) (fx<= n 0)) (reverse acc) (take-ranges (cdr rs) (fx- n 1) (cons (car rs) acc))))
 
-  ;; Insert pn into descending disjoint ranges, merging neighbours; prefix holds ranges already passed.
+  ;; Insert pn into descending disjoint ranges, merging neighbours (overflow-safe at hi = 2^60 - 1).
   (def ranges-add-loop ((rs (list (pair i64 i64))) (pn i64) (prefix (list (pair i64 i64))))
     -> (list (pair i64 i64))
     (if (null rs) (append (reverse prefix) (list (cons pn pn)))
       (let ((hi (car (car rs)))
             (lo (cdr (car rs))))
         (cond
-          ((fx> pn (fx+ hi 1)) (append (reverse prefix) (cons (cons pn pn) rs)))
-          ((fx= pn (fx+ hi 1)) (append (reverse prefix) (cons (cons pn lo) (cdr rs))))
+          ((and (fx> pn hi) (fx> (fx- pn hi) 1)) (append (reverse prefix) (cons (cons pn pn) rs)))
+          ((and (fx> pn hi) (fx= (fx- pn hi) 1)) (append (reverse prefix) (cons (cons pn lo) (cdr rs))))
           ((fx>= pn lo) (append (reverse prefix) rs))
-          ((fx= pn (fx- lo 1))
+          ((fx= (fx- lo pn) 1)
            (let ((rest (cdr rs)))
-             (if (and (not (null rest)) (fx= (car (car rest)) (fx- pn 1)))
+             (if (and (not (null rest)) (fx> pn (car (car rest))) (fx= (fx- pn (car (car rest))) 1))
                (append (reverse prefix) (cons (cons hi (cdr (car rest))) (cdr rest)))
                (append (reverse prefix) (cons (cons hi pn) rest)))))
           (t (ranges-add-loop (cdr rs) pn (cons (car rs) prefix)))))))

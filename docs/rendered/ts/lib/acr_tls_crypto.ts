@@ -107,19 +107,21 @@ export namespace acr_tls_crypto {
     }
   }
 
-  /** XOR equal-length byte strings from end to front to produce a forward byte list. */
+  /** XOR equal-length byte strings into sb without secret-indexed table lookups. */
   // local
-  function bytesXorLoop(a: string, b: string, i: bigint, acc: readonly string[]): string {
-    if ((i < 0n)) {
-      return bytesConcat(acc);
+  /** @unique sb: !strbuf */
+  function bytesXorLoop(a: string, b: string, i: bigint, n: bigint, sb: Strbuf): string {
+    if ((i >= n)) {
+      return strbufToStr(sb);
     } else {
-      return bytesXorLoop(a, b, al_wrap((i - 1n)), cons(bytesByte((al_at(a, i) ^ al_at(b, i))), acc));
+      return bytesXorLoop(a, b, al_wrap((i + 1n)), n, strbufPushByteBang(sb, (al_at(a, i) ^ al_at(b, i))));
     }
   }
 
   /** XOR equal-length byte strings for the per-record nonce. */
   export function bytesXor(a: string, b: string): string {
-    return bytesXorLoop(a, b, al_wrap((al_len(a) - 1n)), null);
+    const n = al_len(a);
+    return bytesXorLoop(a, b, 0n, n, strbufNew(n));
   }
 
   /** Encode 16-bit big-endian. */
@@ -402,13 +404,14 @@ export namespace acr_tls_crypto {
     return bytesSha384(msg);
   }
 
-  /** XOR every byte of s with the constant c. */
+  /** XOR every byte of s[0..n) with the constant c without secret-indexed table lookups. */
   // local
-  function xorConstBytes(s: string, c: bigint, i: bigint, acc: readonly string[]): string {
-    if ((i < 0n)) {
-      return bytesConcat(acc);
+  /** @unique sb: !strbuf */
+  function xorConstBytes(s: string, c: bigint, i: bigint, n: bigint, sb: Strbuf): string {
+    if ((i >= n)) {
+      return strbufToStr(sb);
     } else {
-      return xorConstBytes(s, c, al_wrap((i - 1n)), cons(bytesByte((al_at(s, i) ^ c)), acc));
+      return xorConstBytes(s, c, al_wrap((i + 1n)), n, strbufPushByteBang(sb, (al_at(s, i) ^ c)));
     }
   }
 
@@ -416,7 +419,7 @@ export namespace acr_tls_crypto {
   export function hmacSha384Impl(key: string, msg: string): string {
     const k = ((al_len(key) > 128n) ? sha384Impl(key) : key);
     const kb = (k + zeroBytes(al_wrap((128n - al_len(k)))));
-    return sha384Impl((xorConstBytes(kb, 92n, 127n, null) + sha384Impl((xorConstBytes(kb, 54n, 127n, null) + msg))));
+    return sha384Impl((xorConstBytes(kb, 92n, 0n, 128n, strbufNew(128n)) + sha384Impl((xorConstBytes(kb, 54n, 0n, 128n, strbufNew(128n)) + msg))));
   }
 
   /** Expand Ed25519 secret: returns (cons scalar prefix). */

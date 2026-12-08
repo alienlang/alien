@@ -89,18 +89,19 @@ tls_dir_rotate(D) ->
     Nx = acr_tls_pqc:tls_next_traffic(grpctlsdir_secret(D), grpctlsdir_key(D)),
     make_grpctlsdir(al_at(Nx, 0), al_at(Nx, 1), al_at(Nx, 2), 0, 0).
 
-%% XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
+%% XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups.
 % local
-% -spec tls_nonce_xor(string(), string(), integer(), list(string())) -> string().
-tls_nonce_xor(Iv, Seq, I, Acc) ->
-    case (I < 0) of
-        true -> bytes_concat(Acc);
+% !unique: Sb: !strbuf
+% -spec tls_nonce_xor(string(), string(), integer(), strbuf()) -> string().
+tls_nonce_xor(Iv, Seq, I, Sb) ->
+    case (I >= 12) of
+        true -> strbuf_to_str(Sb);
         false ->
             tls_nonce_xor(
                 Iv,
                 Seq,
-                al_wrap((I - 1)),
-                al_cons(bytes_byte((al_at(Iv, I) bxor al_at(Seq, I))), Acc)
+                al_wrap((I + 1)),
+                strbuf_push_byte_bang(Sb, (al_at(Iv, I) bxor al_at(Seq, I)))
             )
     end.
 
@@ -111,8 +112,8 @@ tls_dir_nonce(D) ->
     tls_nonce_xor(
         grpctlsdir_iv(D),
         (acr_grpc_codec:u32_be(0) ++ acr_grpc_codec:u32_be(grpctlsdir_seq_hi(D)) ++ acr_grpc_codec:u32_be(grpctlsdir_seq_lo(D))),
-        11,
-        nil
+        0,
+        strbuf_new(12)
     ).
 
 %% Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.

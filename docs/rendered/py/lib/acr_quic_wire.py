@@ -578,22 +578,24 @@ def acr_quic_wire__take_ranges(rs: list[tuple[int, int]], n: int, acc: list[tupl
     else:
         return acr_quic_wire__take_ranges(tail(rs), al_wrap((n - 1)), cons(head(rs), acc))
 
-# Insert pn into descending disjoint ranges, merging neighbours; prefix holds ranges already passed.
+# Insert pn into descending disjoint ranges, merging neighbours (overflow-safe at hi = 2^60 - 1).
 def acr_quic_wire__ranges_add_loop(rs: list[tuple[int, int]], pn: int, prefix: list[tuple[int, int]]) -> list[tuple[int, int]]:
     if (rs is None):
         return append(reverse(prefix), [cons(pn, pn)])
     else:
         hi = head(head(rs))
         lo = tail(head(rs))
-        if (pn > al_wrap((hi + 1))):
+        if ((pn > hi) and (al_wrap((pn - hi)) > 1)):
             return append(reverse(prefix), cons(cons(pn, pn), rs))
-        elif al_num_eq(pn, al_wrap((hi + 1))):
+        elif ((pn > hi) and al_num_eq(al_wrap((pn - hi)), 1)):
             return append(reverse(prefix), cons(cons(pn, lo), tail(rs)))
         elif (pn >= lo):
             return append(reverse(prefix), rs)
-        elif al_num_eq(pn, al_wrap((lo - 1))):
+        elif al_num_eq(al_wrap((lo - pn)), 1):
             rest = tail(rs)
-            if ((not (rest is None)) and al_num_eq(head(head(rest)), al_wrap((pn - 1)))):
+            if ((not (rest is None)) and
+                (pn > head(head(rest))) and
+                al_num_eq(al_wrap((pn - head(head(rest)))), 1)):
                 return append(reverse(prefix), cons(cons(hi, tail(head(rest))), tail(rest)))
             else:
                 return append(reverse(prefix), cons(cons(hi, pn), rest))
