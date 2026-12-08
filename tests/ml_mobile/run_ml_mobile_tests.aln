@@ -25,7 +25,7 @@
     ((equal id "kernels")
      (list (list "harness rejects" "harness negative cases") (list "tier clang-o2" "bit-exact kernels clang")
            (list "tier gcc-o2" "bit-exact kernels gcc") (list "asan+ubsan") (list "trapping ubsan")
-           (list "hostile caller environment") (list "aarch64") (list "wasm32") (list "bit-exact kernels:")))
+           (list "hostile caller environment") (list "aarch64") (list "wasm32") (list "libampk.a") (list "bit-exact kernels:")))
     ((equal id "builds")
      (list (list "unit lists") (list "shipped-object audit") (list "isa audit") (list "x86-64 fma audit") (list "wasm32")
            (list "footprint") (list "fp environment") (list "dispatch") (list "guard") (list "decoded") (list "kernel builds:")))
