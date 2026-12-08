@@ -2594,15 +2594,15 @@
 ;; denotes: a failed `f64p` leaves `int`, a failed `numberp` / `integerp` leaves `f64`, and a held `numberp` proves the
 ;; exact `int`, as `integerp` already does. Every other type, closed unions included (`xa-gtyp-or-refine-mem` refines
 ;; their `num` members the same way), goes to `xa-gtyp-narrow-pred-type` in its `xa-gtyp-narrow-canon` form.
-(def xa-gtyp-narrow-pred-num (bn cur0 truth)
+(def xa-gtyp-narrow-pred-num (bn cur0 truth st0)
   (let* ((cur (xa-gtyp-narrow-canon cur0 nil))
          (isopt (and (pairp cur) (equal (car cur) "?")))
          (inner (if isopt (nth 1 cur) cur)))
     (cond
-      ((or (not (equal inner "num")) (null (xa-gtyp-narrow-pred-bn-p bn))) (xa-gtyp-narrow-pred-type bn cur truth))
-      ((null truth) (xa-gtyp-narrow-or-pred bn (list "int" "f64") isopt nil))
+      ((or (not (equal inner "num")) (null (xa-gtyp-narrow-pred-bn-p bn))) (xa-gtyp-narrow-pred-type bn cur truth st0))
+      ((null truth) (xa-gtyp-narrow-or-pred bn (list "int" "f64") isopt nil st0))
       ((equal bn "numberp") (cons t "int"))
-      (t (xa-gtyp-narrow-pred-type bn cur truth)))))
+      (t (xa-gtyp-narrow-pred-type bn cur truth st0)))))
 
 ;; Canonical form of a local's type before predicate narrowing: a gradual `0` / `any` is the unknown `nil`, and nested
 ;; nullable wrappers collapse through `xa-gtyp-mk-opt`, so every spelling of a type narrows like its canonical form.
