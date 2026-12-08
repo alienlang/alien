@@ -170,15 +170,17 @@
     (t (xa-gtyp-adt-held-slots (cdr vars) idx tmap st0
          (cons (xa-gtyp-raw-eval (nth (- idx 1) (cdr (car vars))) tmap st0 nil) acc)))))
 
-;; At `(apply f a1 ... an xs)` with `f` of unknown or bare `fn` type, checks every argument and spread element as one
-;; filling an `any` parameter (`xa-gtyp-chk-apply-claims`): nothing checks what such a callee does with a value owing a
-;; negative effect obligation, so `(apply f (list pure-g))` is refused as `(id-untyped pure-g)` is.
+;; At `(apply f a1 ... an xs)` or `(spawn f xs)` with `f` of unknown or bare `fn` type, checks every argument and
+;; spread element as one filling an `any` parameter (`xa-gtyp-chk-apply-claims`): nothing checks what such a callee
+;; does with a value owing a negative effect obligation, so `(apply f (list pure-g))` is refused as `(id-untyped
+;; pure-g)` is.
 (def xa-gtyp-chk-apply-unk-callee (hn arg_vals args_orig env state dyn)
-  (if (and (equal hn "apply") (pairp arg_vals) (pairp (cdr arg_vals))
+  (if (and (or (equal hn "apply") (and (equal hn "spawn") (equal (xa-list-len arg_vals) 2)))
+           (pairp arg_vals) (pairp (cdr arg_vals))
            (let ((ft0 (xa-gtyp-deref (car arg_vals) (car dyn)))) (or (null ft0) (equal ft0 "fn"))))
     (let* ((lo (if (pairp args_orig) (car (reverse args_orig)) nil))
            (n (+ (xa-list-len arg_vals) (if (and (pairp lo) (xa-proper-list-p lo)) (xa-list-len lo) 1))))
-      (xa-gtyp-chk-apply-claims (cdr arg_vals) (if (pairp args_orig) (cdr args_orig) nil) (xa-gtyp-any-params n nil)
+      (xa-gtyp-chk-apply-claims hn (cdr arg_vals) (if (pairp args_orig) (cdr args_orig) nil) (xa-gtyp-any-params n nil)
         env state dyn))
     dyn))
 
