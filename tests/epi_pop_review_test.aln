@@ -150,6 +150,22 @@
                (match (c/epi-ngm-final-size (f64-vec-make 4 0.65) st it tl)
                  ((r/Ok v) (and (close? (f64-vec-ref v 0) 0.5770277385512522 1e-14)
                                 (close? (f64-vec-ref v 1) 0.5770277385512522 1e-14)))
+                 ((r/Err _) nil))
+               ;; Tight step limit where Newton slice < 6 must preserve full Picard budget without regressing.
+               (match (c/epi-ngm-final-size (f64-vec-make 256 (f64/ 0.7 16.0)) (f64-vec-make 16 (f64- 1.0 1e-4))
+                        (f64-vec-make 16 1e-4) (r/result-unwrap-or (c/epi-limits 1048576 128 105 16777216) lim))
+                 ((r/Ok v) (close? (f64-vec-ref v 0) 0.9996668350381422 1e-14))
+                 ((r/Err _) nil))
+               ;; Moderate tight limit where Newton slice is 10 (>= 6) must keep Newton enabled to converge.
+               (match (c/epi-ngm-final-size
+                        (f64-vec-from-list (list 0.40652944457144935 0.0 0.0 0.0919787999020218 0.7866423012966067
+                                                 0.654938433277685 0.3692656380917455 0.2631588686858578 0.1978507977020836))
+                        (f64-vec-from-list (list 1.0 0.999997990730106 0.9991151822741933))
+                        (f64-vec-from-list (list 0.0 2.009269893978138e-6 0.0008848177258067771))
+                        (r/result-unwrap-or (c/epi-limits 1048576 128 95 16777216) lim))
+                 ((r/Ok v) (and (close? (f64-vec-ref v 0) 1.0 1e-13)
+                                (close? (f64-vec-ref v 1) 0.9628128722198724 1e-13)
+                                (close? (f64-vec-ref v 2) 0.986806047548517 1e-13)))
                  ((r/Err _) nil)))))))))))
 
 ;; Builds an 8-group metapopulation ring with heterogeneous self-loops and weak cyclic coupling.
@@ -160,15 +176,27 @@
       (weak-ring diag eps (fx+ i 1)
         (f64-vec-set (f64-vec-set out (fx+ (fx* i 8) i) (f64-vec-ref diag i)) (fx+ (fx* nxt 8) i) eps)))))
 
-;; Weakly coupled rings and tight-lane blocks must resume power iteration when inverse iteration fails or cannot run.
+;; Weakly coupled rings (including tight step limits) and tight-lane blocks must converge reliably.
 (def- weak-ring-and-lanes? ((lim c/EpiLimits)) -> bool
   (let* ((diag (f64-vec-from-list (list 0.55 0.94 0.72 0.71 0.72 0.96 0.63 0.42)))
          (ring (weak-ring diag 1e-6 0 (f64-vec-make 64 0.0)))
+         (ring8 (weak-ring diag 1e-8 0 (f64-vec-make 64 0.0)))
          (k3 (f64-vec-from-list (list 1.0 0.1 0.0 0.0 1.0 0.15 0.1 0.0 1.0)))
-         (tl (r/result-unwrap-or (c/epi-limits 9 128 100000 16777216) lim)))
+         (tl (r/result-unwrap-or (c/epi-limits 9 128 100000 16777216) lim))
+         (ts (r/result-unwrap-or (c/epi-limits 1048576 128 300 16777216) lim))
+         (ts4 (r/result-unwrap-or (c/epi-limits 1048576 128 271 16777216) lim))
+         (ring4 (f64-vec-from-list (list 0.7216 0.0 0.0 9.987e-4 9.987e-4 0.4765 0.0 0.0
+                                         0.0 9.987e-4 0.9483 0.0 0.0 0.0 9.987e-4 0.9215))))
     (and
       (match (c/epi-ngm-r0 ring 8 lim)
         ((r/Ok x) (close? (c/epiperron-radius x) 0.96 1e-14)) ((r/Err _) nil))
+      (match (c/epi-ngm-r0 ring 8 ts)
+        ((r/Ok x) (close? (c/epiperron-radius x) 0.96 1e-14)) ((r/Err _) nil))
+      (match (c/epi-ngm-r0 ring8 8 ts)
+        ((r/Ok x) (close? (c/epiperron-radius x) 0.96 1e-14)) ((r/Err _) nil))
+      ;; Tight limit where inverse slice is 3 (>= 2) must keep inverse iteration enabled.
+      (match (c/epi-ngm-r0 ring4 4 ts4)
+        ((r/Ok x) (close? (c/epiperron-radius x) 0.9483000003470534 1e-13)) ((r/Err _) nil))
       (match (c/epi-ngm-r0 k3 3 tl)
         ((r/Ok x) (close? (c/epiperron-radius x) 1.1144714242553333 1e-14)) ((r/Err _) nil)))))
 
