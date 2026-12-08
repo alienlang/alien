@@ -21,7 +21,7 @@ Before you dive in, check out our browser-based demos (zero server, running clie
 
 - **[Full-Stack Dev Playground](https://yariv.github.io/alien/playground/)** ([source](examples/alienpic/playground/README.md)): Zero-server Wasm IDE with AlienOS, AlienTouch UI, AlienDB, AlienDW, Alien-ML training, and Mini-GPT.
 - **[AlienPic Photo App](https://yariv.github.io/alien/alienpic/)** ([source](examples/alienpic/README.md)): 10,000-photo editorial app compiled to Wasm from the same pure bytecode as native iOS and Android.
-- **[AlienBrowser Playground](https://yariv.github.io/alien/browser/)** ([source](examples/alien_browser/README.md#2-live-interactive-webassembly-browser-playground-web--browser_wasmaln)): Zero-import Wasm32 canvas browser (`2.45 MB`, 16 exports) with live hit-testing, 256x256 dirty-tile heatmap, CORS/SRI inspector, Safe Reader Mode, multi-tab shell, and zero-cap PDF.
+- **[AlienBrowser Playground](https://yariv.github.io/alien/browser/)** ([source](examples/alien_browser/README.md#2-live-interactive-webassembly-browser-playground-web--browser_wasmaln)): Zero-import Wasm32 canvas browser (`3.31 MiB`, 24 C-ABI exports) with live URL loading, HiDPI TrueType typography, 256x256 dirty-tile heatmap, CORS/SRI inspector, DevTools, Safe Reader Mode, multi-tab shell, and zero-cap PDF.
 - **[AlienOS Web Microkernel](https://yariv.github.io/alien/os/)** ([source](examples/alien_os/README.md)): Zero-import Wasm32 capability microkernel (`538 KiB`) with live processes, capabilities, IPC, VFS, and interactive shell running 100% client-side.
 - **[AlienTouch Direct-Wasm32 Showcase](https://yariv.github.io/alien/touch/)** ([source](examples/touch/README.md)): Standalone Direct-Wasm32-AOT interactive apps (`counter`, `pulse_feed`, `studio`) compiled directly to compact `.wasm` binaries in the browser.
 
@@ -43,10 +43,10 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 
 - **Alternative to:** C/C++, Rust, Go, Erlang, Python, Node.js ([Details, code & benchmarks](#1-language) · [Intro](docs/language-intro.md) · [Guide](docs/language-guide.md))
 - **Highlights:**
-  - **9.8x-47.6x** faster compiles (**~45 ms** cold, **1.7x** Go)
-  - **1.3x-5.6x** faster native runtime than C `-O2` & Rust `-O`
-  - **658.3k req/s** HTTP/1.1 keep-alive (ahead of C, Rust, Go, Erlang & Node; [ACR benchmarks](bench/acr/conc_bench/README.md))
-  - **355-384 KB** static binaries (**15x** smaller than Go, **28x** smaller than Rust)
+  - **10.0x-54.0x** faster compiles (**~44 ms** cold, **1.6x** Go)
+  - **1.3x-6.2x** faster native runtime than C `-O2` & Rust `-O`
+  - **669.8k req/s** HTTP/1.1 keep-alive (ahead of C, Rust, Go, Erlang & Node; [ACR benchmarks](bench/acr/conc_bench/README.md))
+  - **355-380 KB** static binaries (**15x** smaller than Go, **28x** smaller than Rust)
   - **0** static hazards (vs **146** Rust, **968** C11)
   - Built-in verified post-quantum crypto (**1.8x-3.3x** OpenSSL, new & hardening)
 
@@ -213,13 +213,13 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 
 - **Alternative to:** Chromium/Blink, WebKit, ambient-authority JS runtimes ([Details, code & benchmarks](#8-browser-alienbrowser) · [Guide](docs/ALIEN-BROWSER-GUIDE.md) · [Benchmarks](bench/browser/README.md) · [Demos](examples/alien_browser/README.md))
 - **Highlights:**
-  - **153 us** full 720p page render (**6,536 FPS**, **1.73x** C11, **1.93x** Rust, **10.7x** V8)
-  - **349 us** cold page load (**3.38x** faster than HTML5+CSS4)
-  - **35 us** hardware-isolated 20-domain multi-tab recycling (**3.5x-14.6x** faster)
-  - Compiled Legacy JS beating Node V8 & Bun JSC
-  - **`555 KiB`** zero-import Wasm32 core
-  - **203** public Lean 4 security proofs
-  - **2.5M** fuzz trials
+  - **124 us** full 720p page render (**8,065 FPS**, **1.79x** C11, **2.25x** Rust, **13.1x** V8)
+  - **207 us** cold page load (**6.96x** faster than HTML5+CSS4)
+  - **32 us** hardware-isolated 20-domain multi-tab recycling (**3.88x-15.9x** faster)
+  - Compiled Legacy JS (`155 ns`) & `AMLV1` (`147 ns`) beating Node V8 & Bun JSC
+  - **`568 KiB`** zero-import Wasm32 core
+  - **261** public Lean 4 security proofs
+  - **3.5M** fuzz trials
 
 > **Effortless Bug Prevention Across the Stack:** Pure, immutable defaults let short function contracts machine-check memory safety, races, overflow, injection, and invariants across **every input** with zero unproven gaps.
 > Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)** and inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
@@ -241,8 +241,8 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
 - **Fast Compilation & Native Speed:**
-  - Compiles **9.8x–47.6x faster** than C `-O2` / Rust `-O` (**~45 ms** cold)
-  - Beats C `-O2`, Rust `-O` (**1.9x–5.6x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)
+  - Compiles **10.0x–54.0x faster** than C `-O2` / Rust `-O` (**~44 ms** cold)
+  - Beats C `-O2`, Rust `-O` (**2.0x–6.2x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
 - **Zero Syntax Overhead & Lowest Token Cost:**
@@ -251,13 +251,13 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
 - **Lock-Free Parallelism & Green Actors (`--acr` · [ACR](docs/ACR.md) · [Benchmarks](bench/acr/conc_bench/README.md)):**
-  - **658.3k req/s** HTTP/1.1 keep-alive
-  - **0.89 KB/actor** at 50k actors
-  - **71.5 ns/hop** actor ping-pong
-  - Beats Go **1.3x–3.2x**, Erlang **2.8x–8.4x**, and Node **1.3x–5.4x**
+  - **669.8k req/s** HTTP/1.1 keep-alive
+  - **0.86 KB/actor** at 50k actors
+  - **70.6 ns/hop** actor ping-pong
+  - Beats Go **1.2x–3.3x**, Erlang **2.8x–7.7x**, and Node **1.1x–5.6x**
 <!-- BENCH:HIGHLIGHTS_CONC:END -->
 - **Compact Standalone Native Binaries:**
-  - Emits **355-384 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
+  - Emits **355-380 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
   - **15x** smaller than Go (`5.65 MB`) and **28x** smaller than Rust (`10.78 MB`), second only to dynamic C (`66 KB`).
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static hazards (vs **146** Rust, **968** C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
@@ -283,19 +283,19 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 <summary>Full 7-language headline breakdown</summary>
 
 <!-- BENCH:HEADLINE_TABLE:START -->
-- **Cold Compile:** **Alien -O1 / -O2 45.2 / 85.4 ms**
-  - C -O0 / -O2: 181.1 / 836.3 ms · Rust -O0 / -O: 610.5 / 2,150.0 ms · Go (go1.27.3): 74.8 ms · Erlang (BEAM OTP 26): 976.6 ms
-- **Runtime: parse-audit (2.63M nodes):** **Alien -O1 / -O2 253.1 / 151.2 ms**
-  - C: 460.6 / 195.8 ms · Rust: 1,629.9 / 401.1 ms · Go: 180.4 ms · Node.js (v24): 362.4 ms · Erlang: 1,096.4 ms · Python (CPython 3.12): 3,055.7 ms
-- **Runtime: eval-symbolic (50k TCO + HAMT):** **Alien -O1 / -O2 12.6 / 12.1 ms**
-  - C: 28.6 / 16.8 ms · Rust: 84.0 / 23.6 ms · Go: 27.2 ms · Node.js: 94.2 ms · Erlang: 175.3 ms · Python: 441.1 ms
-- **Runtime: parallel-batch (72 files, 6.13M nodes):** **Alien -O1 / -O2 34.2 / 31.4 ms**
-  - C: 228.7 / 74.1 ms · Rust: 591.0 / 174.8 ms · Go: 91.2 ms · Node.js: 266.9 ms · Erlang: 482.3 ms · Python: 1,307.1 ms
-- **Runtime: live-codegen (20 fns x 50k)<sup>1</sup>:** **Alien 23.1 ms** *(1-shot 37.0 ms)*
-  - C: 726.6 / 719.0 ms · Rust: 3,360.4 / 3,398.9 ms · Go: 7,104.5 ms · Node.js: 48.0 ms · Erlang: 309.1 ms · Python: 167.5 ms
+- **Cold Compile:** **Alien -O1 / -O2 44.1 / 78.7 ms**
+  - C -O0 / -O2: 160.9 / 789.4 ms · Rust -O0 / -O: 537.5 / 2,380.1 ms · Go (go1.27.3): 72.2 ms · Erlang (BEAM OTP 26): 819.8 ms
+- **Runtime: parse-audit (2.67M nodes):** **Alien -O1 / -O2 236.3 / 148.2 ms**
+  - C: 419.6 / 190.1 ms · Rust: 1,356.1 / 364.2 ms · Go: 174.7 ms · Node.js (v24): 327.3 ms · Erlang: 971.9 ms · Python (CPython 3.12): 2,780.5 ms
+- **Runtime: eval-symbolic (50k TCO + HAMT):** **Alien -O1 / -O2 9.9 / 9.4 ms**
+  - C: 22.9 / 12.8 ms · Rust: 73.2 / 18.7 ms · Go: 22.1 ms · Node.js: 87.6 ms · Erlang: 160.0 ms · Python: 378.1 ms
+- **Runtime: parallel-batch (72 files, 6.13M nodes):** **Alien -O1 / -O2 29.2 / 24.8 ms**
+  - C: 204.9 / 69.5 ms · Rust: 541.9 / 152.8 ms · Go: 83.9 ms · Node.js: 242.0 ms · Erlang: 416.8 ms · Python: 1,148.2 ms
+- **Runtime: live-codegen (20 fns x 50k)<sup>1</sup>:** **Alien 25.3 ms** *(1-shot 36.0 ms)*
+  - C: 665.2 / 651.2 ms · Rust: 3,045.6 / 3,052.4 ms · Go: 6,517.8 ms · Node.js: 48.8 ms · Erlang: 274.2 ms · Python: 135.8 ms
 - **Lean 4 Verify (7 thms / hyps / hazards):** **Alien 103 LOC / 1 / 0**
   - C: 524 LOC / 53 / 968 · Rust: manual / 146 · Go: no verifier / 342 · Node.js: no verifier / 526 · Erlang: no verifier / 2 · Python: no verifier / 106
-- **Code Tokens / LOC / Binary:** **Alien 12.0k tok / 1,177 LOC / 355–384 KB static ELF64** *(compact native vs Go/Rust; 2nd only to C+libc)*
+- **Code Tokens / LOC / Binary:** **Alien 12.0k tok / 1,177 LOC / 355–380 KB static ELF64** *(compact native vs Go/Rust; 2nd only to C+libc)*
   - C: 22.5k tok / 2,558 LOC / 66 KB (dynamic libc) · Rust: 22.1k tok / 2,327 LOC / 10.78 MB · Go: 18.3k tok / 2,969 LOC / 5.65 MB · Node.js: 17.5k tok / 1,754 LOC · Erlang: 15.5k tok / 1,498 LOC / 38 KB (.beam + BEAM VM) · Python: 12.3k tok / 1,356 LOC
 <!-- BENCH:HEADLINE_TABLE:END -->
 
@@ -777,7 +777,7 @@ fun view(s: State): Any? {
 
 ## 5. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 205 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 207 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Single-GPU Llama-3 1B/3B/8B inference (A100-80GB):**
   - Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity).
@@ -952,7 +952,7 @@ ORDER BY region ASC;
 
 ## 7. Operating System (AlienOS)
 
-**AlienOS (`lib/os*.aln`, 9 modules)** is an early-stage, three-layer capability microkernel and SDK aiming to become the world's fastest, most secure operating system: freestanding **Layer-0** `Alien-S`, **Layer-1** hardware MMU/IOMMU domains, and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
+**AlienOS (`lib/os*.aln`, 12 modules)** is an early-stage, three-layer capability microkernel and SDK aiming to become the world's fastest, most secure operating system: freestanding **Layer-0** `Alien-S`, **Layer-1** hardware MMU/IOMMU domains, and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
 
 - **End-to-end KVM density, IPC & Ring-0 kernel speed ([Ring-0 KVM](bench/alien_os/kvm/README.md) · [density](bench/alien_os/density/README.md)):**
   - Launches **1,000** isolated KVM domains in **23.7 ms** (**6.18x** faster than Linux `146.1 ms`)
@@ -1130,7 +1130,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 45 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
-- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 41 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, CORS/SRI, pinned TLS 1.3 pool, and 203 Lean proofs.
+- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 45 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, CORS/SRI, pinned TLS 1.3 pool, and 261 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Capability OS SDK (`--caps none`), [KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [215 Lean proofs](docs/ALIEN-OS-FORMAL.md), [Design](docs/ALIEN-OS-DESIGN.md).
