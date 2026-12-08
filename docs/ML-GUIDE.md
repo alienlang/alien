@@ -32,7 +32,7 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
 - **GPU Kernel Hackers**:
   - *Jump to*: [Track 2: GPU Kernel Hackers](#track-2-for-gpu-kernel-hackers), [Mixed Precision & FlashAttention-2](#mixed-precision-bf16f16-cublasgemmex-and-flashattention-2-m7a--m7b).
   - *More GPU sections*: [Certifying Tile GPU DSL](#certifying-triton-like-tile-gpu-dsl-mltriton--deftile), [Phase 2 GPU Stack](#phase-2-nvidia-a100-gpu-stack-445-0-spill-ptx-kernels).
-  - *Focus*: Custom SIMT kernels (`Alien-S-GPU` / `defkernel`), FlashAttention-2 & `mma.sync`/`cp.async`, certifying `deftile` DSL + `ptxas`/`nvdisasm` auto-tuner, 83 PTX modules (445 0-spill kernels via `audit_all_ptx_sass.py` & `m10_ptx_hygiene_test.aln`), cuBLASLt, CUDA Graphs, multi-stream overlap, C++20 views (`alien-render --lang cpp`).
+  - *Focus*: Custom SIMT kernels (`Alien-S-GPU` / `defkernel`), FlashAttention-2 & `mma.sync`/`cp.async`, certifying `deftile` DSL + `ptxas`/`nvdisasm` auto-tuner, 83 PTX modules (445 0-spill kernels via `audit-all-ptx-sass.aln` & `m10_ptx_hygiene_test.aln`), cuBLASLt, CUDA Graphs, multi-stream overlap, C++20 views (`alien-render --lang cpp`).
 - **Distributed Systems Engineers** -> [Track 3: Distributed Systems Engineers](#track-3-for-distributed-systems-engineers)
   - Effect-typed collectives (`!ml-dist`), preflight schedule agreement (`ERR_DIST_SCHEDULE_MISMATCH`), bounded fail-closed timeouts, authenticated TCP ring & `libnccl.so.2` (P2P, 1F1B, AllToAll, uneven collectives).
   - Transactional `BATCH_RUN` + `:donate`, DDP, ZeRO-1, FSDP (**2.16x lower `peak_bytes`**), 1D TP, `2x2` DPxTP, and 4-GPU sharded RecSys.
@@ -1698,7 +1698,7 @@ Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runn
 
 ## Phase 2 NVIDIA A100 GPU Stack (445 0-Spill PTX Kernels)
 
-The Phase 2 and Wave 3.1/4 GPU stack integrates **83 self-contained built-in and generated CUDA PTX modules/variants** (445 kernel entries, audited by [`tools/scripts/audit_all_ptx_sass.py`](../tools/scripts/audit_all_ptx_sass.py) and [`tests/ml/m10_ptx_hygiene_test.aln`](../tests/ml/m10_ptx_hygiene_test.aln) at `0` B spill and `0` B stack on `sm_80`/`sm_89`/`sm_90`).
+The Phase 2 and Wave 3.1/4 GPU stack integrates **83 self-contained built-in and generated CUDA PTX modules/variants** (445 kernel entries, audited by [`tools/scripts/audit-all-ptx-sass.aln`](../tools/scripts/audit-all-ptx-sass.aln) and [`tests/ml/m10_ptx_hygiene_test.aln`](../tests/ml/m10_ptx_hygiene_test.aln) at `0` B spill and `0` B stack on `sm_80`/`sm_89`/`sm_90`).
 
 These sit alongside the CUDA/Metal/Vulkan Alien modules under `lib/ml/` and GPU certification, fuzz, and stress suites under `tests/ml/`:
 
