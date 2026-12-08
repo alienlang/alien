@@ -1157,15 +1157,18 @@
 ;; `any` reach a refined newtype (`xa-nt-gref-hole`: directly, at a position the terms share, or through the parameter
 ;; of a function widened to `any`, a bare `fn` or an `any` parameter); returns t when admissible.
 (def xa-nt-gchk-refined (ta tk state dyn)
-  (let ((st (vec-ref state 3)))
-    (if (or (null st) (null (xa-sb-has-p " ?nt" st)))
-      t
-      (let ((n (xa-nt-gref-hole (list (cons ta tk)) (car dyn) st 0)))
-        (if (null n)
-          t
-          (let ((mp (xa-split-mod-prefix n)))
-            (error (cat "Type error: a value of type any cannot flow into refined newtype " (cat n (cat "; construct it with "
-              (cat (car mp) (cat "make-" (cdr mp)))))))))))))
+  (xa-nt-gchk-refined-in ta tk (vec-ref state 3) (car dyn)))
+
+;; `xa-nt-gchk-refined` over symbol table `st` and substitution `subst` (the typed-match analysis holds no state).
+(def xa-nt-gchk-refined-in (ta tk st subst)
+  (if (or (null st) (null (xa-sb-has-p " ?nt" st)))
+    t
+    (let ((n (xa-nt-gref-hole (list (cons ta tk)) subst st 0)))
+      (if (null n)
+        t
+        (let ((mp (xa-split-mod-prefix n)))
+          (error (cat "Type error: a value of type any cannot flow into refined newtype " (cat n (cat "; construct it with "
+            (cat (car mp) (cat "make-" (cdr mp))))))))))))
 
 ;; `xa-nt-gchk-refined` over argument and parameter term lists.
 (def xa-nt-gchk-refined-args (args exps state dyn)
@@ -1244,7 +1247,8 @@
       ((or (null st) (null (xa-sb-has-p " ?nt" st))) t)
       ((and (equal argc 2) (xa-nt-eq-op-p hn))
        (xa-nt-chk-eq-call hn (xa-nt-geq-code (car arg_vals) dyn st) (xa-nt-geq-code (nth 1 arg_vals) dyn st)))
-      ((and (equal argc 2) (equal hn "apply")) (xa-nt-gchk-apply (car arg_vals) (nth 1 arg_vals) state dyn))
+      ((and (equal argc 2) (or (equal hn "apply") (equal hn "spawn")))
+       (xa-nt-gchk-apply (car arg_vals) (nth 1 arg_vals) state dyn))
       ((and (> argc 0) (xa-nt-coll-op-p hn) (null (xa-sb-has-p (cat " ?gfn:" hn) st)))
        (xa-nt-chk-coll-call hn (xa-nt-gcode (car arg_vals) dyn st) st))
       ((and (equal argc 1) (not (null (xa-nt-pred-name hn st))))
@@ -1252,15 +1256,25 @@
          (xa-nt-chk-pred-call (xa-nt-pred-name hn st) (if (and (pairp c) (member 0 (cdr c))) 0 c) st)))
       (t t))))
 
-;; Message 18 for `(apply f xs)`: an argument list whose element type is unknown cannot feed a refined newtype
-;; parameter of `f`.
+;; Message 18 for `(apply f xs)` and `(spawn f xs)`: an argument list element of unknown type cannot feed a refined
+;; newtype parameter of `f`. A heterogeneous list type records its distinct element types, not their positions, so
+;; each of them is checked against every parameter; one with no recorded elements holds unknown ones.
 (def xa-nt-gchk-apply (ft lt state dyn)
   (let* ((df (xa-gtyp-deref ft (car dyn)))
          (dl (xa-gtyp-deref lt (car dyn)))
-         (el (if (and (pairp dl) (equal (car dl) "g") (pairp (cdr (cdr dl))) (pairp (nth 2 dl))) (car (nth 2 dl)) nil)))
+         (els (cond
+                ((and (pairp dl) (equal (car dl) "g") (pairp (cdr (cdr dl))) (pairp (nth 2 dl))) (list (car (nth 2 dl))))
+                ((and (pairp dl) (equal (car dl) "h") (pairp (xa-nth-safe 2 dl))) (nth 2 dl))
+                (t (list nil)))))
     (if (and (pairp df) (equal (car df) "fn") (pairp (cdr df)))
-      (xa-nt-gchk-refined-all el (nth 1 df) state dyn)
+      (xa-nt-gchk-refined-els els (nth 1 df) state dyn)
       t)))
+
+;; `xa-nt-gchk-refined-all` of every possible element type of `els` against the parameter types `exps`.
+(def xa-nt-gchk-refined-els (els exps state dyn)
+  (cond
+    ((null (pairp els)) t)
+    (t (let ((_r (xa-nt-gchk-refined-all (car els) exps state dyn))) (xa-nt-gchk-refined-els (cdr els) exps state dyn)))))
 
 ;; `xa-nt-gchk-refined` of one actual term against every expected term of a list.
 (def xa-nt-gchk-refined-all (ta exps state dyn)
