@@ -589,11 +589,11 @@
     (t (frees-after-capture (cdr lines) t acc))))
 
 ;; Runs the 100-element FILL plan op (pattern v of dtype dt) whose own capture fails while cu_pool
-;; is full of other-sized blocks. The request must rerun eagerly, and the log must show the plan's
-;; capture with n-alloc cuMemAlloc_v2 calls inside it (the op allocated before failing) but no
-;; cuMemFree_v2, then n-alloc deferred blocks released once it ends; the sanitized daemon must exit
-;; leak-free.
-(def- plan-capture-pool-full-case! ((launcher str) (log str) (op str) (dt sym) (v f64) (n-alloc i64)
+;; is full of other-sized blocks. The request must rerun eagerly. PLAN_RUN's warm-up pass pre-fills
+;; cu_pool with the op's block (admitted even into a full pool), so the log must show the plan's
+;; capture with no cuMemAlloc_v2 or cuMemFree_v2 inside it, then n-deferred blocks the op took from
+;; the pool before failing released once it ends; the sanitized daemon must exit leak-free.
+(def- plan-capture-pool-full-case! ((launcher str) (log str) (op str) (dt sym) (v f64) (n-deferred i64)
                                     (san bool)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (assert-ok (cat "start " op) (rt/rt-start launcher "cuda")))
          (pid (assert-ok (cat op ": plan create") (rt/rt-plan-create sess 0 (list 0) (list op))))
@@ -607,9 +607,10 @@
     (assert-eq (cat op ": the failed capture keeps no graph") 0 (plan-info-int sess pid "captures"))
     (assert-eq (cat op ": one plan capture began and ended") (list 1 1)
                (list (count-calls lines "cuStreamBeginCapture_v2" 0) (count-calls lines "cuStreamEndCapture" 0)))
-    (assert-eq (cat op ": cuMemAlloc_v2 calls inside the capture") n-alloc (calls-in-capture lines "cuMemAlloc_v2" nil 0))
+    (assert-eq (cat op ": no cuMemAlloc_v2 inside the capture (warm-up pre-filled cu_pool)") 0
+               (calls-in-capture lines "cuMemAlloc_v2" nil 0))
     (assert-eq (cat op ": no cuMemFree_v2 inside the capture") 0 (calls-in-capture lines "cuMemFree_v2" nil 0))
-    (assert-eq (cat op ": deferred blocks released when the capture ends") n-alloc (frees-after-capture lines nil 0))
+    (assert-eq (cat op ": deferred blocks released when the capture ends") n-deferred (frees-after-capture lines nil 0))
     (assert-ok (cat op ": session healthy") (rt/rt-ping sess))
     (assert-ok (cat op ": free output") (rt/rt-free sess h))
     (assert-ok (cat op ": PLAN_FREE") (rt/rt-plan-free sess pid))
@@ -642,7 +643,8 @@
     (assert-true "input rerun: the eager rerun reads the caller's inputs"
                  (and (fx= (i64-vec-len got) 100) (iota-from-p got 0 100)))
     (assert-eq "input rerun: the failed capture keeps no graph" 0 (plan-info-int sess pid "captures"))
-    (assert-eq "input rerun: one cuMemAlloc_v2 inside the capture" 1 (calls-in-capture lines "cuMemAlloc_v2" nil 0))
+    (assert-eq "input rerun: no cuMemAlloc_v2 inside the capture (warm-up pre-filled cu_pool)" 0
+               (calls-in-capture lines "cuMemAlloc_v2" nil 0))
     (assert-eq "input rerun: no cuMemFree_v2 inside the capture" 0 (calls-in-capture lines "cuMemFree_v2" nil 0))
     (assert-eq "input rerun: both input copies and the deferred output are freed before the rerun" 3
                (frees-after-capture lines nil 0))
