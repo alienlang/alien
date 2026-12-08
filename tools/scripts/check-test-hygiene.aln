@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/check-test-hygiene.aln -- Fast (<1s) repo-wide test & formal-verification wiring audit (v2)
-;;; Enforces: zero orphaned compiler/web/browser/touch/ml_mobile/mvc/multi_target tests, zero unwired Lean proofs
+;;; Enforces: zero orphaned compiler/web/browser/touch/ml_mobile/mvc/audio_rt/multi_target tests, zero unwired Lean proofs
 ;;; recursively across all of bench/verify/** and lib/**, and complete non-duplicate Makefile verify: prerequisites.
 
 (import sh :as sh)
@@ -498,7 +498,7 @@
                      1)
                    0))
             (req (list "verify-acr" "verify-ml" "verify-crypto" "verify-mvc"
-                       "verify-domains" "verify-os" "verify-os-extract" "verify-alienboot")))
+                       "verify-domains" "verify-os" "verify-os-extract" "verify-alienboot" "verify-audio-rt")))
        (check-verify-req-targets req padded dup)))
     (t (check-verify-prereqs (cdr lines)))))
 
@@ -561,6 +561,7 @@
              (br-r (read-file (sh/path-join root "tests/browser/run_browser_tests.aln")))
              (touch-r (read-file (sh/path-join root "tests/touch/run_touch_tests.aln")))
              (mvc-r (read-file (sh/path-join root "tests/mvc/run_mvc_tests.aln")))
+             (art-r (read-file (sh/path-join root "tests/audio_rt/run_audio_rt_tests.aln")))
              (mt-r (cat (read-file (sh/path-join root "tests/multi_target/compiler_concat_test.aln"))
                         (cat (read-file (sh/path-join root "tests/multi_target/phase2b_apple_test.aln"))
                              (read-file (sh/path-join root "tests/multi_target/embedded_perf_lib_test.aln")))))
@@ -569,7 +570,8 @@
              (f3 (check-wired-list "tests/browser" (dir-either (sh/path-join root "tests/browser") "test_" ".aln" "_test.aln") br-r f2))
              (f4 (check-wired-list "tests/touch" (dir-either (sh/path-join root "tests/touch") "test_" ".aln" "_test.aln") touch-r f3))
              (f5 (check-wired-list "tests/mvc" (dir-either (sh/path-join root "tests/mvc") "test_" ".aln" "_test.aln") mvc-r f4))
-             (f5m (fx+ f5 (check-mlm-manifest root)))
+             (f5a (check-wired-list "tests/audio_rt" (dir-matching (sh/path-join root "tests/audio_rt") "_test.aln") art-r f5))
+             (f5m (fx+ f5a (check-mlm-manifest root)))
              (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5m))
              (f7 (check-all-lean-wiring root mk f6))
              (f8 (fx+ f7 (check-verify-prereqs (s/split-lines mk)))))

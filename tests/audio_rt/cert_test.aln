@@ -1,0 +1,84 @@
+;;; tests/audio_rt/cert_test.aln -- audio_rt.cert renderer tests (pure: passes --caps none --strict-types)
+;;; Run with: build/alien --lib-dir lib --file tests/audio_rt/cert_test.aln --run main -O2 --caps none --strict-types
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+
+(import audio_rt.cert :as cert)
+
+;; A small certificate source that follows every rule.
+(def- clean-model () -> str
+  (cat "/- model -/\n\nnamespace AdspCertificates\n\n"
+       "theorem one_eq : 1 = 1 := rfl\n\n"
+       "/-- An admitted event, documented. -/\n"
+       "theorem two_le (n : Nat) : n ≤ n + 2 := by omega\n\n"
+       "end AdspCertificates\n"))
+
+;; A kernel section that follows every rule.
+(def- clean-section () -> str
+  "namespace AdspCertificates\n\ntheorem k_layout_ok : 2 ≤ 3 := by decide\n\nend AdspCertificates\n")
+
+;; Group 1: theorem names are the line-initial `theorem` declarations, in order.
+(def- t-names () -> bool
+  (let ((text (cat "theorem a : True := trivial\n  theorem indented : True := trivial\n"
+                   "-- theorem commented : True := trivial\ntheorem d (x : Nat) : x = x := rfl\ntheorem e\n")))
+    (and (equal (cert/cert-theorem-names text) (list "a" "d" "e"))
+         (equal (cert/cert-theorem-names (clean-model)) (list "one_eq" "two_le"))
+         (null (cert/cert-theorem-names "")))))
+
+;; True when the violations of text are exactly n in number.
+(def- violations-n ((text str) (n i64)) -> bool
+  (fx= (len (cert/cert-source-violations text)) n))
+
+;; Group 2: the source rules accept a clean model and section and reject each forbidden construct once.
+(def- t-violations () -> bool
+  (let ((m (clean-model)))
+    (and (violations-n m 0)
+         (violations-n (clean-section) 0)
+         (violations-n (cat "import Std\n" m) 1)
+         (violations-n (cat "  import Init\n" m) 1)
+         (violations-n (cat m "axiom bad : False\n") 1)
+         (violations-n (cat m "theorem s : 1 = 2 := by sorry\n") 1)
+         (violations-n (cat m "-- admit\n") 1)
+         (violations-n (cat m "example : True := by native_decide\n") 1)
+         (violations-n (cat m "set_option maxHeartbeats 0\n") 1)
+         (violations-n (cat m "namespace Other\nend Other\n") 1)
+         (violations-n (cat m "section\nend\n") 1)
+         (violations-n "theorem t : True := trivial\n" 1)
+         (violations-n (cat m "namespace AdspCertificates\nend AdspCertificates\n") 1)
+         (violations-n (cat m "-- sorryless and admitted words are fine\n") 0))))
+
+;; Group 3: the axiom audit block has a comment line and one report per name, in order.
+(def- t-axioms () -> bool
+  (and (equal (cert/cert-axioms-block (list "a" "b"))
+              (cat "-- Axiom audit: one report for every theorem above.\n"
+                   "#print axioms AdspCertificates.a\n#print axioms AdspCertificates.b\n"))
+       (equal (cert/cert-axioms-block nil) "-- Axiom audit: one report for every theorem above.\n")))
+
+;; Group 4: rendering is banner, model, sections, then the audit of every theorem, byte for byte.
+(def- t-render () -> bool
+  (let* ((m (clean-model))
+         (k (clean-section))
+         (r0 (cert/cert-render m nil))
+         (r1 (cert/cert-render m (list k))))
+    (and (equal r0 (cat (cert/cert-banner) "\n" m "\n" (cert/cert-axioms-block (list "one_eq" "two_le"))))
+         (equal r1 (cat (cert/cert-banner) "\n" m "\n" k "\n"
+                        (cert/cert-axioms-block (list "one_eq" "two_le" "k_layout_ok"))))
+         (equal (cert/cert-render m nil) r0)
+         (not (equal (cert/cert-render (cat m "\n") nil) r0))
+         (equal (cert/cert-theorem-names r1) (list "one_eq" "two_le" "k_layout_ok")))))
+
+;; Group 5: the fixed paths and the checked-in kernel list (no certified kernel yet).
+(def- t-paths () -> bool
+  (and (equal (cert/cert-model-path) "bench/verify/audio_rt/AdspModel.lean.in")
+       (equal (cert/cert-file-path) "bench/verify/audio_rt/AdspCertificates.lean")
+       (null (cert/cert-kernel-sections))
+       (equal (cert/cert-namespace) "AdspCertificates")))
+
+;; Return the 1-based index of the first false result, or 0 when all are true.
+(def- first-fail ((rs (list bool)) (i i64)) -> i64
+  (cond ((null rs) 0)
+        ((car rs) (first-fail (cdr rs) (fx+ i 1)))
+        (t i)))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64
+  (first-fail (list (t-names) (t-violations) (t-axioms) (t-render) (t-paths)) 1))

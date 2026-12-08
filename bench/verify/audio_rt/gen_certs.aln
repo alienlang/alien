@@ -1,0 +1,53 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/audio_rt/gen_certs.aln -- render bench/verify/audio_rt/AdspCertificates.lean with audio_rt.cert
+;;; Usage: build/alien-run --lib-dir lib bench/verify/audio_rt/gen_certs.aln (--check | --write)
+;;; --check exits 1 when the committed certificate differs from the rendering by even one byte, or when the model
+;;; breaks a certificate source rule; --write rewrites the certificate. See docs/ALIEN-AUDIO-DSP-DESIGN.md 6.4.
+
+(import sh :as sh)
+(import audio_rt.cert :as cert)
+
+;; Locate the Alien checkout root from a candidate directory.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "lib/audio_rt/cert.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Print every violation and return how many there were.
+(def- print-violations ((vs (list str)) (n i64)) -> i64 !io
+  (if (null vs)
+    n
+    (progn (print-err (cat "[FAIL] AdspModel.lean.in: " (car vs))) (print-violations (cdr vs) (fx+ n 1)))))
+
+;; Render the certificate and check or write it; returns the exit code.
+(def- run ((root str) (mode str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((model (read-file (sh/path-join root (cert/cert-model-path))))
+         (out (sh/path-join root (cert/cert-file-path))))
+    (cond
+      ((null model) (progn (print-err (cat "[FAIL] cannot read " (cert/cert-model-path))) 1))
+      ((fx> (print-violations (cert/cert-source-violations model) 0) 0) 1)
+      (t
+       (let* ((text (cert/cert-render model (cert/cert-kernel-sections)))
+              (n (len (cert/cert-theorem-names text))))
+         (cond
+           ((equal mode "--write")
+            (progn (write-file out text) (print (cat "[OK] wrote " (cert/cert-file-path) " (" (str n) " theorems)")) 0))
+           ((equal (read-file out) text)
+            (progn (print (cat "[OK] " (cert/cert-file-path) " is fresh (" (str n) " theorems)")) 0))
+           (t
+            (progn (print-err (cat "[FAIL] " (cert/cert-file-path) " is stale or hand-edited: run "
+                                   "bench/verify/audio_rt/gen_certs.aln --write"))
+                   1))))))))
+
+;; CLI entrypoint: exactly one of --check or --write.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+    (cond
+      ((not (and (fx= (len args) 1) (or (equal (car args) "--check") (equal (car args) "--write"))))
+       (progn (print-err "Usage: gen_certs.aln (--check | --write)") 2))
+      ((null root) (progn (print-err "[FAIL] gen_certs.aln: run from the Alien checkout") 1))
+      (t (run root (car args))))))

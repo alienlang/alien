@@ -1,0 +1,160 @@
+;;; audio_rt.cert -- renders the audio_rt Lean certificate file (docs/ALIEN-AUDIO-DSP-DESIGN.md section 6.4).
+;;; bench/verify/audio_rt/AdspCertificates.lean is generated: a fixed banner, the hand-written shared model from
+;;; bench/verify/audio_rt/AdspModel.lean.in verbatim, the theorem sections of every checked-in kernel, and one
+;;; `#print axioms` line per theorem. `make verify-audio-rt` re-renders it and fails on any byte difference.
+;;; Pure: callers read and write the files.
+(module audio_rt.cert
+  (export cert-namespace cert-banner cert-model-path cert-file-path cert-kernel-sections cert-theorem-names
+          cert-source-violations cert-axioms-block cert-render)
+
+  ;; True when text begins with prefix.
+  (def- starts-with ((text str) (prefix str)) -> bool
+    (and (fx>= (len text) (len prefix)) (equal (sub text 0 (len prefix)) prefix)))
+
+  ;; True for a byte that can continue a Lean identifier (letters, digits, `_`, `'`, `!`, `?`).
+  (def- ident-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
+        (fx= b 95) (fx= b 39) (fx= b 33) (fx= b 63)))
+
+  ;; True when the occurrence of word at i is a whole word: no identifier byte touches it on either side.
+  (def- whole-word-at-p ((text str) (word str) (i i64)) -> bool
+    (let ((e (fx+ i (len word))))
+      (and (or (fx= i 0) (not (ident-byte-p (byte text (fx- i 1)))))
+           (or (fx>= e (len text)) (not (ident-byte-p (byte text e)))))))
+
+  ;; True when word occurs in text as a whole word, searching from position i.
+  (def- contains-word-from ((text str) (word str) (i i64)) -> bool
+    (let ((hit (string-find text word i)))
+      (cond ((fx< hit 0) nil)
+            ((whole-word-at-p text word hit) t)
+            (t (contains-word-from text word (fx+ hit 1))))))
+
+  ;; True for a space, tab or carriage-return byte.
+  (def- blank-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 13)))
+
+  ;; The index of the first non-blank byte at or after i.
+  (def- skip-blank ((text str) (i i64)) -> i64
+    (if (and (fx< i (len text)) (blank-byte-p (byte text i))) (skip-blank text (fx+ i 1)) i))
+
+  ;; One past the index of the last non-blank byte before end.
+  (def- back-blank ((text str) (end i64)) -> i64
+    (if (and (fx> end 0) (blank-byte-p (byte text (fx- end 1)))) (back-blank text (fx- end 1)) end))
+
+  ;; text without leading blanks.
+  (def- trim-left ((text str)) -> str
+    (sub text (skip-blank text 0) (len text)))
+
+  ;; text without trailing blanks.
+  (def- trim-right ((text str)) -> str
+    (sub text 0 (back-blank text (len text))))
+
+  ;; Split text into lines at each newline, from position i; a final line without a newline is kept.
+  (def- split-from ((text str) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len text))
+      (reverse acc)
+      (let ((nl (string-find text "\n" i)))
+        (if (fx< nl 0)
+          (reverse (cons (sub text i (len text)) acc))
+          (split-from text (fx+ nl 1) (cons (sub text i nl) acc))))))
+
+  ;; The lines of text.
+  (def- split-lines ((text str)) -> (list str)
+    (split-from text 0 nil))
+
+  ;; The Lean namespace that holds the shared model and every kernel section.
+  (def cert-namespace () -> str "AdspCertificates")
+
+  ;; The hand-written shared model, relative to the repository root.
+  (def cert-model-path () -> str "bench/verify/audio_rt/AdspModel.lean.in")
+
+  ;; The generated certificate file, relative to the repository root.
+  (def cert-file-path () -> str "bench/verify/audio_rt/AdspCertificates.lean")
+
+  ;; The theorem sections of the checked-in certified kernels, in file order. None is checked in yet; each
+  ;; certified kernel adds its `<k>_layout_ok`, `<k>_access_in_bounds` and `<k>_work_bound` section here.
+  (def cert-kernel-sections () -> (list str) nil)
+
+  ;; The generated-file banner that heads the rendered certificate.
+  (def cert-banner () -> str
+    (cat "-- GENERATED FILE, do not edit. audio_rt.cert (lib/audio_rt/cert.aln) renders it from\n"
+         "-- bench/verify/audio_rt/AdspModel.lean.in and the checked-in kernels; regenerate it with\n"
+         "-- bench/verify/audio_rt/gen_certs.aln --write.\n"))
+
+  ;; The name after a line-initial `theorem `, or "" when the line declares no theorem.
+  (def- theorem-name ((line str)) -> str
+    (if (starts-with line "theorem ")
+      (let* ((rest (sub line 8 (len line)))
+             (sp (string-find rest " " 0)))
+        (if (fx< sp 0) rest (sub rest 0 sp)))
+      ""))
+
+  ;; Collect the names of line-initial theorem declarations in order.
+  (def- collect-names ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let ((nm (theorem-name (car lines))))
+        (collect-names (cdr lines) (if (equal nm "") acc (cons nm acc))))))
+
+  ;; The theorems a certificate source declares, in order: every line that starts with `theorem `.
+  (def cert-theorem-names ((text str)) -> (list str)
+    (collect-names (split-lines text) nil))
+
+  ;; Count the lines of text that are exactly line.
+  (def- count-lines-eq ((lines (list str)) (line str) (n i64)) -> i64
+    (cond ((null lines) n)
+          ((equal (trim-right (car lines)) line) (count-lines-eq (cdr lines) line (fx+ n 1)))
+          (t (count-lines-eq (cdr lines) line n))))
+
+  ;; Count the lines whose left-trimmed text starts with prefix.
+  (def- count-lines-prefix ((lines (list str)) (prefix str) (n i64)) -> i64
+    (cond ((null lines) n)
+          ((starts-with (trim-left (car lines)) prefix) (count-lines-prefix (cdr lines) prefix (fx+ n 1)))
+          (t (count-lines-prefix (cdr lines) prefix n))))
+
+  ;; Words no certificate source may contain anywhere, comments included.
+  (def- forbidden-tokens () -> (list str)
+    (list "sorry" "admit" "native_decide" "implemented_by" "extern" "unsafe" "opaque" "set_option"))
+
+  ;; The forbidden tokens that occur in text, as violation messages.
+  (def- token-violations ((text str) (toks (list str)) (acc (list str))) -> (list str)
+    (cond ((null toks) (reverse acc))
+          ((contains-word-from text (car toks) 0)
+           (token-violations text (cdr toks) (cons (cat "forbidden word '" (car toks) "'") acc)))
+          (t (token-violations text (cdr toks) acc))))
+
+  ;; Violations of the certificate source rules for one model or kernel section, or nil: Init-only (no `import`),
+  ;; no `axiom` declaration, none of the forbidden tokens, exactly one `namespace AdspCertificates` closed by one
+  ;; `end AdspCertificates`, and no other namespace or section, so every theorem is `AdspCertificates.<name>`.
+  (def cert-source-violations ((text str)) -> (list str)
+    (let* ((lines (split-lines text))
+           (ns (cat "namespace " (cert-namespace)))
+           (en (cat "end " (cert-namespace)))
+           (v-import (if (fx> (count-lines-prefix lines "import " 0) 0) (list "an import (the certificate is Init-only)") nil))
+           (v-axiom (if (fx> (count-lines-prefix lines "axiom " 0) 0) (list "an axiom declaration") nil))
+           (v-ns (if (and (fx= (count-lines-eq lines ns 0) 1) (fx= (count-lines-eq lines en 0) 1)
+                          (fx= (count-lines-prefix lines "namespace " 0) 1) (fx= (count-lines-prefix lines "section" 0) 0))
+                   nil
+                   (list (cat "not exactly one '" ns "' ... '" en "' block")))))
+      (append v-import (append v-axiom (append v-ns (token-violations text (forbidden-tokens) nil))))))
+
+  ;; Render one `#print axioms` line per name.
+  (def- axioms-lines ((names (list str)) (acc str)) -> str
+    (if (null names)
+      acc
+      (axioms-lines (cdr names) (cat acc "#print axioms " (cert-namespace) "." (car names) "\n"))))
+
+  ;; The axiom audit block: a comment line, then one `#print axioms` line per theorem in order.
+  (def cert-axioms-block ((names (list str))) -> str
+    (axioms-lines names "-- Axiom audit: one report for every theorem above.\n"))
+
+  ;; Join the kernel sections, each preceded by a blank line.
+  (def- join-sections ((sections (list str)) (acc str)) -> str
+    (if (null sections) acc (join-sections (cdr sections) (cat acc "\n" (car sections)))))
+
+  ;; The certificate file: the banner, the model, every kernel section in order, then the axiom audit block for
+  ;; all of their theorems.
+  (def cert-render ((model str) (sections (list str))) -> str
+    (let* ((body (cat (cert-banner) "\n" model (join-sections sections "")))
+           (names (cert-theorem-names body)))
+      (cat body "\n" (cert-axioms-block names)))))

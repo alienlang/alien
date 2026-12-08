@@ -1,0 +1,242 @@
+#!/usr/bin/env alien-run
+;;; tests/audio_rt/run_audio_rt_tests.aln -- runner for the audio_rt suites and Lean gate (docs/ALIEN-AUDIO-DSP-DESIGN.md)
+;;; Usage: build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln [--jobs N] [--filter SUBSTR]
+;;;          [--fast | --full] [--lean-only] [--require-lean]
+;;; Suites: the manifest below lists every tests/audio_rt/*_test.aln (an unlisted or missing suite fails the run).
+;;; A pure suite runs its `main` with --caps none --strict-types -O2 and must print exactly 0; each runs in its own
+;;; temporary directory, in parallel. Child [SKIP] lines are kept, and a run with skips is PASSED-WITH-SKIPS.
+;;; Lean gate (section 6.4): AdspCertificates.lean must equal the audio_rt.cert rendering of AdspModel.lean.in byte
+;;; for byte; with `lean` (exact 4.36.0; --require-lean fails closed without it) `run_verify.aln --verify-acr-file`
+;;; must accept it with every theorem audited, and reject a copy with an injected `sorry` and a copy that drops an
+;;; axiom report.
+
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+(import audio_rt.cert :as cert)
+
+(type art-env (list (pair str str)))
+(type art-job (tuple str (list str) (? art-env) str i64))
+(type art-result (tuple str i64 str str i64))
+
+;; The suite manifest: every tests/audio_rt/*_test.aln, in run order.
+(def- suites () -> (list str)
+  (list "cert_test.aln"))
+
+;; Declare CLI options for the audio_rt test runner.
+(def- art-options ()
+  (list (list "jobs" 'pos-int "-j" 4 "Maximum parallel test processes (1..16, the sh/run-parallel pool limit)")
+        (list "filter" 'str "-f" "" "Run only suites whose filename contains this substring")
+        (list "fast" 'flag nil nil "Fast tier (default; every current suite is fast)")
+        (list "full" 'flag nil nil "Full tier (adds long-running suites as they land)")
+        (list "lean-only" 'flag nil nil "Run only the Lean gate")
+        (list "require-lean" 'flag nil nil "Fail when lean is missing instead of skipping the Lean proofs")
+        (list "help" 'flag "-h" nil "Show usage")))
+
+;; Locate the Alien checkout root from a candidate directory.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "tests/audio_rt/run_audio_rt_tests.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; The *_test.aln names in a directory listing that are not in the manifest.
+(def- unlisted ((names (list str)) (acc (list str))) -> (list str)
+  (cond ((null names) (reverse acc))
+        ((and (s/ends-with (car names) "_test.aln") (null (member (car names) (suites))))
+         (unlisted (cdr names) (cons (car names) acc)))
+        (t (unlisted (cdr names) acc))))
+
+;; The manifest entries that do not exist.
+(def- missing ((root str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (cond ((null names) (reverse acc))
+        ((sh/file-p (sh/path-join root (cat "tests/audio_rt/" (car names)))) (missing root (cdr names) acc))
+        (t (missing root (cdr names) (cons (car names) acc)))))
+
+;; Build one pure-suite job in its own directory (cwd and TMPDIR), or nil when the directory cannot be made.
+(def- make-job ((root str) (tmp str) (path-env str) (idx i64) (name str)) -> (? art-job) (!fs !fs-ro)
+  (let ((dir (sh/path-join tmp (str idx))))
+    (if (not (sh/mkdir-p dir))
+      nil
+      (vec name
+           (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--file"
+                 (sh/path-join root (cat "tests/audio_rt/" name)) "--run" "main" "-O2" "--caps" "none" "--strict-types")
+           (list (cons "PATH" path-env) (cons "TMPDIR" dir))
+           dir 300))))
+
+;; Build the jobs for the selected suites, or nil when a job directory cannot be made.
+(def- build-jobs ((root str) (tmp str) (path-env str) (idx i64) (names (list str)) (acc (list art-job)))
+    -> (? (list art-job)) (!fs !fs-ro)
+  (if (null names)
+    (reverse acc)
+    (let ((job (make-job root tmp path-env idx (car names))))
+      (if (null job) nil (build-jobs root tmp path-env (fx+ idx 1) (cdr names) (cons job acc))))))
+
+;; Return the last non-empty trimmed line of the lines, or "".
+(def- last-nonempty-line ((lines (list str)) (last str)) -> str
+  (if (null lines)
+    last
+    (let ((tline (s/trim (car lines))))
+      (last-nonempty-line (cdr lines) (if (equal tline "") last tline)))))
+
+;; Why a suite failed (exit status, [FAIL] lines, or a `main` result other than 0), or "" when it passed.
+(def- check-output ((rc i64) (out str) (err str)) -> str
+  (let* ((fail-lines (tk/fail-lines (cat out "\n" err)))
+         (last (last-nonempty-line (s/split-lines out) "")))
+    (cond
+      ((or (fx= rc 124) (fx= rc 137)) (cat "timeout or killed (exit " (str rc) ")"))
+      ((not (fx= rc 0)) (cat "exit " (str rc)))
+      ((not (null fail-lines)) (cat "reported failure: " (car fail-lines)))
+      ((not (equal last "0")) (cat "main returned " (if (equal last "") "nothing" last)))
+      (t ""))))
+
+;; Report suite results in order; returns #(passed failed skipped-checks).
+(def- report ((results (list art-result)) (pass i64) (fail i64) (skips i64)) -> (vec i64) !io
+  (if (null results)
+    (vec pass fail skips)
+    (let* ((r (car results))
+           (text (cat (at r 2) "\n" (at r 3)))
+           (why (if (tk/has-skip-suite text) "skipped the whole suite" (check-output (at r 1) (at r 2) (at r 3))))
+           (skip-lines (tk/skip-scan text)))
+      (if (equal why "")
+        (progn
+          (print (cat (if (null skip-lines) "[PASS] " "[PASS-WITH-SKIPS] ") "tests/audio_rt/" (at r 0) " (" (str (at r 4)) " ms)"))
+          (report (cdr results) (fx+ pass 1) fail (fx+ skips (len skip-lines))))
+        (progn
+          (print (cat "[FAIL] tests/audio_rt/" (at r 0) " (" why ", " (str (at r 4)) " ms)"))
+          (print (s/rstrip-nl text))
+          (report (cdr results) pass (fx+ fail 1) (fx+ skips (len skip-lines))))))))
+
+;; Keep the manifest entries whose name contains filt.
+(def- select ((names (list str)) (filt str) (acc (list str))) -> (list str)
+  (cond ((null names) (reverse acc))
+        ((or (equal filt "") (s/contains (car names) filt)) (select (cdr names) filt (cons (car names) acc)))
+        (t (select (cdr names) filt acc))))
+
+;; Run the selected suites in parallel; returns #(passed failed skipped-checks).
+(def- run-suites ((root str) (jobs i64) (filt str)) -> (vec i64) (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "alien-audio-rt"
+    (lambda ((tmp-dir str)) -> (vec i64)
+      (let* ((tmp (if (s/starts-with tmp-dir "/") tmp-dir (sh/path-join (sh/cwd) tmp-dir)))
+             (path-env (cat (sh/path-join root "build") ":" (or (sh/getenv "PATH") "/usr/bin:/bin")))
+             (names (select (suites) filt nil))
+             (job-list (if (null names) nil (build-jobs root tmp path-env 0 names nil))))
+        (cond
+          ((null names) (progn (print "[SKIP] audio_rt: no suite matches the filter") (vec 0 0 1)))
+          ((null job-list) (progn (print-err "[FAIL] audio_rt: cannot create a job directory") (vec 0 1 0)))
+          (t (report (sh/run-parallel jobs job-list) 0 0 0)))))))
+
+;; True iff Lean --version output declares exactly version 4.36.0.
+(def- exact-lean-4360-p ((out str)) -> bool
+  (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ") (s/contains out "version 4.36.0\n")
+      (s/ends-with (s/trim out) "version 4.36.0")))
+
+;; Run run_verify.aln --verify-acr-file on path; returns (exit-code combined-output).
+(def- verify-file ((root str) (lean-bin str) (path str)) -> (list str) (!io !exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                              (sh/path-join root "bench/verify/run_verify.aln") "--verify-acr-file" path
+                              "--lean" lean-bin)
+                        "")))
+    (list (str (at r 0)) (cat (at r 1) (at r 2)))))
+
+;; Write text to dir/AdspCertificates.lean and verify it; returns (exit-code combined-output).
+(def- verify-copy ((root str) (lean-bin str) (dir str) (text str)) -> (list str) (!io !fs !exec)
+  (let ((p (sh/path-join dir "AdspCertificates.lean")))
+    (progn (write-file p text) (verify-file root lean-bin p))))
+
+;; Print a gate failure and return nil.
+(def- gate-fail ((msg str)) -> bool !io
+  (progn (print-err (cat "[FAIL] verify-audio-rt: " msg)) nil))
+
+;; The static half of the gate: model rules and byte-exact freshness of the committed certificate.
+(def- gate-fresh ((model (? str)) (committed (? str))) -> bool !io
+  (cond
+    ((null model) (gate-fail (cat "cannot read " (cert/cert-model-path))))
+    ((null committed) (gate-fail (cat "cannot read " (cert/cert-file-path))))
+    ((not (null (cert/cert-source-violations model)))
+     (gate-fail (cat "AdspModel.lean.in breaks a source rule: " (car (cert/cert-source-violations model)))))
+    ((not (equal committed (cert/cert-render model (cert/cert-kernel-sections))))
+     (gate-fail "AdspCertificates.lean is stale or hand-edited: run bench/verify/audio_rt/gen_certs.aln --write"))
+    ((equal committed (cert/cert-render (cat model "\n") (cert/cert-kernel-sections)))
+     (gate-fail "the freshness check cannot see a one-byte model edit"))
+    (t (progn (print (cat "[OK] verify-audio-rt: " (cert/cert-file-path) " equals the audio_rt.cert rendering")) t))))
+
+;; The Lean half of the gate: the committed file verifies with every theorem audited, and two tampered copies fail.
+(def- gate-lean ((root str) (lean-bin str) (committed str)) -> bool (!io !fs !exec !try)
+  (let* ((n (len (cert/cert-theorem-names committed)))
+         (ok-line (cat "[OK] AdspCertificates.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
+         (r (verify-file root lean-bin (sh/path-join root (cert/cert-file-path)))))
+    (cond
+      ((not (and (equal (at r 0) "0") (s/contains (at r 1) ok-line))) (gate-fail (cat "run_verify rejected:\n" (at r 1))))
+      (t
+       (let ((tdir (sh/mktemp-dir "audio_rt_neg")))
+         (if (null tdir)
+           (gate-fail "cannot create a temporary directory")
+           (let* ((sorry-copy (s/replace-all committed "  split <;> omega\n" "  sorry\n"))
+                  (drop-copy (s/replace-all committed "#print axioms AdspCertificates.ring_fifo\n" ""))
+                  (r1 (verify-copy root lean-bin tdir sorry-copy))
+                  (r2 (verify-copy root lean-bin tdir drop-copy))
+                  (_ (sh/rm-rf tdir)))
+             (cond
+               ((equal sorry-copy committed) (gate-fail "negative test setup: no proof to replace with sorry"))
+               ((equal drop-copy committed) (gate-fail "negative test setup: no axiom report to drop"))
+               ((equal (at r1 0) "0") (gate-fail "a copy with an injected sorry was accepted"))
+               ((equal (at r2 0) "0") (gate-fail "a copy without one axiom report was accepted"))
+               (t (progn (print (cat "[OK] verify-audio-rt: " (str n) " theorems verified; an injected sorry and a "
+                                     "dropped axiom report are rejected"))
+                         t))))))))))
+
+;; Run the Lean gate; returns 1 when the proofs ran, 0 when they were skipped, -1 on failure.
+(def- run-gate ((root str) (require-lean bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((model (read-file (sh/path-join root (cert/cert-model-path))))
+        (committed (read-file (sh/path-join root (cert/cert-file-path)))))
+    (if (not (gate-fresh model committed))
+      -1
+      (let ((lean-bin (sh/find-lean)))
+        (cond
+          ((null lean-bin)
+           (if require-lean
+             (progn (print-err "[FAIL] verify-audio-rt: lean not found (--require-lean)") -1)
+             (progn (print "[SKIP] verify-audio-rt: lean not found; the Lean proofs were not checked") 0)))
+          ((not (exact-lean-4360-p (at (sh/exec-cmd (list lean-bin "--version") "") 1)))
+           (progn (print-err "[FAIL] verify-audio-rt: expected exact Lean 4.36.0") -1))
+          ((gate-lean root lean-bin committed) 1)
+          (t -1))))))
+
+;; Run the manifest check, the suites (unless lean-only) and the Lean gate; returns the exit code.
+(def- run-all ((root str) (jobs i64) (filt str) (lean-only bool) (require-lean bool)) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (let* ((orphans (unlisted (sys-readdir (sh/path-join root "tests/audio_rt")) nil))
+         (gone (missing root (suites) nil)))
+    (cond
+      ((not (null orphans)) (progn (print-err (cat "[FAIL] audio_rt: suite not in the manifest: " (car orphans))) 1))
+      ((not (null gone)) (progn (print-err (cat "[FAIL] audio_rt: manifest suite is missing: " (car gone))) 1))
+      (t
+       (let* ((start (sys-time-ns))
+              (tally (if lean-only (vec 0 0 0) (run-suites root jobs filt)))
+              (lg (run-gate root require-lean))
+              (skips (fx+ (at tally 2) (if (fx= lg 0) 1 0)))
+              (fails (fx+ (at tally 1) (if (fx< lg 0) 1 0))))
+         (print (cat "audio_rt summary: " (str (at tally 0)) " suites passed, " (str (at tally 1)) " failed, Lean gate "
+                     (cond ((fx> lg 0) "PASSED") ((fx= lg 0) "SKIPPED") (t "FAILED"))
+                     (if (and (fx= fails 0) (fx> skips 0)) (cat ", PASSED-WITH-SKIPS (" (str skips) " skipped checks are NOT verified)") "")
+                     " (" (str (fx/ (fx- (sys-time-ns) start) 1000000)) " ms)"))
+         (if (fx= fails 0) 0 1))))))
+
+;; CLI entrypoint for the audio_rt test runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((specs (art-options))
+         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cdr parsed)) 2)
+      (let* ((opts (cdr parsed))
+             (jobs (get opts "jobs"))
+             (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+        (cond
+          ((get opts "help") (print (cli/format-usage "run_audio_rt_tests.aln" "audio_rt suites and Lean gate" specs)) 0)
+          ((or (fx< jobs 1) (fx> jobs 16)) (progn (print-err "[FAIL] --jobs must be 1..16") 2))
+          ((null root) (progn (print-err "[FAIL] audio_rt: run from the Alien checkout") 1))
+          (t (run-all root jobs (get opts "filter") (get opts "lean-only") (get opts "require-lean"))))))))
