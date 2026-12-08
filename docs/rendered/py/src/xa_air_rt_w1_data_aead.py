@@ -556,7 +556,8 @@ def xa_air_rt_w1d_aead_aes_sw():
                         ],
                         [sym("set!"), sym("r"), [sym("+"), sym("r"), 1]]
                     ]
-                ]
+                ],
+                [sym("call-void"), "rt_w1d_aead_zero_buf", sym("st"), 32]
             ]
         ]
     ]
@@ -758,14 +759,15 @@ def xa_air_rt_w1d_aead_gcm_sw():
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
-                [[sym("i"), sym("i64"), 0]],
+                [[sym("base"), sym("i64"), [sym("ptr->i64"), sym("p")]], [sym("i"), sym("i64"), 0]],
                 [
                     sym("while"),
                     [sym("<"), sym("i"), sym("n")],
-                    [sym("store"), sym("i64"), sym("p"), sym("i"), 0],
+                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("base"), sym("i")]], 0, 0],
                     [sym("set!"), sym("i"), [sym("+"), sym("i"), 8]]
                 ]
-            ]
+            ],
+            [sym("fence")]
         ],
         [
             sym("routine"),
@@ -1289,7 +1291,7 @@ def xa_air_rt_w1d_aead_chacha_sw():
                                                         0
                                                     ]
                                                 ],
-                                                [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ks"), sym("k")]]
+                                                [sym("zext"), sym("i8"), [sym("load"), sym("i8"), sym("ks"), sym("k")]]
                                             ]
                                         ]
                                     ],
@@ -1298,7 +1300,8 @@ def xa_air_rt_w1d_aead_chacha_sw():
                                 [sym("set!"), sym("pos"), sym("ilen")]
                             ]
                         ]
-                    ]
+                    ],
+                    [sym("call-void"), "rt_w1d_aead_zero_buf", sym("ks"), 64]
                 ]
             ]
         ]
@@ -1708,7 +1711,9 @@ def xa_air_rt_w1d_aead_poly1305():
                             [sym("store"), sym("i32"), sym("tp"), 8, [sym("trunc"), sym("i32"), sym("f2")]],
                             [sym("store"), sym("i32"), sym("tp"), 12, [sym("trunc"), sym("i32"), sym("f3")]]
                         ]
-                    ]
+                    ],
+                    [sym("call-void"), "rt_w1d_aead_zero_buf", sym("st"), 128],
+                    [sym("call-void"), "rt_w1d_aead_zero_buf", sym("lb"), 16]
                 ]
             ]
         ]
@@ -1853,7 +1858,8 @@ def xa_air_rt_w1d_aead_aes_builtins():
                             sym("let"),
                             [[sym("rk"), sym("ptr"), [sym("alloca"), 176]]],
                             [sym("call-void"), "rt_w1d_aes128_expand_sw", sym("kp"), sym("rk")],
-                            [sym("call-void"), "rt_w1d_aes_enc_sw", sym("rk"), 10, sym("bp"), sym("op")]
+                            [sym("call-void"), "rt_w1d_aes_enc_sw", sym("rk"), 10, sym("bp"), sym("op")],
+                            [sym("call-void"), "rt_w1d_aead_zero_buf", sym("rk"), 176]
                         ]
                     ],
                     [sym("ret"), sym("out")]

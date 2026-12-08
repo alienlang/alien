@@ -3135,6 +3135,7 @@ xa_be_a64_tramp_cpu_detect_ir() ->
         [b, ".La_epv_lp"],
         [lbl, ".La_epv_val"],
         ['ldr-b', 2, 0, 0],
+        [cbz, 2, ".La_epv_no"],
         ['ldr-b', 3, 0, 1],
         [cbnz, 3, ".La_epv_no"],
         ['cmp-i', 2, 48],

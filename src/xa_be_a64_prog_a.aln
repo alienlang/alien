@@ -2788,6 +2788,7 @@
     (list 'b ".La_epv_lp")
     (list 'lbl ".La_epv_val")
     (list 'ldr-b 2 0 0)
+    (list 'cbz 2 ".La_epv_no")
     (list 'ldr-b 3 0 1)
     (list 'cbnz 3 ".La_epv_no")
     (list 'cmp-i 2 48)
