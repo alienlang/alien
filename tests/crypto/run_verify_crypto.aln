@@ -44,6 +44,11 @@
 ;; Result of one streamed child run: normalized exit code and its stdout lines in order.
 (struct Run (rc i64) (lines (list str)))
 
+;; Type aliases for parallel Lean 4 proof jobs run via sh/run-parallel.
+(type ProofEnv (list (pair str str)))
+(type ProofJob (tuple str (list str) (? ProofEnv) (? str) i64))
+(type ProofRes (tuple str i64 str str i64))
+
 ;; Required Lean 4 proof and extraction files under bench/verify/crypto/.
 (def- required-lean-files () -> (list str)
   (list "bench/verify/crypto/AesCtExtracted.lean"
@@ -170,20 +175,47 @@
     ((not (member (car req) present)) (car req))
     (t (missing-from (cdr req) present))))
 
-;; Step 1 body: runs the proof gate on each file, accumulating file and theorem counts.
-(def- prove-files ((g Gate) (runner str) (files (list str))) -> Gate (!io !exec)
+;; Worker concurrency for parallel Lean 4 proof verification (VERIFY_JOBS env var in 1..32, default 8).
+(def- proof-jobs () -> i64 (!fs-ro !exec)
+  (let* ((raw (sh/getenv "VERIFY_JOBS"))
+         (n (if (or (null raw) (fx= (len raw) 0)) 8 (s/parse-pos-int raw))))
+    (cond
+      ((or (null n) (fx< n 1)) 8)
+      ((fx> n 32) 32)
+      (t n))))
+
+;; Build one sh/run-parallel job spec for each Lean proof file in order.
+(def- make-proof-jobs ((runner str) (files (list str)) (acc (list ProofJob))) -> (list ProofJob)
   (if (null files)
-    g
+    (reverse acc)
     (let* ((f (car files))
-           (_ (print (cat "[verify-crypto] proof gate " f)))
-           (r (stream (list runner "bench/verify/run_verify.aln" "--verify-acr-file" f)))
-           (n (ok-theorems (run-lines r)))
-           (ok (and (fx= (run-rc r) 0) (fx> n 0)))
+           (argv (list runner "bench/verify/run_verify.aln" "--verify-acr-file" f)))
+      (make-proof-jobs runner (cdr files) (cons (vec f argv nil nil 600) acc)))))
+
+;; Record parallel Lean proof results in deterministic file order, printing any failure tail.
+(def- tally-proof-results ((g Gate) (results (list ProofRes))) -> Gate !io
+  (if (null results)
+    g
+    (let* ((res (car results))
+           (f (at res 0))
+           (rc (at res 1))
+           (out (cat (at res 2) "\n" (at res 3)))
+           (lines (s/split-lines out))
+           (n (ok-theorems lines))
+           (ok (and (fx= rc 0) (fx> n 0)))
+           (_ (if ok nil (print out)))
            (g2 (make-gate (gate-pass g) (gate-fail g) (gate-skips g) (fx+ (gate-files g) 1) (fx+ (gate-thms g) n))))
-      (prove-files
+      (tally-proof-results
         (verdict g2 ok (if ok (cat f ": " (str n) " theorems, 0 sorry, all axioms audited")
-                              (cat f ": rejected by the proof gate (exit " (str (run-rc r)) ")")))
-        runner (cdr files)))))
+                              (cat f ": rejected by the proof gate (exit " (str rc) ")")))
+        (cdr results)))))
+
+;; Step 1 body: runs the proof gate across all crypto Lean files in parallel, accumulating file and theorem counts.
+(def- prove-files ((g Gate) (runner str) (files (list str))) -> Gate (!io !fs-ro !exec !actors !try)
+  (let* ((jobs (proof-jobs))
+         (_ (print (cat "[verify-crypto] proof gate (" (str (len files)) " files, jobs=" (str jobs) ")")))
+         (results (sh/run-parallel jobs (make-proof-jobs runner files nil))))
+    (tally-proof-results g results)))
 
 ;; Negative provenance check: mutate one literal in a scratch copy and require the drift diagnostic.
 (def- step-provenance-neg ((g Gate) (runner str) (name str) (literal str) (replacement str)) -> Gate (!io !fs !exec !try)
@@ -218,7 +250,7 @@
     (s/sort-strings (pick (sys-readdir dir) suffix needle ""))))
 
 ;; Step 1: Lean 4 proof gate over all bench/verify/crypto/*.lean plus the extraction provenance checks.
-(def- step-proofs ((g Gate) (runner str)) -> Gate (!io !fs !exec !try)
+(def- step-proofs ((g Gate) (runner str)) -> Gate (!io !fs !exec !actors !try)
   (let* ((files (pick (dir-files "bench/verify/crypto" ".lean" "") ".lean" "" "bench/verify/crypto/"))
          (miss (missing-from (required-lean-files) files)))
     (cond
@@ -429,7 +461,7 @@
       (t (print "VERIFY_CRYPTO_OK") 0))))
 
 ;; Entry point: runs step 1 (--lean-only) or all eight steps from the repo root and returns the gate exit code.
-(def xa-cli-main () (!io !fs !exec !try)
+(def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
          (env-strict (sh/getenv "VERIFY_CRYPTO_STRICT"))
          (strict (if (or (member "--strict" args) (equal env-strict "1")) t nil))
