@@ -11,7 +11,8 @@
           LitKey LKInt LKNil LKBool lit-key-eq? expr-lit-key lit-cache-lookup
           all-const-amvals? encode-kvec-bytes
           align16 param-reg-mask save-area-bytes runtime-struct-tag i59-op-id
-          expr-is-nil? expr-is-atom? all-leaf-atoms? trim-vnode-args)
+          expr-is-nil? expr-is-atom? all-leaf-atoms? trim-vnode-args
+          collect-inline-leaves signed-div-magic)
 
   ;; Key for the 4-entry x12..x15 repeat-literal cache in lower-into-slots.
   ;; Avoids pre-multiplying MEInt by 8 (which overflows Alien 61-bit fixnums
@@ -50,6 +51,19 @@
       ((= v 32) 5) ((= v 64) 6) ((= v 128) 7) ((= v 256) 8)
       ((= v 512) 9) ((= v 1024) 10) ((= v 2048) 11) ((= v 4096) 12)
       (t -1)))
+
+  ;; Floor log2 of a positive divisor determines the reciprocal's scale.
+  (def- divisor-log2 ((d i64) (n i64)) -> i64
+    (if (<= d 1) n (divisor-log2 (fxshr d 1) (+ n 1))))
+
+  ;; For a positive non-power-of-two divisor, return (ceil(2^(61+k)/d) . k).
+  ;; Split at 2^59 so neither the numerator nor intermediate arithmetic needs BigInt.
+  (def signed-div-magic ((d i64)) -> (pair i64 i64)
+    (let* ((k (- (divisor-log2 d 0) 1))
+           (scale (fxshl 1 (+ k 2)))
+           (q (/ 576460752303423488 d))
+           (r (fxmod 576460752303423488 d)))
+      (cons (+ (* q scale) (/ (+ (* r scale) (- d 1)) d)) k)))
 
   ;; ---------------------------------------------------------------------------
   ;; Safe compile-time constant folding (preserves exact 59-bit overflow traps)
@@ -159,6 +173,106 @@
                      (fold-expr ch) (fold-expr sy) (fold-expr ex)))
       ((fe/MECall nm fi args it ist) (fe/MECall nm fi (fold-list args) it ist))
       (_ e)))
+
+  ;; Walk the eligible subset with a shared AST budget. Reject calls (including
+  ;; self-tail calls), and leave branch tables/matches and vnodes out of line.
+  (def- leaf-budget ((e fe/MirExpr) (budget i64)) -> i64
+    (if (<= budget 0)
+      -1
+      (let ((left (- budget 1)))
+        (match e
+          ((fe/MENil) left)
+          ((fe/MEBool _) left)
+          ((fe/MEInt _) left)
+          ((fe/MEVar _) left)
+          ((fe/METrap _) left)
+          ((fe/MELet bs b) (leaf-budget b (leaf-bind-budget bs left)))
+          ((fe/MEIf c a b) (leaf-list-budget (list c a b) left))
+          ((fe/MEAnd es) (leaf-list-budget es left))
+          ((fe/MEOr es) (leaf-list-budget es left))
+          ((fe/MENot a) (leaf-budget a left))
+          ((fe/MEProgn es) (leaf-list-budget es left))
+          ((fe/MEBinOp _ a b) (leaf-budget b (leaf-budget a left)))
+          ((fe/MEStrOp _ es) (leaf-list-budget es left))
+          ((fe/MEPrim _ es) (leaf-list-budget es left))
+          ((fe/MEMkStruct _ _ es) (leaf-list-budget es left))
+          ((fe/MEStructGet a _ _) (leaf-budget a left))
+          ((fe/MEStructPred a _ _) (leaf-budget a left))
+          (_ -1)))))
+
+  ;; Exhaustion in any child rejects the whole leaf, without visiting the rest.
+  (def- leaf-list-budget ((es (list fe/MirExpr)) (left i64)) -> i64
+    (if (or (< left 0) (null es)) left
+      (leaf-list-budget (cdr es) (leaf-budget (car es) left))))
+
+  ;; Count sequential binding nodes as well as their initializers.
+  (def- leaf-bind-budget ((bs (list fe/MirBind)) (left i64)) -> i64
+    (if (or (< left 0) (null bs)) left
+      (leaf-bind-budget (cdr bs) (leaf-budget (fe/mirbind-val (car bs)) (- left 1)))))
+
+  ;; An ABI entry must remain a regular call target, even inside the module.
+  (def- entry-index? ((idx i64) (entries (list i64))) -> bool
+    (and (not (null entries)) (or (= idx (car entries)) (entry-index? idx (cdr entries)))))
+
+  ;; Project function bodies, binding values or branch bodies for the call-site walk.
+  (def- (map-lst a) ((f (fn (a) fe/MirExpr)) (xs (list a))) -> (list fe/MirExpr)
+    (if (null xs) nil (cons (funcall f (car xs)) (map-lst f (cdr xs)))))
+
+  ;; Enumerate immediate children, including calls buried inside branches and arguments.
+  (def- expr-children ((e fe/MirExpr)) -> (list fe/MirExpr)
+    (match e
+      ((fe/MELet bs b) (cons b (map-lst fe/mirbind-val bs)))
+      ((fe/MEIf c a b) (list c a b))
+      ((fe/MECase s arms d) (cons s (cons d (map-lst fe/mircasearm-body arms))))
+      ((fe/MEMatch s arms) (cons s (map-lst fe/mirmatcharm-body arms)))
+      ((fe/MEAnd es) es)
+      ((fe/MEOr es) es)
+      ((fe/MENot a) (list a))
+      ((fe/MEProgn es) es)
+      ((fe/MEBinOp _ a b) (list a b))
+      ((fe/MEStrOp _ es) es)
+      ((fe/MEPrim _ es) es)
+      ((fe/MEMkStruct _ _ es) es)
+      ((fe/MEStructGet a _ _) (list a))
+      ((fe/MEStructPred a _ _) (list a))
+      ((fe/MEMkVNode _ k p b ch sty ex) (list k p b ch sty ex))
+      ((fe/MECall _ _ es _ _) es)
+      (_ nil)))
+
+  ;; Count static call sites, not runtime executions. Leave widely shared
+  ;; helpers out of line to avoid duplicating their bodies throughout the module.
+  (def- count-calls ((es (list fe/MirExpr)) (counts (map i64 i64))) -> (map i64 i64)
+    (if (null es) counts
+      (let* ((e (car es))
+             (next (match e
+                     ((fe/MECall _ idx _ _ _) (put counts idx (+ 1 (get-or counts idx 0))))
+                     (_ counts))))
+        (count-calls (cdr es) (count-calls (expr-children e) next)))))
+
+  ;; Index bounded, non-entry leaves for lexical lowering at up to two call sites.
+  (def- select-leaves ((fns (list fe/MirFn)) (entries (list i64)) (counts (map i64 i64))
+                       (acc (map i64 fe/MirFn))) -> (map i64 fe/MirFn)
+    (if (null fns)
+      acc
+      (let* ((f (car fns))
+             (idx (fe/mirfn-fn-idx f)))
+        (select-leaves (cdr fns) entries counts
+          (if (and (<= (get-or counts idx 0) 2) (not (entry-index? idx entries))
+                   (<= (len (fe/mirfn-params f)) 5) (>= (leaf-budget (fe/mirfn-body f) 32) 0))
+            (put acc idx f)
+            acc)))))
+
+  ;; Synthetic MIR with ambiguous IDs cannot safely use the leaf target table.
+  (def- unique-fn-ids? ((fns (list fe/MirFn)) (seen (map i64 bool))) -> bool
+    (if (null fns) t
+      (let ((idx (fe/mirfn-fn-idx (car fns))))
+        (and (>= idx 0) (not (has seen idx)) (unique-fn-ids? (cdr fns) (put seen idx t))))))
+
+  ;; Select on the original AST so call-site expansion is bounded even before folding.
+  (def collect-inline-leaves ((fns (list fe/MirFn)) (entries (list i64))) -> (map i64 fe/MirFn)
+    (if (unique-fn-ids? fns (map))
+      (select-leaves fns entries (count-calls (map-lst fe/mirfn-body fns) (map)) (map))
+      (map)))
 
   ;; ---------------------------------------------------------------------------
   ;; Call & self-tail-call analysis (enables leaf zero-write depth check)
@@ -290,9 +404,9 @@
     (let ((k (if (> np 6) 6 np)))
       (- (fxshl 1 k) 1)))
 
-  ;; Exact save-area byte size (16B aligned: 32..80 when slots=0, 48..96 when slots>0).
-  (def save-area-bytes ((slots-bytes i64) (used-regs i64)) -> i64
-    (+ (if (= slots-bytes 0) 32 48)
+  ;; Size the 16B-aligned save area including x19/x20 (omitted by internal callers).
+  (def save-area-bytes ((save-locals bool) (used-regs i64)) -> i64
+    (+ (if save-locals 48 32)
        (if (= (fxand used-regs 3) 0) 0 16)
        (if (= (fxand used-regs 12) 0) 0 16)
        (if (= (fxand used-regs 48) 0) 0 16)))
