@@ -3959,7 +3959,8 @@ xa_air_rt_w1d_sha512_block_routine() ->
             [store, i64, st, 32, ['+', [load, i64, st, 32], e]],
             [store, i64, st, 40, ['+', [load, i64, st, 40], f]],
             [store, i64, st, 48, ['+', [load, i64, st, 48], g]],
-            [store, i64, st, 56, ['+', [load, i64, st, 56], h]]
+            [store, i64, st, 56, ['+', [load, i64, st, 56], h]],
+            ['call-void', "rt_w1d_aead_zero_buf", wp, 128]
         ]
     ].
 
