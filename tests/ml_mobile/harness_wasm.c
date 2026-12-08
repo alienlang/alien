@@ -1,6 +1,6 @@
-/* WebAssembly entry and I/O for the vector harness (no libc, no WASI): tests/ml_mobile/wasm_harness.js
- * copies the vector file into hx_wasm_buffer() and calls hx_wasm_run; output goes through the imported
- * env.hx_js_write. See harness_io.h. */
+/* WebAssembly entry and I/O for the ml_mobile test programs (no libc, no WASI): tests/ml_mobile/wasm_harness.js
+ * copies the input file into hx_wasm_buffer() and calls hx_wasm_run, which runs the program's hx_main with that
+ * buffer as the file hx_read_file returns; output goes through the imported env.hx_js_write. See harness_io.h. */
 #include "harness_io.h"
 
 #define HX_FILE_MAX (32u << 20)
@@ -68,10 +68,15 @@ void hx_put_hex32(int fd, uint32_t v) {
     hx_puts(fd, b);
 }
 
+/* The length of the input the driver stored, or -1 before hx_wasm_run. */
+static long g_len = -1;
+
+/* The driver's input, whatever the path (the programs read one file each). */
 long hx_read_file(const char *path, char **out) {
     (void)path;
-    (void)out;
-    return -1;
+    if (g_len < 0) return -1;
+    *out = g_file;
+    return g_len;
 }
 
 /* WebAssembly linear memory has no guard pages; the harness falls back to its static buffers. */
@@ -94,9 +99,13 @@ size_t hx_wasm_capacity(void) {
     return HX_FILE_MAX;
 }
 
-/* Run the harness over the first len bytes of the buffer with the scalar tier; returns its status. */
+/* Run the program over the first len bytes of the buffer as hx_main(2, {"harness", "input"}): the vector
+ * harness then runs the scalar tier, the format harness prints its verdicts. Returns the exit status. */
 int hx_wasm_run(size_t len) {
+    static char a0[] = "harness", a1[] = "input";
+    static char *argv[] = {a0, a1, 0};
     if (len > HX_FILE_MAX) return 2;
     g_file[len] = '\0';
-    return harness_run(g_file, len, "scalar", 0);
+    g_len = (long)len;
+    return hx_main(2, argv);
 }
