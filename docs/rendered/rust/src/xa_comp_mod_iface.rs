@@ -1,5 +1,7 @@
-// [Alien pure view (rust) | 215 fns, 0 structs | 28 effectful]
+// [Alien pure view (rust) | 252 fns, 0 structs | 32 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -44,6 +46,266 @@ pub fn xa_xao_opt_hooks_air_x64(local_set: Val, force_2: Val) -> Val {
     }
 }
 
+/// Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable).
+pub fn xa_cli_o2_loop(av: Val) -> Val {
+    if av.is_none() {
+        None
+    } else if ((head(av) == "-O2") || (head(av) == "--O2")) {
+        true
+    } else {
+        xa_cli_o2_loop(tail(av))
+    }
+}
+
+/// True when `-O2` or `--O2` was passed after `--` to the native compiler process.
+// !caps: (!io !try)
+pub fn xa_cli_o2_p() -> Val {
+    let r = xa_try(
+        (|| {
+            sys_argv()
+        })
+    );
+    if (al_eq(al_at(r, 0), sym("ok")) && pairp(al_at(r, 1))) {
+        xa_cli_o2_loop(xa_obj_cli_after_dd(tail(al_at(r, 1))))
+    } else {
+        None
+    }
+}
+
+/// Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
+pub fn xa_cli_acr_loop(av: Val, mode: Val) -> Val {
+    if av.is_none() {
+        mode
+    } else if (head(av) == "--acr-coop") {
+        xa_cli_acr_loop(tail(av), sym("acr-coop"))
+    } else if (head(av) == "--acr") {
+        xa_cli_acr_loop(tail(av), (if al_eq(mode, sym("acr-coop")) { mode } else { sym("acr") }))
+    } else {
+        xa_cli_acr_loop(tail(av), mode)
+    }
+}
+
+/// Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
+// !caps: (!io !try)
+pub fn xa_cli_acr_mode() -> Val {
+    let r = xa_try(
+        (|| {
+            sys_argv()
+        })
+    );
+    if (al_eq(al_at(r, 0), sym("ok")) && pairp(al_at(r, 1))) {
+        xa_cli_acr_loop(xa_obj_cli_after_dd(tail(al_at(r, 1))), None)
+    } else {
+        None
+    }
+}
+
+/// Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.
+pub fn xa_xao_acr_stub_params(i: Val, n: Val, ps: Val, vt: Val, vo: Val) -> Val {
+    if (i >= n) {
+        vec![reverse(ps), vt, reverse(vo)]
+    } else {
+        let pnm = concat("xp", i.to_string());
+        xa_xao_acr_stub_params(al_wrap((i + 1)), n, cons(vec![pnm, "val"], ps), map_put(vt, pnm, vec!["val", "param"]), cons(pnm, vo))
+    }
+}
+
+/// Build `n` `"val"` return type names and matching `(imm-nil)` return operands for an external AIR stub.
+pub fn xa_xao_acr_stub_rets(n: Val, tys: Val, ops: Val) -> Val {
+    if (n <= 0) {
+        cons(tys, ops)
+    } else {
+        xa_xao_acr_stub_rets(al_wrap((n - 1)), cons("val", tys), cons(vec![sym("imm-nil")], ops))
+    }
+}
+
+/// Construct one synthetic 1-block `air-fn` stub matching an `ext-sigs` entry `(arity retcnt capmask)` so
+/// `xa-acr-audit-and-rewrite-mod` can verify sibling calls/closures and validate cross-unit ACR hook stubs.
+pub fn xa_xao_acr_stub_fn(nm: Val, sig: Val) -> Val {
+    let ar = nth(0, sig);
+    let rc = nth(1, sig);
+    let cmask = nth(2, sig);
+    let pr = xa_xao_acr_stub_params(0, ar, None, HashMap::new(), None);
+    let nret = (if (rc < 0) { 8 } else { (if (rc > 1) { rc } else { 1 }) });
+    let rr = xa_xao_acr_stub_rets(nret, None, None);
+    let attrs = (if (rc < 0) { vec!["var-results"] } else { None });
+    let blk = xa_air_mk_blk(0, "entry", nth(0, pr), vec![], xa_air_mk_term("ret", tail(rr), None, None), None);
+    xa_air_mk_fn(
+        nm,
+        nth(0, pr),
+        head(rr),
+        0,
+        cmask,
+        vec![blk],
+        nth(1, pr),
+        nth(2, pr),
+        map_put(HashMap::new(), "entry", 0),
+        attrs
+    )
+}
+
+/// Convert every entry of `ext-sigs` into a temporary trailing stub `air-fn` for ACR auditing/verification.
+pub fn xa_xao_acr_ext_stubs(ks: Val, ext_sigs: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        let k = head(ks);
+        xa_xao_acr_ext_stubs(tail(ks), ext_sigs, cons(xa_xao_acr_stub_fn(k, ext_sigs.get(k)), acc))
+    }
+}
+
+/// Keep the first `n` elements of `xs` in order.
+pub fn xa_xao_take_n(xs: Val, n: Val, acc: Val) -> Val {
+    if ((n <= 0) || xs.is_none()) {
+        reverse(acc)
+    } else {
+        xa_xao_take_n(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
+    }
+}
+
+/// Run ACR auditing, actor/hook rewriting, FFI pointer rematerialization, and preemption-poll insertion on an XAO AIR-L
+/// module, using temporary stubs for `ext-sigs` during `xa-acr-audit-and-rewrite-mod` and restoring conservative external
+/// call effects afterwards.
+pub fn xa_xao_acr_rewrite_lmod(lmod: Val, cmod0b: Val, ext_sigs: Val, preempt_p: Val) -> Val {
+    if al_truthy(&(xa_air_rt_mod_uses_jit_p(lmod))) {
+        panic!("{}", "acr-compile: JIT-host compilation is not supported by the ACR runtime");
+    } else {
+        let real_fns = xa_air_mod_funcs(lmod);
+        let n_real = xa_list_len(real_fns);
+        let stubs = if ext_sigs.is_none() {
+            None
+        } else {
+            xa_xao_acr_ext_stubs(map_keys(ext_sigs), ext_sigs, None)
+        };
+        let lmod_ext = if stubs.is_none() {
+            lmod
+        } else {
+            xa_air_mk_mod(
+                xa_air_mod_name(lmod),
+                xa_air_mod_data(lmod),
+                xa_append_fast(real_fns, stubs),
+                xa_air_mod_attrs(lmod)
+            )
+        };
+        let bclo0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
+        let pr = xa_acr_audit_and_rewrite_mod(lmod_ext, cmod0b, bclo0, preempt_p);
+        let lmod1 = nth(0, pr);
+        if stubs.is_none() {
+            lmod1
+        } else {
+            let kept = xa_xao_take_n(xa_air_mod_funcs(lmod1), n_real, None);
+            let fixed = xa_air_l_fix_effects_opts(kept, None);
+            xa_air_mk_mod(xa_air_mod_name(lmod1), xa_air_mod_data(lmod1), fixed, xa_air_mod_attrs(lmod1))
+        }
+    }
+}
+
+/// Conservative stack-frame byte bound for one normalized x86-64 function IR list (matching `xa-acr-c-frame-bytes`).
+pub fn xa_xao_acr_frame_bytes(ir_list: Val, acc: Val) -> Val {
+    if ir_list.is_none() {
+        acc
+    } else {
+        let ins = head(ir_list);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        let add = (if ((op == 18) || (op == 20)) { 8 } else { (if (op == 12) { {
+            let k = nth(2, ins);
+            if ((nth(1, ins) == 4) && numberp(k) && (k > 0)) {
+                k
+            } else {
+                0
+            }
+        } } else { (if (op == 11) { {
+            let k = nth(2, ins);
+            if ((nth(1, ins) == 4) && numberp(k) && (k < 0)) {
+                (0 - k)
+            } else {
+                0
+            }
+        } } else { (if (op == 14) { {
+            let k = nth(3, ins);
+            if ((nth(1, ins) == 4) && (nth(2, ins) == 4) && numberp(k) && (k < 0)) {
+                (0 - k)
+            } else {
+                0
+            }
+        } } else { (if (op == 31) { (if (nth(1, ins) == 4) { 16 } else { 0 }) } else { 0 }) }) }) }) });
+        xa_xao_acr_frame_bytes(tail(ir_list), (acc + add))
+    }
+}
+
+/// Prefix `.Lacr_p_` / `.Lacr_pr_` inline poll labels with `objid` so they stay unit-local and never collide on COMDAT.
+pub fn xa_xao_acr_loc_lbl(s: Val, objid: Val) -> Val {
+    if (!stringp(s)) {
+        s
+    } else if ((s.len() >= 8) &&
+        ((&s[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == ".Lacr_p_")) {
+        concat(objid, concat("xap_", (&s[8..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+    } else if ((s.len() >= 9) &&
+        ((&s[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == ".Lacr_pr_")) {
+        concat(objid, concat("xapr_", (&s[9..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+    } else {
+        s
+    }
+}
+
+/// Rewrite `.Lacr_p_*` / `.Lacr_pr_*` labels inside one compiled x86-64 function IR list to unit-local `objid`-prefixed names.
+pub fn xa_xao_acr_loc_ir(xs: Val, objid: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        let nins = (if ((op == 0) || (op == 7) || (op == 8)) { vec![op, xa_xao_acr_loc_lbl(nth(1, ins), objid)] } else { (if ((op == 5) || (op == 6)) { vec![op, nth(1, ins), xa_xao_acr_loc_lbl(nth(2, ins), objid)] } else { ins }) });
+        xa_xao_acr_loc_ir(tail(xs), objid, cons(nins, acc))
+    }
+}
+
+/// Peephole, optionally inline ACR preemption polls + verify post-RA CFG + localize poll labels, and track max frame bytes.
+/// Returns `(cons flat-rev-acc max-frame)`.
+pub fn xa_air_xao_x64_flatten_irs_acr(irs: Val, fns: Val, mod_: Val, objid: Val, preempt_p: Val, jtbl_map: Val, acc: Val, mf: Val) -> Val {
+    if irs.is_none() {
+        cons(acc, mf)
+    } else {
+        let opt0 = xa_peephole_for_mod(head(irs), mod_);
+        let fname = (if pairp(fns) { xa_air_fn_name(head(fns)) } else { "xao_fn" });
+        let opt1 = (if al_truthy(&(preempt_p)) { xa_acr_inline_poll_x64(opt0, fname, None) } else { opt0 });
+        let _ver = if al_truthy(&(preempt_p)) {
+            {
+                let vr = xa_acr_verify_post_ra_cfg_norm(fname, opt1, jtbl_map, None);
+                if (pairp(vr) && al_truthy(&(head(vr)))) {
+                    true
+                } else {
+                    panic!("{}", concat("acr-compile: post-RA CFG verification failed in ", fname));
+                }
+            }
+        } else {
+            true
+        };
+        let opt = (if al_truthy(&(preempt_p)) { xa_xao_acr_loc_ir(opt1, objid, None) } else { opt1 });
+        let fb = xa_xao_acr_frame_bytes(opt, 8);
+        let mf2 = (if (fb > mf) { fb } else { mf });
+        xa_air_xao_x64_flatten_irs_acr(tail(irs), (if pairp(fns) { tail(fns) } else { None }), mod_, objid, preempt_p, jtbl_map, xa_rev_prepend(opt, acc), mf2)
+    }
+}
+
+/// Emit a startup `acr_max_frame = max(acr_max_frame, unit-mf)` guard when an ACR unit claims more than 4096 bytes.
+pub fn xa_xao_acr_bump_mf_ir(objid: Val, unit_mf: Val, buf: Val) -> Val {
+    if (unit_mf <= 4096) {
+        buf
+    } else {
+        let ok_lbl = concat(objid, "xmf_ok");
+        xa_asm(
+            buf,
+            mov_rrip(0, "acr_max_frame"),
+            mov_ri(1, unit_mf),
+            cmp_rr(0, 1),
+            jcc("ge", ok_lbl),
+            mov_ripr("acr_max_frame", 1),
+            label(ok_lbl)
+        )
+    }
+}
+
 /// Peephole each per-function x86-64 IR list and prepend it (reversed) onto one flat XAO text accumulator.
 pub fn xa_air_xao_x64_flatten_irs(irs: Val, mod_: Val, acc: Val) -> Val {
     if irs.is_none() {
@@ -67,12 +329,9 @@ pub fn xa_air_xao_x64_quotes_buf(wquos: Val, qenv: Val, acc: Val) -> Val {
     }
 }
 
-/// Build an XAO unit's `initlbl` routine (symbol/bignum interning and quoted data) and, when top-level forms exist,
-/// a separate `xa_top_<objpfx>` routine calling the synthetic top-level function (skipped under `--sandbox-worker`), so
-/// the linker runs every unit's init, then `rt_freeze_const_globals`, then every `xa_top_*` (constants freeze before
-/// any top-level form runs). Returns `(cmod . ir)` as one peepholed IR list; slot counts stay odd so calls are
-/// 16-byte aligned. Sandboxed units keep the top-level call inside `initlbl`.
-pub fn xa_air_xao_x64_init_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val) -> Val {
+/// Build an XAO unit's `initlbl` routine (symbol/bignum interning, optional ACR `acr_max_frame` bump, and quoted data)
+/// and, when top-level forms exist, a separate `xa_top_<objpfx>` routine calling the synthetic top-level function.
+pub fn xa_air_xao_x64_init_ir_acr(initlbl: Val, allowskip: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val, acr_mf: Val) -> Val {
     let qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None);
     let pi = xa_init_preintern_quotes(reverse(xa_cmod_xcmquos(qmod0)), 0, 0, 0, None, qmod0);
     let smod2 = nth(3, pi);
@@ -82,9 +341,10 @@ pub fn xa_air_xao_x64_init_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top_fn
     let nslots = (if ((nslots0 & 1) == 0) { al_wrap((nslots0 + 1)) } else { nslots0 });
     let buf = xa_asm(None, label(initlbl));
     let buf_2 = xa_rt_pro_with(nslots, 0, buf);
-    let buf_3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, buf_2);
-    let buf_4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_3);
-    let buf_5 = xa_air_xao_x64_quotes_buf(nth(2, pi), qenv, buf_4);
+    let buf_3 = (if (acr_mf > 4096) { xa_xao_acr_bump_mf_ir(objpfx, acr_mf, buf_2) } else { buf_2 });
+    let buf_4 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, buf_3);
+    let buf_5 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_4);
+    let buf_6 = xa_air_xao_x64_quotes_buf(nth(2, pi), qenv, buf_5);
     let has_top = (if (!xa_cmod_xcmtops(smod2).is_none()) { true } else { xa_sb_has_p(top_fn, fn_lbl_map) });
     let topcode = if al_truthy(&(has_top)) {
         xa_asm(None, call(xa_be_x64_fn_lbl(top_fn, fn_lbl_map)))
@@ -92,17 +352,22 @@ pub fn xa_air_xao_x64_init_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top_fn
         None
     };
     let split_p = (if al_truthy(&(allowskip)) { xa_cmod_sandbox_p(smod2).is_none() } else { None });
-    let tpr = (if (!al_truthy(&(split_p))) { xa_emit_init_topcode(topcode, allowskip, smod2, buf_5) } else { (if topcode.is_none() { cons(buf_5, smod2) } else { xa_emit_init_topcode(
+    let tpr = (if (!al_truthy(&(split_p))) { xa_emit_init_topcode(topcode, allowskip, smod2, buf_6) } else { (if topcode.is_none() { cons(buf_6, smod2) } else { xa_emit_init_topcode(
         topcode,
         true,
         smod2,
-        xa_rt_pro_with(nslots, 0, xa_asm(xa_rt_epi_onto(buf_5), label(concat("xa_top_", objpfx))))
+        xa_rt_pro_with(nslots, 0, xa_asm(xa_rt_epi_onto(buf_6), label(concat("xa_top_", objpfx))))
     ) }) });
     let smod2b = tail(tpr);
-    let buf_6 = xa_rt_epi_onto(head(tpr));
-    let opt = xa_peephole_for_mod(reverse(buf_6), smod2b);
+    let buf_7 = xa_rt_epi_onto(head(tpr));
+    let opt = xa_peephole_for_mod(reverse(buf_7), smod2b);
     let smod3 = xa_cmod_upd(smod2b, _code, None);
     cons(smod3, opt)
+}
+
+/// Standard non-ACR wrapper for `xa-air-xao-x64-init-ir-acr`.
+pub fn xa_air_xao_x64_init_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val) -> Val {
+    xa_air_xao_x64_init_ir_acr(initlbl, allowskip, cmod, top_fn, fn_lbl_map, 0)
 }
 
 /// Parallel XAO codegen worker: compile one slice of AIR-L functions to x86-64 IR lists on a code-reset copy of
@@ -219,8 +484,8 @@ pub fn xa_air_xao_x64_compile_par(funcs: Val, mod_data: Val, fn_lbl_map: Val, da
     }
 }
 
-/// Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, AIR lowering/opt, AIR
-/// x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
+/// Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, optional -O2 / ACR passes,
+/// AIR lowering/opt, AIR x86-64 codegen for the portable or ACR runtime) into `XAO1` text or `XAO7` binary.
 // !caps: (!jit !io !try)
 pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val, xme_p: Val) -> Val {
     let ifm = xa_xif_pick_item_metas(ifitems, None);
@@ -230,13 +495,22 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
     let strict_tc = (if (objid == "std_") { None } else { xa_cli_strict_types_p() });
+    let o2 = xa_cli_o2_p();
+    let acr_mode = xa_cli_acr_mode();
+    let preempt_p = al_eq(acr_mode, sym("acr"));
     let mod0a = xa_cmod_new();
-    let mod0b = if (al_truthy(&(no_tc)) || al_truthy(&(strict_tc))) {
-        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
+    let cflags = if (al_truthy(&(no_tc)) || al_truthy(&(strict_tc))) {
+        xa_cflags_with_tc(None, no_tc, strict_tc)
+    } else {
+        None
+    };
+    let mod0b = if (al_truthy(&(o2)) || al_truthy(&(no_tc)) || al_truthy(&(strict_tc))) {
+        xa_cmod_upd(mod0a, _o2, vec![o2, None, None, cflags])
     } else {
         mod0a
     };
-    let mod0 = xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, _objpfx, objid));
+    let mod0c = (if al_truthy(&(preempt_p)) { xa_cmod_with_acr_preempt(mod0b) } else { mod0b });
+    let mod0 = xa_xao_cmod_fp_contract(xa_cmod_upd(mod0c, _objpfx, objid));
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e);
     let _ffi = xa_ffi_validate_mod(mod1a);
@@ -250,7 +524,17 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
         xa_check_fn_caps_mod(mod1s0, None)
     };
     let mod1f = xa_infer_fixparams(mod1s);
-    let mod1ty = xa_xao_eta_wrap_effpoly_mod(xa_infer_types_mod(mod1f));
+    let mres0 = if al_truthy(&(o2)) {
+        xa_o2_mres_build(xa_cmod_xcmfunord(mod1f), xa_cmod_xcmfuns(mod1f), None)
+    } else {
+        None
+    };
+    let mod1ty0 = if al_truthy(&(o2)) {
+        xa_air_prep_cmod_canon_tail(mod1f, mres0, true)
+    } else {
+        xa_infer_types_mod(mod1f)
+    };
+    let mod1ty = xa_xao_eta_wrap_effpoly_mod(mod1ty0);
     let local_set = xa_build_name_set(xa_cmod_xcmfunord(mod1ty), None);
     let extalist1 = xa_xao_gen_ref_externs(gen_refs, local_set, extalist);
     let alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm));
@@ -264,7 +548,12 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
     let fn_lbl_map_loc = xa_air_build_fn_lbl_map(mod1ty, top_fn);
     let fn_lbl_map0 = xa_xao_a64_overlay_map(map_keys(fn_lbl_map_loc), fn_lbl_map_loc, fn_lbl_map_ext);
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
-    let lmod = xa_air_opt_compile_hmod(None, hmod);
+    let lmod0 = xa_air_opt_compile_hmod(None, hmod);
+    let lmod = if al_truthy(&(acr_mode)) {
+        xa_xao_acr_rewrite_lmod(lmod0, mod1ty, ext_sigs, preempt_p)
+    } else {
+        lmod0
+    };
     let verify_ir = xa_cli_verify_ir_p();
     let _verify = if al_truthy(&(verify_ir)) {
         xa_air_m4b_require_verified(xa_air_verify_mod_ext_opts(lmod, None, ext_sigs))
@@ -272,7 +561,8 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
         true
     };
     let lfuncs = xa_air_mod_funcs(lmod);
-    let fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(lfuncs, fn_lbl_map0, objid, 0);
+    let fn_lbl_map1 = xa_air_reg_lifted_lams_pfx_loop(lfuncs, fn_lbl_map0, objid, 0);
+    let fn_lbl_map = (if al_truthy(&(acr_mode)) { xa_acr_all_bclo_fn_lbls(fn_lbl_map1) } else { fn_lbl_map1 });
     let cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, mod1ty);
     let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None);
     let u_res = xa_air_xao_x64_compile_par(head(f_sp), mod_data, fn_lbl_map, data_map, cmod0b, verify_ir);
@@ -287,21 +577,28 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
     let t_pl = (if al_truthy(&(xa_air_err_p(t_res))) { panic!("{}", tail(t_res)) } else { tail(t_res) });
     let t_irs = nth(0, t_pl);
     let cmod0c = xa_cmod_upd(nth(1, t_pl), _code, None);
+    let jtbl_map = if al_truthy(&(preempt_p)) {
+        xa_acr_extract_jtbls(xa_cmod_xcmdata(cmod0c), None, None, HashMap::new())
+    } else {
+        None
+    };
+    let u_flat = if al_truthy(&(acr_mode)) {
+        xa_air_xao_x64_flatten_irs_acr(u_irs, head(f_sp), cmod0c, objid, preempt_p, jtbl_map, None, 0)
+    } else {
+        cons(xa_air_xao_x64_flatten_irs(u_irs, cmod0c, None), 0)
+    };
+    let bt_end_lbl = concat(objid, "xbt_end");
+    let t_flat = if al_truthy(&(acr_mode)) {
+        xa_air_xao_x64_flatten_irs_acr(t_irs, tail(f_sp), cmod0c, objid, preempt_p, jtbl_map, xa_asm(head(u_flat), label(bt_end_lbl)), tail(u_flat))
+    } else {
+        cons(xa_air_xao_x64_flatten_irs(t_irs, cmod0c, xa_asm(head(u_flat), label(bt_end_lbl))), 0)
+    };
     let hook_ir = xa_xao_opt_hooks_air_x64(local_set, forcehooks);
     let initlbl = concat("xa_init_", objid);
-    let ipr = xa_air_xao_x64_init_ir_as(initlbl, true, cmod0c, top_fn, fn_lbl_map);
+    let ipr = xa_air_xao_x64_init_ir_acr(initlbl, true, cmod0c, top_fn, fn_lbl_map, (if al_truthy(&(acr_mode)) { tail(t_flat) } else { 0 }));
     let mod5 = head(ipr);
     let init_ir = tail(ipr);
-    let bt_end_lbl = concat(objid, "xbt_end");
-    let code_forms = reverse(
-        xa_rev_prepend(
-            init_ir,
-            xa_rev_prepend(
-                hook_ir,
-                xa_air_xao_x64_flatten_irs(t_irs, mod5, xa_asm(xa_air_xao_x64_flatten_irs(u_irs, mod5, None), label(bt_end_lbl)))
-            )
-        )
-    );
+    let code_forms = reverse(xa_rev_prepend(init_ir, xa_rev_prepend(hook_ir, head(t_flat))));
     let tres0 = if al_truthy(&(xao7_p)) {
         xa_xao_enc_text_bin(code_forms)
     } else {
@@ -443,6 +740,222 @@ pub fn xa_compile_rt_xao_air_x64() -> Val {
 /// Compile the x86-64 portable runtime into a `_runtime` `XAO7` binary object.
 pub fn xa_compile_rt_xao7_air_x64() -> Val {
     xa_compile_rt_xao_air_x64_fmt(true)
+}
+
+/// Build the bundled Linux x86-64 ACR optional runtime manifest (core scheduler, dirty I/O, epoll/uring reactor, par).
+pub fn xa_xao_acr_rt_manifest() -> Val {
+    let all_forms = xa_append_fast(
+        xa_acr_rt_forms(),
+        xa_append_fast(xa_acr_dio_forms(), xa_append_fast(xa_acr_reactor_forms(), xa_acr_par_forms()))
+    );
+    let all_sigs = xa_append_fast(
+        xa_acr_rt_expected_sigs(),
+        xa_append_fast(
+            xa_acr_dio_expected_sigs(),
+            xa_append_fast(xa_acr_reactor_expected_sigs(), xa_acr_par_expected_sigs())
+        )
+    );
+    let all_asm = xa_append_fast(xa_acr_rt_asm_ir(), xa_acr_reactor_x64_asm_ir());
+    let all_roots = xa_append_fast(xa_acr_rt_asm_roots(), xa_acr_reactor_asm_roots(true));
+    let all_data = xa_append_fast(
+        xa_acr_rt_data_ir(),
+        xa_append_fast(
+            xa_acr_dio_data_ir(),
+            xa_append_fast(
+                xa_acr_reactor_data_ir(),
+                xa_append_fast(xa_acr_par_data_ir(), xa_acr_uring_data_ir())
+            )
+        )
+    );
+    let all_dlbls = xa_append_fast(
+        xa_acr_rt_data_labels(),
+        xa_append_fast(
+            xa_acr_dio_data_labels(),
+            xa_append_fast(
+                xa_acr_reactor_data_labels(),
+                xa_append_fast(xa_acr_par_data_labels(), xa_acr_uring_data_labels())
+            )
+        )
+    );
+    let all_relocs = xa_append_fast(
+        xa_acr_rt_reloc_targets(),
+        xa_append_fast(
+            xa_acr_dio_reloc_targets(),
+            xa_append_fast(xa_acr_reactor_reloc_targets(), xa_acr_par_reloc_targets())
+        )
+    );
+    xa_acr_mk_manifest(
+        "xa_acr_xao_runtime",
+        all_forms,
+        all_sigs,
+        None,
+        all_asm,
+        all_roots,
+        all_data,
+        all_dlbls,
+        all_relocs
+    )
+}
+
+/// Route `rt_gc_entry`'s call from stock `rt_gc_run` to ACR's pooled `rt_acr_gc_run` (fails closed if missing).
+pub fn xa_xao_acr_gc_gate(ir: Val, seen: Val, acc: Val) -> Val {
+    if ir.is_none() {
+        if al_truthy(&(seen)) {
+            reverse(acc)
+        } else {
+            panic!("{}", "acr-xao: rt_gc_entry call to rt_gc_run missing");
+        }
+    } else if ((head(ir) == vec![9, "rt_gc_run"]) || (head(ir) == vec!["call", "rt_gc_run"])) {
+        xa_xao_acr_gc_gate(tail(ir), true, cons(vec![head(head(ir)), "rt_acr_gc_run"], acc))
+    } else {
+        xa_xao_acr_gc_gate(tail(ir), seen, cons(head(ir), acc))
+    }
+}
+
+/// Patch the quad after `(label "acr_max_frame")` in normalized ACR `.data` to `mf` (fails closed if absent).
+pub fn xa_xao_acr_patch_max_frame(xs: Val, mf: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        panic!("{}", "acr-xao: acr_max_frame missing from ACR runtime .data");
+    } else if (pairp(head(xs)) && (head(head(xs)) == 0) && (nth(1, head(xs)) == "acr_max_frame")) {
+        if (pairp(tail(xs)) && pairp(head(tail(xs))) && (head(head(tail(xs))) == 46)) {
+            xa_append_fast(reverse(acc), cons(head(xs), cons(vec![46, mf], tail(tail(xs)))))
+        } else {
+            panic!("{}", "acr-xao: acr_max_frame is not followed by a quad");
+        }
+    } else {
+        xa_xao_acr_patch_max_frame(tail(xs), mf, cons(head(xs), acc))
+    }
+}
+
+/// Validate, lower, and verify the unshaken optional ACR runtime routines for `_runtime_acr` XAO compilation.
+pub fn xa_xao_acr_lower_rt() -> Val {
+    let man = xa_xao_acr_rt_manifest();
+    let manifest = xa_acr_prepare_manifest(man);
+    let stock_raw = tail(manifest);
+    let vr = head(manifest);
+    if (!al_truthy(&(xa_acr_ok_p(vr)))) {
+        panic!("{}", tail(vr));
+    } else {
+        let vv = tail(vr);
+        let opt_data = nth(0, vv);
+        let opt_rforms = nth(1, vv);
+        let opt_sigs = nth(2, vv);
+        let opt_lbls = nth(3, vv);
+        let asm_norm = nth(4, vv);
+        let data_norm = xa_xao_acr_patch_max_frame(nth(5, vv), 4096, None);
+        let merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw));
+        let merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw));
+        let opt_fns0 = xa_air_rt_lower_routines(opt_rforms, "x86-64", merged_sigs);
+        let opt_fns = xa_air_l_fix_effects_opts(opt_fns0, true);
+        let _asm_ok = xa_acr_check_asm_calls(opt_fns, xa_acr_man_asm_roots(man));
+        let opt_lmod = xa_air_mk_mod(xa_acr_man_name(man), opt_data, opt_fns, vec!["privileged"]);
+        let ver = xa_acr_verify_mod_par(opt_lmod, true);
+        if (nth(0, ver)).is_none() {
+            panic!("{}", concat("acr-xao: optional AIR verification failed: ", xa_be_x64_join_errs(nth(1, ver))));
+        } else {
+            vec![opt_fns, opt_data, merged_lbls, asm_norm, data_norm]
+        }
+    }
+}
+
+/// Compile the full portable runtime plus the full ACR green-actor runtime (scheduler, dirty I/O, reactor, par,
+/// handwritten switch/poll ASM, `rt_acr_gc_run` gate, and ACR `.data`) into a linkable x86-64 `_runtime` `XAO1`/`XAO7`.
+pub fn xa_compile_rt_acr_xao_air_x64_fmt(xao7_p: Val) -> Val {
+    let rt_pr = xa_air_rt_full_mod_and_lbl_map("x86-64");
+    let rt_mod = head(rt_pr);
+    let rt_fn_lbl_map = tail(rt_pr);
+    let fpre = xa_be_x64_fpx_preconds(rt_mod);
+    let proof_labels = map_put(rt_fn_lbl_map, sym("xa-fpx-runtime-preconditions"), fpre);
+    let acr_rt = xa_xao_acr_lower_rt();
+    let opt_fns = nth(0, acr_rt);
+    let opt_data = nth(1, acr_rt);
+    let merged_lbls = nth(2, acr_rt);
+    let asm_norm = nth(3, acr_rt);
+    let acr_data = cons(vec![xa_op_id("align8")], nth(4, acr_rt));
+    let cmod0 = xa_cmod_upd(xa_cmod_new(), _objpfx, "_rt_");
+    let rt_dm = xa_be_x64_build_data_map_loop(xa_air_mod_data(rt_mod), HashMap::new());
+    let rt_res = xa_air_xao_x64_compile_par(xa_air_mod_funcs(rt_mod), xa_air_mod_data(rt_mod), proof_labels, rt_dm, cmod0, None);
+    let rt_pl = (if al_truthy(&(xa_air_err_p(rt_res))) { panic!("{}", tail(rt_res)) } else { tail(rt_res) });
+    let rt_irs = nth(0, rt_pl);
+    let cmod1a = xa_cmod_upd(nth(1, rt_pl), _code, None);
+    let opt_dm = xa_be_x64_build_data_map_loop(opt_data, HashMap::new());
+    let opt_res = xa_air_xao_x64_compile_par(opt_fns, opt_data, merged_lbls, opt_dm, cmod1a, None);
+    let opt_pl = (if al_truthy(&(xa_air_err_p(opt_res))) { panic!("{}", tail(opt_res)) } else { tail(opt_res) });
+    let opt_irs = nth(0, opt_pl);
+    let cmod1 = xa_cmod_upd(nth(1, opt_pl), _code, None);
+    let need_init = (
+        (!xa_cmod_xcmquos(cmod1).is_none()) ||
+        ((!xa_cmod_xcmsymord(cmod1).is_none()) || (!xa_cmod_xcmbigord(cmod1).is_none()))
+    );
+    let ipr = if al_truthy(&(need_init)) {
+        xa_air_xao_x64_init_ir_as("xa_init__rt_", None, cmod1, "", HashMap::new())
+    } else {
+        cons(cmod1, None)
+    };
+    let cmod2 = head(ipr);
+    let init_ir = tail(ipr);
+    let tramp_code = xa_append_fast(
+        xa_xao_acr_gc_gate(xa_air_m4b_trampoline_ir(), None, None),
+        xa_air_m4b_jit_compat_ir()
+    );
+    let rt_code0 = xa_air_xao_x64_flatten_irs(opt_irs, cmod2, xa_air_xao_x64_flatten_irs(rt_irs, cmod2, xa_rev_prepend(asm_norm, xa_rev_prepend(tramp_code, None))));
+    let rt_code = reverse((if al_truthy(&(need_init)) { xa_rev_prepend(init_ir, rt_code0) } else { rt_code0 }));
+    let bclo_refs = map_keys(xa_air_rt_bclo_table());
+    let g2 = xa_emit_data_bigslots(reverse(xa_cmod_xcmbigord(cmod2)), cmod2, None);
+    let g3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(cmod2)), cmod2, g2);
+    let g4 = xa_emit_data_symslots(reverse(xa_cmod_xcmsymord(cmod2)), cmod2, g3);
+    let ec1 = xa_emit_data_symstrs(reverse(xa_cmod_xcmsymord(cmod2)), cmod2, None);
+    let ec2 = xa_emit_data_bigstrs(reverse(xa_cmod_xcmbigord(cmod2)), cmod2, ec1);
+    let ec3 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(cmod2)), cmod2, ec2);
+    let extra_c = xa_append_fast(reverse(xa_rev_prepend(reverse(xa_cmod_xcmdata(cmod2)), ec3)), acr_data);
+    let rt_data0 = xa_append_fast(xa_air_m4b_rt_data_opts(bclo_refs, None), extra_c);
+    let def_lbls = xa_air_m4b_collect_data_lbls(
+        rt_code,
+        xa_air_m4b_collect_data_lbls(rt_data0, xa_lbl_put("xa_bss_base", true, None))
+    );
+    let jit_syms = xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_x64(rt_fn_lbl_map, fpre), def_lbls, None);
+    let rt_data = xa_append_fast(xa_air_m4b_rt_data_opts(bclo_refs, jit_syms), extra_c);
+    let tres = (if al_truthy(&(xao7_p)) { xa_xao_enc_text_bin(rt_code) } else { xa_xao_enc_text(rt_code) });
+    let gres = (if g4.is_none() { vec![0, "", None, None] } else { (if al_truthy(&(xao7_p)) { xa_xao_enc_data_bin(reverse(g4)) } else { xa_xao_enc_data(reverse(g4)) }) });
+    let mres = vec![0, "", None, None];
+    let cres = (if al_truthy(&(xao7_p)) { xa_xao_enc_data_bin(rt_data) } else { xa_xao_enc_data(rt_data) });
+    if al_truthy(&(xao7_p)) {
+        xa_xao7_format(
+            "_runtime",
+            (if al_truthy(&(need_init)) { "xa_init__rt_" } else { None }),
+            true,
+            tres,
+            gres,
+            mres,
+            cres,
+            None,
+            xa_cmod_new(),
+            None,
+            0
+        )
+    } else {
+        xa_xao_format(
+            "_runtime",
+            (if al_truthy(&(need_init)) { "xa_init__rt_" } else { "NONE" }),
+            tres,
+            gres,
+            mres,
+            cres,
+            None,
+            xa_cmod_new(),
+            0
+        )
+    }
+}
+
+/// Compile the x86-64 ACR runtime into a `_runtime` `XAO1` text object.
+pub fn xa_compile_rt_acr_xao_air_x64() -> Val {
+    xa_compile_rt_acr_xao_air_x64_fmt(None)
+}
+
+/// Compile the x86-64 ACR runtime into a `_runtime` `XAO7` binary object.
+pub fn xa_compile_rt_acr_xao7_air_x64() -> Val {
+    xa_compile_rt_acr_xao_air_x64_fmt(true)
 }
 
 /// Compile the embedded standard library into an x86-64 AIR `std_` `XAO1` object with stdlib hooks enabled.
@@ -1734,6 +2247,49 @@ pub fn xa_xif_udefs_sig_types(defs: Val, acc: Val) -> Val {
     }
 }
 
+/// Expand a macro-containing unit for interface derivation, deferring unknown sibling imports during Phase-1 (`partial`)
+/// so module-private `defmacro`s expand cleanly before sibling module metadata arrives.
+// !caps: !jit
+pub fn xa_xif_expand_mac_forms(forms0: Val, ifm: Val, partial: Val) -> Val {
+    if partial.is_none() {
+        xa_expand_program_if(forms0, ifm)
+    } else {
+        let forms1 = xa_nt_desugar_forms(forms0);
+        let forms = xa_norm_vec_lits(forms1);
+        let _chk = xa_check_no_internal_syms_only_opts(forms, None);
+        let _chkx = xa_umac_chk_no_xam_defs(forms);
+        let _nchk = xa_mod_chk_nested_modimp(forms);
+        let hasm = xa_mod_has_forms_p(forms);
+        let mres = if al_truthy(&(hasm)) {
+            xa_expand_modules_with_mods_ext(
+                forms,
+                xa_mod_ifm_types(ifm, None),
+                xa_mod_ifm_mods(ifm, None),
+                ifm,
+                true
+            )
+        } else {
+            cons(forms, None)
+        };
+        let mforms = head(mres);
+        let imp_unqual = tail(mres);
+        let _pchk = (if al_truthy(&(hasm)) { xa_mod_enforce_privs(mforms) } else { None });
+        let _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None));
+        let _tmc = xa_tr_chk_macro_collide(mforms, ifm);
+        let start_id = (xa_umac_max_mg_loop(vec![mforms], 0) + 1);
+        let res = xa_umac_run_pass_core(mforms, start_id, 0, None, None, xa_umac_total_fuel(), ifm, None, imp_unqual);
+        if al_truthy(&(head(res))) {
+            let out0 = nth(0, tail(res));
+            let hset = nth(1, tail(res));
+            let out1 = (if al_truthy(&(hasm)) { xa_mod_enforce_privs(xa_mh_strip(out0)) } else { out0 });
+            let _chk2 = xa_check_no_internal_ops_opts(out1, None);
+            xa_nt_desugar_forms(xa_umac_prune_dead_helpers(out1, hset))
+        } else {
+            panic!("{}", concat("Macro expansion error: ", tail(res)));
+        }
+    }
+}
+
 /// Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 /// and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 // !caps: (!jit !try)
@@ -1743,7 +2299,7 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
     let _pgchk = xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(forms0b, None, None));
     let has_mac = xa_umac_has_defmacro_p(forms0b);
     let has_mod = (if al_truthy(&(has_mac)) { None } else { xa_mod_has_forms_p(forms0b) });
-    let mforms0 = (if al_truthy(&(has_mac)) { xa_expand_program_if(forms0b, ifm) } else { (if al_truthy(&(has_mod)) { xa_xif_expand_mod_forms(forms0b, ifm, partial) } else { forms0b }) });
+    let mforms0 = (if al_truthy(&(has_mac)) { xa_xif_expand_mac_forms(forms0b, ifm, partial) } else { (if al_truthy(&(has_mod)) { xa_xif_expand_mod_forms(forms0b, ifm, partial) } else { forms0b }) });
     let uif = if al_truthy(&(xa_mod_has_forms_p(forms0b))) {
         xa_mod_unit_iface(forms0b, ifm)
     } else {
@@ -2967,7 +3523,7 @@ pub fn xa_lean_inst_checks(ins: Val, va: Val, tbl: Val, acc: Val) -> Val {
             let a1 = xa_lean_push_regreg(17, nth(2, ins), nth(2, ins), acc);
             xa_lean_push_br(17, nth(1, ins), (va + 7), tbl, a1)
         }
-        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 | 207 => {
+        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 138 | 207 => {
             xa_lean_push_regreg(op, nth(1, ins), nth(1, ins), acc)
         }
         20 => {
@@ -3896,6 +4452,328 @@ pub fn xa_xif_abi_st_fails(cs: Val, acc: Val) -> Val {
         xa_xif_abi_st_fails(tail(cs), acc)
     } else {
         xa_xif_abi_st_fails(tail(cs), cons(head(head(cs)), acc))
+    }
+}
+
+/// Parse a non-negative decimal integer string into a fixnum (defaults to 0 on empty/non-digit input).
+pub fn xa_xao_parse_uid_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            xa_xao_parse_uid_loop(s, al_wrap((i + 1)), n, ((acc * 10) + (c - 48)))
+        } else {
+            0
+        }
+    }
+}
+
+/// Convert a unit-index string argument into its non-negative integer unit id.
+pub fn xa_xao_parse_uid(s: Val) -> Val {
+    if (stringp(s) && (s.len() > 0)) {
+        xa_xao_parse_uid_loop(s, 0, s.len(), 0)
+    } else {
+        0
+    }
+}
+
+/// Tail-recursively walk a worklist of form lists to test whether any `(import ...)` declaration appears.
+pub fn xa_xao_unit_has_import_stk(stk: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else if pairp(head(stk)).is_none() {
+        xa_xao_unit_has_import_stk(tail(stk))
+    } else {
+        let f = head(head(stk));
+        let rest = tail(head(stk));
+        if (pairp(f) && symbolp(head(f)) && (string_downcase(head(f).to_string()) == "import")) {
+            true
+        } else if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "module") &&
+            pairp(tail(f))) {
+            xa_xao_unit_has_import_stk(cons(tail(tail(f)), cons(rest, tail(stk))))
+        } else {
+            xa_xao_unit_has_import_stk(cons(rest, tail(stk)))
+        }
+    }
+}
+
+/// Check whether a unit's top-level or module-body forms contain any `(import ...)` declaration.
+pub fn xa_xao_unit_has_import_p(forms: Val) -> Val {
+    xa_xao_unit_has_import_stk(vec![forms])
+}
+
+/// Collect lowercase export names from `(export ...)` forms inside a module body into an AVL set.
+pub fn xa_xao_mod_export_set(body: Val, acc: Val) -> Val {
+    if pairp(body).is_none() {
+        acc
+    } else {
+        let f = head(body);
+        if (pairp(f) && symbolp(head(f)) && (string_downcase(head(f).to_string()) == "export")) {
+            xa_xao_mod_export_set(tail(body), xa_xao_mod_export_syms(tail(f), acc))
+        } else {
+            xa_xao_mod_export_set(tail(body), acc)
+        }
+    }
+}
+
+/// Insert each symbol in an `(export ...)` tail into `acc`.
+pub fn xa_xao_mod_export_syms(xs: Val, acc: Val) -> Val {
+    if pairp(xs).is_none() {
+        acc
+    } else {
+        let x = head(xs);
+        xa_xao_mod_export_syms(tail(xs), if (symbolp(x) && (!x.is_none())) {
+            xa_avl_put(string_downcase(x.to_string()), true, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Return true if any `defmacro` inside a module body is exported, malformed, reserved, nested, or macro-generating.
+pub fn xa_xao_mod_body_exp_mac_p(body: Val, exps: Val) -> Val {
+    if pairp(body).is_none() {
+        None
+    } else {
+        let f = head(body);
+        if al_truthy(&(xa_umac_form_is_defmacro_p(f))) {
+            if (xa_proper_list_p(f).is_none() || (xa_list_len(f) < 4) || (symbolp(nth(1, f))).is_none()) {
+                true
+            } else {
+                let mnm = string_downcase((nth(1, f)).to_string());
+                let all_s = xa_umac_all_syms_loop(vec![tail(tail(tail(f)))], None);
+                if (al_truthy(&(xa_umac_reserved_p(mnm))) ||
+                    (!(xa_avl_get(mnm, exps)).is_none()) ||
+                    al_truthy(&(xa_xao_sym_in_list_p("defmacro", all_s)))) {
+                    true
+                } else {
+                    xa_xao_mod_body_exp_mac_p(tail(body), exps)
+                }
+            }
+        } else if al_truthy(&(xa_umac_has_defmacro_p(vec![f]))) {
+            true
+        } else {
+            xa_xao_mod_body_exp_mac_p(tail(body), exps)
+        }
+    }
+}
+
+/// Return true if `forms` contains any top-level, exported-module, nested, malformed, or macro-generating `defmacro`.
+pub fn xa_xao_unit_has_exp_mac_p(forms: Val) -> Val {
+    if pairp(forms).is_none() {
+        None
+    } else {
+        let f = head(forms);
+        if al_truthy(&(xa_umac_form_is_defmacro_p(f))) {
+            true
+        } else if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "module") &&
+            pairp(tail(f)) &&
+            symbolp(nth(1, f))) {
+            let body = tail(tail(f));
+            if al_truthy(&(xa_xao_mod_body_exp_mac_p(body, xa_xao_mod_export_set(body, None)))) {
+                true
+            } else {
+                xa_xao_unit_has_exp_mac_p(tail(forms))
+            }
+        } else if al_truthy(&(xa_umac_has_defmacro_p(vec![f]))) {
+            true
+        } else {
+            xa_xao_unit_has_exp_mac_p(tail(forms))
+        }
+    }
+}
+
+/// True only for non-overridable syntax/special forms that cannot be shadowed by top-level user definitions.
+pub fn xa_xao_special_form_p(nm: Val) -> Val {
+    al_or(
+        xa_str_in(
+            nm,
+            "t",
+            "nil",
+            "quote",
+            "quasiquote",
+            "unquote",
+            "unquote-splicing",
+            "if",
+            "cond",
+            "let",
+            "let*",
+            "progn"
+        ),
+        || xa_str_in(nm, "begin", "and", "or", "not", "lambda", "case", "match", "bind", "values")
+    )
+}
+
+/// Collect top-level (non-module) public def/struct/data/type names defined in a unit into a list of lowercase strings.
+pub fn xa_xao_collect_pub_defs(forms: Val, acc: Val) -> Val {
+    if pairp(forms).is_none() {
+        if acc.is_none() {
+            None
+        } else {
+            xa_avl_keys_stk(vec![acc], None)
+        }
+    } else {
+        let f = head(forms);
+        if (pairp(f) && al_truthy(&(xa_proper_list_p(f))) && symbolp(head(f)) && pairp(tail(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if (((hn == "def") || (hn == "defun")) && (!(xa_def_hdr_name(nth(1, f))).is_none())) {
+                xa_xao_collect_pub_defs(tail(forms), xa_avl_put(string_downcase((xa_def_hdr_name(nth(1, f))).to_string()), true, acc))
+            } else if (((hn == "struct") || (hn == "defstruct")) &&
+                (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
+                let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
+                let sn = nth(0, hinfo);
+                let fields = xa_mac_struct_fields_in_with(f, None, xa_str_list_to_avl(nth(2, hinfo), None));
+                let __th_1 = xa_avl_put(sn, true, xa_avl_put(concat("make-", sn), true, xa_avl_put(concat(sn, "-p"), true, acc)));
+                let __th_2 = xa_umac_add_struct_ops(sn, fields, true, __th_1);
+                xa_xao_collect_pub_defs(tail(forms), __th_2)
+            } else if ((hn == "data") &&
+                (xa_list_len(f) >= 3) &&
+                (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
+                let tn = nth(0, xa_parse_type_hdr(nth(1, f), "Data error"));
+                let __th_1 = xa_avl_put(tn, true, xa_avl_put(concat(tn, "-p"), true, acc));
+                let __th_2 = xa_umac_add_data_ops(tail(tail(f)), true, __th_1);
+                xa_xao_collect_pub_defs(tail(forms), __th_2)
+            } else if ((hn == "type") &&
+                (xa_list_len(f) == 3) &&
+                (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
+                xa_xao_collect_pub_defs(tail(forms), xa_avl_put(nth(0, xa_parse_type_hdr(nth(1, f), "Type error")), true, acc))
+            } else {
+                xa_xao_collect_pub_defs(tail(forms), acc)
+            }
+        } else {
+            xa_xao_collect_pub_defs(tail(forms), acc)
+        }
+    }
+}
+
+/// Record every non-local, non-special-form evaluated value/type reference from `todo` into AVL set `acc`.
+pub fn xa_xao_collect_todo_ext_refs(todo: Val, hmap: Val, tmap: Val, mmap: Val, acc: Val) -> Val {
+    if todo.is_none() {
+        acc
+    } else {
+        let it = head(todo);
+        let nm = tail(it);
+        let skip = if al_truthy(&(head(it))) {
+            if (!(xa_avl_get(nm, tmap)).is_none()) {
+                true
+            } else {
+                xa_str_in(
+                    nm,
+                    "i64",
+                    "f64",
+                    "bool",
+                    "str",
+                    "sym",
+                    "any",
+                    "vec",
+                    "list",
+                    "map",
+                    "pair",
+                    "pvec",
+                    "slice",
+                    "fn"
+                )
+            }
+        } else {
+            if (!(xa_avl_get(nm, hmap)).is_none()) {
+                true
+            } else {
+                (if (!(xa_avl_get(nm, mmap)).is_none()) { true } else { xa_xao_special_form_p(nm) })
+            }
+        };
+        xa_xao_collect_todo_ext_refs(tail(todo), hmap, tmap, mmap, (if al_truthy(&(skip)) { acc } else { xa_avl_put(nm, true, acc) }))
+    }
+}
+
+/// Record all non-local evaluated references across a self-contained macro unit's reachable local helpers.
+pub fn xa_xao_collect_helpers_ext_refs(helpers: Val, hmap: Val, tmap: Val, mmap: Val, acc: Val) -> Val {
+    if helpers.is_none() {
+        if acc.is_none() {
+            None
+        } else {
+            xa_avl_keys_stk(vec![acc], None)
+        }
+    } else {
+        let hf = tail(head(helpers));
+        let hhd = (if (pairp(hf) && symbolp(head(hf))) { string_downcase(head(hf).to_string()) } else { "" });
+        let is_def = ((hhd == "def") || ((hhd == "defun") || ((hhd == "def-") || (hhd == "defun-local"))));
+        let hbody = (if al_truthy(&(is_def)) { nth(4, xa_split_defun_sig(tail(tail(tail(hf))))) } else { None });
+        let hlex = (if al_truthy(&(is_def)) { xa_umac_bind_ps_avl(nth(2, hf), None) } else { None });
+        let hsyms0 = if al_truthy(&(is_def)) {
+            xa_umac_tag_val_syms(xa_umac_scan_eval_syms(xa_umac_push_lex_list(hbody, hlex, None), None), None)
+        } else {
+            None
+        };
+        let hsyms = xa_rev_prepend(xa_xao_tagged_extra_syms(hf, hmap), hsyms0);
+        xa_xao_collect_helpers_ext_refs(tail(helpers), hmap, tmap, mmap, xa_xao_collect_todo_ext_refs(hsyms, hmap, tmap, mmap, acc))
+    }
+}
+
+/// Extract one unit's cached prelude slice `(xao-unit-pre types mods has-exp-mac self-items need-full-pre pub-defs ext-refs)`
+/// for incremental per-unit prelude assembly in `alien-link`.
+// !caps: !jit
+pub fn xa_xao_unit_prelude_slice(uforms: Val, uid_str: Val) -> Val {
+    let u0 = xa_norm_vec_lits(uforms);
+    let _chk1 = xa_check_no_internal_syms_only(u0);
+    let _chk2 = xa_mod_chk_nested_modimp(u0);
+    let _chk3 = xa_umac_chk_no_xam_pre_only(u0);
+    let types_avl = xa_mod_prescan_types(u0, None);
+    let types = if types_avl.is_none() {
+        None
+    } else {
+        xa_xao_pre_type_entries(xa_avl_keys_stk(vec![types_avl], None), types_avl, None)
+    };
+    let hasm = xa_mod_has_forms_p(u0);
+    let mods = if al_truthy(&(hasm)) {
+        xa_xao_mod_metas_to_entries(head(xa_mod_unit_iface(u0, None)), None)
+    } else {
+        None
+    };
+    let pub_defs = xa_xao_collect_pub_defs(u0, None);
+    if xa_umac_has_defmacro_p(u0).is_none() {
+        vec![vec![sym("xao-unit-pre"), types, mods, None, None, None, pub_defs, None]]
+    } else if xa_xao_unit_has_exp_mac_p(u0).is_none() {
+        vec![vec![sym("xao-unit-pre"), types, mods, None, None, None, pub_defs, None]]
+    } else if al_truthy(&(xa_xao_unit_has_import_p(u0))) {
+        vec![vec![sym("xao-unit-pre"), types, mods, true, None, true, pub_defs, None]]
+    } else {
+        let uid = xa_xao_parse_uid(uid_str);
+        let p1 = xa_xao_pass1_units(vec![u0], uid, None, None, types_avl, None);
+        let p2 = xa_xao_pass2_units(tail(p1), head(p1), None, None, None, None, cons(None, None), None);
+        let tmacs0 = nth(0, p2);
+        let hmap = nth(1, p2);
+        let tmap = nth(2, p2);
+        let pub_raw = tail(nth(3, p2));
+        if tmacs0.is_none() {
+            vec![vec![sym("xao-unit-pre"), types, mods, None, None, None, pub_defs, None]]
+        } else if (!(xa_xao_macgen_set(tmacs0, None)).is_none()) {
+            vec![vec![sym("xao-unit-pre"), types, mods, true, None, true, pub_defs, None]]
+        } else {
+            let mmap0 = xa_xao_index_mac_map(tmacs0, None);
+            let todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, None);
+            let helpers0 = xa_xao_reach_all(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None);
+            let ext0 = xa_xao_collect_todo_ext_refs(todo0, hmap, tmap, mmap0, None);
+            let ext_refs = xa_xao_collect_helpers_ext_refs(helpers0, hmap, tmap, mmap0, ext0);
+            let pal = xa_xao_collect_pub_aliases(helpers0, pub_raw, None, None);
+            let items = xa_xao_wrap_pre_items(xa_append_fast(helpers0, tmacs0), None);
+            vec![
+                vec![
+                    sym("xao-unit-pre"),
+                    types,
+                    mods,
+                    true,
+                    xa_append_fast(items, tail(pal)),
+                    None,
+                    pub_defs,
+                    ext_refs
+                ]
+            ]
+        }
     }
 }
 

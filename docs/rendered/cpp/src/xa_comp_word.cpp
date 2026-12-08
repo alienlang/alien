@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 67 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -426,6 +426,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_list(int64_t{1}, "rt_b_bytes_sha512", "rt_clo_bytes_sha512");
   } else if (al_equal(name, "bytes-sha384")) {
     return al_list(int64_t{1}, "rt_b_bytes_sha384", "rt_clo_bytes_sha384");
+  } else if (al_equal(name, "bytes-sha1")) {
+    return al_list(int64_t{1}, "rt_b_bytes_sha1", "rt_clo_bytes_sha1");
+  } else if (al_equal(name, "bytes-hmac-sha1")) {
+    return al_list(int64_t{2}, "rt_b_bytes_hmac_sha1", "rt_clo_bytes_hmac_sha1");
   } else if (al_equal(name, "bytes-blake2b")) {
     return al_list(int64_t{3}, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b");
   } else if (al_equal(name, "bytes-blake2b-param")) {
@@ -555,6 +559,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// The FIPS 180-4 SHA-1 and RFC 2104 HMAC-SHA1 builtins `(bytes-sha1 data)` and `(bytes-hmac-sha1 key msg)`.
+[[nodiscard]] AlVal xa_word_sha1_p(auto hn, auto argc) {
+  if (al_equal(hn, "bytes-sha1")) {
+    return al_equal(argc, int64_t{1});
+  } else if (al_equal(hn, "bytes-hmac-sha1")) {
+    return al_equal(argc, int64_t{2});
+  } else {
+    return nullptr;
+  }
+}
+
 /// Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 /// f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 /// XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -599,6 +614,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_equal(argc, int64_t{1}) && al_truthy(xa_word_sha512_p(hn))) {
     return "str";
   } else if (al_truthy(xa_word_blake2b_p(hn, argc))) {
+    return "str";
+  } else if (al_truthy(xa_word_sha1_p(hn, argc))) {
     return "str";
   } else if (al_equal(argc, int64_t{4}) &&
     al_truthy(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) {
@@ -655,6 +672,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return "str";
     }
+  } else if (al_truthy(xa_word_sha1_p(hn, argc))) {
+    return "str";
   } else if (al_equal(argc, int64_t{4}) && al_equal(hn, "i64-vec-ntt")) {
     if (al_equal(idx, int64_t{0})) {
       return "i64-vec";
@@ -735,6 +754,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_bytes_keccak_sponge",
     "rt_b_bytes_sha512",
     "rt_b_bytes_sha384",
+    "rt_b_bytes_sha1",
+    "rt_b_bytes_hmac_sha1",
     "rt_b_bytes_blake2b",
     "rt_b_bytes_blake2b_param",
     "rt_b_bytes_keccak_f1600_4x",
@@ -852,7 +873,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 xa_word_rt_f64_p(rtn),
                 [&]() -> AlVal {
                   return al_or(
-                    xa_str_in(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block"),
+                    xa_str_in(
+                      rtn,
+                      "rt_b_f64_vec_make",
+                      "rt_b_vec_make",
+                      "rt_b_bytes_aes128_ecb_block",
+                      "rt_b_bytes_hmac_sha1"
+                    ),
                     [&]() -> AlVal {
                       return (al_equal(rtn, "rt_keccak4x_hw") || al_equal(rtn, "rt_keccak1x_hw"));
                     }
@@ -896,6 +923,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 "rt_b_bytes_keccak_f1600",
                 "rt_b_bytes_sha512",
                 "rt_b_bytes_sha384",
+                "rt_b_bytes_sha1",
                 "rt_sha512_hw_probe",
                 "rt_b_bytes_keccak_f1600_4x",
                 "rt_pqc_hw_probe"
@@ -983,7 +1011,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_clz", int64_t{1})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_bit_raw", int64_t{1})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b", int64_t{3})) &&
-    al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b_param", int64_t{5}))) {
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b_param", int64_t{5})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_sha1", int64_t{1})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha1", int64_t{2}))) {
     return true;
   } else {
     throw std::runtime_error(al_str("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)"));

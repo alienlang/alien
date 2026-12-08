@@ -363,72 +363,79 @@ function xavA64SysregWritableP(enc: bigint): boolean {
   }
 }
 
-/** Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op. */
-export function xavA64ChkD4aOp(ins: readonly unknown[], fnName: string, idx: bigint): string {
-  const op = head(ins);
-  const n = xavListLen(ins);
-  switch (op) {
-    case sym("mrs-sysreg"):
-    {
-      if ((!((n === 3n) &&
-        al_truthy(xavA64Gpr30P(xavI1(ins))) &&
-        al_truthy(xavA64FxP(xavI2(ins))) &&
-        (xavI2(ins) >= 0n) &&
-        (xavI2(ins) <= 65535n)))) {
-        return (fnName + "@" + al_str(idx) + ": invalid mrs-sysreg operands");
-      } else if ((!al_truthy(xavA64SysregReadableP(xavI2(ins))))) {
-        return (fnName + "@" + al_str(idx) + ": disallowed mrs-sysreg encoding: " + al_str(xavI2(ins)));
-      } else {
-        return "";
+/**
+ * Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
+ * reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
+ */
+export function xavA64ChkD4aOp(ins: readonly unknown[], fnName: string, idx: bigint, strictP: boolean): string {
+  if (al_truthy(strictP)) {
+    return (fnName + "@" + al_str(idx) + ": forbidden privileged/system instruction under --strict-unpriv: " + al_str(head(ins)));
+  } else {
+    const op = head(ins);
+    const n = xavListLen(ins);
+    switch (op) {
+      case sym("mrs-sysreg"):
+      {
+        if ((!((n === 3n) &&
+          al_truthy(xavA64Gpr30P(xavI1(ins))) &&
+          al_truthy(xavA64FxP(xavI2(ins))) &&
+          (xavI2(ins) >= 0n) &&
+          (xavI2(ins) <= 65535n)))) {
+          return (fnName + "@" + al_str(idx) + ": invalid mrs-sysreg operands");
+        } else if ((!al_truthy(xavA64SysregReadableP(xavI2(ins))))) {
+          return (fnName + "@" + al_str(idx) + ": disallowed mrs-sysreg encoding: " + al_str(xavI2(ins)));
+        } else {
+          return "";
+        }
       }
-    }
-    case sym("msr-sysreg"):
-    {
-      if ((!((n === 3n) &&
-        al_truthy(xavA64Reg31P(xavI1(ins))) &&
-        al_truthy(xavA64FxP(xavI2(ins))) &&
-        (xavI2(ins) >= 0n) &&
-        (xavI2(ins) <= 65535n)))) {
-        return (fnName + "@" + al_str(idx) + ": invalid msr-sysreg operands");
-      } else if ((xavI1(ins) === 28n)) {
-        return (fnName + "@" + al_str(idx) + ": forbidden msr-sysreg from x28");
-      } else if ((!al_truthy(xavA64SysregWritableP(xavI2(ins))))) {
-        return (fnName + "@" + al_str(idx) + ": disallowed msr-sysreg encoding: " + al_str(xavI2(ins)));
-      } else {
-        return "";
+      case sym("msr-sysreg"):
+      {
+        if ((!((n === 3n) &&
+          al_truthy(xavA64Reg31P(xavI1(ins))) &&
+          al_truthy(xavA64FxP(xavI2(ins))) &&
+          (xavI2(ins) >= 0n) &&
+          (xavI2(ins) <= 65535n)))) {
+          return (fnName + "@" + al_str(idx) + ": invalid msr-sysreg operands");
+        } else if ((xavI1(ins) === 28n)) {
+          return (fnName + "@" + al_str(idx) + ": forbidden msr-sysreg from x28");
+        } else if ((!al_truthy(xavA64SysregWritableP(xavI2(ins))))) {
+          return (fnName + "@" + al_str(idx) + ": disallowed msr-sysreg encoding: " + al_str(xavI2(ins)));
+        } else {
+          return "";
+        }
       }
-    }
-    case sym("hvc"):
-    case sym("smc"):
-    {
-      if (((n === 2n) && al_truthy(xavA64FxP(xavI1(ins))) && (xavI1(ins) >= 0n) && (xavI1(ins) <= 65535n))) {
-        return "";
-      } else {
-        return (fnName + "@" + al_str(idx) + ": invalid " + al_str(op) + " immediate");
+      case sym("hvc"):
+      case sym("smc"):
+      {
+        if (((n === 2n) && al_truthy(xavA64FxP(xavI1(ins))) && (xavI1(ins) >= 0n) && (xavI1(ins) <= 65535n))) {
+          return "";
+        } else {
+          return (fnName + "@" + al_str(idx) + ": invalid " + al_str(op) + " immediate");
+        }
       }
-    }
-    case sym("wfi"):
-    {
-      if ((n === 1n)) {
-        return "";
-      } else {
-        return (fnName + "@" + al_str(idx) + ": unexpected operand on wfi");
+      case sym("wfi"):
+      {
+        if ((n === 1n)) {
+          return "";
+        } else {
+          return (fnName + "@" + al_str(idx) + ": unexpected operand on wfi");
+        }
       }
-    }
-    case sym("dc-cvac"):
-    case sym("dc-civac"):
-    case sym("dc-ivac"):
-    case sym("ic-ivau"):
-    {
-      if (((n === 2n) && al_truthy(xavA64Gpr30P(xavI1(ins))))) {
-        return "";
-      } else {
-        return (fnName + "@" + al_str(idx) + ": invalid " + al_str(op) + " register operand");
+      case sym("dc-cvac"):
+      case sym("dc-civac"):
+      case sym("dc-ivac"):
+      case sym("ic-ivau"):
+      {
+        if (((n === 2n) && al_truthy(xavA64Gpr30P(xavI1(ins))))) {
+          return "";
+        } else {
+          return (fnName + "@" + al_str(idx) + ": invalid " + al_str(op) + " register operand");
+        }
       }
-    }
-    default:
-    {
-      return (fnName + "@" + al_str(idx) + ": unknown D4a privileged opcode: " + al_str(op));
+      default:
+      {
+        return (fnName + "@" + al_str(idx) + ": unknown D4a privileged opcode: " + al_str(op));
+      }
     }
   }
 }

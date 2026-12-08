@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 19 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 21 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/3]).
+-export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2]).
 
 %% Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 xa_be_wasm_vec_ready_p() ->
@@ -300,8 +300,10 @@ xa_be_wasm_sdot_fixture_cli() ->
     0.
 
 %% Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
+%% The maximum must hold the static image plus the startup heap (xa-be-wasm-init-heap-pages), and an imported memory
+%% owns the `env.memory` import name, which no function import of `imports` may reuse (the module could never link).
 %% Placed in this shard to keep xa_be_wasm.aln below the 3,000-line file cap.
-xa_be_wasm_mem_plan(ImagePages, Wasi, Mc) ->
+xa_be_wasm_mem_plan(ImagePages, Wasi, Imports, Mc) ->
     RawMax = xa_be_wasm_o(Mc, "max-pages"),
     MaxPages = case is_number(RawMax) of
         true -> RawMax;
@@ -314,6 +316,10 @@ xa_be_wasm_mem_plan(ImagePages, Wasi, Mc) ->
     ImpMem = (not al_null(xa_be_wasm_o(Mc, "import-memory"))),
     _Ichk = case (al_truthy(ImpMem) andalso al_truthy(Wasi)) of
         true -> error("xa-be-wasm: --wasm-import-memory is only supported on wasm32-web (wasm32-unknown-unknown)");
+        false -> true
+    end,
+    _Cchk = case (al_truthy(ImpMem) andalso al_truthy(xa_be_wasm_env_import_p(Imports, "memory"))) of
+        true -> error(("xa-be-wasm: --wasm-import-memory reserves the env.memory import, but extern-c symbol " ++ "\"memory\" also imports env.memory (rename the extern-c symbol)"));
         false -> true
     end,
     RawMin = xa_be_wasm_o(Mc, "min-pages"),
@@ -332,9 +338,32 @@ xa_be_wasm_mem_plan(ImagePages, Wasi, Mc) ->
         true -> ImagePages;
         false -> MinPages
     end,
+    NeedPages = al_wrap((ImagePages + xa_be_wasm_init_heap_pages(Mc))),
     case (ImagePages >= MaxPages) of
         true -> error(("xa-be-wasm: static image (" ++ al_str(ImagePages) ++ " pages) meets or exceeds wasm32 memory maximum (" ++ al_str(MaxPages) ++ " pages)"));
-        false -> [InitPages, MaxPages, ImpMem]
+        false -> case (NeedPages > MaxPages) of
+            true -> error(("xa-be-wasm: wasm32 memory maximum (" ++ al_str(MaxPages) ++ " pages) cannot hold the static image (" ++ al_str(ImagePages) ++ " pages) plus the runtime startup heap; it needs at least " ++ al_str(NeedPages) ++ " pages"));
+            false -> [InitPages, MaxPages, ImpMem]
+        end
+    end.
+
+%% Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
+%% nursery and the 135168-byte symbol table. A smaller maximum builds a module whose initialization always fails.
+xa_be_wasm_init_heap_pages(Mc) ->
+    Nb = xa_be_wasm_mg(Mc, "nursery"),
+    al_div(al_wrap((al_wrap((case is_number(Nb) of
+    true -> Nb;
+    false -> 4194304
+end + 135168)) + 65535)), 65536).
+
+%% True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
+xa_be_wasm_env_import_p(Imps, Field) ->
+    case (Imps =:= nil orelse Imps =:= []) of
+        true -> nil;
+        false -> case ((al_nth(0, al_car(Imps)) =:= "env") andalso (al_nth(1, al_car(Imps)) =:= Field)) of
+            true -> true;
+            false -> xa_be_wasm_env_import_p(al_cdr(Imps), Field)
+        end
     end.
 
 %% Alien semantics helpers
@@ -342,6 +371,15 @@ xa_be_wasm_mem_plan(ImagePages, Wasi, Mc) ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

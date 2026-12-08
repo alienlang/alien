@@ -785,6 +785,8 @@ function xaAirRtBcloTableB(m1) {
     ["bytes_chacha20_poly1305_open", 4n],
     ["bytes_sha512", 1n],
     ["bytes_sha384", 1n],
+    ["bytes_sha1", 1n],
+    ["bytes_hmac_sha1", 2n],
     ["bytes_blake2b", 3n],
     ["bytes_blake2b_param", 5n],
     ["bytes_keccak_f1600", 1n],
