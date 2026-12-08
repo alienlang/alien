@@ -1252,9 +1252,9 @@
 ;; True when 256-bit instruction `ins` of AIR-L function data `valtbl` has no register-resident lowering under the
 ;; allocation (`vmap`, `loc-map`), mirroring the fast path's failure tests (xa-be-x64-emit-v-fast): a vector operand or
 ;; result outside the vector registers, a v.load / v.store without an address form (xa-be-x64-v-mem-form: both its
-;; base and its variable offset outside the general registers, say), a broadcast of neither an `f64` variable nor an
-;; `f64` literal, or any other 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit
-;; instructions are never reported.
+;; base and its variable offset outside the general registers, say), an add / sub / mul / div / xor / or without a VEX
+;; form for its lane type, a broadcast without a register-resident form (xa-be-x64-wide-bcast-bad-p), or any other
+;; 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit instructions are never reported.
 (def xa-be-x64-wide-inst-bad-p (ins valtbl vmap loc-map)
   (let* ((opstr (str (xa-air-inst-op ins)))
          (args (xa-air-inst-args ins))
@@ -1270,15 +1270,34 @@
       ((equal opstr "v.store")
        (or (not (pairp (cdr (cdr rem)))) (fx< (xa-be-x64-ra-op-xmm (nth 2 rem) vmap loc-map) 0)
            (xa-be-x64-wide-mem-bad-p rem (cdr (cdr (cdr rem))) vmap loc-map)))
-      ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.div"))
+      ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.div")
+           (equal opstr "v.xor") (equal opstr "v.or"))
        (or (not (pairp (cdr args))) (fx< (xa-be-x64-ra-op-xmm (nth 0 args) vmap loc-map) 0)
            (fx< (xa-be-x64-ra-op-xmm (nth 1 args) vmap loc-map) 0)
            (null (xa-be-x64-v-binop-opc opstr (nth 0 (xa-be-x64-vec-info d0-ty)) 32))))
       ((equal opstr "v.sqrt") (or (not (pairp rem)) (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0)))
-      ((equal opstr "v.broadcast")
-       (not (and (pairp rem) (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "f64")
-                 (or (eq (xa-air-v-op-tag (car rem)) 'var) (eq (xa-air-v-op-tag (car rem)) 'imm-f)))))
+      ((equal opstr "v.broadcast") (xa-be-x64-wide-bcast-bad-p rem d0-ty vmap loc-map))
       (t t))))
+
+;; True when a 256-bit `v.broadcast` of the scalar operand `(car rem)` into `d0-ty` has no register-resident lowering
+;; under the allocation, mirroring the 32-byte cases of xa-be-x64-v-fast-broadcast: a zero splat always lowers, an
+;; `f64` lane takes a variable (in a register or a slot) or a literal, an `f32` lane a variable, an `i32` / `i64` lane a
+;; variable or an integer literal (through r11 when not in a general register), and an `i8` lane only a scalar held in a
+;; general register.
+(def xa-be-x64-wide-bcast-bad-p (rem d0-ty vmap loc-map)
+  (if (not (pairp rem))
+    t
+    (let* ((src (car rem))
+           (tag (xa-air-v-op-tag src))
+           (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
+      (cond
+        ((or (and (eq tag 'imm-i) (equal (xa-air-v-op-arg1 src) 0)) (and (eq tag 'imm-f) (equal (xa-air-v-op-arg1 src) "0.0")))
+         nil)
+        ((equal ety "f64") (not (or (eq tag 'var) (eq tag 'imm-f))))
+        ((equal ety "f32") (not (eq tag 'var)))
+        ((or (equal ety "i32") (equal ety "i64")) (not (or (eq tag 'var) (eq tag 'imm-i))))
+        ((equal ety "i8") (fx< (xa-be-x64-ra-op-gpr src vmap loc-map) 0))
+        (t t)))))
 
 ;; True when the base and offset `rem` (then tail `ext`) of a 256-bit v.load / v.store have no address form
 ;; (xa-be-x64-v-mem-form) under the allocation.

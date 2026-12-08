@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 107 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 108 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2638,9 +2638,9 @@ func xaBeX64RaOpXmm(op any, vmap any, locMap any) any {
 // True when 256-bit instruction `ins` of AIR-L function data `valtbl` has no register-resident lowering under the
 // allocation (`vmap`, `loc-map`), mirroring the fast path's failure tests (xa-be-x64-emit-v-fast): a vector operand or
 // result outside the vector registers, a v.load / v.store without an address form (xa-be-x64-v-mem-form: both its
-// base and its variable offset outside the general registers, say), a broadcast of neither an `f64` variable nor an
-// `f64` literal, or any other 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit
-// instructions are never reported.
+// base and its variable offset outside the general registers, say), an add / sub / mul / div / xor / or without a VEX
+// form for its lane type, a broadcast without a register-resident form (xa-be-x64-wide-bcast-bad-p), or any other
+// 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit instructions are never reported.
 func xaBeX64WideInstBadP(ins any, valtbl any, vmap any, locMap any) any {
 	opstr := alStr(xaAirInstOp(ins))
 	args := xaAirInstArgs(ins)
@@ -2672,7 +2672,9 @@ func xaBeX64WideInstBadP(ins any, valtbl any, vmap any, locMap any) any {
 	} else if (alEqual(opstr, "v.add") ||
 		alEqual(opstr, "v.sub") ||
 		alEqual(opstr, "v.mul") ||
-		alEqual(opstr, "v.div")) {
+		alEqual(opstr, "v.div") ||
+		alEqual(opstr, "v.xor") ||
+		alEqual(opstr, "v.or")) {
 		return ((!pairp(alTail(args))) ||
 			(xaBeX64RaOpXmm(nth(0, args), vmap, locMap) < 0) ||
 			(xaBeX64RaOpXmm(nth(1, args), vmap, locMap) < 0) ||
@@ -2680,11 +2682,38 @@ func xaBeX64WideInstBadP(ins any, valtbl any, vmap any, locMap any) any {
 	} else if alEqual(opstr, "v.sqrt") {
 		return ((!pairp(rem)) || (xaBeX64RaOpXmm(alHead(rem), vmap, locMap) < 0))
 	} else if alEqual(opstr, "v.broadcast") {
-		return (!(pairp(rem) &&
-			alEqual(nth(0, xaBeX64VecInfo(d0Ty)), "f64") &&
-			(alEq(xaAirVOpTag(alHead(rem)), alSym("var")) || alEq(xaAirVOpTag(alHead(rem)), alSym("imm-f")))))
+		return xaBeX64WideBcastBadP(rem, d0Ty, vmap, locMap)
 	} else {
 		return true
+	}
+}
+
+// True when a 256-bit `v.broadcast` of the scalar operand `(car rem)` into `d0-ty` has no register-resident lowering
+// under the allocation, mirroring the 32-byte cases of xa-be-x64-v-fast-broadcast: a zero splat always lowers, an
+// `f64` lane takes a variable (in a register or a slot) or a literal, an `f32` lane a variable, an `i32` / `i64` lane a
+// variable or an integer literal (through r11 when not in a general register), and an `i8` lane only a scalar held in a
+// general register.
+func xaBeX64WideBcastBadP(rem any, d0Ty any, vmap any, locMap any) any {
+	if (!pairp(rem)) {
+		return true
+	} else {
+		src := alHead(rem)
+		tag := xaAirVOpTag(src)
+		ety := nth(0, xaBeX64VecInfo(d0Ty))
+		if ((alEq(tag, alSym("imm-i")) && alEqual(xaAirVOpArg1(src), 0)) ||
+			(alEq(tag, alSym("imm-f")) && alEqual(xaAirVOpArg1(src), "0.0"))) {
+			return nil
+		} else if alEqual(ety, "f64") {
+			return (!(alEq(tag, alSym("var")) || alEq(tag, alSym("imm-f"))))
+		} else if alEqual(ety, "f32") {
+			return (!(alEq(tag, alSym("var"))))
+		} else if (alEqual(ety, "i32") || alEqual(ety, "i64")) {
+			return (!(alEq(tag, alSym("var")) || alEq(tag, alSym("imm-i"))))
+		} else if alEqual(ety, "i8") {
+			return (xaBeX64RaOpGpr(src, vmap, locMap) < 0)
+		} else {
+			return true
+		}
 	}
 }
 

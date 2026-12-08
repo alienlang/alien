@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 107 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 108 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2240,9 +2240,9 @@ pub fn xa_be_x64_ra_op_xmm(op: Val, vmap: Val, loc_map: Val) -> Val {
 /// True when 256-bit instruction `ins` of AIR-L function data `valtbl` has no register-resident lowering under the
 /// allocation (`vmap`, `loc-map`), mirroring the fast path's failure tests (xa-be-x64-emit-v-fast): a vector operand or
 /// result outside the vector registers, a v.load / v.store without an address form (xa-be-x64-v-mem-form: both its
-/// base and its variable offset outside the general registers, say), a broadcast of neither an `f64` variable nor an
-/// `f64` literal, or any other 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit
-/// instructions are never reported.
+/// base and its variable offset outside the general registers, say), an add / sub / mul / div / xor / or without a VEX
+/// form for its lane type, a broadcast without a register-resident form (xa-be-x64-wide-bcast-bad-p), or any other
+/// 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit instructions are never reported.
 pub fn xa_be_x64_wide_inst_bad_p(ins: Val, valtbl: Val, vmap: Val, loc_map: Val) -> Val {
     let opstr = xa_air_inst_op(ins).to_string();
     let args = xa_air_inst_args(ins);
@@ -2269,7 +2269,12 @@ pub fn xa_be_x64_wide_inst_bad_p(ins: Val, valtbl: Val, vmap: Val, loc_map: Val)
                 xa_be_x64_wide_mem_bad_p(rem, tail(tail(tail(rem))), vmap, loc_map)
             }
         }
-    } else if ((opstr == "v.add") || (opstr == "v.sub") || (opstr == "v.mul") || (opstr == "v.div")) {
+    } else if ((opstr == "v.add") ||
+        (opstr == "v.sub") ||
+        (opstr == "v.mul") ||
+        (opstr == "v.div") ||
+        (opstr == "v.xor") ||
+        (opstr == "v.or")) {
         (
             (!pairp(tail(args))) ||
             (
@@ -2283,12 +2288,38 @@ pub fn xa_be_x64_wide_inst_bad_p(ins: Val, valtbl: Val, vmap: Val, loc_map: Val)
     } else if (opstr == "v.sqrt") {
         ((!pairp(rem)) || (xa_be_x64_ra_op_xmm(head(rem), vmap, loc_map) < 0))
     } else if (opstr == "v.broadcast") {
-        (!(pairp(rem) &&
-            (nth(0, xa_be_x64_vec_info(d0_ty)) == "f64") &&
-            (al_eq(xa_air_v_op_tag(head(rem)), sym("var")) ||
-                al_eq(xa_air_v_op_tag(head(rem)), sym("imm-f")))))
+        xa_be_x64_wide_bcast_bad_p(rem, d0_ty, vmap, loc_map)
     } else {
         true
+    }
+}
+
+/// True when a 256-bit `v.broadcast` of the scalar operand `(car rem)` into `d0-ty` has no register-resident lowering
+/// under the allocation, mirroring the 32-byte cases of xa-be-x64-v-fast-broadcast: a zero splat always lowers, an
+/// `f64` lane takes a variable (in a register or a slot) or a literal, an `f32` lane a variable, an `i32` / `i64` lane a
+/// variable or an integer literal (through r11 when not in a general register), and an `i8` lane only a scalar held in a
+/// general register.
+pub fn xa_be_x64_wide_bcast_bad_p(rem: Val, d0_ty: Val, vmap: Val, loc_map: Val) -> Val {
+    if (!pairp(rem)) {
+        true
+    } else {
+        let src = head(rem);
+        let tag = xa_air_v_op_tag(src);
+        let ety = nth(0, xa_be_x64_vec_info(d0_ty));
+        if ((al_eq(tag, sym("imm-i")) && (xa_air_v_op_arg1(src) == 0)) ||
+            (al_eq(tag, sym("imm-f")) && (xa_air_v_op_arg1(src) == "0.0"))) {
+            None
+        } else if (ety == "f64") {
+            (!(al_eq(tag, sym("var")) || al_eq(tag, sym("imm-f"))))
+        } else if (ety == "f32") {
+            (!(al_eq(tag, sym("var"))))
+        } else if ((ety == "i32") || (ety == "i64")) {
+            (!(al_eq(tag, sym("var")) || al_eq(tag, sym("imm-i"))))
+        } else if (ety == "i8") {
+            (xa_be_x64_ra_op_gpr(src, vmap, loc_map) < 0)
+        } else {
+            true
+        }
     }
 }
 
