@@ -356,10 +356,10 @@
   ;; The coordinator admits just one frame at a time from the reader.
   (data GsReadAck (GsReadNext))
 
-  ;; Incremental client-stream/bidi input buffer, O(1) FIFO message queue, and pull waiter state for one stream.
+  ;; Incremental segmented input, O(1) FIFO message queue, and pull waiter state for one stream.
   (struct GsInState
     (active bool)
-    (buf str)
+    (buf gs/GrpcInput)
     (msgs gs/MsgQueue)
     (err (? (pair i64 str)))
     (waiter (? (pair (pid GsAck) i64))))
@@ -1266,7 +1266,7 @@
          (let* ((stream-in (fx= (get (gsconn-routes-paths st) path) 2))
                 (s (make-gsstream path hs nil 0 (gs-stream-window) 0 es nil (gsconn-peer-init-win st) nil
                      nil 0 0 nil nil nil (gs-deadline st hs at-ns) at-ns
-                     (make-gsinstate stream-in "" (gs/mq-empty) nil nil)))
+                     (make-gsinstate stream-in (gs/grpc-input-empty) (gs/mq-empty) nil nil)))
                 (st1 (gs-put st sid s)))
            (cond
              ((gs-expired-p s (net/acr-monotonic-ns)) (gs-expire st1 sid s))
