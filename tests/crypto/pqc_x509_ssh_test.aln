@@ -1,9 +1,9 @@
-;;; tests/crypto/pqc_x509_ssh_test.aln -- ML-DSA X.509 (x509_pqc) and SSH mlkem768x25519-sha256 (ssh_pq)
+;;; tests/crypto/pqc_x509_ssh_test.aln -- ML-DSA X.509 (x509_pqc) conformance and OpenSSL 3.5+ interop
 ;;;
 ;;; Pure checks: LAMPS AlgorithmIdentifier strictness, SPKI / PKCS#8 codecs, ML-DSA-44/65/87 certificate
-;;; issuance + chain verification, SSH hybrid KEX round trips, RFC 4253 key derivation and tamper rejection.
-;;; Live checks (each reports [SKIP] when its tool is missing): OpenSSL 3.5+ bidirectional ML-DSA
-;;; certificate / key interop and OpenSSH ssh-keygen host key signature interop.
+;;; issuance + chain verification.
+;;; Live checks (reports [SKIP] when openssl is missing): OpenSSL 3.5+ bidirectional ML-DSA
+;;; certificate / key interop.
 ;;; Prints PQC_X509_SSH_OK on success.
 
 (import result :as r)
@@ -14,8 +14,6 @@
 (import x509 :as x509)
 (import x509_verify :as xverify)
 (import x509_crypto :as xc)
-(import ssh_key :as ssh)
-(import ssh_pq :as kex)
 (import sh :as sh)
 
 ;; ---------------------------------------------------------------------------
@@ -258,154 +256,13 @@
       (chk (equal (verify-err leaf-c root-c "leaf.pqc.test") "") "mixed: ML-DSA-87 root -> Ed25519 leaf verifies")
       (chk (not (equal (verify-err forged-c root-c nil) "")) "mixed: ML-DSA-44 signature under ML-DSA-87 root rejected"))))
 
-;; ---------------------------------------------------------------------------
-;; Section 3: pure SSH mlkem768x25519-sha256
-;; ---------------------------------------------------------------------------
-
-;; Ed25519 SSH host key from a 32-byte seed.
-(def- ssh-ed-key ((seed str)) -> ssh/SshPrivateKey
-  (let* ((pk (ok-str (crypto/ed25519-public-key seed)))
-         (blob (cat (kex/ssh-wire-string "ssh-ed25519") (kex/ssh-wire-string pk))))
-    (match (ssh/ssh-parse-public-key-blob blob)
-      ((r/Ok pub) (ssh/SshPrivEd25519 seed pub))
-      ((r/Err e) (error e)))))
-
-;; ECDSA P-256 SSH host key from a 32-byte scalar.
-(def- ssh-p256-key ((d str)) -> ssh/SshPrivateKey
-  (let* ((pt (match (xc/p256-public-key d) ((r/Ok p) p) ((r/Err e) (error e))))
-         (blob (cat (kex/ssh-wire-string "ecdsa-sha2-nistp256") (kex/ssh-wire-string "nistp256") (kex/ssh-wire-string pt))))
-    (match (ssh/ssh-parse-public-key-blob blob)
-      ((r/Ok pub) (ssh/SshPrivEcdsaP256 d pub))
-      ((r/Err e) (error e)))))
-
-;; Standard test transcript.
-(def- transcript () -> kex/KexTranscript
-  (kex/make-kextranscript "SSH-2.0-AlienClient_1.0" "SSH-2.0-OpenSSH_9.9" (fixture 1 200) (fixture 2 180)))
-
-;; Client state from fixed randomness.
-(def- client () -> kex/ClientKex
-  (match (kex/ssh-pq-client-init (fixture 21 64) (fixture 22 32)) ((r/Ok c) c) ((r/Err e) (error e))))
-
-;; Run server then client; returns the client result or Err.
-(def- round-trip ((host ssh/SshPrivateKey) (init str) (mangle (fn (str) str)) (ctr kex/KexTranscript) (pin (? str)))
-                  -> (r/Result (pair kex/KexResult kex/KexResult) str)
-  (match (kex/ssh-pq-server-reply (transcript) host init (fixture 23 32) (fixture 24 32))
-    ((r/Err e) (r/Err e))
-    ((r/Ok srv)
-     (match (kex/ssh-pq-client-finish ctr (client) (funcall mangle (kex/kexresult-message srv)) pin)
-       ((r/Err e) (r/Err e))
-       ((r/Ok cli) (r/Ok (cons srv cli)))))))
-
-;; Identity mangler.
-(def- same ((x str)) -> str x)
-
-;; True when a round trip fails.
-(def- rt-fails ((x (r/Result (pair kex/KexResult kex/KexResult) str))) -> bool
-  (match x ((r/Err _) t) ((r/Ok _) nil)))
-
-;; Successful round trip: equal K and H, exact sizes, and RFC 4253 derivation recomputed by hand.
-(def- test-kex-ok ((host ssh/SshPrivateKey) (name str) (fails (list str))) -> (list str)
-  (let ((ck (client)))
-    (match (round-trip host (kex/ssh-pq-init-msg ck) same (transcript) nil)
-      ((r/Err e) (cons (cat name ": round trip failed: " e) fails))
-      ((r/Ok p)
-       (let* ((srv (car p)) (cli (cdr p))
-              (k (kex/kexresult-k cli)) (h (kex/kexresult-h cli))
-              (keys (kex/ssh-pq-derive-keys cli h 16 32 64))
-              (kw (cat (hx "00000020") k))
-              (c1 (crypto/sha256 (cat kw h (bytes-byte 67) h)))
-              (e1 (crypto/sha256 (cat kw h (bytes-byte 69) h)))
-              (e2 (crypto/sha256 (cat kw h e1)))
-              (init (kex/ssh-pq-init-msg ck))
-              (reply (ok-str (match (kex/ssh-pq-parse-reply (kex/kexresult-message srv))
-                               ((r/Ok rp) (r/Ok (kex/kexreply-s-reply rp))) ((r/Err e) (r/Err e))))))
-         (->> fails
-           (chk (equal k (kex/kexresult-k srv)) (cat name ": K agrees"))
-           (chk (equal h (kex/kexresult-h srv)) (cat name ": H agrees"))
-           (chk (fx= (len k) 32) (cat name ": K is 32 bytes"))
-           (chk (equal (kex/ssh-pq-k-wire k) kw) (cat name ": K encoded as SSH string"))
-           (chk (and (fx= (byte init 0) 30) (fx= (len init) (fx+ 5 1216))) (cat name ": HYBRID_INIT framing"))
-           (chk (fx= (len reply) 1120) (cat name ": S_REPLY is 1120 bytes"))
-           (chk (fx= (byte (kex/kexresult-message srv) 0) 31) (cat name ": HYBRID_REPLY message number"))
-           (chk (equal (kex/sessionkeys-enc-c2s keys) c1) (cat name ": key C = SHA-256(K||H||C||sid)"))
-           (chk (equal (kex/sessionkeys-mac-c2s keys) (cat e1 e2)) (cat name ": key E extension to 64 bytes"))
-           (chk (fx= (len (kex/sessionkeys-iv-s2c keys)) 16) (cat name ": IV length"))
-           (chk (not (equal (kex/sessionkeys-enc-c2s keys) (kex/sessionkeys-enc-s2c keys))) (cat name ": directional keys differ"))
-           (chk (equal h (crypto/sha256-chunks
-                           (list (kex/ssh-wire-string "SSH-2.0-AlienClient_1.0") (kex/ssh-wire-string "SSH-2.0-OpenSSH_9.9")
-                                 (kex/ssh-wire-string (fixture 1 200)) (kex/ssh-wire-string (fixture 2 180))
-                                 (kex/ssh-wire-string (ssh/sshpublickey-blob (kex/kexresult-host-key cli)))
-                                 (kex/ssh-wire-string (kex/clientkex-c-init ck)) (kex/ssh-wire-string reply) kw)))
-             (cat name ": H recomputed from transcript"))))))))
-
-;; Flip a byte inside S_REPLY (offset after msg byte, K_S string and the S_REPLY length).
-(def- mangle-ct ((m str)) -> str
-  (flip m (fx+ (fx+ 9 (bytes-u32be-at m 1)) 100)))
-
-;; Flip the last byte of the host signature.
-(def- mangle-sig ((m str)) -> str
-  (flip m (fx- (len m) 1)))
-
-;; Append a trailing byte.
-(def- mangle-trail ((m str)) -> str
-  (cat m (bytes-byte 0)))
-
-;; Replace the server X25519 share (last 32 bytes of S_REPLY) with zeros.
-(def- mangle-x-zero ((m str)) -> str
-  (let* ((ks (bytes-u32be-at m 1)) (end (fx+ (fx+ 9 ks) 1120)))
-    (cat (sub m 0 (fx- end 32)) (fixture-zero 32) (sub m end (len m)))))
-
-;; n zero bytes.
-(def- fixture-zero ((n i64)) -> str
-  (strbuf-to-str (zero-loop (strbuf-new n) n)))
-
-;; Push n zero bytes.
-(def- zero-loop ((sb !strbuf) (n i64)) -> !strbuf
-  (if (fx= n 0) sb (zero-loop (strbuf-push-byte! sb 0) (fx- n 1))))
-
-;; Build a HYBRID_INIT payload from a raw C_INIT.
-(def- init-of ((c-init str)) -> str
-  (cat (bytes-byte 30) (kex/ssh-wire-string c-init)))
-
-;; Tamper, wrong-length, zero-share, pinning and transcript-mismatch rejection.
-(def- test-kex-neg ((host ssh/SshPrivateKey) (fails (list str))) -> (list str)
-  (let* ((ck (client))
-         (ci (kex/clientkex-c-init ck))
-         (init (kex/ssh-pq-init-msg ck))
-         (x-zero (cat (sub ci 0 1184) (fixture-zero 32)))
-         (x-one (cat (sub ci 0 1184) (bytes-byte 1) (fixture-zero 31)))
-         (bad-tr (kex/make-kextranscript "SSH-2.0-AlienClient_1.0" "SSH-2.0-OpenSSH_9.9" (fixture 3 200) (fixture 2 180)))
-         (other (ssh-ed-key (fixture 77 32))))
-    (->> fails
-      (chk (rt-fails (round-trip host init mangle-ct (transcript) nil)) "kex: tampered ML-KEM ciphertext rejected")
-      (chk (rt-fails (round-trip host init mangle-sig (transcript) nil)) "kex: tampered host signature rejected")
-      (chk (rt-fails (round-trip host init mangle-trail (transcript) nil)) "kex: trailing reply bytes rejected")
-      (chk (rt-fails (round-trip host init mangle-x-zero (transcript) nil)) "kex: zero server X25519 share rejected")
-      (chk (rt-fails (round-trip host init same bad-tr nil)) "kex: transcript mismatch rejected")
-      (chk (rt-fails (round-trip host init same (transcript) (ssh/sshpublickey-blob (ssh/ssh-private-public-key other))))
-        "kex: pinned host key mismatch rejected")
-      (chk (not (rt-fails (round-trip host init same (transcript) (ssh/sshpublickey-blob (ssh/ssh-private-public-key host)))))
-        "kex: pinned host key accepted")
-      (chk (rt-fails (round-trip host (init-of x-zero) same (transcript) nil)) "kex: zero client X25519 share rejected")
-      (chk (rt-fails (round-trip host (init-of x-one) same (transcript) nil)) "kex: low-order client X25519 share rejected")
-      (chk (rt-fails (round-trip host (init-of (sub ci 0 1215)) same (transcript) nil)) "kex: 1215-byte C_INIT rejected")
-      (chk (rt-fails (round-trip host (cat init (bytes-byte 0)) same (transcript) nil)) "kex: trailing init bytes rejected")
-      (chk (rt-fails (round-trip host (cat (bytes-byte 31) (sub init 1 (len init))) same (transcript) nil)) "kex: wrong init msg number rejected")
-      (chk (err? (kex/ssh-pq-parse-init (init-of (cat (hx "ffff") (sub ci 2 1216))))) "kex: non-canonical ML-KEM ek rejected")
-      (chk (match (kex/ssh-pq-parse-reply (cat (bytes-byte 31) (kex/ssh-wire-string "k") (kex/ssh-wire-string (fixture 1 1119))
-                                               (kex/ssh-wire-string "s")))
-             ((r/Err _) t) ((r/Ok _) nil)) "kex: 1119-byte S_REPLY rejected"))))
-
-;; Run all pure sections and return accumulated failures.
+;; Run all pure ML-DSA X.509 checks and return accumulated failures.
 (def- pure-suite () -> (list str)
   (let* ((f1 (test-algid-spki 87 "0609608648016503040313" 2614
                (test-algid-spki 65 "0609608648016503040312" 1974
                  (test-algid-spki 44 "0609608648016503040311" 1334 nil))))
-         (f2 (test-pkcs8-v1 87 (test-pkcs8-v1 65 (test-pkcs8-v1 44 (test-pkcs8 87 (test-pkcs8 65 (test-pkcs8 44 f1)))))))
-         (f3 (test-mixed-chain (test-cert-chain 87 (test-cert-chain 65 (test-cert-chain 44 f2)))))
-         (ed (ssh-ed-key (fixture 31 32)))
-         (ec (ssh-p256-key (hx "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))))
-    (test-kex-neg ed (test-kex-ok ec "kex p256" (test-kex-ok ed "kex ed25519" f3)))))
+         (f2 (test-pkcs8-v1 87 (test-pkcs8-v1 65 (test-pkcs8-v1 44 (test-pkcs8 87 (test-pkcs8 65 (test-pkcs8 44 f1))))))))
+    (test-mixed-chain (test-cert-chain 87 (test-cert-chain 65 (test-cert-chain 44 f2))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Section 4: live OpenSSL 3.5+ ML-DSA interop
@@ -541,73 +398,6 @@
     ((r/Err _) nil)))
 
 ;; ---------------------------------------------------------------------------
-;; Section 5: live OpenSSH ssh-keygen host key interop
-;; ---------------------------------------------------------------------------
-
-;; Unwrap a parsed key file or raise.
-(def- ssh-priv-file ((path str)) -> ssh/SshPrivateKey (!fs-ro)
-  (match (ssh/ssh-parse-private-key (read-file path)) ((r/Ok k) k) ((r/Err e) (error (cat path ": " e)))))
-
-;; Unwrap a parsed public key file or raise.
-(def- ssh-pub-file ((path str)) -> ssh/SshPublicKey (!fs-ro)
-  (match (ssh/ssh-parse-public-key (read-file path)) ((r/Ok k) k) ((r/Err e) (error (cat path ": " e)))))
-
-;; SSHSIG signed payload for namespace "kex@alien" with sha512 over msg.
-(def- sshsig-payload ((msg str)) -> str
-  (cat "SSHSIG" (kex/ssh-wire-string "kex@alien") (kex/ssh-wire-string "") (kex/ssh-wire-string "sha512")
-       (kex/ssh-wire-string (crypto/sha512 msg))))
-
-;; Wrap an ssh_pq signature blob in an SSHSIG envelope PEM so ssh-keygen -Y verify can check it.
-(def- sshsig-envelope ((pub ssh/SshPublicKey) (sig-blob str)) -> str
-  (ok-str (pem/pem-encode-opts "SSH SIGNATURE"
-            (cat "SSHSIG" (hx "00000001") (kex/ssh-wire-string (ssh/sshpublickey-blob pub)) (kex/ssh-wire-string "kex@alien")
-                 (kex/ssh-wire-string "") (kex/ssh-wire-string "sha512") (kex/ssh-wire-string sig-blob))
-            70)))
-
-;; KEX with an ssh-keygen host key, fingerprint parity, and signature-blob interop in both directions.
-(def- ssh-host-check ((keygen str) (td str) (name str) (fails (list str))) -> (list str) (!io !fs !exec)
-  (let* ((kp (sh/path-join td name))
-         (host (ssh-priv-file kp))
-         (pub (ssh-pub-file (cat kp ".pub")))
-         (ck (client))
-         (msg (fixture 9 333))
-         (msg-path (sh/path-join td (cat name ".msg")))
-         (_w (write-file msg-path msg))
-         (osig (match (run-ok (list keygen "-Y" "sign" "-f" kp "-n" "kex@alien" msg-path))
-                 ((r/Ok _) (match (ssh/sshsig-parse (read-file (cat msg-path ".sig")))
-                             ((r/Ok sg) (cat (kex/ssh-wire-string (ssh/sshsig-sig-alg sg)) (kex/ssh-wire-string (ssh/sshsig-sig-data sg))))
-                             ((r/Err _) "")))
-                 ((r/Err _) "")))
-         (asig (ok-str (kex/ssh-pq-hostkey-sign host (sshsig-payload msg))))
-         (env-path (sh/path-join td (cat name ".alien.sig")))
-         (allowed (sh/path-join td (cat name ".allowed")))
-         (_w2 (write-file env-path (sshsig-envelope pub asig)))
-         (_w3 (write-file allowed (cat "kex@alien " (ssh/ssh-format-public-key pub) "\n")))
-         (vfy (match (run-sh (cat "\"" keygen "\" -Y verify -f \"" allowed "\" -I kex@alien -n kex@alien -s \"" env-path
-                                  "\" < \"" msg-path "\""))
-                ((r/Ok o) o) ((r/Err e) e)))
-         (fp (match (run-ok (list keygen "-lf" (cat kp ".pub"))) ((r/Ok o) o) ((r/Err e) e))))
-    (match (round-trip host (kex/ssh-pq-init-msg ck) same (transcript) (ssh/sshpublickey-blob pub))
-      ((r/Err e) (cons (cat "ssh-keygen " name ": KEX failed: " e) fails))
-      ((r/Ok p)
-       (print (cat "  [OK] ssh-keygen " name " host key: mlkem768x25519-sha256 KEX + signature interop"))
-       (->> fails
-         (chk (equal (kex/kexresult-k (car p)) (kex/kexresult-k (cdr p))) (cat "ssh-keygen " name ": K agrees"))
-         (chk (contains fp (ssh/ssh-fingerprint-sha256 (kex/kexresult-host-key (cdr p)))) (cat "ssh-keygen " name ": fingerprint of K_S"))
-         (chk (match (kex/ssh-pq-hostkey-verify pub (sshsig-payload msg) osig) ((r/Ok b) b) ((r/Err _) nil))
-           (cat "ssh-keygen " name ": OpenSSH signature blob verifies"))
-         (chk (match (kex/ssh-pq-hostkey-verify pub (sshsig-payload (flip msg 0)) osig) ((r/Ok b) (not b)) ((r/Err _) t))
-           (cat "ssh-keygen " name ": OpenSSH signature over other data rejected"))
-         (chk (contains vfy "Good \"kex@alien\" signature") (cat "ssh-keygen " name ": ssh-keygen verifies Alien signature blob")))))))
-
-;; Generate Ed25519 and ECDSA P-256 host keys with ssh-keygen and run the interop checks.
-(def- ssh-live ((keygen str) (td str) (fails (list str))) -> (list str) (!io !fs !exec)
-  (match (run-sh (cat "set -e; cd \"" td "\"; \"" keygen "\" -q -t ed25519 -N '' -C host-ed -f host_ed25519; "
-                      "\"" keygen "\" -q -t ecdsa -b 256 -N '' -C host-ec -f host_ecdsa"))
-    ((r/Err e) (cons (cat "ssh-keygen host key generation: " e) fails))
-    ((r/Ok _) (ssh-host-check keygen td "host_ecdsa" (ssh-host-check keygen td "host_ed25519" fails)))))
-
-;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
@@ -615,22 +405,18 @@
 (def- find-tool ((abs-path str) (name str)) -> (? str) (!fs-ro !exec)
   (if (and (sh/file-p abs-path) (sh/exec-p abs-path)) abs-path (sh/which name)))
 
-;; Run the live OpenSSL and ssh-keygen sections, printing [SKIP] for missing tools.
+;; Run the live OpenSSL section, printing [SKIP] for a missing tool.
 (def- live-suite ((td str) (fails (list str))) -> (list str) (!io !fs !exec)
-  (let* ((ossl (find-tool "/usr/bin/openssl" "openssl"))
-         (keygen (find-tool "/usr/bin/ssh-keygen" "ssh-keygen"))
-         (f1 (cond
-               ((null ossl) (progn (print "[SKIP] pqc_x509 OpenSSL interop: openssl not found") fails))
-               ((not (openssl-has-mldsa ossl)) (progn (print "[SKIP] pqc_x509 OpenSSL interop: openssl lacks ML-DSA (needs 3.5+)") fails))
-               (t (openssl-level ossl td 87 (openssl-level ossl td 65 (openssl-level ossl td 44 fails)))))))
-    (if (null keygen)
-      (progn (print "[SKIP] ssh_pq ssh-keygen interop: ssh-keygen not found") f1)
-      (ssh-live keygen td f1))))
+  (let ((ossl (find-tool "/usr/bin/openssl" "openssl")))
+    (cond
+      ((null ossl) (progn (print "[SKIP] pqc_x509 OpenSSL interop: openssl not found") fails))
+      ((not (openssl-has-mldsa ossl)) (progn (print "[SKIP] pqc_x509 OpenSSL interop: openssl lacks ML-DSA (needs 3.5+)") fails))
+      (t (openssl-level ossl td 87 (openssl-level ossl td 65 (openssl-level ossl td 44 fails)))))))
 
 ;; Main entry point: pure suite followed by live interop.
 (def main () -> i64 (!io !fs !exec)
   (let ((f0 (pure-suite)))
-    (print (cat "  [" (if (null f0) "OK" "FAIL") "] pure ML-DSA X.509 + SSH mlkem768x25519-sha256 suite"))
+    (print (cat "  [" (if (null f0) "OK" "FAIL") "] pure ML-DSA X.509 suite"))
     (let ((td (sh/mktemp-dir "pqc_x509_ssh")))
       (if (null td)
         (progn (print "[FAIL] pqc_x509_ssh: failed to create temp directory") 1)

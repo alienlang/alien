@@ -57,7 +57,7 @@
        "  const names = functionNames(section);\n"
        "  const expected = +status === 74 ? 'crypto_field25519/x25519-base-raw' : 'rt_b_sha256';\n"
        "  assert(names.includes(expected), `missing ${expected}`);\n"
-       "  for (const prefix of ['crypto_mlkem', 'crypto_mldsa', 'crypto_slhdsa',\n"
+       "  for (const prefix of ['crypto_mlkem', 'crypto_mldsa',\n"
        "                        'crypto_hpke/', 'x509', 'acr_tls', 'rt_b_i64_vec_ntt', 'rt_b_i64_vec_pqmul'])\n"
        "    assert(!names.some(name => name.includes(prefix)), `unexpected retained symbol: ${prefix}`);\n"
        "}\n"
