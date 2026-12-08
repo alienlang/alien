@@ -199,10 +199,10 @@ This section is normative. The reference modules implement it, and every CPU tie
 ### 5.5 Dot Products and Accumulation Order
 
 - **Integer part.** Every block or sub-block dot product is exact in int32. Appendix B lists every bound; the largest is `|S| <= 133,169,152` for a `Q6_K` super-block.
-- **`Q4_0` and `Q8_0` with `A8_32`.** Block `b` contributes `p_b = f32(isum_b) * (dw_b * da_b)`, the parenthesized product computed first. Each output keeps two accumulators, both starting at `+0`, `acc[b mod 2] += p_b`, and returns `acc[0] + acc[1]`.
+- **`Q4_0` and `Q8_0` with `A8_32`.** Block `b` contributes `p_b = f32(isum_b) * (dw_b * da_b)`, the parenthesized product computed first. Each output keeps two accumulators, `acc[b mod 2] += p_b`, and returns `acc[0] + acc[1]`.
 - **`Q4_K` with `A8_256`.** Per super-block `s`: `S = sum_i sc[i] * isum_i` and `M = sum_i m[i] * bsum_i` (exact int32), then `p_s = f32(S) * (dw_s * da_s) - f32(M) * (dmin_s * da_s)`, each product rounded and then the difference. Accumulation uses the two-accumulator rule over `s`.
 - **`Q6_K` with `A8_256`.** `isum_k` over each sub-block of 16 weights uses `q - 32`; `S = sum_k scales[k] * isum_k` (exact int32) and `p_s = f32(S) * (dw_s * da_s)`, accumulated with the same rule.
-- **`F16` and `F32` weights, and every contiguous `f32` reduction** (dot products, sums of squares, softmax sums): eight interleaved partial sums, each starting at `+0`, element `e` going to `p[e mod 8]`, combined as `((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))`.
+- **`F16` and `F32` weights, and every contiguous `f32` reduction** (dot products, sums of squares, softmax sums): eight interleaved partial sums, element `e` going to `p[e mod 8]`, combined as `((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))`.
 - **Independence.** Each output's operation sequence depends only on its reduction length, never on the tier, the number of rows a kernel processes at once, the thread count, or the number of tokens in the call.
 
 ### 5.6 Attention
