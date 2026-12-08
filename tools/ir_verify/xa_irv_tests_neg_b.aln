@@ -682,7 +682,7 @@
     (xav-amir-neg "air-mir-neg-r34-h1-ffi-host-gs" "xfn_r34_385" 0 t
       (list 0 "xfn_r34_385")
       (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 70032) (list 3 1 208 7) (list 1 4 5) (list 19 5) (list 21))
-    ;; 386. the ACR actor gs:[122888] holds the actor's TC pointer at +32: a load through it is tainted too
+    ;; 386. a load through the ACR actor TC pointer gs:[122888] (refused in this no-heap-regs leaf; S1-N72 twin)
     (xav-amir-neg "air-mir-neg-r34-h1-acr-actor-two-hop" "xfn_r34_386" 0 t
       (list 0 "xfn_r34_386")
       (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 122888) (list 2 2 1 32) (list 3 2 208 7) (list 1 4 5) (list 19 5)
