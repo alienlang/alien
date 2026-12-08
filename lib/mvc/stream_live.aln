@@ -73,12 +73,68 @@
   (struct LiveSub (frames i64) (bytes i64) (resync bool) (revoked bool) (pid (pid ms/StreamSubEvent)) (channel str))
 
   ;; Whole lane state: the lv: channels, subscribers, grants and ledger (a BrokerSt), options, broker PID, records,
-  ;; live subscribers, grant tenants, aggregate queued and ring bytes, cumulative forwarded attach and revoke counts,
-  ;; the tombstone counter, the latest shell clock and when it was seen, the next tick, the next revoke scan and the
-  ;; channels with a pending tombstone reply.
+  ;; live subscribers, grant tenants, per-channel and per-principal grant counters, last full grant-purge second,
+  ;; aggregate queued and ring bytes, cumulative forwarded attach and revoke counts, the tombstone counter, the latest
+  ;; shell clock and when it was seen, the next tick, the next revoke scan and channels awaiting a tombstone reply.
   (struct LaneSt (b ms/BrokerSt) (o ms/StreamBrokerOpts) (brk (pid ms/StreamCmd)) (recs (map str LaneRec))
-    (lsubs (map i64 LiveSub)) (gten (map str str)) (qbytes i64) (rbytes i64) (n-att i64) (n-rev i64)
-    (torder i64) (now-u i64) (now-u-ns i64) (tick-ns i64) (scan-ns i64) (waits (list str)))
+    (lsubs (map i64 LiveSub)) (gten (map str str)) (cgcnt (map str i64)) (pgcnt (map str i64)) (last-purge-u i64)
+    (qbytes i64) (rbytes i64) (n-att i64) (n-rev i64) (torder i64) (now-u i64) (now-u-ns i64) (tick-ns i64)
+    (scan-ns i64) (waits (list str)))
+
+  ;; Counter map m with key k adjusted by d (entries at or below 0 deleted).
+  (def- bump-cnt ((m (map str i64)) (k str) (d i64)) -> (map str i64)
+    (let ((v (fx+ (get-or m k 0) d))) (if (fx<= v 0) (del m k) (put m k v))))
+
+  ;; Principal cap key of grant g: authenticated users by uid, anonymous by sid.
+  (def- grant-princ-key ((g ms/StreamAttachGrant)) -> str
+    (let ((u (ms/streamattachgrant-uid g))) (if (fx> u 0) (cat "u:" (str u)) (cat "s:" (ms/streamattachgrant-sid g)))))
+
+  ;; Lane with per-channel and per-principal grant counters adjusted by d for g.
+  (def- grant-cnt-add ((ls LaneSt) (g ms/StreamAttachGrant) (d i64)) -> LaneSt
+    (lanest-with-pgcnt
+      (lanest-with-cgcnt ls (bump-cnt (lanest-cgcnt ls) (ms/streamattachgrant-channel g) d))
+      (bump-cnt (lanest-pgcnt ls) (grant-princ-key g) d)))
+
+  ;; True iff every byte of s[i..n) is base64url ([A-Za-z0-9_-]).
+  (def- tok-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 45))
+             (tok-bytes-p s (fx+ i 1) n)))))
+
+  ;; True iff tok is a 16..128 byte base64url grant token.
+  (def- grant-tok-ok-p ((tok str)) -> bool
+    (let ((n (len tok))) (and (fx>= n 16) (fx<= n 128) (tok-bytes-p tok 0 n))))
+
+  ;; True iff (uid, epoch, sid) is fenced by the lane's revocation ledger.
+  (def- lane-revoked-p ((b ms/BrokerSt) (uid i64) (ep i64) (sid str)) -> bool
+    (or (fx< ep (get-or (ms/brokerst-led-ep b) uid 0)) (has (ms/brokerst-led-sid b) sid)))
+
+  ;; Purge every grant of ks expired at now-u from gm, gten, cgcnt and pgcnt in one pass.
+  (def- purge-grants-loop ((ls LaneSt) (ks (list str)) (now-u i64)) -> LaneSt
+    (if (null ks) ls
+      (let* ((tok (car ks)) (gm (ms/brokerst-grants (lanest-b ls))) (g (get gm tok)))
+        (if (and (not (null g)) (fx> now-u (ms/streamattachgrant-expires-at-unix g)))
+          (purge-grants-loop
+            (grant-cnt-add (lanest-with-gten (lanest-with-b ls (ms/brokerst-with-grants (lanest-b ls) (del gm tok)))
+                                             (del (lanest-gten ls) tok))
+                           g -1)
+            (cdr ks) now-u)
+          (purge-grants-loop ls (cdr ks) now-u)))))
+
+  ;; Lane with every grant expired at now-u purged and O(1) grant counters kept exact.
+  (def- lane-purge-grants ((ls LaneSt) (now-u i64)) -> LaneSt
+    (let* ((gm (ms/brokerst-grants (lanest-b ls)))
+           (ls1 (if (fx= (len gm) 0) ls (purge-grants-loop ls (map-keys gm) now-u))))
+      (lanest-with-last-purge-u ls1 now-u)))
+
+  ;; Rebuild per-channel and per-principal grant counters from gm (used only when a revocation drops grants).
+  (def- rebuild-gcnt ((ks (list str)) (gm (map str ms/StreamAttachGrant)) (cg (map str i64)) (pg (map str i64)))
+      -> (pair (map str i64) (map str i64))
+    (if (null ks) (cons cg pg)
+      (let ((g (get gm (car ks))))
+        (if (null g) (rebuild-gcnt (cdr ks) gm cg pg)
+          (rebuild-gcnt (cdr ks) gm (bump-cnt cg (ms/streamattachgrant-channel g) 1) (bump-cnt pg (grant-princ-key g) 1))))))
 
   ;; Summed charge of ring ops i..hi.
   (def- ring-charge ((ring (map i64 mt/StreamOp)) (i i64) (hi i64) (acc i64)) -> i64
@@ -219,14 +275,18 @@
 
   ;; Lane attach of a forwarded lv: StreamAttach: the grant checks of on-attach, an 'active record binding the
   ;; grant's (uid, sid, epoch) and minted tenant, the per-channel cap and the channel at b = max(seq, active-seq);
-  ;; after_seq above b, or a Case C replay the subscriber or aggregate credits cannot cover, takes one SubResync. An
-  ;; admitted grant's tenant entry is dropped at once, whether or not the attach then succeeds.
+  ;; after_seq above b, or a Case C replay the subscriber or aggregate credits cannot cover, takes one SubResync. Any
+  ;; grant consumed or burned updates gten and the O(1) grant counters at once.
   (def- lane-attach ((ls LaneSt) (rq ms/StreamAttachReq) (p (pid ms/StreamSubEvent))) -> (pair LaneSt (res/Result i64 str))
     (!actors !try)
-    (let* ((ch (ms/streamattachreq-channel rq)) (adm (ms/stream__attach-admit (lanest-b ls) rq)) (g (cdr adm)) (lr (active-rec ls ch))
-           (tenant (if (null g) "" (get-or (lanest-gten ls) (ms/streamattachgrant-id g) "")))
-           (lb (lanest-with-b ls (ms/brkres-st (car adm))))
-           (ls0 (if (null g) lb (lanest-with-gten lb (del (lanest-gten lb) (ms/streamattachgrant-id g))))))
+    (let* ((ch (ms/streamattachreq-channel rq)) (tok (ms/streamattachreq-grant-id rq))
+           (g0 (get (ms/brokerst-grants (lanest-b ls)) tok))
+           (adm (ms/stream__attach-admit (lanest-b ls) rq)) (g (cdr adm)) (lr (active-rec ls ch))
+           (b1 (ms/brkres-st (car adm)))
+           (tenant (if (null g) "" (get-or (lanest-gten ls) tok "")))
+           (dropped (and (not (null g0)) (not (has (ms/brokerst-grants b1) tok))))
+           (lb (lanest-with-b ls b1))
+           (ls0 (if dropped (grant-cnt-add (lanest-with-gten lb (del (lanest-gten lb) tok)) g0 -1) lb)))
       (cond
         ((null g) (cons ls0 (res/Err (ms/brkres-msg (car adm)))))
         ((or (null lr) (not (rec-binds-p (lanerec-rec lr) (ms/streamattachgrant-uid g) (ms/streamattachgrant-sid g)
@@ -284,7 +344,8 @@
       (if ok (lr-put ls1 ch (make-lanerec (ms/streamliverecord-with-state rec 'active) cs 'ok nil 0 nil 0 0)) ls1)))
 
   ;; Lane with each subscriber of ids sent SubRevoked at most once (revoked-sent set only on success), removed from
-  ;; fan-out and kept in its record's quiesce set until its StreamLiveRevokedAck, detach or death.
+  ;; fan-out and kept in its record's quiesce set until its StreamLiveRevokedAck, detach or death (or dropped at once
+  ;; when no record holds the channel, so lsubs and qbytes never leak).
   (def- lane-quiesce ((ls LaneSt) (ids (list i64))) -> LaneSt (!actors !try)
     (if (null ids) ls
       (let* ((id (car ids)) (lsub (get (lanest-lsubs ls) id)) (ls0 (lanest-with-b ls (ms/stream__remove-sub (lanest-b ls) id))))
@@ -292,9 +353,10 @@
           (let* ((sent (or (livesub-revoked lsub) (safe-send (livesub-pid lsub) (ms/SubRevoked))))
                  (ls1 (lanest-with-lsubs ls0 (put (lanest-lsubs ls0) id (livesub-with-revoked lsub sent))))
                  (lr (get (lanest-recs ls1) (livesub-channel lsub))))
-            (lane-quiesce (if (or (null lr) (not (null (member id (lanerec-quiesce lr))))) ls1
-                            (lr-put ls1 (livesub-channel lsub) (lanerec-with-quiesce lr (cons id (lanerec-quiesce lr)))))
-                          (cdr ids)))))))
+            (if (null lr) (lane-quiesce (lane-drop-sub ls1 id) (cdr ids))
+              (lane-quiesce (if (not (null (member id (lanerec-quiesce lr)))) ls1
+                              (lr-put ls1 (livesub-channel lsub) (lanerec-with-quiesce lr (cons id (lanerec-quiesce lr)))))
+                            (cdr ids))))))))
 
   ;; Quiescing ids still owed an acknowledgement: dead writers and gone subscribers leave (credits returned).
   (def- live-quiescers ((ls LaneSt) (ids (list i64)) (acc (list i64))) -> (pair LaneSt (list i64)) !actors
@@ -345,20 +407,27 @@
 
   ;; Retire the active record lr of ch: 'retiring, writers already quiescing (moved there by a revoke whose SubRevoked
   ;; send failed) re-sent SubRevoked, channel sequence advanced by one, every subscriber quiesced and every grant naming
-  ;; ch purged.
+  ;; ch purged (skipped in O(1) when cgcnt has no grants for ch).
   (def- lane-retire ((ls LaneSt) (ch str) (lr LaneRec)) -> LaneSt (!actors !try)
     (let* ((ls1 (lane-restore (lane-requiesce ls (lanerec-quiesce lr)) ch lr)) (c (ms/stream__chan-get (lanest-b ls1) ch)) (w (fx+ (ms/chanstate-seq c) 1))
            (ls2 (lane-quiesce (lane-set-chan ls1 ch c (ms/stream__re-anchor c w nil) w) (map-keys (ms/chanstate-subs c))))
-           (b (lanest-b ls2)) (lr2 (get (lanest-recs ls2) ch)))
-      (if (null lr2) ls2
-        (lr-put (lanest-with-b ls2 (ms/brokerst-with-grants b (grants-not-on (map-keys (ms/brokerst-grants b)) ch (ms/brokerst-grants b))))
-          ch (lanerec-with-rec lr2 (ms/streamliverecord-with-state (lanerec-rec lr2) 'retiring))))))
+           (ls3 (if (fx= (get-or (lanest-cgcnt ls2) ch 0) 0) ls2
+                  (drop-chan-grants ls2 (map-keys (ms/brokerst-grants (lanest-b ls2))) ch)))
+           (lr2 (get (lanest-recs ls3) ch)))
+      (if (null lr2) ls3
+        (lr-put ls3 ch (lanerec-with-rec lr2 (ms/streamliverecord-with-state (lanerec-rec lr2) 'retiring))))))
 
-  ;; Grants among ks without those naming channel ch.
-  (def- grants-not-on ((ks (list str)) (ch str) (gm (map str ms/StreamAttachGrant))) -> (map str ms/StreamAttachGrant)
-    (if (null ks) gm
-      (let ((g (get gm (car ks))))
-        (grants-not-on (cdr ks) ch (if (and (not (null g)) (equal (ms/streamattachgrant-channel g) ch)) (del gm (car ks)) gm)))))
+  ;; Lane without grants among ks naming channel ch (updates grants, gten and O(1) grant counters).
+  (def- drop-chan-grants ((ls LaneSt) (ks (list str)) (ch str)) -> LaneSt
+    (if (null ks) ls
+      (let* ((tok (car ks)) (gm (ms/brokerst-grants (lanest-b ls))) (g (get gm tok)))
+        (if (and (not (null g)) (equal (ms/streamattachgrant-channel g) ch))
+          (drop-chan-grants
+            (grant-cnt-add (lanest-with-gten (lanest-with-b ls (ms/brokerst-with-grants (lanest-b ls) (del gm tok)))
+                                             (del (lanest-gten ls) tok))
+                           g -1)
+            (cdr ks) ch)
+          (drop-chan-grants ls (cdr ks) ch)))))
 
   ;; Re-send SubRevoked to every quiescing writer of ids whose earlier send failed.
   (def- lane-requiesce ((ls LaneSt) (ids (list i64))) -> LaneSt (!actors !try)
@@ -368,12 +437,18 @@
                           (lsub-put ls (car ids) (livesub-with-revoked lsub t) 0))
                         (cdr ids)))))
 
-  ;; Forwarded lv: revocation: ledger first, then every matching subscriber quiesced (it stays in its record's quiesce
-  ;; set across any later LsTombstone until it acknowledges or dies), then RevokeAck to the original caller.
+  ;; Forwarded lv: revocation: ledger first, grant counters resynced if any grants were dropped, then every matching
+  ;; subscriber quiesced (stays in its record's quiesce set across LsTombstone until ack or death), then RevokeAck.
   (def- lane-revoke ((ls LaneSt) (ref i64) (uid i64) (ep i64) (rsid (? str)) (abs-exp i64) (reply (pid ms/StreamReply)))
       -> LaneSt (!actors !try)
-    (let* ((b (ms/stream__revoke-ledger (lanest-b ls) uid ep rsid abs-exp))
-           (ls1 (lane-quiesce (lanest-with-b ls b) (ms/stream__revoke-matches b (map-keys (ms/brokerst-sub-chan b)) uid ep rsid nil))))
+    (let* ((n0 (len (ms/brokerst-grants (lanest-b ls))))
+           (b (ms/stream__revoke-ledger (lanest-b ls) uid ep rsid abs-exp))
+           (gm (ms/brokerst-grants b)) (ls0 (lanest-with-b ls b))
+           (ls0b (if (fx= (len gm) n0) ls0
+                   (let ((cp (rebuild-gcnt (map-keys gm) gm (map) (map))))
+                     (lanest-with-gten (lanest-with-pgcnt (lanest-with-cgcnt ls0 (car cp)) (cdr cp))
+                       (gten-live (map-keys (lanest-gten ls0)) gm (lanest-gten ls0))))))
+           (ls1 (lane-quiesce ls0b (ms/stream__revoke-matches b (map-keys (ms/brokerst-sub-chan b)) uid ep rsid nil))))
       (safe-tell reply (ms/RevokeAck ref))
       (lane-counts (lanest-with-n-rev ls1 (fx+ (lanest-n-rev ls1) 1)))))
 
@@ -399,19 +474,44 @@
           (lsub-put ls id (livesub-with-bytes (livesub-with-frames lsub (fx- (livesub-frames lsub) df)) (fx- (livesub-bytes lsub) db))
             (fx- 0 db))))))
 
-  ;; stream-grant-mint-live: mints only for an 'active record whose (uid, sid, epoch, tenant) equal the grant's and
-  ;; the supplied tenant, before the deadline, after re-anchoring the channel at max(broker seq, seq).
+  ;; True iff grant g fits all O(1) grant caps (global, per-channel, per-principal) and is not a duplicate token.
+  (def- mint-caps-ok-p ((ls LaneSt) (g ms/StreamAttachGrant) (ch str) (pk str)) -> bool
+    (let* ((o (lanest-o ls)) (ms0 (ms/streambrokeropts-live-max-subs o))
+           (mg (fx* ms0 (ms/streambrokeropts-live-max-records o)))
+           (mp0 (fx* ms0 64)) (mp (if (fx< mp0 mg) mp0 mg))
+           (gm (ms/brokerst-grants (lanest-b ls))))
+      (and (not (has gm (ms/streamattachgrant-id g)))
+           (fx< (len gm) (fx* 4 mg))
+           (fx< (get-or (lanest-cgcnt ls) ch 0) (fx* 4 ms0))
+           (fx< (get-or (lanest-pgcnt ls) pk 0) (fx* 4 mp)))))
+
+  ;; True iff grant g is structurally valid, unexpired, not revoked, and matches active record lr and tenant.
+  (def- mint-valid-p ((ls LaneSt) (lr LaneRec) (g ms/StreamAttachGrant) (ch str) (tenant str) (seq i64) (now-u i64) (dl i64)) -> bool !io
+    (let ((uid (ms/streamattachgrant-uid g)) (ep (ms/streamattachgrant-epoch g)) (sid (ms/streamattachgrant-sid g)))
+      (and (fx< (net/acr-monotonic-ns) dl) (fx>= seq 0) (fx<= seq (STREAM-LIVE-INT-MAX))
+           (grant-tok-ok-p (ms/streamattachgrant-id g)) (mt/stream-channel-valid-p ch)
+           (fx>= (ms/streamattachgrant-after-seq g) 0) (fx>= uid 0) (fx>= ep 0) (fx> (len sid) 0)
+           (fx<= now-u (ms/streamattachgrant-expires-at-unix g))
+           (rec-binds-p (lanerec-rec lr) uid sid ep tenant)
+           (not (lane-revoked-p (lanest-b ls) uid ep sid)))))
+
+  ;; stream-grant-mint-live: mints in O(1) via per-channel and per-principal grant counters (lazy expiry purge at most
+  ;; once per second when a cap or token collision is hit) for an 'active record matching (uid, sid, epoch, tenant),
+  ;; after re-anchoring the channel at max(broker seq, seq).
   (def- lane-mint ((ls LaneSt) (cs i64) (g ms/StreamAttachGrant) (tenant str) (seq i64) (now-u i64) (dl i64)
                    (reply (pid ms/StreamReply))) -> LaneSt (!io !actors !try)
-    (let* ((ch (ms/streamattachgrant-channel g)) (lr (active-rec ls ch))
-           (ok0 (and (not (null lr)) (fx< (net/acr-monotonic-ns) dl) (fx>= seq 0) (fx<= seq (STREAM-LIVE-INT-MAX))
-                     (rec-binds-p (lanerec-rec lr) (ms/streamattachgrant-uid g) (ms/streamattachgrant-sid g) (ms/streamattachgrant-epoch g) tenant)))
-           (ls1 (if (and ok0 (not (null lr))) (lane-reanchor ls ch lr seq) ls))
-           (r (if ok0 (ms/stream__on-mint (lanest-b ls1) g now-u) (ms/make-brkres (lanest-b ls1) nil 0 "")))
-           (ok (ms/brkres-ok r))
-           (ls2 (lanest-with-b ls1 (ms/brkres-st r))))
+    (let* ((ch (ms/streamattachgrant-channel g)) (lr (active-rec ls ch)) (pk (grant-princ-key g))
+           (vok (and (not (null lr)) (mint-valid-p ls lr g ch tenant seq now-u dl)))
+           (ls0 (if (and vok (not (mint-caps-ok-p ls g ch pk)) (not (fx= now-u (lanest-last-purge-u ls))))
+                  (lane-purge-grants ls now-u) ls))
+           (ok (and vok (mint-caps-ok-p ls0 g ch pk)))
+           (ls1 (if (and ok (not (null lr)))
+                  (let* ((lsr (lane-reanchor ls0 ch lr seq)) (b (lanest-b lsr)) (tok (ms/streamattachgrant-id g))
+                         (lsb (lanest-with-b lsr (ms/brokerst-with-grants b (put (ms/brokerst-grants b) tok g)))))
+                    (grant-cnt-add (lanest-with-gten lsb (put (lanest-gten lsb) tok tenant)) g 1))
+                  ls0)))
       (safe-tell reply (ms/StreamLiveMintAck cs ok))
-      (lane-ans (if ok (lanest-with-gten ls2 (put (lanest-gten ls2) (ms/streamattachgrant-id g) tenant)) ls2) ch cs (if ok 'minted 'refused))))
+      (lane-ans ls1 ch cs (if ok 'minted 'refused))))
 
   ;; stream-publish-live: the whole batch (1..64 ops of at most STREAM-LIVE-MAX-BYTES framed, all on ch) is applied only
   ;; on an 'active record before the deadline; StreamLivePubAck is sent once the batch was dequeued either way.
@@ -439,21 +539,17 @@
   (def- gten-live ((ks (list str)) (gm (map str ms/StreamAttachGrant)) (tm (map str str))) -> (map str str)
     (cond ((null ks) tm) ((has gm (car ks)) (gten-live (cdr ks) gm tm)) (t (gten-live (cdr ks) gm (del tm (car ks))))))
 
-  ;; Granted channel names of gm's grants ks.
-  (def- granted-chans ((ks (list str)) (gm (map str ms/StreamAttachGrant)) (acc (map str bool))) -> (map str bool)
-    (if (null ks) acc
-      (let ((g (get gm (car ks)))) (granted-chans (cdr ks) gm (if (null g) acc (put acc (ms/streamattachgrant-channel g) t))))))
-
   ;; Prune pass over lv: channel names ks: a channel with no subscriber and no grant is deleted, and so is a
   ;; 'tombstoned record no grant names; 'active records survive, so a restored channel keeps its sequence.
-  (def- lane-prune-loop ((ls LaneSt) (ks (list str)) (gc (map str bool))) -> LaneSt
+  (def- lane-prune-loop ((ls LaneSt) (ks (list str))) -> LaneSt
     (if (null ks) ls
       (let* ((ch (car ks)) (c (get (ms/brokerst-chans (lanest-b ls)) ch)) (lr (get (lanest-recs ls) ch))
-             (drop-c (and (not (null c)) (fx= (len (ms/chanstate-subs c)) 0) (not (has gc ch))))
-             (drop-r (and (not (null lr)) (eq (ms/streamliverecord-state (lanerec-rec lr)) 'tombstoned) (not (has gc ch))))
+             (has-g (has (lanest-cgcnt ls) ch))
+             (drop-c (and (not (null c)) (fx= (len (ms/chanstate-subs c)) 0) (not has-g)))
+             (drop-r (and (not (null lr)) (eq (ms/streamliverecord-state (lanerec-rec lr)) 'tombstoned) (not has-g)))
              (ls1 (if drop-c (lanest-with-rbytes (lanest-with-b ls (ms/brokerst-with-chans (lanest-b ls) (del (ms/brokerst-chans (lanest-b ls)) ch)))
                                (fx- (lanest-rbytes ls) (if (null c) 0 (ms/chanstate-bytes c)))) ls)))
-        (lane-prune-loop (if drop-r (lanest-with-recs ls1 (del (lanest-recs ls1) ch)) ls1) (cdr ks) gc))))
+        (lane-prune-loop (if drop-r (lanest-with-recs ls1 (del (lanest-recs ls1) ch)) ls1) (cdr ks)))))
 
   ;; Re-send SubResync to every gapped live subscriber of ks whose earlier SubResync send failed.
   (def- lane-renotify ((ls LaneSt) (ks (list i64))) -> LaneSt (!actors !try)
@@ -463,21 +559,19 @@
         (lane-renotify (if (and (not (null sb)) (not (null lsub)) (ms/streamsub-gap sb)) (lane-resync ls sb lsub (ms/chanstate-seq c)) ls)
                        (cdr ks)))))
 
-  ;; Settle every record of ks that has a quiesce set or a pending tombstone reply.
+  ;; Settle every record of ks that has a quiesce set or a pending tombstone reply, retrying any unsent SubRevoked.
   (def- lane-settle-all ((ls LaneSt) (ks (list str))) -> LaneSt (!io !actors !try)
     (if (null ks) ls
       (let ((lr (get (lanest-recs ls) (car ks))))
         (lane-settle-all (if (and (not (null lr)) (or (not (null (lanerec-quiesce lr))) (not (null (lanerec-treply lr)))))
-                           (lane-settle ls (car ks)) ls)
+                           (lane-settle (lane-requiesce ls (lanerec-quiesce lr)) (car ks)) ls)
                          (cdr ks)))))
 
   ;; The 1 s maintenance tick: expired grants purged, idle lv: state pruned (O(channels + records + grants)),
   ;; quiesce sets checked for dead writers, failed SubResync sends retried and the forward counts re-sent.
   (def- lane-tick ((ls LaneSt)) -> LaneSt (!io !actors !try)
-    (let* ((b (lanest-b ls)) (gm (ms/stream__purge-grants (map-keys (ms/brokerst-grants b)) (lane-now-u ls) (ms/brokerst-grants b)))
-           (ls1 (lanest-with-gten (lanest-with-b ls (ms/brokerst-with-grants b gm)) (gten-live (map-keys (lanest-gten ls)) gm (lanest-gten ls))))
-           (gc (granted-chans (map-keys gm) gm (map)))
-           (ls2 (lane-prune-loop (lane-prune-loop ls1 (map-keys (ms/brokerst-chans b)) gc) (map-keys (lanest-recs ls1)) gc))
+    (let* ((ls1 (lane-purge-grants ls (lane-now-u ls)))
+           (ls2 (lane-prune-loop (lane-prune-loop ls1 (map-keys (ms/brokerst-chans (lanest-b ls1)))) (map-keys (lanest-recs ls1))))
            (ls3 (lane-renotify (lane-settle-all ls2 (map-keys (lanest-recs ls2))) (map-keys (lanest-lsubs ls2)))))
       (lane-counts (lanest-with-tick-ns ls3 (fx+ (net/acr-monotonic-ns) 1000000000)))))
 
@@ -555,11 +649,15 @@
   (def- lane-drop-down ((ls LaneSt) (ids (list i64))) -> LaneSt
     (if (null ids) ls (lane-drop-down (lane-drop-sub ls (car ids)) (cdr ids))))
 
-  ;; Fresh lane state for options o and broker brk (lv: subscriber caps live-max-subs per channel, outside the
-  ;; broker's generic per-principal and global caps).
+  ;; Fresh lane state for options o and broker brk (lv: subscriber caps live-max-subs per channel; per-principal cap
+  ;; bounded to 64 * live-max-subs so one user cannot exhaust the global grant pool).
   (def- lane-new ((o ms/StreamBrokerOpts) (brk (pid ms/StreamCmd))) -> LaneSt !io
-    (let ((mg (fx* (ms/streambrokeropts-live-max-subs o) (ms/streambrokeropts-live-max-records o))) (now (net/acr-monotonic-ns)))
-      (make-lanest (ms/make-brokerst (map) (map) (map) (map) (map) (map) (map) 0 1 mg mg) o brk (map) (map) (map) 0 0 0 0 0
+    (let* ((ms0 (ms/streambrokeropts-live-max-subs o))
+           (mg (fx* ms0 (ms/streambrokeropts-live-max-records o)))
+           (mp0 (fx* ms0 64))
+           (mp (if (fx< mp0 mg) mp0 mg))
+           (now (net/acr-monotonic-ns)))
+      (make-lanest (ms/make-brokerst (map) (map) (map) (map) (map) (map) (map) 0 1 mp mg) o brk (map) (map) (map) (map) (map) 0 0 0 0 0 0
         0 now (fx+ now 1000000000) 0 nil)))
 
   ;; ---------------------------------------------------------------------------
