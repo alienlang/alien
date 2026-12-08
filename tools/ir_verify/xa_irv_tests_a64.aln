@@ -2699,6 +2699,25 @@
                                            nil)))
                                (values t tot-f tot-i logs nil)))))))))))))))))
 
+;; AArch64 negative cases refusing the x86-64-only raw-pointer vector scratch helpers (direct `bl` and `adr-lbl`).
+(def- xav-a64-neg-vscr-cases () -> list
+  (list
+    (list "a64-neg-vscr-fma-v2f64" t
+      (xav-a64-w6-framed "xfn_a64vscr1" '((add-i 0 29 0) (bl "rt_fma_soft_v2f64") (movz 0 7 0)))
+      "x86-64-only scratch helper on AArch64: rt_fma_soft_v2f64")
+    (list "a64-neg-vscr-fma-v4f32" t
+      (xav-a64-w6-framed "xfn_a64vscr2" '((add-i 0 29 0) (bl "rt_fma_soft_v4f32") (movz 0 7 0)))
+      "x86-64-only scratch helper on AArch64: rt_fma_soft_v4f32")
+    (list "a64-neg-vscr-f16-narrow" t
+      (xav-a64-w6-framed "xfn_a64vscr3" '((mov-rr 0 28) (bl "rt_f16_narrow_v") (movz 0 7 0)))
+      "x86-64-only scratch helper on AArch64: rt_f16_narrow_v")
+    (list "a64-neg-vscr-f16-widen" t
+      (xav-a64-w6-framed "xfn_a64vscr4" '((add-i 0 29 0) (movz 1 999 0) (bl "rt_f16_widen_v") (movz 0 7 0)))
+      "x86-64-only scratch helper on AArch64: rt_f16_widen_v")
+    (list "a64-neg-vscr-adr-lbl" t
+      (xav-a64-w6-framed "xfn_a64vscr5" '((adr-lbl 10 "rt_fma_soft_v2f64") (movz 0 7 0)))
+      "forbidden adr-lbl of runtime data or internal label: rt_fma_soft_v2f64")))
+
 ;; Synthetic AArch64 CT-verifier SIMD taint cases: secret in vn (pos 3) or vm (pos 4) must taint public vd (pos 2)
 ;; through v-smin/v-smax/v-sub/v-and and trip the cbz sink, and v-fsub must reject a secret operand as an FP sink.
 (def- xav-a64-ct-simd-cases () -> list
@@ -2764,7 +2783,8 @@
                                                         (append (xav-a64-neg-w93-alloc-cases)
                                                           (append (xav-a64-isr-x9-neg-cases)
                                                             (append (xav-a64-neg-frame-link-cases)
-                                                              (append (xav-a64-neg-tc-link-cases) (xav-a64-neg-r141c-cases))))))))))))))))))))))))))))
+                                                              (append (xav-a64-neg-tc-link-cases)
+                                                                (append (xav-a64-neg-r141c-cases) (xav-a64-neg-vscr-cases)))))))))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)

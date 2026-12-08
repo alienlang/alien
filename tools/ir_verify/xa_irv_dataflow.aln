@@ -64,11 +64,15 @@
             (f2 (if (has f1 (fx+ r 16)) (del f1 (fx+ r 16)) f1)))
        (xav-fpm-del-mask-loop f2 (fxshr mask 1) (fx+ r 1))))))
 
-;; Clear every GPR in bitmask `mask` from the rbp/rsp-derived pointer map `fpm`.
+;; Clear every GPR in bitmask `mask` (bits 0..15) from the rbp/rsp-derived pointer map `fpm`. When bit 16 (`65536`) is
+;; set (vector scratch helpers that return their `rdi` buffer pointer in `rax`), copy `fpm[7]` onto `fpm[0]`.
 (def xav-fpm-del-mask ((fpm xai-fp-map) (mask i64)) -> xai-fp-map
   (if (or (fx= mask 0) (fx= (map-len fpm) 0))
     fpm
-    (xav-fpm-del-mask-loop fpm mask 0)))
+    (let* ((ret-rdi-fp (not (fx= (fxand mask 65536) 0)))
+           (be (if ret-rdi-fp (get-or fpm 7 nil) nil))
+           (f1 (xav-fpm-del-mask-loop fpm (fxand mask 65535) 0)))
+      (if (and ret-rdi-fp (not (null be))) (put f1 0 be) f1))))
 
 ;; Mark every GPR in `mask` from `r` on, rsp and rbp excepted, as a frame address of unknown offset ('raw), dropping
 ;; any catch-record provenance it carried.
