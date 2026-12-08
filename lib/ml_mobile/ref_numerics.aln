@@ -10,12 +10,14 @@
   (import ml.num :as num)
   (export r32 r32-add r32-mul r32-div
           f16-bits-to-f32 f32-to-f16-bits f32-bits f32-from-bits
-          err-ok err-nonfinite err-range
+          err-ok err-nonfinite err-range fmax32 fmin32 relu32
           quant-a8-32 dot-q8-0-a8-32 dot-q4-0-a8-32 dot-f32)
 
-  ;; Status codes shared with ext/ml_mobile/ampk_numerics.h.
+  ;; Success status, shared with ext/ml_mobile/ampk_numerics.h (AMPK_OK).
   (def err-ok () -> i64 0)
+  ;; Status of a NaN or infinite input (AMPK_ERR_NONFINITE).
   (def err-nonfinite () -> i64 5)
+  ;; Status of a scale outside the format's domain (AMPK_ERR_RANGE).
   (def err-range () -> i64 6)
 
   ;; Narrow an f64 to binary32 with one round-to-nearest-even on the bit pattern.
@@ -31,7 +33,8 @@
   ;; binary32 division of two binary32 values, narrowed once.
   (def r32-div ((a f64) (b f64)) -> f64 (r32 (f64/ a b)))
 
-  ;; Exact binary16 bits to a binary32 value (held in an f64).
+  ;; Binary16 bits to a binary32 value (held in an f64): exact for every finite value, zero and infinity.
+  ;; A NaN pattern gives a canonical NaN; the C helper keeps the payload, which no successful call reads.
   (def f16-bits-to-f32 ((h i64)) -> f64 (bc/bits-to-f16 h))
 
   ;; The contract's binary32 to binary16 conversion: one round-to-nearest-even, canonical NaN 0x7e00.
@@ -42,6 +45,18 @@
 
   ;; The binary32 value of a 32-bit pattern, exact.
   (def f32-from-bits ((u i64)) -> f64 (bc/bits-to-f32 u))
+
+  ;; The contract's max of two finite binary32 values: the larger one, and +0 for any pair of zeros.
+  (def fmax32 ((a f64) (b f64)) -> f64
+    (cond ((f64> a b) a) ((f64> b a) b) ((f64= a 0.0) 0.0) (t a)))
+
+  ;; The contract's min of two finite binary32 values: the smaller one, and -0 for any pair of zeros.
+  (def fmin32 ((a f64) (b f64)) -> f64
+    (cond ((f64< a b) a) ((f64< b a) b) ((f64= a 0.0) -0.0) (t a)))
+
+  ;; The contract's relu of a finite binary32 value: x when x > 0, and +0 otherwise (also for -0).
+  (def relu32 ((x f64)) -> f64
+    (if (f64> x 0.0) x 0.0))
 
   ;; Round a binary32 value of magnitude at most 2^22 to the nearest integer, ties to even.
   (def- rne-int ((v f64)) -> i64

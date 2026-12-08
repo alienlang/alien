@@ -5,17 +5,29 @@
 #ifndef AMPK_NUMERICS_H
 #define AMPK_NUMERICS_H
 
+#include <float.h>
 #include <stddef.h>
 #include <stdint.h>
+
+/* The rounding helpers assume binary32 expressions evaluate in binary32, and the contract forbids
+ * value-changing optimizations. */
+#if FLT_EVAL_METHOD != 0
+#error "AMPK needs FLT_EVAL_METHOD == 0"
+#endif
+#if defined(__FAST_MATH__)
+#error "AMPK must not be compiled with -ffast-math"
+#endif
 
 /* The kernels build freestanding (the WebAssembly module links no libc), so byte copies use the
  * compiler builtins, which GCC and Clang expand inline for these small fixed sizes. */
 #define AMPK_MEMCPY(d, s, n) __builtin_memcpy((d), (s), (n))
 #define AMPK_MEMSET(d, v, n) __builtin_memset((d), (v), (n))
 
-/* The contract forbids fused multiply-add whatever -ffp-contract the includer passes, so
- * contraction is pinned off here, as ext/ml/rt_ann_ops.h does it. Each compiler sees only the
- * pragmas it knows, which keeps the -Werror gate. */
+/* The contract forbids fused multiply-add. These pragmas pin contraction off under GCC and under
+ * Clang's default -ffp-contract=on, but Clang's -ffp-contract=fast overrides them (as
+ * ext/ml/rt_ann_ops.h notes), so -ffp-contract=off on the command line stays mandatory and
+ * tests/ml_mobile/test_kernel_builds.aln audits every kernel object for fused instructions. Each
+ * compiler sees only the pragmas it knows, which keeps the -Werror gate. */
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
 #pragma clang fp contract(off)
@@ -26,6 +38,7 @@
 /* Error codes shared by the kernels; the public API (ampk.h) uses the same values. */
 enum {
     AMPK_OK = 0,
+    AMPK_ERR_ARG = 1,
     AMPK_ERR_NONFINITE = 5,
     AMPK_ERR_RANGE = 6
 };
