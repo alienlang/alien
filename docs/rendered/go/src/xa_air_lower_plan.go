@@ -2020,7 +2020,7 @@ func xaAirLFinishArgsCallFn(data any, vnames any, kstk any, st any) any {
 	calleeRty := func() any { if (rcc == nil) { return "val" }; return alTail(rcc) }()
 	rtyOk := alEqual(calleeRty, xaAirLRccCurRty(st0))
 	tg := xaAirLTailRetguardKind(st0)
-	bm := xaBorUtblBmask(fname, xaAirLNthOrNil(xaAirLStFbip(st0), 5))
+	bm := xaBorUtblBmask(xaAirLDualRoot(fname, xaAirLStFnsigs(st0)), xaAirLNthOrNil(xaAirLStFbip(st0), 5))
 	battrs := func() any { if (bm > 0) { return []any{[]any{"bmask", bm}} }; return nil }()
 	if (xaListLen(vnames) > 1030) {
 		return xaAirLCont([]any{alSym("err"), "Too many call arguments (max 1030)"}, kstk, st0)

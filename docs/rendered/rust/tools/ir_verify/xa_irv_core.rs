@@ -2329,7 +2329,7 @@ fn xav_check_inst_operands_b(ins: Val, fn_name: String, idx: i64, op: Val, alen:
             }
         }
         108 | 109 | 110 | 113 | 123 | 124 | 125 | 129 | 130 | 131 => {
-            if ((alen == 4) &&
+            if (((alen == 4) || ((alen == 5) && ((op == 110) || (op == 125)) && (nth(4, ins) == 0))) &&
                 al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
                 al_truthy(&(xav_reg_ok_p(nth(2, ins)))) &&
                 al_truthy(&(xav_reg_ok_p(nth(3, ins))))) {

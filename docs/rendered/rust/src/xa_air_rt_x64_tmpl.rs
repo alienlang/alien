@@ -238,9 +238,9 @@ pub fn xa_air_m4b_tmpl_link_at(s: Val, i: Val, n: Val) -> Val {
     }
 }
 
-/// Read the optional feature-precondition lines between link metadata and machine records.
-// local
-fn xa_air_m4b_tmpl_read_fpre(text: Val, i: Val, n: Val, p: Val) -> Val {
+/// Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
+/// emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
+pub fn xa_air_m4b_tmpl_read_fpre(text: Val, i: Val, n: Val, p: Val) -> Val {
     if ((i >= n) || (!(al_truthy(&(string_eq_at(text, i, "(fpre ")))))) {
         cons(i, p)
     } else {

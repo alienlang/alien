@@ -3592,8 +3592,8 @@ def xa_be_x64_mir_insts_loop(insts, i, n, vmap, vrep_m, target, all_caller_clobs
 
 # Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
 # Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
-# cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p, and every no-heap-regs function: its `r12`/`r13`
-# unlock needs an uncounted frame, which a cold safepoint's save plan would count).
+# cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p); bit 8192 (a no-heap-regs target) makes only its nogc
+# calls cold safepoints: their saves use raw slots, so the frame stays uncounted for the `r12`/`r13` unlock.
 # local
 def xa_be_x64_mir_insts_rev(insts, i, n, vmap, vrep_m, target, all_caller_clobs, nogc_fns, acc, fmask, clo_rev):
     if (i >= n):
@@ -4058,8 +4058,9 @@ def xa_be_x64_fpx_fresh(prefix, n, fn):
         return cons(s, al_wrap((n + 1)))
 
 # Emit a cold vector scratch sequence; wrappers overwrite the first 16 bytes, with the half selector kept immediate.
+# The result reloads through the buffer address the wrapper returns (`ret`), so no frame address lives across the call.
 # local
-def xa_be_x64_fpx_scratch(ins, ds, ptr, raw, nm):
+def xa_be_x64_fpx_scratch(ins, ds, ptr, raw, ret, nm):
     op = xa_air_inst_op(ins)
     args = xa_air_inst_args(ins)
     w = al_equal(op, "v.f16.widen")
@@ -4088,14 +4089,22 @@ def xa_be_x64_fpx_scratch(ins, ds, ptr, raw, nm):
         ),
         [
             xa_air_mk_inst(
-                None,
+                [[head(ret), "i64"]],
                 "call.rt",
                 cons([sym("imm-sym"), nm], ([r, nth(1, args)] if al_truthy(w) else [r])),
                 None,
                 xa_air_inst_src(ins),
                 [["nogc", True]]
             ),
-            xa_air_mk_inst(ds, "v.load", [[sym("imm-type"), ty], p, [sym("imm-i"), 0]], None, None, None)
+            xa_air_mk_inst([[tail(ret), "ptr"]], "l.i64.to.ptr", [[sym("var"), head(ret)]], None, None, None),
+            xa_air_mk_inst(
+                ds,
+                "v.load",
+                [[sym("imm-type"), ty], [sym("var"), tail(ret)], [sym("imm-i"), 0]],
+                None,
+                None,
+                None
+            )
         ]
     )
 
@@ -4130,7 +4139,7 @@ def xa_be_x64_fpx_soft_nogc_p(nm):
 
 # Materialize the exact fallback as a normal ABI call, not an instruction-selection side effect.
 # local
-def xa_be_x64_fpx_cold(ins, ds, ptr, raw):
+def xa_be_x64_fpx_cold(ins, ds, ptr, raw, ret):
     op = xa_air_inst_op(ins)
     ty = xa_air_v_dst_type(head(ds))
     packed = xa_air_v_vec_type_p(ty)
@@ -4141,7 +4150,7 @@ def xa_be_x64_fpx_cold(ins, ds, ptr, raw):
     )
     _ok = (True if al_truthy(nm) else raise_err(("no x64 FP software helper for " + op)))
     if al_truthy(packed):
-        return xa_be_x64_fpx_scratch(ins, ds, ptr, raw, nm)
+        return xa_be_x64_fpx_scratch(ins, ds, ptr, raw, ret, nm)
     else:
         return [
             xa_air_mk_inst(
@@ -4159,9 +4168,10 @@ def xa_be_x64_fpx_cold(ins, ds, ptr, raw):
 def xa_be_x64_fpx_jump(join, value):
     return xa_air_mk_term("jump", [[sym("blk-ref"), join, [[sym("var"), value]]]], None, None)
 
-# Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata.
+# Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata. The
+# guard reads `feature`'s cached flag right before its test, so no call separates them (byte-grounded guard dataflow).
 # local
-def xa_be_x64_fpx_split(ins, marker, fn, n, blk, rev, out, flag):
+def xa_be_x64_fpx_split(ins, marker, fn, n, blk, rev, out, feature):
     r = xa_be_x64_fpx_fresh("w13f_", n, fn)
     h = xa_be_x64_fpx_fresh("w13h_", tail(r), fn)
     c = xa_be_x64_fpx_fresh("w13c_", tail(h), fn)
@@ -4170,14 +4180,24 @@ def xa_be_x64_fpx_split(ins, marker, fn, n, blk, rev, out, flag):
     cv = xa_be_x64_fpx_fresh("w13cv_", tail(hv), fn)
     p = xa_be_x64_fpx_fresh("w13p_", tail(cv), fn)
     raw = xa_be_x64_fpx_fresh("w13raw_", tail(p), fn)
-    n1 = tail(raw)
+    g = xa_be_x64_fpx_fresh("w13g_", tail(raw), fn)
+    q = xa_be_x64_fpx_fresh("w13q_", tail(g), fn)
+    qp = xa_be_x64_fpx_fresh("w13qp_", tail(q), fn)
+    n1 = tail(qp)
     ds = xa_air_inst_dsts(ins)
     ty = xa_air_v_dst_type(head(ds))
     ha = [[head(hv), ty]]
     ca = [[head(cv), ty]]
     src = xa_air_inst_src(ins)
     attrs = xa_air_blk_attrs(blk)
-    test = xa_air_mk_inst([[head(r), "b1"]], "l.ne", [[sym("var"), flag], [sym("imm-i"), 0]], None, None, None)
+    test = xa_air_mk_inst(
+        [[head(r), "b1"]],
+        "l.ne",
+        [[sym("var"), head(g)], [sym("imm-i"), 0]],
+        None,
+        None,
+        None
+    )
     tm = xa_air_mk_term(
         "br",
         [[sym("var"), head(r)], [sym("blk-ref"), head(h), None], [sym("blk-ref"), head(c), None]],
@@ -4188,7 +4208,7 @@ def xa_be_x64_fpx_split(ins, marker, fn, n, blk, rev, out, flag):
         -1,
         xa_air_blk_name(blk),
         xa_air_blk_params(blk),
-        xa_air_list_to_vec(reverse(cons(test, rev))),
+        xa_air_list_to_vec(reverse(cons(test, cons(xa_be_x64_fpx_read(head(g), feature), rev)))),
         tm,
         attrs
     )
@@ -4204,7 +4224,7 @@ def xa_be_x64_fpx_split(ins, marker, fn, n, blk, rev, out, flag):
         -1,
         head(c),
         None,
-        xa_air_list_to_vec(xa_be_x64_fpx_cold(ins, ca, head(p), head(raw))),
+        xa_air_list_to_vec(xa_be_x64_fpx_cold(ins, ca, head(p), head(raw), cons(head(q), head(qp)))),
         xa_be_x64_fpx_jump(head(j), head(cv)),
         ["cold"]
     )
@@ -4218,11 +4238,11 @@ def xa_be_x64_fpx_split(ins, marker, fn, n, blk, rev, out, flag):
     )
     return [join, n1, cons(cold, cons(hot, cons(entry, out)))]
 
-# Scalarize sub-128-bit FP vectors through a padded frame slot, exposing each fused lane to legalization.
+# Scalarize sub-128-bit FP vectors, exposing each fused lane to legalization: `(vec n lane-insts stores)`, reversed.
 # local
-def xa_be_x64_fpx_lanes(ins, fn, lane, ety, nb, p, n, rev):
+def xa_be_x64_fpx_lanes(ins, fn, lane, ety, nb, p, n, rev, stores):
     if (al_wrap((lane * nb)) >= xa_be_x64_fpx_width(ins)):
-        return cons(n, rev)
+        return [n, rev, stores]
     else:
         a = xa_be_x64_fpx_fresh("w13a_", n, fn)
         b = xa_be_x64_fpx_fresh("w13b_", tail(a), fn)
@@ -4244,9 +4264,10 @@ def xa_be_x64_fpx_lanes(ins, fn, lane, ety, nb, p, n, rev):
             None
         )
         s = xa_air_mk_inst(None, "l.store", [ty, p, [sym("imm-i"), al_wrap((lane * nb))], rv], None, None, None)
-        return xa_be_x64_fpx_lanes(ins, fn, al_wrap((lane + 1)), ety, nb, p, tail(r), cons(s, cons(f, cons(ic, cons(ib, cons(ia, rev))))))
+        return xa_be_x64_fpx_lanes(ins, fn, al_wrap((lane + 1)), ety, nb, p, tail(r), cons(f, cons(ic, cons(ib, cons(ia, rev)))), cons(s, stores))
 
-# Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result.
+# Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result. The slot
+# is taken after every lane is fused, so its address never lives across a lane's software fallback call.
 # local
 def xa_be_x64_fpx_scalarize(ins, fn, n):
     ds = xa_air_inst_dsts(ins)
@@ -4255,9 +4276,12 @@ def xa_be_x64_fpx_scalarize(ins, fn, n):
     p = xa_be_x64_fpx_fresh("w13p_", n, fn)
     v = [sym("var"), head(p)]
     alloc = xa_air_mk_inst([[head(p), "ptr"]], "l.alloca", [[sym("imm-i"), 16]], None, None, None)
-    r = xa_be_x64_fpx_lanes(ins, fn, 0, ety, (4 if al_equal(ety, "f32") else 8), v, tail(p), [alloc])
+    r = xa_be_x64_fpx_lanes(ins, fn, 0, ety, (4 if al_equal(ety, "f32") else 8), v, tail(p), None, None)
     ld = xa_air_mk_inst(ds, "v.load", [[sym("imm-type"), ty], v, [sym("imm-i"), 0]], None, None, None)
-    return cons(head(r), reverse(cons(ld, tail(r))))
+    return cons(
+        al_at(r, 0),
+        xa_append_fast(reverse(al_at(r, 1)), cons(alloc, xa_append_fast(reverse(al_at(r, 2)), [ld])))
+    )
 
 # Consume one original block's instructions, splicing in cold calls and SSA joins as necessary.
 # local
@@ -4612,16 +4636,16 @@ def xa_be_x64_fpx_preconds(rt_mod):
     _d = xa_be_x64_fpx_data_check(xa_air_mod_data(rt_mod), p, None)
     return p
 
-# Rebuild split blocks in original order, keeping one shared SSA load per dispatch feature per function.
+# Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
 # local
-def xa_be_x64_fpx_rewrite_blocks(bs, b, fn, flags, n, start, rev):
+def xa_be_x64_fpx_rewrite_blocks(bs, b, fn, flags, n, rev):
     if (b >= xa_air_v_nblks(bs)):
         return xa_air_list_to_vec(reverse(rev))
     else:
         blk = xa_air_v_blk_at(bs, b)
         is_ = xa_air_blk_insts(blk)
-        r = xa_be_x64_fpx_rewrite(xa_be_x64_vec_to_list(is_), fn, blk, flags, n, (start if al_num_eq(b, 0) else None), rev)
-        return xa_be_x64_fpx_rewrite_blocks(bs, al_wrap((b + 1)), fn, flags, al_at(r, 0), None, al_at(r, 1))
+        r = xa_be_x64_fpx_rewrite(xa_be_x64_vec_to_list(is_), fn, blk, flags, n, None, rev)
+        return xa_be_x64_fpx_rewrite_blocks(bs, al_wrap((b + 1)), fn, flags, al_at(r, 0), al_at(r, 1))
 
 # Generate a canonical RIP read, in an internal selector shared with the folded runtime reads.
 # local
@@ -4673,13 +4697,9 @@ def xa_be_x64_legalize_fpx(orig, p, runtime):
     if al_num_eq(mask, 0):
         return marked
     else:
-        f = xa_be_x64_fpx_fresh("w13fma_", 0, fn)
-        h = xa_be_x64_fpx_fresh("w13f16_", 0, fn)
-        start = (None if al_num_eq((mask & 1), 0) else [xa_be_x64_fpx_read(head(f), "avx2-fma")])
-        reads = (start if al_num_eq((mask & 2), 0) else cons(xa_be_x64_fpx_read(head(h), "f16c"), start))
         return xa_air_opt_rebuild_fn(
             marked,
-            xa_be_x64_fpx_rewrite_blocks(bs, 0, fn, [head(f), head(h)], 1, reads, None)
+            xa_be_x64_fpx_rewrite_blocks(bs, 0, fn, ["avx2-fma", "f16c"], 1, None)
         )
 
 # Lower a scalar `l.fma` / `l.fmsub` instruction `ins` (the lower-blk-insts fast path), with the block codegen
@@ -4742,8 +4762,8 @@ def xa_be_x64_sdot_save(xs, off, store_p, st):
     else:
         return xa_be_x64_sdot_save(tail(xs), al_wrap((off + 16)), store_p, xa_be_x64_emit(([98, 4, off, head(xs)] if al_truthy(store_p) else [97, head(xs), 4, off]), st))
 
-# Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel.
-# local
+# Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel. Public:
+# the FP16 narrowing in src/xa_be_x64_isel_b.aln shares it, and a per-module (XAO) build links the two modules.
 def xa_be_x64_sdot_temp(avoid):
     return xa_be_x64_pick_temp_loop([15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], avoid)
 

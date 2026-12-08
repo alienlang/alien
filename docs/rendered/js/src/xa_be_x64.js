@@ -4293,8 +4293,8 @@ function xaBeX64MirInstsLoop(insts, i, n, vmap, vrepM, target, allCallerClobs, a
 /**
  * Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
  * Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
- * cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p, and every no-heap-regs function: its `r12`/`r13`
- * unlock needs an uncounted frame, which a cold safepoint's save plan would count).
+ * cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p); bit 8192 (a no-heap-regs target) makes only its nogc
+ * calls cold safepoints: their saves use raw slots, so the frame stays uncounted for the `r12`/`r13` unlock.
  */
 // local
 function xaBeX64MirInstsRev(insts, i, n, vmap, vrepM, target, allCallerClobs, nogcFns, acc, fmask, cloRev) {
@@ -4789,9 +4789,12 @@ function xaBeX64FpxFresh(prefix, n, fn) {
   }
 }
 
-/** Emit a cold vector scratch sequence; wrappers overwrite the first 16 bytes, with the half selector kept immediate. */
+/**
+ * Emit a cold vector scratch sequence; wrappers overwrite the first 16 bytes, with the half selector kept immediate.
+ * The result reloads through the buffer address the wrapper returns (`ret`), so no frame address lives across the call.
+ */
 // local
-function xaBeX64FpxScratch(ins, ds, ptr, raw, nm) {
+function xaBeX64FpxScratch(ins, ds, ptr, raw, ret, nm) {
   const op = xaAirInstOp(ins);
   const args = xaAirInstArgs(ins);
   const w = al_equal(op, "v.f16.widen");
@@ -4820,14 +4823,22 @@ function xaBeX64FpxScratch(ins, ds, ptr, raw, nm) {
     ),
     [
       xaAirMkInst(
-        null,
+        [[head(ret), "i64"]],
         "call.rt",
         cons([sym("imm-sym"), nm], (al_truthy(w) ? [r, nth(1n, args)] : [r])),
         null,
         xaAirInstSrc(ins),
         [["nogc", true]]
       ),
-      xaAirMkInst(ds, "v.load", [[sym("imm-type"), ty], p, [sym("imm-i"), 0n]], null, null, null)
+      xaAirMkInst([[tail(ret), "ptr"]], "l.i64.to.ptr", [[sym("var"), head(ret)]], null, null, null),
+      xaAirMkInst(
+        ds,
+        "v.load",
+        [[sym("imm-type"), ty], [sym("var"), tail(ret)], [sym("imm-i"), 0n]],
+        null,
+        null,
+        null
+      )
     ]
   );
 }
@@ -4864,7 +4875,7 @@ function xaBeX64FpxSoftNogcP(nm) {
 
 /** Materialize the exact fallback as a normal ABI call, not an instruction-selection side effect. */
 // local
-function xaBeX64FpxCold(ins, ds, ptr, raw) {
+function xaBeX64FpxCold(ins, ds, ptr, raw, ret) {
   const op = xaAirInstOp(ins);
   const ty = xaAirVDstType(head(ds));
   const packed = xaAirVVecTypeP(ty);
@@ -4875,7 +4886,7 @@ function xaBeX64FpxCold(ins, ds, ptr, raw) {
   );
   const _ok = (al_truthy(nm) ? true : (() => { throw new Error(("no x64 FP software helper for " + op)); })());
   if (al_truthy(packed)) {
-    return xaBeX64FpxScratch(ins, ds, ptr, raw, nm);
+    return xaBeX64FpxScratch(ins, ds, ptr, raw, ret, nm);
   } else {
     return [
       xaAirMkInst(
@@ -4896,9 +4907,12 @@ function xaBeX64FpxJump(join, value) {
   return xaAirMkTerm("jump", [[sym("blk-ref"), join, [[sym("var"), value]]]], null, null);
 }
 
-/** Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata. */
+/**
+ * Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata. The
+ * guard reads `feature`'s cached flag right before its test, so no call separates them (byte-grounded guard dataflow).
+ */
 // local
-function xaBeX64FpxSplit(ins, marker, fn, n, blk, rev, out, flag) {
+function xaBeX64FpxSplit(ins, marker, fn, n, blk, rev, out, feature) {
   const r = xaBeX64FpxFresh("w13f_", n, fn);
   const h = xaBeX64FpxFresh("w13h_", tail(r), fn);
   const c = xaBeX64FpxFresh("w13c_", tail(h), fn);
@@ -4907,14 +4921,24 @@ function xaBeX64FpxSplit(ins, marker, fn, n, blk, rev, out, flag) {
   const cv = xaBeX64FpxFresh("w13cv_", tail(hv), fn);
   const p = xaBeX64FpxFresh("w13p_", tail(cv), fn);
   const raw = xaBeX64FpxFresh("w13raw_", tail(p), fn);
-  const n1 = tail(raw);
+  const g = xaBeX64FpxFresh("w13g_", tail(raw), fn);
+  const q = xaBeX64FpxFresh("w13q_", tail(g), fn);
+  const qp = xaBeX64FpxFresh("w13qp_", tail(q), fn);
+  const n1 = tail(qp);
   const ds = xaAirInstDsts(ins);
   const ty = xaAirVDstType(head(ds));
   const ha = [[head(hv), ty]];
   const ca = [[head(cv), ty]];
   const src = xaAirInstSrc(ins);
   const attrs = xaAirBlkAttrs(blk);
-  const test = xaAirMkInst([[head(r), "b1"]], "l.ne", [[sym("var"), flag], [sym("imm-i"), 0n]], null, null, null);
+  const test = xaAirMkInst(
+    [[head(r), "b1"]],
+    "l.ne",
+    [[sym("var"), head(g)], [sym("imm-i"), 0n]],
+    null,
+    null,
+    null
+  );
   const tm = xaAirMkTerm(
     "br",
     [[sym("var"), head(r)], [sym("blk-ref"), head(h), null], [sym("blk-ref"), head(c), null]],
@@ -4925,7 +4949,7 @@ function xaBeX64FpxSplit(ins, marker, fn, n, blk, rev, out, flag) {
     -1n,
     xaAirBlkName(blk),
     xaAirBlkParams(blk),
-    xaAirListToVec(reverse(cons(test, rev))),
+    xaAirListToVec(reverse(cons(test, cons(xaBeX64FpxRead(head(g), feature), rev)))),
     tm,
     attrs
   );
@@ -4941,7 +4965,7 @@ function xaBeX64FpxSplit(ins, marker, fn, n, blk, rev, out, flag) {
     -1n,
     head(c),
     null,
-    xaAirListToVec(xaBeX64FpxCold(ins, ca, head(p), head(raw))),
+    xaAirListToVec(xaBeX64FpxCold(ins, ca, head(p), head(raw), cons(head(q), head(qp)))),
     xaBeX64FpxJump(head(j), head(cv)),
     ["cold"]
   );
@@ -4956,11 +4980,11 @@ function xaBeX64FpxSplit(ins, marker, fn, n, blk, rev, out, flag) {
   return [join, n1, cons(cold, cons(hot, cons(entry, out)))];
 }
 
-/** Scalarize sub-128-bit FP vectors through a padded frame slot, exposing each fused lane to legalization. */
+/** Scalarize sub-128-bit FP vectors, exposing each fused lane to legalization: `(vec n lane-insts stores)`, reversed. */
 // local
-function xaBeX64FpxLanes(ins, fn, lane, ety, nb, p, n, rev) {
+function xaBeX64FpxLanes(ins, fn, lane, ety, nb, p, n, rev, stores) {
   if ((al_wrap((lane * nb)) >= xaBeX64FpxWidth(ins))) {
-    return cons(n, rev);
+    return [n, rev, stores];
   } else {
     const a = xaBeX64FpxFresh("w13a_", n, fn);
     const b = xaBeX64FpxFresh("w13b_", tail(a), fn);
@@ -4982,11 +5006,14 @@ function xaBeX64FpxLanes(ins, fn, lane, ety, nb, p, n, rev) {
       null
     );
     const s = xaAirMkInst(null, "l.store", [ty, p, [sym("imm-i"), al_wrap((lane * nb))], rv], null, null, null);
-    return xaBeX64FpxLanes(ins, fn, al_wrap((lane + 1n)), ety, nb, p, tail(r), cons(s, cons(f, cons(ic, cons(ib, cons(ia, rev))))));
+    return xaBeX64FpxLanes(ins, fn, al_wrap((lane + 1n)), ety, nb, p, tail(r), cons(f, cons(ic, cons(ib, cons(ia, rev)))), cons(s, stores));
   }
 }
 
-/** Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result. */
+/**
+ * Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result. The slot
+ * is taken after every lane is fused, so its address never lives across a lane's software fallback call.
+ */
 // local
 function xaBeX64FpxScalarize(ins, fn, n) {
   const ds = xaAirInstDsts(ins);
@@ -4995,9 +5022,12 @@ function xaBeX64FpxScalarize(ins, fn, n) {
   const p = xaBeX64FpxFresh("w13p_", n, fn);
   const v = [sym("var"), head(p)];
   const alloc = xaAirMkInst([[head(p), "ptr"]], "l.alloca", [[sym("imm-i"), 16n]], null, null, null);
-  const r = xaBeX64FpxLanes(ins, fn, 0n, ety, (al_equal(ety, "f32") ? 4n : 8n), v, tail(p), [alloc]);
+  const r = xaBeX64FpxLanes(ins, fn, 0n, ety, (al_equal(ety, "f32") ? 4n : 8n), v, tail(p), null, null);
   const ld = xaAirMkInst(ds, "v.load", [[sym("imm-type"), ty], v, [sym("imm-i"), 0n]], null, null, null);
-  return cons(head(r), reverse(cons(ld, tail(r))));
+  return cons(
+    al_at(r, 0n),
+    xaAppendFast(reverse(al_at(r, 1n)), cons(alloc, xaAppendFast(reverse(al_at(r, 2n)), [ld])))
+  );
 }
 
 /** Consume one original block's instructions, splicing in cold calls and SSA joins as necessary. */
@@ -5364,16 +5394,16 @@ function xaBeX64FpxPreconds(rtMod) {
   return p;
 }
 
-/** Rebuild split blocks in original order, keeping one shared SSA load per dispatch feature per function. */
+/** Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard. */
 // local
-function xaBeX64FpxRewriteBlocks(bs, b, fn, flags, n, start, rev) {
+function xaBeX64FpxRewriteBlocks(bs, b, fn, flags, n, rev) {
   if ((b >= xaAirVNblks(bs))) {
     return xaAirListToVec(reverse(rev));
   } else {
     const blk = xaAirVBlkAt(bs, b);
     const is = xaAirBlkInsts(blk);
-    const r = xaBeX64FpxRewrite(xaBeX64VecToList(is), fn, blk, flags, n, ((b === 0n) ? start : null), rev);
-    return xaBeX64FpxRewriteBlocks(bs, al_wrap((b + 1n)), fn, flags, al_at(r, 0n), null, al_at(r, 1n));
+    const r = xaBeX64FpxRewrite(xaBeX64VecToList(is), fn, blk, flags, n, null, rev);
+    return xaBeX64FpxRewriteBlocks(bs, al_wrap((b + 1n)), fn, flags, al_at(r, 0n), al_at(r, 1n));
   }
 }
 
@@ -5430,11 +5460,7 @@ function xaBeX64LegalizeFpx(orig, p, runtime) {
   if ((mask === 0n)) {
     return marked;
   } else {
-    const f = xaBeX64FpxFresh("w13fma_", 0n, fn);
-    const h = xaBeX64FpxFresh("w13f16_", 0n, fn);
-    const start = (((mask & 1n) === 0n) ? null : [xaBeX64FpxRead(head(f), "avx2-fma")]);
-    const reads = (((mask & 2n) === 0n) ? start : cons(xaBeX64FpxRead(head(h), "f16c"), start));
-    return xaAirOptRebuildFn(marked, xaBeX64FpxRewriteBlocks(bs, 0n, fn, [head(f), head(h)], 1n, reads, null));
+    return xaAirOptRebuildFn(marked, xaBeX64FpxRewriteBlocks(bs, 0n, fn, ["avx2-fma", "f16c"], 1n, null));
   }
 }
 
@@ -5507,8 +5533,10 @@ function xaBeX64SdotSave(xs, off, storeP, st) {
   }
 }
 
-/** Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel. */
-// local
+/**
+ * Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel. Public:
+ * the FP16 narrowing in src/xa_be_x64_isel_b.aln shares it, and a per-module (XAO) build links the two modules.
+ */
 function xaBeX64SdotTemp(avoid) {
   return xaBeX64PickTempLoop([15n, 14n, 0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n, 13n], avoid);
 }

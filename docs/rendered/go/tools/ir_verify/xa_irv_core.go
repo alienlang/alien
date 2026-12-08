@@ -2424,7 +2424,7 @@ func xavCheckInstOperandsB(ins any, fnName string, idx int64, op any, alen int64
 			return alCat(fnName, "@", alStr(idx), ": invalid imul-rri operand")
 		}
 	case 108, 109, 110, 113, 123, 124, 125, 129, 130, 131:
-		if ((alen == 4) &&
+		if (((alen == 4) || ((alen == 5) && ((op == 110) || (op == 125)) && alEqual(nth(4, ins), 0))) &&
 			alTruthy(xavRegOkP(nth(1, ins))) &&
 			alTruthy(xavRegOkP(nth(2, ins))) &&
 			alTruthy(xavRegOkP(nth(3, ins)))) {
