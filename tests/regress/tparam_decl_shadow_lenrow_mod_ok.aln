@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; An imported module's implicit length n, row r and generic newtype parameter a keep working next to the importer's
+;; own nullary N, R and A.
+(module lm
+  (export Sized make-Sized Sized-v Bx make-Bx id-v id-rec Wrap make-Wrap Wrap-val)
+  (struct (Sized n) ((v (vec i64 n))))
+  (struct (Bx r) ((v r)))
+  (newtype (Wrap a) a)
+  (def id-v ((v (vec i64 n))) -> (vec i64 n) v)
+  (def id-rec ((x (record (:a i64) &open r))) -> (record (:a i64) &open r) x))
+(import lm)
+(newtype N i64)
+(struct R ((k i64)))
+(struct A ((x i64)))
+
+;; Calls the module's generic definitions and uses the importer's own types.
+(def main () -> (list i64)
+  (list (len (id-v (Sized-v (make-Sized (vec 1 2 3)))))
+        (get (id-rec (map ':a 10 ':b 20)) ':a)
+        (len (Wrap-val (make-Wrap "abcd")))
+        (+ (N-val (make-N 1)) (R-k (make-R 2)) (A-x (make-A 3)))))
