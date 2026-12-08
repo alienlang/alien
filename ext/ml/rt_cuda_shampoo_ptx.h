@@ -31,7 +31,7 @@
     " mov.f64 %d0,0d0000000000000000; setp.lt.u32 %p7,%r0,8; mad.wide.u32 %q21,%r0,8,%q20;\n" \
     " @%p7 ld.shared.f64 %d0,[%q21];\n" RT_SH_PTX_WARP "CTA_DONE:\n"
 #define RT_SH_PTX_INDEX \
-    " mov.u32 %r0,%tid.x; mov.u32 %r1,%ctaid.x; mad.lo.u32 %r2,%r1,256,%r0; cvt.u64.u32 %q0,%r2;\n"
+    " mov.u32 %r0,%tid.x; mov.u32 %r1,%ctaid.x; cvt.u64.u32 %q0,%r0; mad.wide.u32 %q0,%r1,256,%q0;\n"
 #define RT_SH_PTX_MOMENTS \
     " ld.param.f32 %f8,[o+0]; ld.param.f32 %f9,[o+4]; ld.param.f32 %f10,[o+8]; ld.param.f32 %f11,[o+12];\n" \
     " ld.global.f32 %f2,[%q3]; ld.global.f32 %f3,[%q4];\n" \
@@ -48,7 +48,7 @@ static const char rt_shampoo_ptx[] =
     ".visible .entry sh_adam(.param .u64 w,.param .u64 shadow,.param .u64 g,.param .u64 m,\n"
     " .param .u64 v,.param .u64 vmax,.param .u32 count,.param .u32 type,.param .align 4 .b8 o[48]) {\n"
     RT_SH_PTX_REGS RT_SH_PTX_INDEX
-    " ld.param.u32 %r3,[count]; setp.ge.u32 %p0,%r2,%r3; @%p0 ret;\n"
+    " ld.param.u32 %r3,[count]; cvt.u64.u32 %q1,%r3; setp.ge.u64 %p0,%q0,%q1; @%p0 ret;\n"
     " ld.param.u32 %r3,[type]; ld.param.u64 %q2,[g];\n"
     RT_SH_PTX_READ("%f1", "%q2", "%q0", "%r3")
     " ld.param.f32 %f6,[o+36]; mul.rn.f32 %f1,%f1,%f6;\n"
@@ -56,12 +56,12 @@ static const char rt_shampoo_ptx[] =
     " add.u64 %q3,%q3,%q1; add.u64 %q4,%q4,%q1;\n"
     RT_SH_PTX_MOMENTS
     " ld.param.u64 %q5,[vmax]; setp.eq.u64 %p1,%q5,0; @%p1 bra SH_DIR;\n"
-    " add.u64 %q5,%q5,%q1; ld.global.f32 %f4,[%q5]; max.f32 %f3,%f3,%f4; st.global.f32 [%q5],%f3;\n"
+    " add.u64 %q5,%q5,%q1; ld.global.f32 %f4,[%q5]; max.NaN.f32 %f3,%f3,%f4; st.global.f32 [%q5],%f3;\n"
     "SH_DIR:\n" RT_SH_PTX_DIRECTION
     " ld.param.u64 %q6,[w]; add.u64 %q6,%q6,%q1; ld.global.f32 %f0,[%q6];\n"
     " ld.param.f32 %f11,[o+24]; ld.param.f32 %f12,[o+32]; ld.param.f32 %f13,[o+40]; ld.param.f32 %f14,[o+44];\n"
     " mul.rn.f32 %f2,%f2,%f11; abs.f32 %f15,%f0; fma.rn.f32 %f15,%f13,%f15,%f14;\n"
-    " min.f32 %f2,%f2,%f15; neg.f32 %f15,%f15; max.f32 %f2,%f2,%f15;\n"
+    " min.NaN.f32 %f2,%f2,%f15; neg.f32 %f15,%f15; max.NaN.f32 %f2,%f2,%f15;\n"
     " neg.f32 %f12,%f12; fma.rn.f32 %f0,%f12,%f0,%f0; sub.rn.f32 %f0,%f0,%f2; st.global.f32 [%q6],%f0;\n"
     " ld.param.u64 %q7,[shadow]; setp.eq.u64 %p1,%q7,0; @%p1 ret;\n"
     " shl.b64 %q1,%q0,1; add.u64 %q7,%q7,%q1; cvt.rn.bf16.f32 %h,%f0; st.global.b16 [%q7],%h; ret;\n"
@@ -69,7 +69,7 @@ static const char rt_shampoo_ptx[] =
     ".visible .entry sh_norm(.param .u64 x,.param .u64 output,.param .u32 count,\n"
     " .param .u32 type,.param .u32 diag,.param .u32 sum_only) {\n"
     " .shared .align 8 .b8 s[64];\n" RT_SH_PTX_REGS RT_SH_PTX_INDEX
-    " mov.u32 %r3,%nctaid.x; mul.lo.u32 %r3,%r3,256; cvt.u64.u32 %q1,%r3;\n"
+    " mov.u32 %r3,%nctaid.x; mul.wide.u32 %q1,%r3,256;\n"
     " ld.param.u32 %r4,[count]; cvt.u64.u32 %q2,%r4; ld.param.u64 %q3,[x];\n"
     " ld.param.u32 %r5,[type]; ld.param.u32 %r6,[diag]; ld.param.u32 %r7,[sum_only];\n"
     " setp.eq.u32 %p1,%r5,3; setp.ne.u32 %p2,%r7,0; setp.ne.u32 %p3,%r6,0;\n"
@@ -118,7 +118,7 @@ static const char rt_shampoo_ptx[] =
     ".visible .entry sh_matrix(.param .u64 a,.param .u64 b,.param .u32 n,.param .u32 mode,\n"
     " .param .f64 scale,.param .f64 diag) {\n"
     RT_SH_PTX_REGS RT_SH_PTX_INDEX
-    " ld.param.u32 %r3,[n]; mul.lo.u32 %r4,%r3,%r3; setp.ge.u32 %p0,%r2,%r4; @%p0 ret;\n"
+    " ld.param.u32 %r3,[n]; mul.wide.u32 %q1,%r3,%r3; setp.ge.u64 %p0,%q0,%q1; @%p0 ret; cvt.u32.u64 %r2,%q0;\n"
     " ld.param.u32 %r4,[mode]; ld.param.u64 %q1,[a]; ld.param.u64 %q2,[b];\n"
     " div.u32 %r5,%r2,%r3; rem.u32 %r6,%r2,%r3; setp.eq.u32 %p1,%r5,%r6;\n"
     " ld.param.f64 %d1,[scale]; ld.param.f64 %d2,[diag];\n"
@@ -138,7 +138,7 @@ static const char rt_shampoo_ptx[] =
     ".visible .entry sh_graft(.param .u64 g,.param .u64 m,.param .u64 v,.param .u64 out,\n"
     " .param .u32 count,.param .align 4 .b8 o[48]) {\n"
     RT_SH_PTX_REGS RT_SH_PTX_INDEX
-    " ld.param.u32 %r3,[count]; setp.ge.u32 %p0,%r2,%r3; @%p0 ret;\n"
+    " ld.param.u32 %r3,[count]; cvt.u64.u32 %q1,%r3; setp.ge.u64 %p0,%q0,%q1; @%p0 ret;\n"
     " ld.param.u64 %q2,[g]; ld.param.u64 %q3,[m]; ld.param.u64 %q4,[v]; ld.param.u64 %q5,[out];\n"
     " shl.b64 %q1,%q0,2; add.u64 %q2,%q2,%q1; ld.global.f32 %f1,[%q2];\n"
     " add.u64 %q3,%q3,%q1; add.u64 %q4,%q4,%q1; add.u64 %q5,%q5,%q1;\n"
@@ -150,8 +150,8 @@ static const char rt_shampoo_ptx[] =
     ".visible .entry sh_tile(.param .u64 matrix,.param .u64 tile,.param .u32 nr,.param .u32 nc,\n"
     " .param .u32 stride,.param .u32 apply,.param .f32 rate,.param .f32 decay) {\n"
     RT_SH_PTX_REGS RT_SH_PTX_INDEX
-    " ld.param.u32 %r3,[nr]; ld.param.u32 %r4,[nc]; mul.lo.u32 %r3,%r3,%r4;\n"
-    " setp.ge.u32 %p0,%r2,%r3; @%p0 ret; ld.param.u32 %r3,[stride];\n"
+    " ld.param.u32 %r3,[nr]; ld.param.u32 %r4,[nc]; mul.wide.u32 %q1,%r3,%r4;\n"
+    " setp.ge.u64 %p0,%q0,%q1; @%p0 ret; cvt.u32.u64 %r2,%q0; ld.param.u32 %r3,[stride];\n"
     " div.u32 %r5,%r2,%r4; rem.u32 %r6,%r2,%r4; mul.wide.u32 %q1,%r5,%r3;\n"
     " cvt.u64.u32 %q2,%r6; add.u64 %q1,%q1,%q2; shl.b64 %q1,%q1,2;\n"
     " ld.param.u64 %q2,[matrix]; add.u64 %q2,%q2,%q1; ld.param.u64 %q3,[tile]; mad.wide.u32 %q3,%r2,4,%q3;\n"

@@ -23,9 +23,8 @@
     " ld.global.u64 " dst ", [%a20];\n" \
     label "Done:\n"
 
-static const char dw_ptx_header[] = ".version 7.8\n.target sm_80\n.address_size 64\n";
-
-static const char dw_ptx_dense[] =
+static const char dw_stream_ptx[] =
+    ".version 7.8\n.target sm_80\n.address_size 64\n"
     ".visible .entry dw_stream_dense_preproc_bf16("
     DW_SLICE(x) DW_SLICE(mean) DW_SLICE(inv) DW_SLICE(out) ".param .u64 fault"
     DW_GRID
@@ -83,9 +82,7 @@ static const char dw_ptx_dense[] =
     " st.global.b16 [%a13], %h; add.u64 %a10, %a10, 1; add.u64 %a9, %a9, 4;\n"
     " setp.lt.u64 %p0, %a10, %a8; @%p0 bra DLane;\n"
     " add.u64 %a0, %a0, %a1; bra DGroup;\n"
-    "}\n";
-
-static const char dw_ptx_hash[] =
+    "}\n"
     ".visible .entry dw_stream_jagged_hash_mod("
     DW_SLICE(ids) DW_SLICE(offs) DW_SLICE(rows) DW_SLICE(out)
     ".param .s64 batch, .param .u64 seed, .param .u32 wide, .param .u64 fault"
@@ -110,9 +107,7 @@ static const char dw_ptx_hash[] =
     " shr.u64 %a15, %a14, 33; xor.b64 %a14, %a14, %a15; rem.u64 %a14, %a14, %a11;\n"
     " add.u64 %a13, %a5, %a12; st.global.u64 [%a13], %a14;\n"
     " add.u64 %a0, %a0, %a1; bra HLoop;\n"
-    "}\n";
-
-static const char dw_ptx_uhm[] =
+    "}\n"
     ".visible .entry dw_stream_uhm_trunc_pad("
     DW_SLICE(offs) DW_SLICE(ids) DW_SLICE(out) ".param .s64 maxlen, .param .u64 fault"
     DW_GRID DW_GRID_GUARD DW_INDEX

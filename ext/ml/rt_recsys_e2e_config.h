@@ -8,7 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 typedef struct RsConfig {
     uint32_t dense, hidden, features, tables, rows, dim, pool, seed;
@@ -140,8 +143,12 @@ static inline bool rs_cfg_json(const char *p, RsConfig *cfg)
 
 static inline bool rs_cfg_spec(const char *path, RsConfig *cfg)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    FILE *f = NULL;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) f = fdopen(fd, "rb");
+    if (!f) { close(fd); return false; }
     char buf[8193];
     size_t len = fread(buf, 1, sizeof(buf), f);
     bool ok = false;
