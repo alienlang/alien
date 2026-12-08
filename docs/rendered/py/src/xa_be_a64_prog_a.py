@@ -3125,6 +3125,7 @@ def xa_be_a64_tramp_cpu_detect_ir():
         [sym("b"), ".La_epv_lp"],
         [sym("lbl"), ".La_epv_val"],
         [sym("ldr-b"), 2, 0, 0],
+        [sym("cbz"), 2, ".La_epv_no"],
         [sym("ldr-b"), 3, 0, 1],
         [sym("cbnz"), 3, ".La_epv_no"],
         [sym("cmp-i"), 2, 48],
