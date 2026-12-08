@@ -525,28 +525,26 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 ## 4. Mobile (AlienTouch)
 
-**AlienTouch (`lib/touch/`, `ext/touch/`)** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond frames and instant stateful hot reload.
+**AlienTouch (`lib/touch/`, `ext/touch/`)** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond 120 Hz frames and instant stateful hot reload.
 
-- **Sub-millisecond 120 Hz frames & in-the-zone stateful live edits:**
-  - **iOS 26 (`AlienPic`, iPhone 17 Pro):**
-    - **0.15 ms** gesture p50 (**56x** under the **8.33 ms** 120 Hz budget, `0.60 ms` max)
-    - **0.29 ms** 10K scroll frame time (`6.33 ms` max across 128 live frames)
-    - **9.1 ms** (`9.07 ms`) live **104 B** `AMDP v1` TCP push edit (**333x** faster than warm `swiftc` at `3.02 s`)
-  - **Android 15 (`AlienPic`, SDK 35):**
-    - **0.28 ms** gesture p50 (**30x** under the **8.33 ms** 120 Hz budget)
-    - **0.45 ms** 10K scroll frame time
-    - **1.3 ms** (`1.28 ms`) live **104 B** `AMDP v1` TCP push edit (**4,613x** faster than Android SDK at `5.91 s`)
-  - **App-level production shootout (`AlienPic` Zero-VM AOT & Release vs Native SDKs):**
-    - **iOS 26 (M1 iPhone 17 Pro):** **119.5 ms** zero-VM AOT (`156.0 ms` VM) vs `178.1 ms` Apple SwiftUI cold-start TTFF (**1.49x** faster), **19.4 MiB** zero-VM AOT (`38.1 MiB` VM) vs `49.2 MiB` SwiftUI peak RAM (**60.6%** less), **0.23 ms** vs `0.75 ms` 240-frame p50 (**3.34x** faster), **0.00%** vs `0.83%` 120 Hz jank, and **2.12 ms** cold / **0.76 ms** warm (`0.12 ms` same-theme) `104 B AMDP` reload.
-    - **Android 15 (SDK 35):** **203 ms** vs `738 ms` cold-start TTFF (**3.64x** faster), **56.1 MiB** vs `90.3 MiB` peak PSS (**37.9%** less), **89.8 KB** zero-VM ARM64 `.so` (`171.3 KB` with all 42 `AlienPic` AOT functions, 0 VM/reload symbols), `0.43 ms` p50 / `7.83 ms` p99 UI-thread frames (under 120 Hz budget even at p99).
-  - **120 Hz physics, Layout v2, Live DevTools, `ml_mobile` Studio & 157 Lean 4 proofs:** freestanding `am_anim` runs **64 simultaneous springs/decays/heroes in `5.91 us` p50** (`0.071%` of 120 Hz budget) wired live onto iOS `CADisplayLink`, Android JNI, and Wasm32 `requestAnimationFrame`; Layout Engine v2 (`flex-wrap`, `align-content`, single-pass RTL mirroring, `O(log N)` Fenwick variable-height `LazyList`) and universal monotonic multi-chunk `AMBS v2` (`CONTINUES`) are wired end-to-end across core, iOS, Android, Web/Wasm32, and the Touch DSL (`pack-layout-flags`); `touch.primitives` adds virtualized 10K 2D grid/masonry, sticky headers, multiline UTF-8/emoji wrapping, 0-alloc gesture reducers & VoiceOver/TalkBack/ARIA auditing; `touch_dev_daemon --live` + loopback `devtools-http` stream live `q4` flexbox overlays & interactive 64-turn `AmDevTape` scrub/rewind, paired with one-command `--aot-only` zero-VM builds and `touch symbolicate`; `examples/alienpic/studio/` wires opt-in `touch.bridges` directly to live `ext/ml_mobile/` AMPK kernels (`0 B` core bloat); **157** public (**165** total) Init-only zero-sorry Lean 4 proofs.
-  - **Scales to 25,000 LOC & live browser Playground:** incremental per-`def` + multi-file compiler (`lib/touch/inc_compile.aln`) compiles 1-function edits in **0.015 ms** (10-module app), **0.03 ms** (`AlienPic`), **0.22 ms** (10k LOC), and **0.46 ms** (25k LOC, **186.5x** vs cold), with structural `State` auto-migration (`0` view resets) and deterministic `AmDevTape` gesture-tape replay on iOS, Android, and Web (`https://yariv.github.io/alien/playground/`).
-- **Compact, deterministic & safe:**
-  - **<= 512 KiB** widget slab, integer fixed-point flexbox, zero JS bridge, and checked `--strict-types --caps none` frontend.
-  - Fuel-bounded `AMBC v1` bytecode for instant stateful hot reload (preserves zoom & likes, zero W^X JIT), plus C11 and [Direct ARM64 AOT](docs/TOUCH-WAVE3.md).
-- **One codebase across 3 platforms:**
-  - Targets native iOS UIKit (`arm64-apple-ios17.0`), Android Views (`aarch64-linux-android29`), and Web/PWA (`wasm32`).
-  - Drives every platform through one contiguous binary patch buffer (`AMBP v1`) per frame.
+- **iOS 26 (`AlienPic` 10K-photo app on iPhone 17 Pro, vs Apple SwiftUI):**
+  - **119.5 ms** zero-VM AOT cold start (**1.49x** faster than SwiftUI `178.1 ms`)
+  - **19.4 MiB** peak RAM (**60.6%** less than SwiftUI `49.2 MiB`)
+  - **0.15 ms** gesture p50 (**56x** under the **8.33 ms** 120 Hz budget) with **0.00%** jank (vs `0.83%` SwiftUI)
+  - **0.29 ms** 10K scroll frame time
+  - **9.1 ms** live stateful edits (**333x** faster than warm `swiftc` at `3.02 s`; **0.76 ms** warm reload)
+- **Android 15 (`AlienPic` 10K-photo app on SDK 35, vs Android SDK):**
+  - **203 ms** cold start (**3.64x** faster than native Android `738 ms`)
+  - **56.1 MiB** peak RAM (**37.9%** less than native Android `90.3 MiB`)
+  - **0.28 ms** gesture p50 (**30x** under the **8.33 ms** 120 Hz budget)
+  - **0.45 ms** 10K scroll frame time
+  - **1.3 ms** live stateful edits (**4,613x** faster than Android SDK at `5.91 s`, preserving zoom and likes)
+  - **89.8 KB** zero-VM ARM64 native core (`171.3 KB` with all `AlienPic` AOT code)
+- **Scale, tooling & formal safety:**
+  - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
+  - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`) with zero JS bridge
+  - 120 Hz animations, flexbox & virtualized 10K grids, RTL/accessibility support, and live DevTools with deterministic gesture replay
+  - **157** public (**165** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
