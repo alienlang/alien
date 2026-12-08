@@ -889,7 +889,45 @@
       (chk "rev-m5-no-shadow" (and (not (has-p al "(def getpet-request ")) (not (has-p al "(def getpet-parse "))))
       (chk "rev-m5-renamed" (and (has-p al "(def getpet_2-request ((c ApiClient)) -> ApiRequest")
                                  (has-p al "getpet_2-request getpet_2-parse")))
-      (chk "rev-m5-second-unique" (has-p al "(def getpet_3-request ((c ApiClient)) -> ApiRequest")))))
+      (chk "rev-m5-second-unique" (has-p al "(def getpet_3-request ((c ApiClient)) -> ApiRequest"))
+      (test-review-openapi-aln-collisions))))
+
+;; A-L2: generated Alien client disambiguates intra-struct getter/with-setter collisions and cross-struct make-* collisions.
+(def- test-review-openapi-aln-collisions () -> bool
+  (let* ((s1 (mini-spec "https://api.example.com"
+               (list (oa/make-oaschema "Bag" "" (list (oa/make-oafield "with_x" (oa/OaString) nil t "")
+                                                      (oa/make-oafield "x_f" (oa/OaString) nil t "")))
+                     (oa/make-oaschema "BagRev" "" (list (oa/make-oafield "x_f" (oa/OaString) nil t "")
+                                                         (oa/make-oafield "with_x" (oa/OaString) nil t "")))
+                     (oa/make-oaschema "Make" "" (list (oa/make-oafield "x" (oa/OaString) nil t "")))
+                     (oa/make-oaschema "X" "" (list (oa/make-oafield "v" (oa/OaString) nil t ""))))
+               (list (get-route "/ok" "ok" nil))))
+         (a1 (oa/openapi-aln-client s1))
+         (s2 (mini-spec "https://api.example.com"
+               (list (oa/make-oaschema "Y" "" (list (oa/make-oafield "v" (oa/OaString) nil t "")))
+                     (oa/make-oaschema "Make" "" (list (oa/make-oafield "y" (oa/OaString) nil t ""))))
+               (list (get-route "/ok" "ok" nil))))
+         (a2 (oa/openapi-aln-client s2))
+         (s3 (mini-spec "https://api.example.com"
+               (list (oa/make-oaschema "Make" "" (list (oa/make-oafield "make" (oa/OaString) nil t ""))))
+               (list (get-route "/ok" "ok" nil))))
+         (a3 (oa/openapi-aln-client s3))
+         (s4 (mini-spec "https://api.example.com"
+               (list (oa/make-oaschema "Make" "" (list (oa/make-oafield "apiclient" (oa/OaString) nil t ""))))
+               (list (get-route "/ok" "ok" nil))))
+         (a4 (oa/openapi-aln-client s4)))
+    (and
+      (chk "a-l2-with-x-vs-x-f"
+        (and (has-p a1 "Bag make-bag bag-with-x-f bag-x-f_2")
+             (not (has-p a1 "bag-x-f "))
+             (has-p a1 "(with-x-f str)") (has-p a1 "(x-f_2 str)")))
+      (chk "a-l2-x-f-vs-with-x"
+        (and (has-p a1 "BagRev make-bagrev bagrev-x-f bagrev-with-x-f_2")
+             (has-p a1 "(x-f str)") (has-p a1 "(with-x-f_2 str)")))
+      (chk "a-l2-make-x-then-X" (and (has-p a1 "(struct Make") (has-p a1 "make-x") (has-p a1 "(struct X_2") (has-p a1 "make-x_2")))
+      (chk "a-l2-Y-then-make-y" (and (has-p a2 "(struct Y") (has-p a2 "make-y") (has-p a2 "(struct Make_2") (has-p a2 "make_2-y")))
+      (chk "a-l2-make-self-field" (and (has-p a3 "(struct Make_2") (has-p a3 "make-make_2") (has-p a3 "make_2-make")))
+      (chk "a-l2-make-apiclient-prelude" (and (has-p a4 "(struct Make_2") (has-p a4 "make_2-apiclient"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 10. ID Token: live JWKS verification (real ES256 / EdDSA keys, OIDC Core 3.1.3.7 + 10.1)

@@ -938,7 +938,10 @@
              (if f1
                (progn (bcast-delta (writerstate-readers ws1) 0 (writerstate-nreaders ws1) ntx nlsn tx-ops)
                       (send rto (RepErr ref (core/RepoErrFenced "write committed then fenced; reopen to recover"))) ws1)
-               (let ((ws2 (writer-publish-async ws1 ntx nlsn tx-ops now-ms)))
+               (let* ((ws1b (if (fx> (st/db-snap-count sn1 (mig/MVC-TBL-REVOKED-SIDS)) 0)
+                              (progn (kill-no-rev-pid (writerstate-no-rev-pid ws1)) (send (writerstate-revoke-wm ws1) (WmBump ntx nil)) (writerstate-with-no-rev-pid ws1 nil))
+                              ws1))
+                      (ws2 (writer-publish-async ws1b ntx nlsn tx-ops now-ms)))
                  (send rto (RepWriteBatchVer ref w1 nv))
                  ws2))))
           ((mig/DiskTxnErr db1 e)

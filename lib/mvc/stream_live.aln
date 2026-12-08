@@ -567,10 +567,24 @@
                            (lane-settle (lane-requiesce ls (lanerec-quiesce lr)) (car ks)) ls)
                          (cdr ks)))))
 
-  ;; The 1 s maintenance tick: expired grants purged, idle lv: state pruned (O(channels + records + grants)),
+  ;; Revoked sids whose absolute session expiry passed before now-u (matching prune-sids in mvc.stream).
+  (def- prune-sids ((ks (list str)) (now-u i64) (m (map str i64))) -> (map str i64)
+    (cond
+      ((null ks) m)
+      ((fx< (get-or m (car ks) 0) now-u) (prune-sids (cdr ks) now-u (del m (car ks))))
+      (t (prune-sids (cdr ks) now-u m))))
+
+  ;; Lane with expired revoked-sid ledger rows pruned at now-u.
+  (def- lane-prune-sids ((ls LaneSt) (now-u i64)) -> LaneSt
+    (let* ((b (lanest-b ls))
+           (m (ms/brokerst-led-sid b)))
+      (if (fx= (len m) 0) ls (lanest-with-b ls (ms/brokerst-with-led-sid b (prune-sids (map-keys m) now-u m))))))
+
+  ;; The 1 s maintenance tick: expired grants and revoked sids purged, idle lv: state pruned,
   ;; quiesce sets checked for dead writers, failed SubResync sends retried and the forward counts re-sent.
   (def- lane-tick ((ls LaneSt)) -> LaneSt (!io !actors !try)
-    (let* ((ls1 (lane-purge-grants ls (lane-now-u ls)))
+    (let* ((now-u (lane-now-u ls))
+           (ls1 (lane-prune-sids (lane-purge-grants ls now-u) now-u))
            (ls2 (lane-prune-loop (lane-prune-loop ls1 (map-keys (ms/brokerst-chans (lanest-b ls1)))) (map-keys (lanest-recs ls1))))
            (ls3 (lane-renotify (lane-settle-all ls2 (map-keys (lanest-recs ls2))) (map-keys (lanest-lsubs ls2)))))
       (lane-counts (lanest-with-tick-ns ls3 (fx+ (net/acr-monotonic-ns) 1000000000)))))

@@ -1000,9 +1000,10 @@
       ((SubRevoked) (live-revoked-exit fd lane sub-id))
       ((SubStop) t)
       ((:after ka-ms)
+       (if (fx> fr 0) (send lane (StreamLiveCredit sub-id fr by)) nil)
        (cond
          ((not (still-subscribed-p lane channel sub-id)) nil)
-         ((write-ok fd (stream-keepalive-bytes)) (sse-live-loop fd lane sub-id channel db-gen ka-ms fr by))
+         ((write-ok fd (stream-keepalive-bytes)) (sse-live-loop fd lane sub-id channel db-gen ka-ms 0 0))
          (t (stream-detach lane sub-id) nil)))))
 
   ;; stream-attach that also returns the live lane PID when a live-ns broker's lane answered the attach.
