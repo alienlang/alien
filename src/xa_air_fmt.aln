@@ -313,16 +313,16 @@
 ;; Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
 (def xa-air-reserved-clause-p (hd) -> bool
   (or (equal hd "wproof") (equal hd "wproof-body") (equal hd "wproof-calls") (equal hd "abi") (equal hd "fma3")
-      (equal hd "f16c") (equal hd "fpre")))
+      (equal hd "f16c") (equal hd "fpre") (equal hd "nz") (equal hd "u32")))
 
-;; Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`), rejected in parsed input
+;; Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`), rejected in parsed input
 ;; as atoms and as list heads since `xa-air-v-has-tag-p` matches both shapes.
 (def xa-air-reserved-fn-attr-p (x) -> bool
   (let ((k (cond
              ((and (pairp x) (xa-air-proper-list-p x)) (xa-air-ident-str (car x)))
              ((or (symbolp x) (stringp x)) (xa-air-ident-str x))
              (t nil))))
-    (or (equal k "h-final") (equal k "wproof-body") (equal k "wproof-calls") (equal k "fpre"))))
+    (or (equal k "h-final") (equal k "wproof-body") (equal k "wproof-calls") (equal k "fpre") (equal k "mod-local"))))
 
 ;; Rejects (attr k v) keys that have dedicated first-class clause syntax.
 (def xa-air-reserved-attr-key-p (k)

@@ -1182,7 +1182,7 @@
     ((movk add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
       sub-r adds-r subs-r add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
       and-r bic-r orr-r eor-r orn-r and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
-      smulh umulh sdiv udiv madd msub
+      smulh umulh sdiv udiv udiv32 madd msub
       orr-bm orr-bm0 eor-bm eor-bm0
       lslv lsrv asrv rorv rorv32 ror-i32 ror-i64 rbit clz rev rev32 neg-r mvn-r
       cset csel csinc csinv csneg adr-lbl adr-lbl-add adr-ldr-x fmov-xd fmov-xs fcvtzs-xd
@@ -1414,7 +1414,7 @@
         add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
         and-r bic-r orr-r eor-r orn-r
         and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
-        mul smulh umulh sdiv udiv lslv lsrv asrv rorv rorv32
+        mul smulh umulh sdiv udiv udiv32 lslv lsrv asrv rorv rorv32
         csel csinc csinv csneg
         ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx
         stlxr-x stlxr-w stlxr-h stlxr-b)
@@ -1498,7 +1498,7 @@
         and-r bic-r orr-r eor-r orn-r
         and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
         and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
-        mul smulh umulh sdiv udiv madd msub lslv lsrv asrv rorv rorv32 ror-i32 ror-i64
+        mul smulh umulh sdiv udiv udiv32 madd msub lslv lsrv asrv rorv rorv32 ror-i32 ror-i64
         ubfm sbfm rbit clz rev rev32 neg-r mvn-r
         cset csel csinc csinv csneg adr-lbl adr-lbl-add adr-ldr-x
         fmov-xd fmov-xs fcvtzs-xd
