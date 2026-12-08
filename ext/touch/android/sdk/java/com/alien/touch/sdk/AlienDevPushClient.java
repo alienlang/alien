@@ -19,16 +19,34 @@ import com.alien.touch.AmProtocol;
 import java.io.BufferedInputStream;
 import java.io.Closeable;
 import java.io.EOFException;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Arrays;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Dev-only persistent AMDV v1 TCP push client for Android over adb reverse.
- * Reads little-endian 17-byte AMDV frames on a background thread and dispatches
- * payloads onto the Android main Looper without polling.
+ * Dev-only persistent AMDV v2 TCP push client for Android over adb reverse.
+ * Proves the push hub's 32-byte session key (the file touch_dev_daemon --key-out
+ * writes) in an HMAC-SHA256 handshake, verifies the tag after every little-endian
+ * 17-byte AMDV frame on a background thread, and dispatches payloads onto the
+ * Android main Looper without polling. Any other process listening on the port
+ * cannot feed it code or gesture replays: a bad tag drops the connection, and so
+ * does a peer that has not sent a verified frame within 5 s of the connect, so a
+ * listener that stalls the handshake cannot hold the client off the real hub. On
+ * reconnect it resumes from the last frame it received, so the hub replays what
+ * it missed or sends the newest full image. The reconnect backoff restarts only
+ * after a verified frame.
  */
 public final class AlienDevPushClient implements Closeable {
     public static final int AMDV_MAGIC = 0x56444D41;
@@ -40,10 +58,20 @@ public final class AlienDevPushClient implements Closeable {
     public static final int KIND_DIAG_ERR = 3;
     public static final int KIND_REPLAY_AMBC = 4;
     public static final int KIND_PING = 5;
+    public static final int KIND_HELLO = 6;
+    public static final int KIND_AUTH = 7;
+    public static final int AMDV_VERSION = 2;
+    public static final int KEY_BYTES = 32;
+    public static final int TAG_BYTES = 32;
+    private static final int HELLO_BYTES = 44;
+    private static final int AUTH_BYTES = 72;
 
     private static final String LOOPBACK_HOST = "127.0.0.1";
     private static final String HUD_TAG = "alien_dev_error_hud";
     private static final int CONNECT_TIMEOUT_MS = 1500;
+    /* Budget from the connect to the first verified frame (HELLO, AUTH and the first catch-up frame). The hub
+     * itself drops a client that has not authenticated within 2 s or caught up within 3 s. */
+    private static final int HANDSHAKE_TIMEOUT_MS = 5000;
     private static final int INITIAL_BACKOFF_MS = 100;
     private static final int MAX_BACKOFF_MS = 2000;
 
@@ -148,22 +176,133 @@ public final class AlienDevPushClient implements Closeable {
         }
     }
 
+    /**
+     * One authenticated AMDV v2 connection. The handshake answers the hub's HELLO with
+     * HMAC(key, "AMDV2 auth" || hub nonce || client nonce || session id || resume seq);
+     * every later frame must carry HMAC(Kc, counter || header || SHA-256(payload)) with
+     * Kc = HMAC(key, "AMDV2 conn" || hub nonce || client nonce), so frames from another
+     * connection, out of order or replayed fail too.
+     */
+    public static final class Session {
+        /** The hub's session id from HELLO; a resume point is only meaningful within it. */
+        public final byte[] sessionId;
+        private final byte[] frameKey;
+        private long counter;
+
+        private Session(byte[] sessionId, byte[] frameKey) {
+            this.sessionId = sessionId;
+            this.frameKey = frameKey;
+        }
+
+        /**
+         * Reads HELLO and writes AUTH. {@code syncedSessionId} is the session the client
+         * already holds frames from (null when it holds none) and {@code resumeSeq} the last
+         * frame it received there; the hub replays what follows or sends its newest image.
+         */
+        public static Session handshake(InputStream in, OutputStream out, byte[] key, byte[] syncedSessionId,
+                                        long resumeSeq, SecureRandom rng) throws IOException {
+            byte[] hello = new byte[AMDV_HEADER_BYTES + HELLO_BYTES];
+            readFully(in, hello, 0, hello.length);
+            if (readI32LE(hello, 0) != AMDV_MAGIC || (hello[4] & 0xFF) != KIND_HELLO
+                || readI32LE(hello, 13) != HELLO_BYTES || readI32LE(hello, AMDV_HEADER_BYTES) != AMDV_VERSION) {
+                throw new IOException("peer is not an AMDV v2 push hub");
+            }
+            byte[] sid = Arrays.copyOfRange(hello, 21, 29);
+            byte[] nonceH = Arrays.copyOfRange(hello, 29, 61);
+            byte[] nonceC = new byte[32];
+            rng.nextBytes(nonceC);
+            byte[] prev = syncedSessionId == null ? new byte[8] : syncedSessionId;
+            long resume = syncedSessionId == null ? 0L : resumeSeq;
+            byte[] auth = new byte[AMDV_HEADER_BYTES + AUTH_BYTES];
+            writeI32LE(auth, 0, AMDV_MAGIC);
+            auth[4] = (byte) KIND_AUTH;
+            writeI64LE(auth, 5, resume);
+            writeI32LE(auth, 13, AUTH_BYTES);
+            System.arraycopy(nonceC, 0, auth, 17, 32);
+            System.arraycopy(prev, 0, auth, 49, 8);
+            System.arraycopy(authMac(key, nonceH, nonceC, prev, resume), 0, auth, 57, 32);
+            out.write(auth);
+            out.flush();
+            return new Session(sid, connKey(key, nonceH, nonceC));
+        }
+
+        /** Next verified frame, or null on clean EOF before a header; throws on a bad tag. */
+        public Frame readFrame(InputStream in) throws IOException {
+            byte[] hdr = new byte[AMDV_HEADER_BYTES];
+            Frame frame = AlienDevPushClient.readFrame(in, hdr);
+            if (frame == null) {
+                return null;
+            }
+            byte[] tag = new byte[TAG_BYTES];
+            readFully(in, tag, 0, TAG_BYTES);
+            if (!MessageDigest.isEqual(tag, frameTag(frameKey, counter, hdr, frame.payload))) {
+                throw new IOException("AMDV frame tag mismatch");
+            }
+            counter++;
+            return frame;
+        }
+    }
+
+    /** AUTH proof under the session key. */
+    public static byte[] authMac(byte[] key, byte[] nonceH, byte[] nonceC, byte[] sessionId, long resumeSeq) {
+        byte[] seq = new byte[8];
+        writeI64LE(seq, 0, resumeSeq);
+        return hmac(key, "AMDV2 auth".getBytes(StandardCharsets.US_ASCII), nonceH, nonceC, sessionId, seq);
+    }
+
+    /** Per-connection frame key. */
+    public static byte[] connKey(byte[] key, byte[] nonceH, byte[] nonceC) {
+        return hmac(key, "AMDV2 conn".getBytes(StandardCharsets.US_ASCII), nonceH, nonceC);
+    }
+
+    /** Tag of the {@code counter}-th frame on a connection. */
+    public static byte[] frameTag(byte[] frameKey, long counter, byte[] header, byte[] payload) {
+        byte[] ctr = new byte[8];
+        writeI64LE(ctr, 0, counter);
+        try {
+            return hmac(frameKey, ctr, header, MessageDigest.getInstance("SHA-256").digest(payload));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    private static byte[] hmac(byte[] key, byte[]... parts) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            for (byte[] part : parts) {
+                mac.update(part);
+            }
+            return mac.doFinal();
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("HmacSHA256 unavailable", e);
+        }
+    }
+
     private final int port;
+    private final byte[] key;
     private final Listener listener;
     private final Handler mainHandler;
     private final Object lock = new Object();
+    private final SecureRandom rng = new SecureRandom();
 
     private Thread worker;
     private Socket activeSocket;
     private volatile boolean closed = false;
+    /* Worker-thread resume state: the hub session frames came from and the last frame's seq. */
+    private byte[] syncedSessionId;
+    private long lastSeq;
 
-    public AlienDevPushClient(int port, Listener listener) {
-        this(port, listener, new Handler(Looper.getMainLooper()));
+    public AlienDevPushClient(int port, byte[] key, Listener listener) {
+        this(port, key, listener, new Handler(Looper.getMainLooper()));
     }
 
-    public AlienDevPushClient(int port, Listener listener, Handler dispatchHandler) {
+    public AlienDevPushClient(int port, byte[] key, Listener listener, Handler dispatchHandler) {
         if (port <= 0 || port > 65535) {
             throw new IllegalArgumentException("invalid port: " + port);
+        }
+        if (key == null || key.length != KEY_BYTES) {
+            throw new IllegalArgumentException("push key must be " + KEY_BYTES + " bytes");
         }
         if (listener == null) {
             throw new IllegalArgumentException("listener must not be null");
@@ -172,6 +311,7 @@ public final class AlienDevPushClient implements Closeable {
             throw new IllegalArgumentException("dispatchHandler must not be null");
         }
         this.port = port;
+        this.key = key.clone();
         this.listener = listener;
         this.mainHandler = dispatchHandler;
     }
@@ -236,12 +376,23 @@ public final class AlienDevPushClient implements Closeable {
                 }
                 sock.connect(new InetSocketAddress(LOOPBACK_HOST, port), CONNECT_TIMEOUT_MS);
                 sock.setTcpNoDelay(true);
-                backoffMs = INITIAL_BACKOFF_MS;
-                InputStream in = new BufferedInputStream(sock.getInputStream(), 8192);
+                HandshakeDeadline deadline = new HandshakeDeadline(sock, HANDSHAKE_TIMEOUT_MS);
+                InputStream in = new BufferedInputStream(deadline, 8192);
+                Session session = Session.handshake(in, sock.getOutputStream(), key, syncedSessionId, lastSeq, rng);
                 while (!closed) {
-                    Frame frame = readFrame(in);
+                    Frame frame = session.readFrame(in);
                     if (frame == null) {
                         break;
+                    }
+                    if (deadline.armed()) {
+                        // The first verified frame proves the peer holds the key: later frames may be
+                        // minutes apart, and only now does the reconnect backoff start over.
+                        deadline.disarm();
+                        backoffMs = INITIAL_BACKOFF_MS;
+                    }
+                    if (frame.kind != KIND_PING) {
+                        syncedSessionId = session.sessionId;
+                        lastSeq = frame.seq;
                     }
                     dispatchFrame(frame);
                 }
@@ -271,6 +422,55 @@ public final class AlienDevPushClient implements Closeable {
                 }
             }
             backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
+        }
+    }
+
+    /**
+     * Socket input with one deadline for everything read before the first verified frame: each read
+     * may block only for the time left, so a peer that sends nothing, or one byte at a time, gives up
+     * the connection when the budget runs out. disarm() lifts it once the peer has proven the key.
+     */
+    private static final class HandshakeDeadline extends FilterInputStream {
+        private final Socket sock;
+        private final long deadlineNs;
+        private boolean armed = true;
+
+        HandshakeDeadline(Socket sock, int budgetMs) throws IOException {
+            super(sock.getInputStream());
+            this.sock = sock;
+            this.deadlineNs = System.nanoTime() + budgetMs * 1000000L;
+        }
+
+        boolean armed() {
+            return armed;
+        }
+
+        void disarm() throws IOException {
+            armed = false;
+            sock.setSoTimeout(0);
+        }
+
+        private void bound() throws IOException {
+            if (!armed) {
+                return;
+            }
+            long leftMs = (deadlineNs - System.nanoTime()) / 1000000L;
+            if (leftMs <= 0) {
+                throw new SocketTimeoutException("no verified AMDV frame within " + HANDSHAKE_TIMEOUT_MS + " ms");
+            }
+            sock.setSoTimeout((int) leftMs);
+        }
+
+        @Override
+        public int read() throws IOException {
+            bound();
+            return super.read();
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            bound();
+            return super.read(b, off, len);
         }
     }
 
@@ -307,11 +507,15 @@ public final class AlienDevPushClient implements Closeable {
     }
 
     /**
-     * Reads one AMDV v1 frame from the stream, returning null on clean EOF
-     * before the first header byte.
+     * Reads one AMDV frame header and payload (no tag) from the stream, returning
+     * null on clean EOF before the first header byte. The client itself only reads
+     * through {@link Session#readFrame}, which also verifies the tag.
      */
     public static Frame readFrame(InputStream in) throws IOException {
-        byte[] hdr = new byte[AMDV_HEADER_BYTES];
+        return readFrame(in, new byte[AMDV_HEADER_BYTES]);
+    }
+
+    private static Frame readFrame(InputStream in, byte[] hdr) throws IOException {
         int first = in.read();
         if (first < 0) {
             return null;
