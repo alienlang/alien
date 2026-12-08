@@ -2097,12 +2097,12 @@ func acrTlsServerCfgOpts(certDer string, key string, opts map[AlSym]string) *TLS
 		return nil
 	} else {
 		tkey := func() any {
-			if (!alTruthy(tkOn)) {
+			if ((!alTruthy(tkOn)) || (!(roots == nil))) {
 				return ""
 			} else if (!(alEqual(tkRaw, ""))) {
 				return hmacSha256(
 					tlsPskTicketKey32(tkRaw),
-					alCat("alien-tls13-server-scope-v1", bytesU32Be(tlife), certDer),
+					alCat("alien-tls13-server-scope-v2", bytesU32Be(tlife), certDer),
 				)
 			} else {
 				return sysRandomBytes(32)

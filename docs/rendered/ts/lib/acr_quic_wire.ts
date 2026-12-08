@@ -661,22 +661,22 @@ export namespace acr_quic_wire {
     }
   }
 
-  /** Insert pn into descending disjoint ranges, merging neighbours; prefix holds ranges already passed. */
+  /** Insert pn into descending disjoint ranges, merging neighbours (overflow-safe at hi = 2^60 - 1). */
   export function rangesAddLoop(rs: readonly [bigint, bigint][], pn: bigint, prefix: readonly [bigint, bigint][]): readonly [bigint, bigint][] {
     if ((rs === null)) {
       return append(reverse(prefix), [cons(pn, pn)]);
     } else {
       const hi = head(rs)[0];
       const lo = head(rs)[1];
-      if ((pn > al_wrap((hi + 1n)))) {
+      if (((pn > hi) && (al_wrap((pn - hi)) > 1n))) {
         return append(reverse(prefix), cons(cons(pn, pn), rs));
-      } else if ((pn === al_wrap((hi + 1n)))) {
+      } else if (((pn > hi) && (al_wrap((pn - hi)) === 1n))) {
         return append(reverse(prefix), cons(cons(pn, lo), tail(rs)));
       } else if ((pn >= lo)) {
         return append(reverse(prefix), rs);
-      } else if ((pn === al_wrap((lo - 1n)))) {
+      } else if ((al_wrap((lo - pn)) === 1n)) {
         const rest = tail(rs);
-        if (((!(rest === null)) && (head(head(rest)) === al_wrap((pn - 1n))))) {
+        if (((!(rest === null)) && (pn > head(head(rest))) && (al_wrap((pn - head(head(rest)))) === 1n))) {
           return append(reverse(prefix), cons(cons(hi, tail(head(rest))), tail(rest)));
         } else {
           return append(reverse(prefix), cons(cons(hi, pn), rest));

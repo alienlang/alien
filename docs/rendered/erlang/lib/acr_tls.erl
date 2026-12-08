@@ -2145,12 +2145,12 @@ acr_tls_server_cfg_opts(CertDer, Key, Opts) ->
         (al_truthy(TkOn) andalso ((Tlife =< 0) orelse (Tlife > 604800)))) of
         true -> nil;
         false ->
-            Tkey = case (not al_truthy(TkOn)) of
+            Tkey = case ((not al_truthy(TkOn)) orelse (not (Roots =:= nil orelse Roots =:= []))) of
                 true -> "";
                 false -> case (not (TkRaw =:= "")) of
                     true -> hmac_sha256(
                         tls_psk_ticket_key_32(TkRaw),
-                        ("alien-tls13-server-scope-v1" ++ bytes_u32_be(Tlife) ++ CertDer)
+                        ("alien-tls13-server-scope-v2" ++ bytes_u32_be(Tlife) ++ CertDer)
                     );
                     false -> sys_random_bytes(32)
                 end

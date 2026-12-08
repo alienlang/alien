@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 55 fns, 8 structs | 9 effectful]
+// [Alien pure view (js) | 57 fns, 8 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -42,7 +42,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_quic_tx
 
-// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
 // import acr_net as net
 
@@ -256,6 +256,16 @@ function acr_quic_tx__kuCanInitiate(ku, largestAcked) {
       )
       : null
   );
+}
+
+/** Discard previous-phase 1-RTT receive keys once the 3-PTO reordering window expires (RFC 9001 Section 6.5). */
+/** @param {AcrQuicTx__QKeyUp} ku @returns {AcrQuicTx__QKeyUp} */
+function acr_quic_tx__kuClearPrev(ku) {
+  if ((al_len(acr_quic_tx__qkeyupPrevRxKey(ku)) === 0n)) {
+    return ku;
+  } else {
+    return acr_quic_tx__qkeyupWithPrevRxIv(acr_quic_tx__qkeyupWithPrevRxKey(ku, ""), "");
+  }
 }
 
 /**
@@ -633,16 +643,16 @@ class AcrQuicTx__StreamPartRes {
   }
 }
 
-/** Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2). */
+/** Implicitly open peer streams of one type with indices from..to in O(n) via reversed accumulation (RFC 9000 3.2). */
 // local
-/** @param {boolean} cl @param {boolean} uni @param {bigint} from @param {bigint} to_2 @param {bigint} msd @param {ReadonlyMap<bigint, w.Qstream>} sm @param {readonly bigint[]} ns @param {w.Qflow} fl @returns {AcrQuicTx__StreamPartRes} */
-function acr_quic_tx__openPeerLoop(cl, uni, from, to_2, msd, sm, ns, fl) {
+/** @param {boolean} cl @param {boolean} uni @param {bigint} from @param {bigint} to_2 @param {bigint} msd @param {ReadonlyMap<bigint, w.Qstream>} sm @param {readonly bigint[]} acc @param {readonly bigint[]} ns @param {w.Qflow} fl @returns {AcrQuicTx__StreamPartRes} */
+function acr_quic_tx__openPeerAcc(cl, uni, from, to_2, msd, sm, acc, ns, fl) {
   if ((from > to_2)) {
     return acr_quic_tx__makeStreampartres(
       -1n,
       "",
       sm,
-      ns,
+      append(ns, reverse(acc)),
       (
         al_truthy(uni)
           ? w.qflowWithPeerUniCount(fl, al_wrap((to_2 + 1n)))
@@ -652,8 +662,15 @@ function acr_quic_tx__openPeerLoop(cl, uni, from, to_2, msd, sm, ns, fl) {
   } else {
     const sid = al_wrap((al_wrap((from * 4n)) + al_wrap(((al_truthy(cl) ? 1n : 0n) + (al_truthy(uni) ? 2n : 0n)))));
     const st = w.newStream(sid, (al_truthy(uni) ? 0n : w.qflowPeerSdBl(fl)), msd);
-    return acr_quic_tx__openPeerLoop(cl, uni, al_wrap((from + 1n)), to_2, msd, mapPut(sm, sid, st), append(ns, [sid]), fl);
+    return acr_quic_tx__openPeerAcc(cl, uni, al_wrap((from + 1n)), to_2, msd, mapPut(sm, sid, st), cons(sid, acc), ns, fl);
   }
+}
+
+/** Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2). */
+// local
+/** @param {boolean} cl @param {boolean} uni @param {bigint} from @param {bigint} to_2 @param {bigint} msd @param {ReadonlyMap<bigint, w.Qstream>} sm @param {readonly bigint[]} ns @param {w.Qflow} fl @returns {AcrQuicTx__StreamPartRes} */
+function acr_quic_tx__openPeerLoop(cl, uni, from, to_2, msd, sm, ns, fl) {
+  return acr_quic_tx__openPeerAcc(cl, uni, from, to_2, msd, sm, null, ns, fl);
 }
 
 /**

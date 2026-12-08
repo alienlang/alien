@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 55 fns, 8 structs | 9 effectful]
+// [Alien pure view (go) | 57 fns, 8 structs | 9 effectful]
 package acr_quic_tx
 
 // Alien semantics helpers used below
@@ -137,7 +137,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_quic_tx
 
-// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
 // import acr_net as net
 
@@ -331,6 +331,15 @@ func kuCanInitiate(ku QKeyUp, largestAcked int64) bool {
 		(qkeyupTxPhase(ku) == qkeyupRxPhase(ku)) &&
 		(qkeyupFirstTxPn(ku) >= 0) &&
 		(largestAcked >= qkeyupFirstTxPn(ku)))
+}
+
+// Discard previous-phase 1-RTT receive keys once the 3-PTO reordering window expires (RFC 9001 Section 6.5).
+func kuClearPrev(ku QKeyUp) QKeyUp {
+	if (alLen(qkeyupPrevRxKey(ku)) == 0) {
+		return ku
+	} else {
+		return qkeyupWithPrevRxIv(qkeyupWithPrevRxKey(ku, ""), "")
+	}
 }
 
 // Derive (key . iv) for a rotated 1-RTT application secret under its hash (HKDF-SHA384 for a 48-byte
@@ -678,15 +687,15 @@ func makeStreampartres(err int64, msg string, streams map[int64]w.Qstream, new [
 	return StreamPartRes{Err: err, Msg: msg, Streams: streams, New: new, Flow: flow}
 }
 
-// Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+// Implicitly open peer streams of one type with indices from..to in O(n) via reversed accumulation (RFC 9000 3.2).
 // local
-func openPeerLoop(cl bool, uni bool, from int64, to_2 int64, msd int64, sm map[int64]w.Qstream, ns []int64, fl w.Qflow) StreamPartRes {
+func openPeerAcc(cl bool, uni bool, from int64, to_2 int64, msd int64, sm map[int64]w.Qstream, acc []int64, ns []int64, fl w.Qflow) StreamPartRes {
 	if (from > to_2) {
 		return makeStreampartres(
 			-1,
 			"",
 			sm,
-			ns,
+			append(ns, reverse(acc)),
 			func() any { if alTruthy(uni) { return w.qflowWithPeerUniCount(fl, alWrap((to_2 + 1))) }; return w.qflowWithPeerBidiCount(fl, alWrap((to_2 + 1))) }(),
 		)
 	} else {
@@ -696,17 +705,24 @@ func openPeerLoop(cl bool, uni bool, from int64, to_2 int64, msd int64, sm map[i
 			func() any { if alTruthy(uni) { return 0 }; return w.qflowPeerSdBl(fl) }(),
 			msd,
 		)
-		return openPeerLoop(
+		return openPeerAcc(
 			cl,
 			uni,
 			alWrap((from + 1)),
 			to_2,
 			msd,
 			alPut(sm, sid, st),
-			append(ns, []any{sid}),
+			alCons(sid, acc),
+			ns,
 			fl,
 		)
 	}
+}
+
+// Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+// local
+func openPeerLoop(cl bool, uni bool, from int64, to_2 int64, msd int64, sm map[int64]w.Qstream, ns []int64, fl w.Qflow) StreamPartRes {
+	return openPeerAcc(cl, uni, from, to_2, msd, sm, nil, ns, fl)
 }
 
 // Validate a receive-side (send-side = nil) or send-side (send-side = t) stream frame,

@@ -126,18 +126,19 @@ def acr_grpc_tls__tls_dir_rotate(d: AcrGrpcTls__GrpcTlsDir) -> AcrGrpcTls__GrpcT
     nx = tpq.tls_next_traffic(acr_grpc_tls__grpctlsdir_secret(d), acr_grpc_tls__grpctlsdir_key(d))
     return acr_grpc_tls__make_grpctlsdir(al_at(nx, 0), al_at(nx, 1), al_at(nx, 2), 0, 0)
 
-# XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
+# XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups.
 # local
-def acr_grpc_tls__tls_nonce_xor(iv: str, seq: str, i: int, acc: list[str]) -> str:
-    if (i < 0):
-        return bytes_concat(acc)
+# !unique: sb: !strbuf
+def acr_grpc_tls__tls_nonce_xor(iv: str, seq: str, i: int, sb: Strbuf) -> str:
+    if (i >= 12):
+        return strbuf_to_str(sb)
     else:
-        return acr_grpc_tls__tls_nonce_xor(iv, seq, al_wrap((i - 1)), cons(bytes_byte((al_at(iv, i) ^ al_at(seq, i))), acc))
+        return acr_grpc_tls__tls_nonce_xor(iv, seq, al_wrap((i + 1)), strbuf_push_byte_bang(sb, (al_at(iv, i) ^ al_at(seq, i))))
 
 # Derive the nonce from the current direction's record sequence.
 # local
 def acr_grpc_tls__tls_dir_nonce(d: AcrGrpcTls__GrpcTlsDir) -> str:
-    return acr_grpc_tls__tls_nonce_xor(acr_grpc_tls__grpctlsdir_iv(d), (gc.u32_be(0) + gc.u32_be(acr_grpc_tls__grpctlsdir_seq_hi(d)) + gc.u32_be(acr_grpc_tls__grpctlsdir_seq_lo(d))), 11, None)
+    return acr_grpc_tls__tls_nonce_xor(acr_grpc_tls__grpctlsdir_iv(d), (gc.u32_be(0) + gc.u32_be(acr_grpc_tls__grpctlsdir_seq_hi(d)) + gc.u32_be(acr_grpc_tls__grpctlsdir_seq_lo(d))), 0, strbuf_new(12))
 
 # Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
 # !caps: !io
