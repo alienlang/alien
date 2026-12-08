@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 50 fns, 0 structs | 22 effectful]
-// effects: sys-exec=11
+// [Alien pure view (rust) | 55 fns, 0 structs | 26 effectful]
+// effects: sys-exec=15
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -72,6 +72,8 @@ fn xar_t18_st_no_markers_p(out: String) -> bool {
             out,
             "__xar_t18_kind",
             "__xar_t18_as",
+            "__xar_t18_sym_kind",
+            "__xar_t18_sym_as",
             "__xar_t18_map_has",
             "__xar_t18_map_get",
             "__xar_t18_map_size",
@@ -1031,6 +1033,181 @@ fn xar_t18_st_review_run(td: Val, is312: bool) -> bool {
     )
 }
 
+/// Positive fixture exercising str-disjoint `sym` type patterns across unions, bool `t`, and i64 newtypes.
+// local
+fn xar_t18_st_sk_sym_src() -> String {
+    concat("(type JobReq (record (:kind str) (:path str) (:timeout :opt i64)))\n", "(type EventPayload (or i64 sym (? JobReq)))\n", "(type BoolOrSym (or bool sym))\n", "(newtype Score i64)\n", "(type ScoreOrSym (or Score sym))\n", "(def describe-payload ((v EventPayload)) -> i64\n", "  (match v (nil 0) ((: n i64) n) ((: tag sym) (len (str tag))) ((record (:path p) &open) 99)))\n", "(def bool-or-sym ((v BoolOrSym)) -> i64\n", "  (match v ((: tag sym) (len (str tag))) (_ 0)))\n", "(def score-or-sym ((v ScoreOrSym)) -> i64\n", "  (match v ((: tag sym) (len (str tag))) (_ 0)))\n")
+}
+
+/// Compile and execute the str-disjoint `sym` Swift fixture when `swiftc` is present, else emit `[SKIP]`.
+// local
+// !caps: (!io !fs !exec)
+fn xar_t18_st_run_swift_sym(td: Val, code: String) -> bool {
+    let swb = xar_which_cached("swiftc", td);
+    if (swb == "") {
+        xar_skip("swiftc", "t18_swift_sym swift build+run", concat(td, "/x"));
+        true
+    } else {
+        let p = xar_path_join(td, "t18_swift_sym.swift");
+        let bin = xar_path_join(td, "t18_swift_sym");
+        let tail_2 = concat("\nprint([describePayload(nil), describePayload(Int64(17)), describePayload(\"hello\"), ", "describePayload([\":path\": \"/jobs\"]), boolOrSym(true), boolOrSym(false), ", "boolOrSym(\"abc\"), scoreOrSym(\"xy\"), scoreOrSym(Score(val: 7))]", ".map { String($0) }.joined(separator: \"|\"))\n");
+        let _w = write_file(p, concat(code, tail_2));
+        let r = sys_exec(vec![swb, p, "-o", bin], "");
+        let run = (if (head(r) == 0) { sys_exec(vec![bin], "") } else { r });
+        xar_safe_unlink(p);
+        xar_safe_unlink(bin);
+        ((head(run) == 0) && (xar_trim(head(tail(run))) == "0|17|5|99|1|0|3|2|0"))
+    }
+}
+
+/// Compile and execute the str-disjoint `sym` Kotlin fixture when `kotlinc` and `java` are present, else `[SKIP]`.
+// local
+// !caps: (!io !fs !exec)
+fn xar_t18_st_run_kotlin_sym(td: Val, code: String) -> bool {
+    let ktb = xar_which_cached("kotlinc", td);
+    let java = xar_which_cached("java", td);
+    if (ktb == "") {
+        xar_skip("kotlinc", "t18_kotlin_sym kotlin build+run", concat(td, "/x"));
+        true
+    } else if (java == "") {
+        xar_skip("java", "t18_kotlin_sym kotlin build+run", concat(td, "/x"));
+        true
+    } else {
+        let p = xar_path_join(td, "t18_kotlin_sym.kt");
+        let jar = xar_path_join(td, "t18_kotlin_sym.jar");
+        let tail_2 = concat("\nfun main() { println(listOf(describePayload(null), describePayload(17L), ", "describePayload(\"hello\"), describePayload(mapOf(\":path\" to \"/jobs\")), ", "boolOrSym(true), boolOrSym(false), boolOrSym(\"abc\"), ", "scoreOrSym(\"xy\"), scoreOrSym(Score(7L))).joinToString(\"|\")) }\n");
+        let _w = write_file(p, concat(code, tail_2));
+        let r = sys_exec(vec![ktb, p, "-include-runtime", "-d", jar], "");
+        let run = (if (head(r) == 0) { sys_exec(vec![java, "-jar", jar], "") } else { r });
+        xar_safe_unlink(p);
+        xar_safe_unlink(jar);
+        ((head(run) == 0) && (xar_trim(head(tail(run))) == "0|17|5|99|1|0|3|2|0"))
+    }
+}
+
+/// Verify fail-closed rejection of `sym` patterns on potentially `str`-inhabited scrutinees in Swift and Kotlin.
+// local
+// !caps: !try
+fn xar_t18_st_sk_sym_fail_closed() -> bool {
+    let s_or = "(def f ((v (or str sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n";
+    let s_unt = "(def f (v) (match v ((: tag sym) (len (str tag))) (_ 0)))\n";
+    let s_nt = "(newtype S str)\n(def f ((v (or S sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n";
+    let s_any = "(def f ((v any)) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n";
+    let s_tv = "(struct T (x i64))\n(def (f T) ((v (or T sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n";
+    let s_sh = "(struct S (x i64))\n(module M (newtype S str) (def f ((v (or S sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0))))\n";
+    let sw_msg = "render: type pattern sym is not supported in swift";
+    let kt_msg = "render: type pattern sym is not supported in kotlin";
+    if al_truthy(&(xar_t18_st_diag_all(s_or, vec!["swift"], sw_msg))) {
+        if al_truthy(&(xar_t18_st_diag_all(s_or, vec!["kotlin"], kt_msg))) {
+            if al_truthy(&(xar_t18_st_diag_all(s_unt, vec!["swift"], sw_msg))) {
+                if al_truthy(&(xar_t18_st_diag_all(s_unt, vec!["kotlin"], kt_msg))) {
+                    if al_truthy(&(xar_t18_st_diag_all(s_nt, vec!["swift"], sw_msg))) {
+                        if al_truthy(&(xar_t18_st_diag_all(s_nt, vec!["kotlin"], kt_msg))) {
+                            if al_truthy(&(xar_t18_st_diag_all(s_any, vec!["swift"], sw_msg))) {
+                                if al_truthy(&(xar_t18_st_diag_all(s_any, vec!["kotlin"], kt_msg))) {
+                                    if al_truthy(&(xar_t18_st_diag_all(s_tv, vec!["swift"], sw_msg))) {
+                                        if al_truthy(&(xar_t18_st_diag_all(s_tv, vec!["kotlin"], kt_msg))) {
+                                            if al_truthy(&(xar_t18_st_diag_all(s_sh, vec!["swift"], sw_msg))) {
+                                                xar_t18_st_diag_all(s_sh, vec!["kotlin"], kt_msg)
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Self-test 9: Swift/Kotlin str-disjoint `sym` patterns render cleanly and fail closed whenever `str` is possible.
+// local
+// !caps: (!io !fs !exec !try)
+fn xar_t18_st_sk_sym_disjoint(td: Val) -> bool {
+    let src = xar_t18_st_sk_sym_src();
+    let (sw_ok, sw_out) = xar_t18_st_try_render(src, "swift");
+    let (kt_ok, kt_out) = xar_t18_st_try_render(src, "kotlin");
+    let sw_shape = if al_truthy(&(sw_ok)) {
+        if al_truthy(&(xar_t18_st_no_markers_p(sw_out))) {
+            if al_truthy(&(xar_st_sk_balanced_p(sw_out))) {
+                if al_truthy(&(xar_str_contains_p(sw_out, "if v is String { return true }; if let b = v as? Bool { return b }"))) {
+                    xar_str_contains_p(sw_out, "if let b = x as? Bool, b { return \"t\" }")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let kt_shape = if al_truthy(&(kt_ok)) {
+        if al_truthy(&(xar_t18_st_no_markers_p(kt_out))) {
+            if al_truthy(&(xar_st_sk_balanced_p(kt_out))) {
+                if al_truthy(&(xar_str_contains_p(kt_out, "_x is String || _x == true"))) {
+                    xar_str_contains_p(kt_out, "is String -> _x; true -> \"t\"")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let sw_run = (if al_truthy(&(sw_shape)) { xar_t18_st_run_swift_sym(td, sw_out) } else { None });
+    let kt_run = (if al_truthy(&(kt_shape)) { xar_t18_st_run_kotlin_sym(td, kt_out) } else { None });
+    let fc_ok = xar_t18_st_sk_sym_fail_closed();
+    let ok = if al_truthy(&(sw_shape)) {
+        if al_truthy(&(kt_shape)) {
+            (if al_truthy(&(sw_run)) { (if al_truthy(&(kt_run)) { fc_ok } else { None }) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    xar_st_report(
+        "t18-sk-sym-disjoint",
+        ok,
+        if al_truthy(&(ok)) {
+            "Swift/Kotlin str-disjoint sym pattern (EventPayload, bool t, i64 newtype) renders cleanly; str/untyped/newtype-str/any/tvar fail closed"
+        } else {
+            xar_st_m_flags("sw"(sw_shape), "kt"(kt_shape), "sw-run"(sw_run), "kt-run"(kt_run), "fc"(fc_ok))
+        }
+    )
+}
+
 /// Run all Wave-T18 Pillar A renderer self-tests across all 10 targets (hook into `xar-st-run-one`).
 // !caps: (!io !fs !exec !try)
 pub fn xar_st_t18(td: Val) -> bool {
@@ -1044,12 +1221,17 @@ pub fn xar_st_t18(td: Val) -> bool {
     let ok6 = xar_t18_st_compact_diags();
     let ok7 = xar_t18_st_review_run(td, is312);
     let ok8 = xar_t18_st_native_review(td);
+    let ok9 = xar_t18_st_sk_sym_disjoint(td);
     if al_truthy(&(ok1)) {
         if al_truthy(&(ok2)) {
             if al_truthy(&(ok3)) {
                 if al_truthy(&(ok4)) {
                     if al_truthy(&(ok5)) {
-                        (if al_truthy(&(ok6)) { (if al_truthy(&(ok7)) { ok8 } else { None }) } else { None })
+                        if al_truthy(&(ok6)) {
+                            (if al_truthy(&(ok7)) { (if al_truthy(&(ok8)) { ok9 } else { None }) } else { None })
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
