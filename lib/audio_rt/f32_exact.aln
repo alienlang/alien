@@ -21,7 +21,8 @@
   ;; The binary32 bit pattern (0 .. 2^32 - 1) of the f32 nearest to x.
   (def f32-bits ((x f64)) -> i64 (bytes-u32-at (strbuf-to-str (strbuf-push-f32! (strbuf-new 4) x)) 0))
 
-  ;; The f32 with bit pattern b (0 .. 2^32 - 1), as an f64.
+  ;; The f32 with bit pattern b (0 .. 2^32 - 1), as an f64. The value is preserved; a signaling NaN may come back
+  ;; quieted, which ADSP cannot observe.
   (def f32-of-bits ((b i64)) -> f64 (bytes-f32-at (bytes-u32 b) 0))
 
   ;; The binary64 bit pattern of x, 0 .. 2^64 - 1.
@@ -45,8 +46,8 @@
   ;; Correctly rounded f32 square root.
   (def f32-sqrt ((a f64)) -> f64 (f32-round (f64sqrt a)))
 
-  ;; True when x is neither infinite nor NaN.
-  (def- finite-p ((x f64)) -> bool (and (f64= x x) (f64< (f-abs x) 1.0e309)))
+  ;; True when x is neither infinite nor NaN (x - x is 0 exactly then).
+  (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
 
   ;; The f64 adjacent to s (nonzero, finite) in the direction of the sign of e: one step of the bit pattern.
   (def- step-toward ((s f64) (e f64)) -> f64
@@ -68,11 +69,13 @@
             (f32-round (step-toward s e))
             (f32-round s))))))
 
-  ;; IEEE negation (flips the sign of zeros and NaNs too).
-  (def f-neg ((x f64)) -> f64 (f64* -1.0 x))
+  ;; IEEE negation: the sign bit flipped (zeros and NaNs included).
+  (def f-neg ((x f64)) -> f64
+    (let ((u (f64->bits x))) (bits->f64 (if (>= u 9223372036854775808) (- u 9223372036854775808) (+ u 9223372036854775808)))))
 
-  ;; IEEE absolute value (clears the sign of zeros).
-  (def f-abs ((x f64)) -> f64 (if (or (f64< x 0.0) (= (mod (/ (f64->bits x) 9223372036854775808) 2) 1)) (f64* -1.0 x) x))
+  ;; IEEE absolute value: the sign bit cleared (zeros and NaNs included).
+  (def f-abs ((x f64)) -> f64
+    (let ((u (f64->bits x))) (if (>= u 9223372036854775808) (bits->f64 (- u 9223372036854775808)) x)))
 
   ;; The canonical quiet NaN (binary64 0x7FF8000000000000, which rounds to binary32 0x7FC00000).
   (def nan-c () -> f64 (bits->f64 9221120237041090560))
@@ -129,9 +132,13 @@
                (q2 (if (or (> r half) (and (= r half) (= (mod q 2) 1))) (+ q 1) q)))
           (* q2 unit)))))
 
-  ;; The exact integer n converted to the f32 nearest to it, rounded once with integer arithmetic.
+  ;; The exact integer n converted to the f32 nearest to it, rounded once with integer arithmetic (a magnitude
+  ;; that rounds to 2^128 or more is infinite).
   (def int-to-f32 ((n int)) -> f64
-    (if (< n 0) (f-neg (f64 (round-bits (- 0 n) 24))) (f64 (round-bits n 24))))
+    (let* ((m (if (< n 0) (- 0 n) n))
+           (r (round-bits m 24))
+           (v (if (>= r (pow2 128)) (f64/ 1.0 0.0) (f64 r))))
+      (if (< n 0) (f-neg v) v)))
 
   ;; The exact integer n converted to the f64 nearest to it, rounded once with integer arithmetic.
   (def int-to-f64 ((n int)) -> f64
