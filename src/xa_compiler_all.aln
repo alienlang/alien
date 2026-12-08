@@ -14186,6 +14186,151 @@
       (equal opstr "tailcall")
       (equal opstr "tailcall.u")))
 
+;; Module function an op charges at its effective mask: a direct call's callee, or the module function an h.clo.new
+;; packs (xa-air-v-clo-local) other than a (dyn Trait) thunk (whose packing charges nothing); nil for anything else.
+(def xa-air-v-eff-dep (opstr args fn-map)
+  (let* ((clo (equal opstr "h.clo.new"))
+         (cn (if (or clo (xa-air-v-call-op-p opstr)) (xa-air-v-callee-name args) nil)))
+    (if (and (stringp cn) (not (and clo (xa-air-v-dyn-thunk-p cn)))
+             (not (null (if clo (xa-air-v-clo-local cn fn-map) (xa-sb-get-val cn fn-map)))))
+      cn
+      nil)))
+
+;; True for an h.clo.new target name that never denotes a module function: a `__xa_b_*` builtin alias, which every
+;; backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
+;; map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
+(def xa-air-v-clo-builtin-name-p (name)
+  (or (string-eq-at name 0 "__xa_b_") (string-eq-at name 0 "__acr_b_")))
+
+;; Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
+;; closure name (xa-air-v-clo-builtin-name-p), even when a module function has that name.
+(def xa-air-v-clo-local (name fn-map)
+  (if (and (stringp name) (not (xa-air-v-clo-builtin-name-p name))) (xa-sb-get-val name fn-map) nil))
+
+;; Compiler-validated sibling signature `(arity rets caps)` an h.clo.new of `name` packs when it names neither a module
+;; function nor a builtin closure, or nil.
+(def xa-air-v-clo-ext (name fn-map)
+  (if (and (stringp name) (not (xa-air-v-clo-builtin-name-p name)) (null (xa-sb-get-val name fn-map)))
+    (xa-sb-get-val name (xa-sb-get-val 'xa-verify-extern-sigs fn-map))
+    nil))
+
+;; True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
+;; and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+(def xa-air-v-dyn-thunk-p (nm)
+  (and (stringp nm) (> (len nm) 10) (equal (sub nm 0 10) "__xat_dyn_")))
+
+;; True for a capability mask, a fixnum in 0..1023.
+(def xa-air-v-cap-mask-p (m)
+  (and (numberp m) (>= m 0) (<= m 1023)))
+
+;; Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
+;; copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
+(def xa-air-v-clo-decl-mask (opstr args fn-map)
+  (let* ((dep (if (equal opstr "h.clo.new") (xa-air-v-eff-dep opstr args fn-map) nil))
+         (d (if (null dep) nil (xa-air-fn-caps (xa-sb-get-val dep fn-map)))))
+    (if (xa-air-v-cap-mask-p d) d 0)))
+
+;; Capabilities an op's (cap ...) / (caps ...) attrs may name: the function's own, plus, once the module's effective
+;; masks are attached to `fn-map`, the declared caps of the module function an h.clo.new packs (xa-air-v-clo-decl-mask).
+;; Unknown names and bits beyond both still fail, and the target's effective mask is charged separately.
+(def xa-air-v-attr-allowed (opstr args fn-caps fn-map)
+  (if (and (equal opstr "h.clo.new") (xa-air-v-cap-mask-p fn-caps)
+           (not (null (xa-sb-get-val 'xa-verify-eff-caps fn-map))))
+    (fxor fn-caps (xa-air-v-clo-decl-mask opstr args fn-map))
+    fn-caps))
+
+;; Bits of the mask `req` that `allowed` does not grant (fs-rw also granting fs-ro, as xa-air-cap-allowed-p reads it).
+(def xa-air-v-cap-minus (req allowed)
+  (fx- req (fxand req (if (fx= (fxand allowed 4) 0) allowed (fxor allowed 2)))))
+
+;; The function map a module's functions are verified against, with an unprivileged module's effective capability masks
+;; (xa-air-v-eff-caps-map) attached; every module-level verifier entry builds it this way, so they agree.
+(def xa-air-v-attach-eff-caps (funcs fn-map priv-p)
+  (if priv-p fn-map (put fn-map 'xa-verify-eff-caps (xa-air-v-eff-caps-map funcs fn-map))))
+
+;; Mask a capability requirement charges (nil, a mask, a name or a list of them) OR'ed onto `acc`.
+(def xa-air-v-req-mask (req acc)
+  (cond
+    ((null req) acc)
+    ((pairp req) (xa-air-v-req-mask (cdr req) (fxor acc (xa-air-v-cap-atom-mask (car req)))))
+    (t (fxor acc (xa-air-v-cap-atom-mask req)))))
+
+;; Mask one capability (a mask or a name) charges; an unknown name or a nested list, which the verifier's own check
+;; rejects, charges all 10 bits.
+(def xa-air-v-cap-atom-mask (r)
+  (cond
+    ((numberp r) r)
+    ((pairp r) 1023)
+    (t (let ((b (xa-air-cap-bit (str r)))) (if (fx= b 0) 1023 b)))))
+
+;; Mask of the (cap ...) / (caps ...) attrs of an op, as the AIR verifier checks them, OR'ed onto `acc`.
+(def xa-air-v-attrs-req-mask (attrs acc)
+  (if (null attrs)
+    acc
+    (let ((a (car attrs)))
+      (xa-air-v-attrs-req-mask (cdr attrs)
+        (cond
+          ((not (pairp a)) acc)
+          ((and (equal (str (car a)) "cap") (pairp (cdr a))) (xa-air-v-req-mask (nth 1 a) acc))
+          ((equal (str (car a)) "caps") (xa-air-v-req-mask (cdr a) acc))
+          (t acc))))))
+
+;; Seed map of xa-air-v-eff-fp: the name of each `(name own . deps)` summary of `ss` to its own mask (OR'ed when a
+;; name repeats).
+(def xa-air-v-eff-seed (ss em)
+  (if (null ss)
+    em
+    (let ((s (car ss)))
+      (xa-air-v-eff-seed (cdr ss) (put em (car s) (fxor (if (has em (car s)) (get em (car s)) 0) (nth 1 s)))))))
+
+;; Least fixpoint of the capability summaries `ss` from the seed `em`: each mask grows by its dependencies' masks until a
+;; sweep changes none (masks only grow, so it ends); an unknown dependency charges all 10 bits.
+(def xa-air-v-eff-fp (ss em)
+  (let ((r (xa-air-v-eff-sweep ss em nil)))
+    (if (cdr r) (xa-air-v-eff-fp ss (car r)) (car r))))
+
+;; One sweep of xa-air-v-eff-fp over `ss`, returning `(em . changed)`.
+(def xa-air-v-eff-sweep (ss em chg)
+  (if (null ss)
+    (cons em chg)
+    (let* ((s (car ss))
+           (old (get em (car s)))
+           (new (xa-air-v-eff-deps-or (cdr (cdr s)) em old)))
+      (if (fx= new old)
+        (xa-air-v-eff-sweep (cdr ss) em chg)
+        (xa-air-v-eff-sweep (cdr ss) (put em (car s) new) t)))))
+
+;; `acc` OR'ed with the masks in `em` of the names `deps`.
+(def xa-air-v-eff-deps-or (deps em acc)
+  (if (null deps)
+    acc
+    (xa-air-v-eff-deps-or (cdr deps) em (fxor acc (if (has em (car deps)) (get em (car deps)) 1023)))))
+
+;; `(name own . deps)` summaries of `funcs` onto `acc`: own is the body's charges plus the declared !dyn, or the declared
+;; caps alone (every bit when not a mask) for a body with a direct call out of the module.
+(def xa-air-v-eff-summs (funcs fn-map acc)
+  (if (null funcs)
+    acc
+    (let* ((f (car funcs))
+           (d (xa-air-fn-caps f))
+           (bs (xa-air-fn-blocks f))
+           (s (if (numberp d) (xa-air-v-eff-blks bs 0 (xa-air-v-nblks bs) fn-map (cons (fxand d 256) nil)) 'unk)))
+      (xa-air-v-eff-summs (cdr funcs) fn-map
+        (cons (cons (xa-air-fn-name f) (if (eq s 'unk) (list (if (numberp d) d 1023)) s)) acc)))))
+
+;; Effective capability masks (name -> mask) of `funcs`, the least fixpoint the frontend's transitive inference
+;; (xa-fncap-fp-loop) computes: calling or packing a function that declares more than it uses needs only what it uses.
+(def xa-air-v-eff-caps-map (funcs fn-map)
+  (let ((ss (xa-air-v-eff-summs funcs fn-map nil)))
+    (xa-air-v-eff-fp ss (xa-air-v-eff-seed ss (map)))))
+
+;; Capability mask a call or closure of module function `name` (record `f`) needs: its effective mask when the module's
+;; xa-air-v-eff-caps-map is attached to `fn-map`, else its declared caps.
+(def xa-air-v-fn-eff-caps (name f fn-map)
+  (let* ((em (xa-sb-get-val 'xa-verify-eff-caps fn-map))
+         (m (if (and (not (null em)) (has em name)) (get em name) nil)))
+    (if (numberp m) m (xa-air-fn-caps f))))
+
 ;; Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
 (def xa-air-v-any-call-op-p (opstr)
   (or (equal opstr "call")
@@ -18220,10 +18365,6 @@
      (xa-air-v-operands-typed-p (cdr args) ty valtbl data-map))
     (t nil)))
 
-;; Look up a validated sibling signature supplied by the incremental compiler, not by textual AIR.
-(def- xa-air-v-extern-clo-sig (name fn-map)
-  (xa-sb-get-val name (xa-sb-get-val 'xa-verify-extern-sigs fn-map)))
-
 ;; Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
 (def- xa-air-v-acr-clo-target-p (name)
   (and (string-eq-at name 0 "__acr_b_")
@@ -18250,11 +18391,11 @@
     (if (not (stringp name))
       nil
       (let* ((alias (string-eq-at name 0 "__xa_b_"))
-             (fn (if alias nil (xa-sb-get-val name fn-map))))
+             (fn (xa-air-v-clo-local name fn-map)))
         (if (null fn)
           (and (null (cdr args))
             (or (xa-air-v-acr-clo-target-p name)
-                (and (null alias) (not (null (xa-air-v-extern-clo-sig name fn-map))))
+                (not (null (xa-air-v-clo-ext name fn-map)))
                 (let ((bi (xa-builtin-info (if alias (sub name 7 (len name)) name))))
                   (and (pairp bi) (not (null (nth 2 bi)))))))
           t)))))
@@ -19047,10 +19188,45 @@
         (t
          (xa-air-v-check-attr-caps (cdr attrs) allowed fn-name blk-name src opstr errs has-cap))))))
 
-;; True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
-;; and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
-(def xa-air-v-dyn-thunk-p (nm)
-  (and (stringp nm) (> (len nm) 10) (equal (sub nm 0 10) "__xat_dyn_")))
+;; `(own . deps)` plus one op's charges (what xa-air-v-check-op-caps-eff requires of it, a module callee or closure
+;; target counted as a dependency instead of by its caps, its declared caps forgiven on the closure's caps attrs, and
+;; no (dyn Trait) thunk charged), or 'unk once a direct call leaves the module.
+(def xa-air-v-eff-add (acc op args attrs fn-map)
+  (if (eq acc 'unk)
+    acc
+    (let* ((opstr (str op))
+           (cn (xa-air-v-callee-name args))
+           (dep (xa-air-v-eff-dep opstr args fn-map))
+           (pa (xa-air-v-get-attr attrs "pure"))
+           (am (xa-air-v-cap-minus (xa-air-v-attrs-req-mask attrs 0) (xa-air-v-clo-decl-mask opstr args fn-map)))
+           (ext (if (and (equal opstr "h.clo.new") (not (xa-air-v-dyn-thunk-p cn))) (xa-air-v-clo-ext cn fn-map) nil)))
+      (if (and (null dep) (xa-air-v-call-op-p opstr) (stringp cn))
+        'unk
+        (cons (fxor (fxor (car acc) (xa-air-v-req-mask (xa-air-v-op-extra-cap (xa-air-op-info op)) 0))
+                    (fxor (fxor am (xa-air-v-req-mask (if (null ext) nil (nth 2 ext)) 0))
+                          (if (and (or (equal opstr "call.clo") (equal opstr "tailcall.clo") (equal opstr "h.mv.call"))
+                                   (or (null pa) (null (cdr pa))))
+                            256 0)))
+              (if (null dep) (cdr acc) (cons dep (cdr acc))))))))
+
+;; `(own . deps)` charges of insts[i..n) onto `acc` (xa-air-v-eff-add).
+(def xa-air-v-eff-insts (insts i n fn-map acc)
+  (if (or (eq acc 'unk) (fx>= i n))
+    acc
+    (let ((ins (xa-air-v-inst-at insts i)))
+      (xa-air-v-eff-insts insts (fx+ i 1) n fn-map
+        (xa-air-v-eff-add acc (xa-air-inst-op ins) (xa-air-inst-args ins) (xa-air-inst-attrs ins) fn-map)))))
+
+;; `(own . deps)` charges of the instructions and terminators of blocks[b..) onto `acc`, or 'unk.
+(def xa-air-v-eff-blks (blocks b nb fn-map acc)
+  (if (or (eq acc 'unk) (fx>= b nb))
+    acc
+    (let* ((blk (xa-air-v-blk-at blocks b))
+           (insts (xa-air-blk-insts blk))
+           (a1 (xa-air-v-eff-insts insts 0 (xa-air-v-ninsts insts) fn-map acc))
+           (tm (xa-air-blk-term blk)))
+      (xa-air-v-eff-blks blocks (fx+ b 1) nb fn-map
+        (if (null tm) a1 (xa-air-v-eff-add a1 (xa-air-term-op tm) (xa-air-term-args tm) (xa-air-term-attrs tm) fn-map))))))
 
 ;; Checks privilege/capability constraints for one op or terminator and accumulates its effect bitmask.
 (def xa-air-v-check-op-caps-eff (op args attrs src priv-p fn-caps fn-map fn-name blk-name used-eff errs)
@@ -19072,7 +19248,8 @@
          (e1 (if priv-p
                e0
                (let* ((ea (xa-air-v-check-cap-allowed extra-cap fn-caps fn-name blk-name src opstr e0))
-                      (cr (xa-air-v-check-attr-caps attrs fn-caps fn-name blk-name src opstr ea nil))
+                      (cr (xa-air-v-check-attr-caps attrs (xa-air-v-attr-allowed opstr args fn-caps fn-map)
+                            fn-name blk-name src opstr ea nil))
                       (has-cap (car cr))
                       (eb (cdr cr))
                       (ec (if (and (equal opstr "l.sys") (null has-cap))
@@ -19087,10 +19264,10 @@
                         (xa-air-v-check-cap-allowed "dyn" fn-caps fn-name blk-name src opstr ec))))
                    ((equal opstr "h.clo.new")
                     (let* ((cname (xa-air-v-callee-name args))
-                           (local (if cname (xa-sb-get-val cname fn-map) nil))
-                           (ext (if (and cname (null local)) (xa-air-v-extern-clo-sig cname fn-map) nil)))
+                           (local (xa-air-v-clo-local cname fn-map))
+                           (ext (xa-air-v-clo-ext cname fn-map)))
                       (if (and (or local ext) (not (xa-air-v-dyn-thunk-p cname)))
-                        (xa-air-v-check-cap-allowed (if local (xa-air-fn-caps local) (nth 2 ext)) fn-caps
+                        (xa-air-v-check-cap-allowed (if local (xa-air-v-fn-eff-caps cname local fn-map) (nth 2 ext)) fn-caps
                           fn-name blk-name src (xa-cat3 opstr " " cname) ec)
                         ec)))
                    (t ec)))))
@@ -19109,7 +19286,7 @@
                   (u2 (fxor (fxor (fxor (fxor used-eff ceff) attr-eff) call-trap) rec-div))
                   (e2 (if priv-p
                         e1
-                        (xa-air-v-check-cap-allowed (xa-air-fn-caps callee) fn-caps
+                        (xa-air-v-check-cap-allowed (xa-air-v-fn-eff-caps cname callee fn-map) fn-caps
                           fn-name blk-name src (xa-cat3 opstr " " cname) e1))))
              (cons u2 e2)))))
       ((or (equal opstr "call.rt") (equal opstr "tailcall.rt"))
@@ -19384,7 +19561,8 @@
          (data-map (car dm-res))
          (e0 (cdr dm-res))
          (fm-res (xa-air-v-build-fn-map funcs (map) e0))
-         (fn-map (if ext-sigs (put (car fm-res) 'xa-verify-extern-sigs ext-sigs) (car fm-res)))
+         (fn-map0 (if ext-sigs (put (car fm-res) 'xa-verify-extern-sigs ext-sigs) (car fm-res)))
+         (fn-map (xa-air-v-attach-eff-caps funcs fn-map0 mod-priv-p))
          (e1 (cdr fm-res))
          (e1b (xa-air-v-check-all-entry-aliases funcs fn-map (map) e1))
          (e2 (xa-air-v-verify-funcs-loop funcs mod-attrs fn-map data-map allow-priv-p e1b))
@@ -22116,6 +22294,120 @@
                (cat "(air-module m " g-f64 " (func f ((x f64)) -> (f64) " eff " (block entry ((x f64)) (tailcall (sym g) x))))")))))
     (xa-air-m4a-check-pass-all good nil (xa-air-m4a-check-reject-msg bad nil errs))))
 
+;; Effective capability masks: a call or closure of a module function charges what its body transitively uses (the
+;; frontend's rule), so an over-declared pure helper verifies, while a transitive or mutually recursive print, a closure
+;; of a printing function, a declared !dyn and a call out of the module still charge their callers.
+(def xa-air-m4a-eff-caps-stage (errs)
+  (let* ((e "(attrs (effects read write alloc move hp trap div) (caps io))")
+         (pr "(= (r0 val) (call.rt (sym rt_b_print) x) (cap io))")
+         (gp (cat "(func g ((x val)) -> (val) " e " (block entry ((x val)) " pr " (ret x)))"))
+         (gq (cat "(func g ((x val)) -> (val) " e " (block entry ((x val)) (ret x)))"))
+         (gm (cat "(func g ((x val)) -> (val) " e " (block entry ((x val)) (= (r val) (call (sym f) x)) (ret r)))"))
+         (gmp (cat "(func g ((x val)) -> (val) " e " (block entry ((x val)) " pr " (= (r val) (call (sym f) x)) (ret r)))"))
+         (f (cat "(func f ((x val)) -> (val) " e " (block entry ((x val)) (tailcall (sym g) x)))"))
+         (m0 "(func main () -> (val) (attrs (effects read write alloc move hp trap div) (caps)) (block entry () ")
+         (cf (cat m0 "(= (v val) (h.const (i 3))) (tailcall (sym f) v)))"))
+         (cg (cat m0 "(= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))"))
+         (fd "(func f ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) (caps io dyn)) (block entry ((x val)) (ret x)))")
+         (fx (cat "(func f ((x val)) -> (val) " e " (block entry ((x val)) (= (r val) (call (sym ext_fn) x)) (ret r)))")))
+    (xa-air-m4a-check-pass-all
+      (list (list "effcap-overdeclared-call" (cat "(air-module m " gq " " f " " cf ")"))
+            (list "effcap-overdeclared-closure" (cat "(air-module m " gq " " cg ")"))
+            (list "effcap-overdeclared-mutual" (cat "(air-module m " gm " " f " " cf ")")))
+      nil
+      (xa-air-m4a-check-reject-msg
+        (list (list "effcap-transitive-print" (cat "(air-module m " gp " " f " " cf ")") "tailcall f: requires 1")
+              (list "effcap-closure-print" (cat "(air-module m " gp " " cg ")") "h.clo.new g: requires 1")
+              (list "effcap-mutual-print" (cat "(air-module m " gmp " " f " " cf ")") "tailcall f: requires 1")
+              (list "effcap-declared-dyn" (cat "(air-module m " fd " " cf ")") "tailcall f: requires 256")
+              (list "effcap-outside-call" (cat "(air-module m " fx " " cf ")") "tailcall f: requires 1"))
+        nil errs))))
+
+;; Verify AIR text as an unprivileged module given the compiler's sibling closure signatures `ext` (name -> sig).
+(def xa-air-m4a-verify-ext (src ext)
+  (let ((pr (xa-air-parse-str src)))
+    (if (car pr) (xa-air-verify-mod-ext-opts (cdr pr) nil ext) (list nil (list "parse failed")))))
+
+;; Effective-mask closures stay sealed: a `__xa_b_*` or `__acr_b_*` closure is the builtin's even beside a same-named
+;; decoy (pure, or declaring the cap it never uses), the caps attrs of a module function's closure may only name valid
+;; caps the creator holds or the target declares (bits beyond the target's are charged to the creator's own mask), and a
+;; sibling (dyn Trait) thunk charges nothing.
+(def xa-air-m4a-eff-caps-clo-stage (errs)
+  (let* ((e "(attrs (effects read write alloc move hp trap div) (caps")
+         (xp (cat " ((a val) (b val)) -> (val) " e " exec)) (block entry ((a val) (b val)) (ret a)))"))
+         (dp (cat "(func __xa_b_print ((x val)) -> (val) " e ")) (block entry ((x val)) (ret x)))"))
+         (m2 (cat "(func main ((a val) (b val)) -> (val) " e ")) (block entry ((a val) (b val)) "
+                  "(= (c val) (h.clo.new (sym "))
+         (m2e ")) (cap exec)) (= (r val) (call.clo c a b) (attr pure t)) (ret r)))")
+         (g0 (cat "(func g ((x val)) -> (val) " e ")) (block entry ((x val)) (ret x)))"))
+         (gq (cat "(func g ((x val)) -> (val) " e " io)) (block entry ((x val)) (ret x)))"))
+         (m0 (cat "(func main () -> (val) " e ")) (block entry () (= (c val) (h.clo.new (sym "))
+         (cn "(= (c val) (h.clo.new (sym g)) (cap net)) (ret c)))")
+         (mn (cat "(func main () -> (val) " e " net)) (block entry () " cn))
+         (mk (cat "(func mk () -> (val) " e " io)) (block entry () (= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))"))
+         (mkn (cat "(func mk () -> (val) " e " net)) (block entry () " cn))
+         (mm (cat "(func main () -> (val) " e ")) (block entry () (= (r val) (call (sym mk))) (ret r)))"))
+         (sigs (xa-sb-put "__xat_dyn_t_u" (list 0 1 1) (xa-sb-put "sib_io" (list 0 1 1) (map))))
+         (vt (xa-air-m4a-verify-ext (cat "(air-module m (func mk () -> (val) " e ")) (block entry () (= (c val) "
+                                         "(h.clo.new (sym __xat_dyn_t_u))) (ret c))) " mm ")") sigs))
+         (vs (xa-air-m4a-verify-ext (cat "(air-module m (func mk () -> (val) " e " io)) (block entry () (= (c val) "
+                                         "(h.clo.new (sym sib_io))) (ret c))) " mm ")") sigs))
+         (e1 (cond
+               ((not (car vt)) (cons (cat "effcap-ext-dyn-thunk: expected pass, got " (str (nth 1 vt))) errs))
+               ((or (car vs) (not (xa-air-m4a-errs-have-p (nth 1 vs) "call mk: requires 1")))
+                (cons (cat "effcap-ext-sibling: expected call mk: requires 1, got " (str (nth 1 vs))) errs))
+               (t errs))))
+    (xa-air-m4a-check-pass-all
+      (list (list "effcap-clo-attr-held" (cat "(air-module m " g0 " " mn ")"))
+            (list "effcap-clo-attr-forgiven" (cat "(air-module m " gq " " mk " " mm ")")))
+      nil
+      (xa-air-m4a-check-reject-msg
+        (list (list "effcap-alias-decoy-exec" (cat "(air-module m (func __xa_b_sys-exec" xp " " m2 "__xa_b_sys-exec" m2e ")")
+                "h.clo.new: requires exec")
+              (list "effcap-acr-decoy-exec" (cat "(air-module m (func __acr_b_sys_exec" xp " " m2 "__acr_b_sys_exec" m2e ")")
+                "h.clo.new: requires exec")
+              (list "effcap-alias-decoy-print" (cat "(air-module m " dp " " m0 "__xa_b_print)) (cap io)) (ret c)))"
+                                                    ")") "h.clo.new: requires io")
+              (list "effcap-clo-attr-excess" (cat "(air-module m " g0 " " m0 "g)) (cap net)) (ret c))))")
+                "h.clo.new: requires net")
+              (list "effcap-clo-attr-unknown" (cat "(air-module m " g0 " " m0 "g)) (attr caps bogus)) (ret c))))")
+                "Unknown capability bogus")
+              (list "effcap-clo-attr-unknown-forgiven"
+                (cat "(air-module m " gq " " m0 "g)) (cap io) (attr caps bogus)) (ret c))))") "Unknown capability bogus")
+              (list "effcap-clo-attr-beyond-target" (cat "(air-module m " gq " " m0 "g)) (attr caps 9)) (ret c))))")
+                "h.clo.new: requires (9)")
+              (list "effcap-clo-attr-charged" (cat "(air-module m " g0 " " mkn " " mm ")") "call mk: requires 8"))
+        nil e1))))
+
+;; AIR text of trivial pure filler functions f_<i>..f_<n-1>, padding a module to the parallel verifier's size.
+(def xa-air-m4a-air-fill (i n acc)
+  (if (fx>= i n)
+    acc
+    (xa-air-m4a-air-fill (fx+ i 1) n
+      (cat acc " (func f_" (number-to-string i) " ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) "
+        "(caps)) (block entry ((x val)) (ret x)))"))))
+
+;; The ACR pass's parallel module verifier (xa-acr-verify-mod-par) returns exactly the sequential result, effective
+;; masks included: at its parallel size a pure caller of an over-declared helper passes, and a printing one fails alike.
+(def xa-air-m4a-eff-caps-par-stage (errs)
+  (let* ((e "(attrs (effects read write alloc move hp trap div) (caps")
+         (fill (xa-air-m4a-air-fill 0 (xa-acr-pg-min-fns) ""))
+         (main (cat "(func main () -> (val) " e ")) (block entry () (= (v val) (h.const (i 3))) (tailcall (sym g) v)))"))
+         (pq (xa-air-parse-str (cat "(air-module m" fill " (func g ((x val)) -> (val) " e " io)) (block entry ((x val)) "
+                                 "(ret x))) " main ")")))
+         (pp (xa-air-parse-str (cat "(air-module m" fill " (func g ((x val)) -> (val) " e " io)) (block entry ((x val)) "
+                                 "(= (r val) (call.rt (sym rt_b_print) x) (cap io)) (ret x))) " main ")")))
+         (ok (and (car pq) (car pp) (xa-acr-pg-p (xa-air-mod-funcs (cdr pq)))))
+         (vq (if ok (xa-acr-verify-mod-par (cdr pq) nil) nil))
+         (vp (if ok (xa-acr-verify-mod-par (cdr pp) nil) nil)))
+    (cond
+      ((not ok) (cons "effcap-par: parity modules did not parse at the parallel size" errs))
+      ((not (and (equal vq (list t nil)) (equal vq (xa-air-verify-mod-opts (cdr pq) nil))))
+       (cons (cat "effcap-par-overdeclared: expected (t nil), got " (str vq)) errs))
+      ((not (and (null (car vp)) (equal vp (xa-air-verify-mod-opts (cdr pp) nil))))
+       (cons (cat "effcap-par-print: parallel and sequential results differ: " (str vp)) errs))
+      (t errs))))
+
 ;; End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
 ;; and tail-call return signatures.
 (def xa-air-m4a-selftest ()
@@ -22128,7 +22420,8 @@
                      (list "efw" 66560))
                nil))
          (e8 (xa-air-m4a-ow-stage (xa-air-m4a-r1-stage (xa-air-m4a-data-stage (xa-air-m4a-priv-neg-stage (xa-air-m4a-unpriv-stage (xa-air-m4a-priv-stage e0)))))))
-         (e9 (xa-air-m4a-tailcall-stage (xa-air-m4a-mmio-stage e8))))
+         (e9 (xa-air-m4a-eff-caps-par-stage (xa-air-m4a-eff-caps-clo-stage
+               (xa-air-m4a-eff-caps-stage (xa-air-m4a-tailcall-stage (xa-air-m4a-mmio-stage e8)))))))
     (if (null e9) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e9)))))
 
 ;;; xa_air_lower.aln -- AST -> AIR-H state, signatures and guard emission
@@ -356329,7 +356622,7 @@ NG U2 ^ !NG0 xA8w
              (dm-res (xa-air-v-build-data-map-opts (xa-air-mod-data mod) (map) mod-priv-p ep))
              (data-map (car dm-res))
              (fm-res (xa-air-v-build-fn-map funcs (map) (cdr dm-res)))
-             (fn-map (car fm-res))
+             (fn-map (xa-air-v-attach-eff-caps funcs (car fm-res) mod-priv-p))
              (e1b (xa-air-v-check-all-entry-aliases funcs fn-map (map) (cdr fm-res)))
              (tasks (xa-acr-mk-verify-tasks (xa-acr-pg-fn-groups funcs (xa-acr-pg-ntasks))
                       mod-attrs fn-map data-map allow-priv-p nil))
