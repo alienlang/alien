@@ -948,7 +948,7 @@
 ;; Twin of AIR-H function `fn` with entry facts `efs`: `__air_u_<name>`, the same body, parameters and reps, no external
 ;; entry attributes, the `ipa-owner` of `<name>` (backtraces) and `(wproof-body twin (entry (I . canon) ...))`.
 (def xa-air-wproof-mk-twin (fn efs)
-  (let ((attrs (xa-air-ipa-strip-clone-attrs (xa-air-fn-attrs fn) nil)))
+  (let ((attrs (xa-air-ipa-twin-attrs (xa-air-fn-attrs fn))))
     (xa-air-mk-fn (xa-air-wproof-twin-name (xa-air-fn-name fn)) (xa-air-fn-params fn) (xa-air-fn-rets fn)
       (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
       (xa-air-fn-blkidx fn)
