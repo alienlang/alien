@@ -110,6 +110,91 @@
           (print-err (cat "[FAIL] " label ": unwired file '" f "'"))
           (check-wired-list label (cdr files) haystack (fx+ fails 1)))))))
 
+;; Recursively collect relative paths of every regular file under `abs-dir` (dot entries skipped).
+(def- walk-all-entries ((abs-dir str) (rel-prefix str) (entries (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null entries)
+    acc
+    (let* ((e (car entries))
+           (child-abs (sh/path-join abs-dir e))
+           (child-rel (cat rel-prefix "/" e)))
+      (cond
+        ((s/starts-with e ".") (walk-all-entries abs-dir rel-prefix (cdr entries) acc))
+        ((sh/dir-p child-abs)
+         (walk-all-entries abs-dir rel-prefix (cdr entries) (walk-all-entries child-abs child-rel (sys-readdir child-abs) acc)))
+        (t (walk-all-entries abs-dir rel-prefix (cdr entries) (cons child-rel acc)))))))
+
+;; Return sorted relative paths of every file recursively under `root/rel` (nil when the directory is absent).
+(def- walk-all-files ((root str) (rel str)) -> (list str) !fs-ro
+  (let ((abs (sh/path-join root rel)))
+    (if (sh/dir-p abs) (s/sort-strings (walk-all-entries abs rel (sys-readdir abs) nil)) nil)))
+
+;; The fields of each ml_mobile manifest line that is neither blank nor a `#` comment.
+(def- mlm-rows ((lines (list str))) -> (list (list str))
+  (if (null lines)
+    nil
+    (let ((ln (s/trim (car lines))))
+      (if (or (equal ln "") (s/starts-with ln "#"))
+        (mlm-rows (cdr lines))
+        (cons (s/split-ws ln) (mlm-rows (cdr lines)))))))
+
+;; Print one ml_mobile manifest failure and return 1.
+(def- mlm-fail ((msg str)) -> i64 !io
+  (progn (print-err (cat "[FAIL] tests/ml_mobile/manifest.txt: " msg)) 1))
+
+;; Count the strings of `xs` absent from the map `set`, printing each with `label`.
+(def- mlm-missing ((xs (list str)) (set (map str bool)) (label str)) -> i64 !io
+  (cond
+    ((null xs) 0)
+    ((has set (car xs)) (mlm-missing (cdr xs) set label))
+    (t (fx+ (mlm-fail (cat label (car xs))) (mlm-missing (cdr xs) set label)))))
+
+;; Check the file rows: two fields, unique existing paths, registered suite ids; returns the failure count.
+(def- mlm-check-rows ((root str) (rows (list (list str))) (seen (map str bool)) (reg (map str bool))) -> i64 (!io !fs-ro)
+  (if (null rows)
+    0
+    (let* ((row (car rows))
+           (path (car row))
+           (here (if (not (fx= (len row) 2))
+                   (mlm-fail (cat "a file line needs a path and its suites: " (string-join row " ")))
+                   (fx+ (if (has seen path) (mlm-fail (cat "duplicate entry " path)) 0)
+                        (fx+ (if (sh/file-p (sh/path-join root path)) 0 (mlm-fail (cat "stale entry " path)))
+                             (mlm-missing (s/split-char (car (cdr row)) ",") reg (cat path ": unknown suite id ")))))))
+      (fx+ here (mlm-check-rows root (cdr rows) (put seen path t) reg)))))
+
+;; A set (map to t) of the strings in `xs`.
+(def- mlm-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null xs) acc (mlm-set (cdr xs) (put acc (car xs) t))))
+
+;; The first field of every row.
+(def- mlm-firsts ((rows (list (list str)))) -> (list str)
+  (if (null rows) nil (cons (car (car rows)) (mlm-firsts (cdr rows)))))
+
+;; Count the registry ids the runner does not implement (each must appear as a quoted literal in it).
+(def- mlm-unwired ((ids (list str)) (runner str)) -> i64 !io
+  (cond
+    ((null ids) 0)
+    ((s/contains runner (cat "\"" (car ids) "\"")) (mlm-unwired (cdr ids) runner))
+    (t (fx+ (mlm-fail (cat "suite '" (car ids) "' is not wired into run_ml_mobile_tests.aln")) (mlm-unwired (cdr ids) runner)))))
+
+;; The ml_mobile manifest audit (design Section 10.2): every file under tests/ml_mobile/ and lib/ml_mobile/
+;; (recursively) appears exactly once, no entry is stale, every suite id is in the suites: registry, and
+;; every registered suite is wired into the runner. Returns the failure count.
+(def- check-mlm-manifest ((root str)) -> i64 (!io !fs-ro)
+  (let ((mpath (sh/path-join root "tests/ml_mobile/manifest.txt")))
+    (if (not (sh/file-p mpath))
+      (mlm-fail "missing")
+      (let* ((rows (mlm-rows (s/split-lines (read-file mpath))))
+             (head (if (null rows) nil (car rows)))
+             (reg-ids (if (and (pairp head) (equal (car head) "suites:")) (cdr head) nil))
+             (files (if (null reg-ids) rows (cdr rows)))
+             (reg (mlm-set reg-ids (map)))
+             (inventory (append (walk-all-files root "tests/ml_mobile") (walk-all-files root "lib/ml_mobile")))
+             (runner (read-file (sh/path-join root "tests/ml_mobile/run_ml_mobile_tests.aln"))))
+        (fx+ (if (null reg-ids) (mlm-fail "the first entry must be the suites: registry line") 0)
+             (fx+ (mlm-check-rows root files (map) reg)
+                  (fx+ (mlm-missing inventory (mlm-set (mlm-firsts files) (map)) "file missing from the manifest: ")
+                       (mlm-unwired reg-ids runner))))))))
+
 ;; Check every tests/multi_target/*_test.aln is either executable (+x for CI) or referenced by an executable runner.
 (def- check-mt-list ((root str) (files (list str)) (runners-txt str) (fails i64)) -> i64 (!io !fs-ro)
   (if (null files)
@@ -213,7 +298,6 @@
              (web-r (cat (read-file (sh/path-join root "tests/web/run_web_tests.aln")) mk))
              (br-r (read-file (sh/path-join root "tests/browser/run_browser_tests.aln")))
              (touch-r (read-file (sh/path-join root "tests/touch/run_touch_tests.aln")))
-             (mlm-r (read-file (sh/path-join root "tests/ml_mobile/run_ml_mobile_tests.aln")))
              (mvc-r (read-file (sh/path-join root "tests/mvc/run_mvc_tests.aln")))
              (mt-r (cat (read-file (sh/path-join root "tests/multi_target/compiler_concat_test.aln"))
                         (cat (read-file (sh/path-join root "tests/multi_target/phase2b_apple_test.aln"))
@@ -223,9 +307,8 @@
              (f3 (check-wired-list "tests/browser" (dir-either (sh/path-join root "tests/browser") "test_" ".aln" "_test.aln") br-r f2))
              (f4 (check-wired-list "tests/touch" (dir-either (sh/path-join root "tests/touch") "test_" ".aln" "_test.aln") touch-r f3))
              (f5 (check-wired-list "tests/mvc" (dir-either (sh/path-join root "tests/mvc") "test_" ".aln" "_test.aln") mvc-r f4))
-             (f5m (check-wired-list "tests/ml_mobile" (dir-either (sh/path-join root "tests/ml_mobile") "" "" "") mlm-r f5))
-             (f5n (check-wired-list "lib/ml_mobile" (dir-matching (sh/path-join root "lib/ml_mobile") ".aln") mlm-r f5m))
-             (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5n))
+             (f5m (fx+ f5 (check-mlm-manifest root)))
+             (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5m))
              (f7 (check-all-lean-wiring root mk f6))
              (f8 (fx+ f7 (check-verify-prereqs (s/split-lines mk)))))
         (if (fx= f8 0)

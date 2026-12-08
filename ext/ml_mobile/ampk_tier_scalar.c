@@ -32,6 +32,7 @@ static int quant_block_a8_32(const float *x, uint8_t *blk) {
 }
 
 int ampk_quant_a8_32_scalar(const float *x, size_t k, uint8_t *out) {
+    if (k % 32 != 0) return AMPK_ERR_ARG;
     for (size_t b = 0; b < k / 32; b++) {
         int rc = quant_block_a8_32(x + b * 32, out + b * AMPK_A8_32_BYTES);
         if (rc != AMPK_OK) return rc;
@@ -82,3 +83,7 @@ float ampk_dot_f32_scalar(const float *x, const float *y, size_t n) {
     }
     return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
 }
+
+const ampk_tier ampk_tier_scalar = {
+    "scalar", ampk_quant_a8_32_scalar, ampk_dot_q8_0_a8_32_scalar, ampk_dot_q4_0_a8_32_scalar, ampk_dot_f32_scalar,
+};
