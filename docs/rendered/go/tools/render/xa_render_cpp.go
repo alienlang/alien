@@ -378,23 +378,19 @@ func xarCppSanitizeCommentLoop(s any, i any, n any, seg any, isBlock any, acc an
 				isBlock,
 				alCons("? ", xarCgeFlush(s, seg, i, acc)),
 			)
-		} else if (alTruthy(isBlock) && (cc == 42) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 47)) {
+		} else if (alTruthy(isBlock) &&
+			(alWrap((i + 1)) < n) &&
+			alTruthy(func() any {
+				d := alAt(s, alWrap((i + 1)))
+				return (((cc == 42) && (d == 47)) || ((cc == 47) && (d == 42)))
+			}())) {
 			return xarCppSanitizeCommentLoop(
 				s,
-				alWrap((i + 2)),
+				alWrap((i + 1)),
 				n,
-				alWrap((i + 2)),
+				alWrap((i + 1)),
 				isBlock,
-				alCons("* /", xarCgeFlush(s, seg, i, acc)),
-			)
-		} else if (alTruthy(isBlock) && (cc == 47) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 42)) {
-			return xarCppSanitizeCommentLoop(
-				s,
-				alWrap((i + 2)),
-				n,
-				alWrap((i + 2)),
-				isBlock,
-				alCons("/ *", xarCgeFlush(s, seg, i, acc)),
+				alCons(" ", xarCgeFlush(s, seg, alWrap((i + 1)), acc)),
 			)
 		} else if ((cc == 226) &&
 			(alWrap((i + 2)) < n) &&

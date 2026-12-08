@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 75 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 76 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2486,6 +2486,44 @@ def xav_amir_make_edges_fx(succs: XaiIntList, st: XaiAmirSt, fall_blk: int, fx_b
         )
         return xav_amir_make_edges_fx(tail(succs), st, fall_blk, fx_blk, fx_mask, fx_slot, z_blk, z_mask, catch_fall_p, mv_fall_p, cons(cons(sb, est), acc))
 
+# Clear a nil-only `nfx` bit (`cd.np60` set, `nfx(r)` set, `cd.ptr60(r)` clear) on edge `nn-blk` where `r != 7` is proven.
+# local
+def xav_amir_clear_nonnil_edges(edges: XaiEdgeList, nn_blk: int, r: int, acc: XaiEdgeList) -> XaiEdgeList:
+    if (edges is None):
+        return reverse(acc)
+    else:
+        e = head(edges)
+        sb = head(e)
+        st = tail(e)
+        cd = al_at(st, 13)
+        nfx = al_at(st, 9)
+        if (al_num_eq(sb, nn_blk) and
+            al_truthy(xav_cd_np60_p(cd)) and
+            al_truthy(xav_nfx_p(nfx, r)) and
+            al_num_eq((xav_cd_ptr60(cd) & xav_bitm(r)), 0)):
+            st1 = xav_amir_st_cfi_of(
+                xav_amir_mk_st(
+                    al_at(st, 0),
+                    al_at(st, 1),
+                    al_at(st, 2),
+                    al_at(st, 3),
+                    al_at(st, 4),
+                    al_at(st, 5),
+                    al_at(st, 6),
+                    al_at(st, 7),
+                    al_at(st, 8),
+                    xav_nfx_clr(nfx, r),
+                    al_at(st, 10),
+                    al_at(st, 11),
+                    al_at(st, 12),
+                    cd
+                ),
+                st
+            )
+            return xav_amir_clear_nonnil_edges(tail(edges), nn_blk, r, cons(cons(sb, st1), acc))
+        else:
+            return xav_amir_clear_nonnil_edges(tail(edges), nn_blk, r, cons(e, acc))
+
 # Target block of the zero edge of a catch-chain emptiness test ending block `[s, e)` (`cmp r, 0` or `test r, r`,
 # then `je`/`jne` between two local blocks) when `r` holds exactly gs:[208] ('ctop) in `st`, else -1.
 def xav_amir_cempty_blk(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int, st: XaiAmirSt) -> int:
@@ -2655,6 +2693,7 @@ def xav_amir_blk_desc(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist:
         )(*(xav_fx_guard_edge(imap, s, e, l2b, nb1, (head(pre) if pairp(pre) else None))))
 )((None if al_num_eq(al_len(eq_m), 0) else eq_m.get(b)))
             ub_blk, ub_reg, ub_lim, ub_copy = (xav_ubnd_branch_edge(imap, s, e, l2b, nb1) if al_truthy(need_ubnd) else (-1, -1, 0, -1))
+            nn_blk, nn_reg = xav_nonnil_guard_edge(imap, s, e, l2b, nb1)
             return (True, [
                 s,
                 e,
@@ -2684,7 +2723,9 @@ def xav_amir_blk_desc(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist:
                             (head(pre) if pairp(pre) else None)
                     )((None if al_num_eq(al_len(eq_m), 0) else eq_m.get(b)))
                 ),
-                ub_copy
+                ub_copy,
+                nn_blk,
+                nn_reg
             ])
 
 # Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants,
@@ -2725,7 +2766,12 @@ def xav_amir_wl_loop(wl: XaiIntList, nb: int, bmap: XaiBlkVec, imap: XaiInstVec,
                 return (None, err_b)
             else:
                 nb1 = al_wrap((b + 1))
-                fx_edges = xav_amir_make_edges_fx(succs, out_st, nb1, al_at(desc, 7), al_at(desc, 8), al_at(desc, 11), al_at(desc, 9), al_at(desc, 10), al_at(desc, 15), al_at(desc, 16), None)
+                fx_edges0 = xav_amir_make_edges_fx(succs, out_st, nb1, al_at(desc, 7), al_at(desc, 8), al_at(desc, 11), al_at(desc, 9), al_at(desc, 10), al_at(desc, 15), al_at(desc, 16), None)
+                fx_edges = (
+                    fx_edges0
+                    if (al_at(desc, 19) < 0)
+                    else xav_amir_clear_nonnil_edges(fx_edges0, al_at(desc, 19), al_at(desc, 20), None)
+                )
                 ub_blk = al_at(desc, 12)
                 ub_edges1 = (
                     fx_edges
