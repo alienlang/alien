@@ -44,8 +44,8 @@
 ;;;     so it holds the current x29/sp. Each path tracks the function's own
 ;;;     installed handlers (hstk); every potential throw (call, trap branch) adds
 ;;;     a CFG edge to the innermost one with the unwind-entry state (record sp,
-;;;     all callee-saved dirty, x1..x7 dead until a verified multi-value receive),
-;;;     so handler blocks reached only by the unwinder are verified, and no ret /
+;;;     all callee-saved dirty, x1..x25 unknown, x1..x7 dead until a verified
+;;;     multi-value receive), so handler-only blocks are verified, and no ret /
 ;;;     tail exit / inline unwind may leave the frame while an own record is
 ;;;     installed. Code after a call to a noreturn trap or unwind label is not
 ;;;     stepped. A record is built only from the current catch top (ftop-m) + 32,
@@ -613,7 +613,8 @@
 ;;   5:cs-saves (keys 19..25 GPR, 108..115 d8..d15) 6:ubnds 7:um 8:hp-pre 9:hp-cand 10:hp-rem 11:clo-m 12:clofn-m
 ;;   13:consts 14:tc-ptrs 15:stk-ptrs 16:unk-m 17:ctop-m 18:ccand-m 19:crec-m
 ;;   20:flags 21:x9-save-sp (0 when unsaved, else exact negative sp-off of saved x9)
-;;   22:elig-m (closure-eligible GPRs) 23:eslots (stack words: bit 1 eligible, bit 2 static-address tainted)
+;;   22:elig-m (closure-eligible GPRs) 23:eslots (stack words: bit 1 eligible, bit 2 static-address tainted, bit 4
+;;      a spilled dead scratch register, xav-a64-dead-spill-p)
 ;;   24:tcf (TC words written here: bit 1 forged / not eligible, bit 2 static-address tainted)
 ;;   25:sa-m (GPRs holding or derived from a static label address)
 ;;   26:hstk (own installed catch handlers: nil never installed, (h (blk sp fp) ...) innermost first, or unk)
@@ -771,7 +772,7 @@
   (map-fold (lambda ((m xai-int-int-map) (k i64) _v) -> xai-int-int-map
               (let* ((va (get-or a k 0))
                      (vb (get-or b k 0))
-                     (v (fxor (fxand (fxand va vb) and-m) (fxand (fxor va vb) (fxxor and-m 3)))))
+                     (v (fxor (fxand (fxand va vb) and-m) (fxand (fxor va vb) (fxxor and-m 7)))))
                 (cond ((fx= v 0) (if (has m k) (del m k) m)) ((fx= (get-or m k -1) v) m) (t (put m k v)))))
     acc src))
 
@@ -848,7 +849,7 @@
                        ncrec nflags nx9s nelig neslots ntcf (fxor (at a 25) (at b 25))
                        (xav-a64-hstk-merge (at a 26) (at b 26)) (fxand (at a 27) (at b 27))
                        (fxor (at a 28) (at b 28)) (fxand (at a 29) (at b 29)) (fxand (at a 30) (at b 30))
-                       (fxand (at a 31) (at b 31)))
+                       (xav-a64-hdlv-merge a b))
                      "")))))))))))
 
 ;;; ---- A4: Stack/Frame, Callee-Saved, Heap/TC & Indirect-Branch Transfer ----
@@ -923,7 +924,8 @@
             (fxor (at st 19)
               (fxor (xav-a64-map-bitmask (at st 14)) (xav-a64-map-bitmask (at st 15))))))))))
 
-;; Check whether a memory store attempts to leak a tracked TC/frame/stack/catch pointer into unchecked memory.
+;; Check whether a memory store attempts to leak a tracked TC/frame/stack/catch pointer into unchecked memory (a dead
+;; scratch register may only be spilled whole to an own stack word, xav-a64-dead-spill-p).
 (def- xav-a64-check-ptr-escape ((ins list) (st vec) (base i64) (lo i64) (fn-name str) (idx i64)) -> str
   (let* ((op (car ins))
          (vrm (case op
@@ -954,6 +956,7 @@
                     (and (fx= lo 8) (fx= (xav-i1 ins) 29))
                     (and (fx= lo 16) (has (at st 15) (xav-i1 ins)))))
            "")
+          ((xav-a64-dead-spill-p ins st) "")
           ;; h.catch.enter writes the {previous catch top, x29} head of a record as one pair.
           ((and (eq op 'stp-off) is-crec (fx= lo 0) (fx= (xav-i2 ins) 29)
                 (not (fx= (fxand (at st 17) (xav-bit (xav-i1 ins))) 0)))
@@ -1999,7 +2002,8 @@
 ;; Re-mark each 8-byte word in `[w, ehi)` overwritten by a store spanning `[elo, ehi)` (`m` has the overlapped keys
 ;; removed, `old` is the map before the store, `dsa` whether the stored data is tainted): a whole word written by GPR
 ;; `src` takes its eligibility and taint, a whole FP/SIMD word only `dsa`, and a partial write is never eligible and keeps
-;; the old taint plus `dsa`. Word values: `es-p` (stack) bit 1 eligible, otherwise (TC) bit 1 forged; bit 2 tainted.
+;; the old taint plus `dsa` and the old stack-word bit 4. Word values: `es-p` (stack) bit 1 eligible, otherwise (TC)
+;; bit 1 forged; bit 2 tainted; bit 4 a spilled dead scratch register (marked by xav-a64-step-post).
 (def- xav-a64-word-mark-loop ((ins list) (m xai-int-int-map) (old xai-int-int-map) (w i64) (elo i64) (ehi i64)
                               (em i64) (sa i64) (dsa bool) (es-p bool)) -> xai-int-int-map
   (if (fx>= w ehi)
@@ -2012,7 +2016,7 @@
                 ((fx>= src 0) (and (fx< src 31) (not (fx= (fxand sa (xav-bit src)) 0))))
                 (fpw dsa)
                 (t (or (fx= (fxand (get-or old w 0) 2) 2) dsa))))
-           (v (fxor (if (eq e es-p) 1 0) (if s 2 0))))
+           (v (fxor (fxor (if (eq e es-p) 1 0) (if s 2 0)) (if whole 0 (fxand (get-or old w 0) 4)))))
       (xav-a64-word-mark-loop ins (if (fx= v 0) m (put m w v)) old (fx+ w 8) elo ehi em sa dsa es-p))))
 
 ;; True when `op` stores an FP/SIMD register (its words are never eligible; their taint comes from `fsa-m`).
@@ -2262,7 +2266,7 @@
                               (bind (neslots ntcf) (xav-a64-step-words ins st nsp)
                                 (bind (f2 nx9s) (xav-a64-step-x9-save ins st wmask nsp f1)
                                   (values t
-                                    (xav-a64-hdlv-post ins st (xav-a64-mk-st nsp nfr nfps nfpo ndirty nsaves nub num nhp-pre
+                                    (xav-a64-step-post ins st (xav-a64-mk-st nsp nfr nfps nfpo ndirty nsaves nub num nhp-pre
                                       hp-cand nhp-rem clo-m clofn-m nconsts ntc nstk nunk nctop nccand ncrec f2 nx9s
                                       nelig neslots ntcf (xav-a64-step-sa ins st wmask) (at st 26)
                                       (xav-a64-step-ftop ins st wmask) (xav-a64-step-fsa ins st)
@@ -2418,24 +2422,6 @@
         (values t (xav-i2 ad) (xav-i3 ld))
         (values nil "" -1)))))
 
-;; Return the length of the exact atomic `h.catch-ret` unwind tail ending block `[s, e)`, or 0: the 5-instruction
-;; `ldr-x 29 9 8; ldr-x 16 9 16; mov-rr 31 16; ldr-x 16 9 24; br 16`, or the 4-instruction form whose first two
-;; loads the AArch64 peephole fused into `ldp-off 29 16 9 1` (the same two words [x9 + 8] and [x9 + 16]), which the
-;; multi-value catch-return path emits after publishing its values.
-(def- xav-a64-catch-unwind-len ((imap vec) (s i64) (e i64)) -> i64
-  (cond
-    ((not (and (fx>= (fx- e s) 4)
-               (equal (at imap (fx- e 3)) '(mov-rr 31 16))
-               (equal (at imap (fx- e 2)) '(ldr-x 16 9 24))
-               (equal (at imap (fx- e 1)) '(br 16))))
-     0)
-    ((and (fx>= (fx- e s) 5)
-          (equal (at imap (fx- e 5)) '(ldr-x 29 9 8))
-          (equal (at imap (fx- e 4)) '(ldr-x 16 9 16)))
-     5)
-    ((equal (at imap (fx- e 4)) '(ldp-off 29 16 9 1)) 4)
-    (t 0)))
-
 ;; Resolve every slot target in a jump-table manifest to its local block index, rejecting any non-local/undefined slot.
 (def- xav-a64-jtbl-targets ((slots list) (l2b xai-str-int-map) (st vec) (tlbl str)
                             (fn-name str) (idx i64) (acc list)) -> (values bool list str)
@@ -2490,10 +2476,11 @@
 ;; Build the CFG edge from a potential throw point in state `st` (a call, or with `trap-p` a trap branch) to the
 ;; innermost own catch handler of stack `h`: the unwinder pops the record and lands with the record's sp and x29, every
 ;; callee-saved register dirty (skipped frames never restore them). It restores nothing else: x0 is the delivered value
-;; (on a trap edge this function's own x0), the lanes x1..x7 are dead until a verified multi-value receive revives them
-;; (xav-a64-hdlv-post), x9/x10 hold the popped record and its prev link, x19..x25 what the thrower left, and pre-throw
-;; pointers and static addresses (FP/SIMD ones too) stay tainted (xav-a64-hdl-unk-m, xav-a64-hdl-sa-m). Fails on an
-;; unknown stack, a dead frame or an sp above the record's.
+;; (on a trap edge this function's own x0), every x1..x25 is an unknown-offset pointer (the lanes x1..x7 dead until a
+;; verified multi-value receive revives them, x9/x10 the popped record and its prev link, x19..x25 and the caller-saved
+;; scratch what the thrower or the unwinder left; xav-a64-hdl-unk-m, xav-a64-hdl-hdlv), and pre-throw pointers and
+;; static addresses (FP/SIMD ones too) stay tainted (xav-a64-hdl-sa-m). Fails on an unknown stack, a dead frame or an sp
+;; above the record's.
 (def- xav-a64-unwind-edges ((st vec) h (fn-name str) (idx i64) (trap-p bool)) -> (values bool list str)
   (cond
     ((eq h 'unk) (values nil nil (cat fn-name "@" (str idx) ": potential throw with an unknown catch handler stack")))
@@ -2514,7 +2501,7 @@
                        (at st 23)
                        (xav-a64-del-below (at st 23) hsp))
                      (at st 24) (xav-a64-hdl-sa-m st trap-p) (cons 'h (cdr (cdr h))) 0 (at st 28)
-                     0 0 510)))
+                     0 0 (xav-a64-hdl-hdlv st))))
            ""))))))
 
 ;; Advance the catch-handler stack across instruction `i` (pre-state `st`, post-state `nst`): the catch-enter install
