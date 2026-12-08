@@ -45,6 +45,7 @@ fun xacCompilerModules(): XacStrlist {
         "xa_air_rt_w1_data_bytes.aln",
         "xa_air_rt_w1_data_poly.aln",
         "xa_air_rt_w1_data_aead.aln",
+        "xa_air_rt_w1_data_blake2b.aln",
         "xa_air_rt_w1_sys.aln",
         "xa_air_rt_w1_sys_gc.aln",
         "xa_air_rt_w1_sys_gc_b.aln",

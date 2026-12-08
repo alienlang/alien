@@ -60,7 +60,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#4-mobile-alientouch">4. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="https://yariv.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://yariv.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Live GIF</a>)<br>
       • A cross-platform native UI engine for 120 Hz iOS, Android, and Web apps.<br>
-      • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>157</strong> public Lean proofs.
+      • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>177</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -546,8 +546,8 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 - **Scale, tooling & formal safety:**
   - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`) with zero JS bridge
-  - 120 Hz animations, flexbox & virtualized 10K grids, RTL/accessibility support, and live DevTools with deterministic gesture replay
-  - **157** public (**165** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
+  - 120 Hz animations, flexbox wrap/RTL & variable-height 10K `LazyList`, embedded `AlienDB` + `ADML v1` persistence (`touch.bridge.db.v1`), CLI `a11y-lint`, and live DevTools with deterministic gesture replay
+  - **177** public (**185** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
@@ -953,7 +953,7 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - Zero-import in-tab Wasm32 byte-slice sandbox (`CAP_WASM`) and bidirectional `AML <-> AlienTouch` UI bridge.
 - **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
   - **386** public Lean 4.36.0 `0 sorry` theorems (`40` extracted from `verify_sec.aln` + `346` in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
-  - **603** security assertions
+  - **605** security assertions
   - **6.0M** fuzz trials
   - **52-page** offline corpus
   - **16** E2E gates
