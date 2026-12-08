@@ -929,6 +929,24 @@ ML_TEST_JOBS ?= 8
 test-ml-cpu: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) cpu
 
+# Alien-ML mobile runtime (ml_mobile, docs/ALIEN-ML-MOBILE-DESIGN.md): the AMPK executor's C11 objects for
+# the host. Every unit builds with contraction and fast math off; the FP-environment unit adds -frounding-math.
+MLM_DIR := ext/ml_mobile
+MLM_BUILD := build/ml_mobile
+MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror
+.PHONY: ml-mobile-runtime test-ml-mobile
+ml-mobile-runtime: $(MLM_BUILD)/libampk.a
+
+$(MLM_BUILD)/libampk.a: $(MLM_DIR)/ampk_tier_scalar.c $(MLM_DIR)/ampk_fenv.c $(wildcard $(MLM_DIR)/*.h) Makefile
+	mkdir -p $(MLM_BUILD)
+	$(CC) $(MLM_CFLAGS) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_scalar.c -o $(MLM_BUILD)/ampk_tier_scalar.o
+	$(CC) $(MLM_CFLAGS) -frounding-math -I$(MLM_DIR) -c $(MLM_DIR)/ampk_fenv.c -o $(MLM_BUILD)/ampk_fenv.o
+	$(AR) rcs $@ $(MLM_BUILD)/ampk_tier_scalar.o $(MLM_BUILD)/ampk_fenv.o
+
+# Run the Alien-ML mobile (ml_mobile) suites: strict pure-module compiles and the bit-exact kernel vectors.
+test-ml-mobile: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/ml_mobile/run_ml_mobile_tests.aln --fast "$$TD"
+
 # Run C11 sanitizer gate (-Wall -Wextra -Werror + ASan+UBSan, trapping UBSan, and Valgrind on stage0_vm.c & AlienTouch core).
 SAN_STRICT_FLAG ?=
 test-sanitizers: build/alien-compiler build/alien build/alien-run

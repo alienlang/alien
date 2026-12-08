@@ -1,0 +1,269 @@
+#!/usr/bin/env alien-run
+;;; Bit-exact kernel suite: the Alien reference (lib/ml_mobile/ref_numerics.aln) writes vectors with
+;;; their expected bits, and tests/ml_mobile/kernels_harness.c checks every compiled tier against them
+;;; with GCC and Clang at -O0, -O2, -O3 and -Os (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5 and 10.2).
+;;; Usage: test_kernels_bitexact.aln SCRATCH_DIR
+
+(import sh :as sh)
+(import san_probe :as sp)
+(import ml_mobile.ref_numerics :as rn)
+
+;; One xorshift32 step on a 32-bit state.
+(def- xs32 ((s i64)) -> i64
+  (let* ((a (fxand (fxxor s (fxshl s 13)) 4294967295))
+         (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+;; Lowercase hex of v with exactly n digits.
+(def- hexn ((v i64) (n i64)) -> str
+  (if (fx<= n 0)
+    ""
+    (cat (hexn (fxshr v 4) (fx- n 1)) (sub "0123456789abcdef" (fxand v 15) (fx+ (fxand v 15) 1)))))
+
+;; Hex of a list of bytes.
+(def- hex-bytes ((bs (list i64))) -> str
+  (if (null bs) "" (cat (hexn (car bs) 2) (hex-bytes (cdr bs)))))
+
+;; Space-separated 8-digit hex of the binary32 bits of each value.
+(def- hex-floats ((xs (list f64))) -> str
+  (if (null xs)
+    ""
+    (cat " " (cat (hexn (rn/f32-bits (car xs)) 8) (hex-floats (cdr xs))))))
+
+;; A binary32 value from a sign, an exponent field (1..254, or 0 for subnormal) and a mantissa.
+(def- mkf ((sign i64) (e i64) (m i64)) -> f64
+  (rn/f32-from-bits (fxor (fxshl sign 31) (fxor (fxshl e 23) (fxand m 8388607)))))
+
+;; A random finite binary32 value with an exponent field in [elo, ehi] and a random sign.
+(def- rand-f ((s i64) (elo i64) (ehi i64)) -> (pair f64 i64)
+  (let* ((s1 (xs32 s))
+         (s2 (xs32 s1))
+         (s3 (xs32 s2))
+         (e (fx+ elo (fxmod s2 (fx+ (fx- ehi elo) 1)))))
+    (cons (mkf (fxand s1 1) e s3) s3)))
+
+;; n random values with exponent fields in [elo, ehi]: (values . state).
+(def- rand-fs ((n i64) (s i64) (elo i64) (ehi i64) (acc (list f64))) -> (pair (list f64) i64)
+  (if (fx<= n 0)
+    (cons acc s)
+    (let ((r (rand-f s elo ehi)))
+      (rand-fs (fx- n 1) (cdr r) elo ehi (cons (car r) acc)))))
+
+;; n copies of v.
+(def- rep-f ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (rep-f (fx- n 1) v (cons v acc))))
+
+;; Every non-NaN binary16 pattern with its exact binary32 bits.
+(def- h2f-lines ((h i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx> h 65535) acc)
+    ((and (fx= (fxand h 31744) 31744) (not (fx= (fxand h 1023) 0))) (h2f-lines (fx+ h 1) acc))
+    (t (h2f-lines (fx+ h 1)
+                  (cons (cat "H2F " (cat (hexn h 4) (cat " " (hexn (rn/f32-bits (rn/f16-bits-to-f32 h)) 8))))
+                        acc)))))
+
+;; One binary32-to-binary16 record for the pattern u.
+(def- f2h-line ((u i64)) -> str
+  (cat "F2H " (cat (hexn u 8) (cat " " (hexn (rn/f32-to-f16-bits (rn/f32-from-bits u)) 4)))))
+
+;; Edge patterns: zeros, binary16 subnormal and overflow boundaries, ties, infinities and NaN.
+(def- f2h-edges () -> (list i64)
+  (list 0 2147483648 864026624 864026625 855638016 864026623 939524096 939524095 947912704
+        1199562752 1199566848 1199566847 1199570944 2139095040 4286578688 2143289344 2139095041
+        1065353216 1065361408 1065365504 1065369600 1015021568 1023410176))
+
+;; One record per edge pattern, in order.
+(def- f2h-edge-lines ((us (list i64))) -> (list str)
+  (if (null us) nil (cons (f2h-line (car us)) (f2h-edge-lines (cdr us)))))
+
+;; n random pattern records, half uniform over all 32-bit patterns and half near binary16 range.
+(def- f2h-random ((n i64) (s i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0)
+    acc
+    (let* ((s1 (xs32 s))
+           (s2 (xs32 s1))
+           (u (if (fx= (fxand n 1) 0) s1 (fxor (fxand s1 2155872255) (fxshl (fx+ 100 (fxmod s2 46)) 23)))))
+      (f2h-random (fx- n 1) s2 (cons (f2h-line u) acc)))))
+
+;; One A8_32 quantization record for the values xs.
+(def- qa8-line ((xs (list f64))) -> str
+  (let ((r (rn/quant-a8-32 xs)))
+    (cat "QA8 " (cat (str (len xs)) (cat (hex-floats xs)
+         (cat " " (cat (hexn (car r) 1) (cat " " (if (fx= (car r) 0) (hex-bytes (cdr r)) "-")))))))))
+
+;; Quantization inputs per class index: magnitudes, edge blocks and non-finite injections.
+(def- qa8-input ((cls i64) (k i64) (s i64)) -> (pair (list f64) i64)
+  (cond
+    ((fx= cls 0) (rand-fs k s 100 140 nil))
+    ((fx= cls 1) (rand-fs k s 1 60 nil))
+    ((fx= cls 2) (cons (rep-f k 0.0 nil) (xs32 s)))
+    ((fx= cls 3) (cons (rep-f k (mkf 0 120 12345) nil) (xs32 s)))
+    ((fx= cls 4) (rand-fs k s 140 152 nil))
+    ((fx= cls 5) (cons (rep-f k (mkf 0 151 8388607) nil) (xs32 s)))
+    ((fx= cls 6) (let ((r (rand-fs (fx- k 1) s 110 130 nil))) (cons (cons (mkf 0 255 0) (car r)) (cdr r))))
+    ((fx= cls 7) (let ((r (rand-fs (fx- k 1) s 110 130 nil))) (cons (append (car r) (list (mkf 1 255 1))) (cdr r))))
+    ((fx= cls 8) (cons (cons (mkf 0 102 0) (rep-f (fx- k 1) 0.0 nil)) (xs32 s)))
+    ((fx= cls 9) (rand-fs k s 0 0 nil))
+    (t (rand-fs k s 60 100 nil))))
+
+;; n quantization records cycling through the classes and block counts.
+(def- qa8-lines ((n i64) (s i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0)
+    acc
+    (let* ((k (fx* 32 (fx+ 1 (fxmod n 4))))
+           (r (qa8-input (fxmod n 11) k s)))
+      (qa8-lines (fx- n 1) (xs32 (cdr r)) (cons (qa8-line (car r)) acc)))))
+
+;; n random bytes: (bytes . state).
+(def- rand-bytes ((n i64) (s i64) (acc (list i64))) -> (pair (list i64) i64)
+  (if (fx<= n 0) (cons acc s) (let ((s1 (xs32 s))) (rand-bytes (fx- n 1) s1 (cons (fxand s1 255) acc)))))
+
+;; A finite binary16 scale pattern: normal, subnormal or zero by the state's low bits.
+(def- rand-scale ((s i64)) -> i64
+  (let ((c (fxand s 7)))
+    (cond
+      ((fx= c 0) 0)
+      ((fx= c 1) (fxand (fxshr s 3) 1023))
+      (t (fxor (fxand (fxshr s 3) 33791) (fxshl (fx+ 1 (fxmod (fxshr s 20) 30)) 10))))))
+
+;; nb random weight blocks of bpb bytes each, every block led by a finite scale.
+(def- rand-wblocks ((nb i64) (bpb i64) (s i64) (acc (list i64))) -> (pair (list i64) i64)
+  (if (fx<= nb 0)
+    (cons acc s)
+    (let* ((s1 (xs32 s))
+           (h (rand-scale s1))
+           (q (rand-bytes (fx- bpb 2) s1 nil)))
+      (rand-wblocks (fx- nb 1) bpb (cdr q) (append acc (cons (fxand h 255) (cons (fxshr h 8) (car q))))))))
+
+;; nb activation blocks quantized by the reference from random inputs: (bytes . state).
+(def- rand-ablocks ((nb i64) (s i64)) -> (pair (list i64) i64)
+  (let* ((elo (if (fx= (fxand s 3) 0) 30 110))
+         (r (rand-fs (fx* 32 nb) s elo (fx+ elo 25) nil))
+         (q (rn/quant-a8-32 (car r))))
+    (cons (cdr q) (cdr r))))
+
+;; n dot-product records over Q8_0 (q4 = nil) or Q4_0 weights.
+(def- dq-lines ((n i64) (s i64) (q4 bool) (acc (list str))) -> (list str)
+  (if (fx<= n 0)
+    acc
+    (let* ((nb (at (vec 1 2 3 5 8 16 64) (fxmod n 7)))
+           (w (rand-wblocks nb (if q4 18 34) s nil))
+           (a (rand-ablocks nb (cdr w)))
+           (r (if q4 (rn/dot-q4-0-a8-32 (car w) (car a) nb) (rn/dot-q8-0-a8-32 (car w) (car a) nb)))
+           (line (cat (if q4 "DQ4 " "DQ8 ")
+                      (cat (str nb) (cat " " (cat (hex-bytes (car w)) (cat " " (cat (hex-bytes (car a))
+                      (cat " " (hexn (rn/f32-bits r) 8))))))))))
+      (dq-lines (fx- n 1) (xs32 (cdr a)) q4 (cons line acc)))))
+
+;; n eight-partial dot-product records over mixed magnitudes, subnormals and signed zeros.
+(def- df32-lines ((n i64) (s i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0)
+    acc
+    (let* ((len-v (at (vec 1 2 3 7 8 9 15 16 17 31 64 100 257) (fxmod n 13)))
+           (cls (fxmod n 3))
+           (elo (cond ((fx= cls 0) 100) ((fx= cls 1) 0) (t 60)))
+           (x (rand-fs len-v s elo (fx+ elo 40) nil))
+           (y (rand-fs len-v (cdr x) elo (fx+ elo 40) nil))
+           (xs (if (fx= (fxmod n 5) 0) (cons -0.0 (cdr (car x))) (car x)))
+           (r (rn/dot-f32 xs (car y))))
+      (df32-lines (fx- n 1) (xs32 (cdr y))
+                  (cons (cat "DF32 " (cat (str len-v) (cat (hex-floats xs) (cat (hex-floats (car y))
+                        (cat " " (hexn (rn/f32-bits r) 8))))))
+                        acc)))))
+
+;; Every vector record, in a fixed order with fixed seeds.
+(def- all-lines () -> (list str)
+  (append (h2f-lines 0 nil)
+    (append (f2h-edge-lines (f2h-edges))
+      (append (f2h-random 20000 2463534242 nil)
+        (append (qa8-lines 330 88675123 nil)
+          (append (dq-lines 300 123456789 nil nil)
+            (append (dq-lines 300 362436069 t nil)
+              (df32-lines 390 521288629 nil))))))))
+
+;; Compile the harness with cc at opt, then run it over the vectors; 0 on success.
+(def- run-harness ((cc str) (opt str) (dir str) (vec-path str)) -> i64 (!io !exec)
+  (let* ((tag (cat (sh/basename cc) opt))
+         (obj (cat dir (cat "/fenv-" (cat tag ".o"))))
+         (bin (cat dir (cat "/harness-" tag)))
+         (common (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math" opt "-Iext/ml_mobile"))
+         (c1 (sh/exec-cmd (cons cc (append common (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" obj))) ""))
+         (c2 (if (fx= (at c1 0) 0)
+               (sh/exec-cmd (cons cc (append common (list "ext/ml_mobile/ampk_tier_scalar.c"
+                                                          "tests/ml_mobile/kernels_harness.c" obj "-o" bin))) "")
+               c1)))
+    (if (not (fx= (at c2 0) 0))
+      (progn (print-err (cat "[FAIL] compile " (cat tag (cat ": " (at c2 2))))) 1)
+      (let ((r (sh/exec-cmd (list bin vec-path) "")))
+        (if (fx= (at r 0) 0)
+          (progn (print (cat "[PASS] scalar tier " (cat tag (cat ": " (s-trim (at r 1)))))) 0)
+          (progn (print-err (cat "[FAIL] scalar tier " (cat tag (cat ": " (at r 2))))) 1))))))
+
+;; Strip one trailing newline.
+(def- s-trim ((x str)) -> str
+  (if (and (fx> (len x) 0) (equal (sub x (fx- (len x) 1) (len x)) "\n")) (sub x 0 (fx- (len x) 1)) x))
+
+;; Run every available compiler at every optimization level.
+(def- run-all ((ccs (list str)) (dir str) (vec-path str)) -> i64 (!io !exec)
+  (if (null ccs)
+    0
+    (fx+ (fx+ (run-harness (car ccs) "-O0" dir vec-path) (run-harness (car ccs) "-O2" dir vec-path))
+         (fx+ (fx+ (run-harness (car ccs) "-O3" dir vec-path) (run-harness (car ccs) "-Os" dir vec-path))
+              (run-all (cdr ccs) dir vec-path)))))
+
+;; Run the harness once under ASan and UBSan with the compiler san_probe proves can run them.
+(def- run-sanitized ((dir str) (vec-path str)) -> i64 (!io !fs-ro !exec)
+  (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
+    (if (not (eq (car san) 'ok))
+      (progn (print (cat "[SKIP] bit-exact kernels ASan+UBSan: " (str (cdr san)))) 0)
+      (let* ((cc (cdr san))
+             (bin (cat dir "/harness-asan-ubsan"))
+             (flags (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
+                          "-fsanitize=address,undefined" "-fno-omit-frame-pointer" "-fno-sanitize-recover=all"
+                          "-Iext/ml_mobile"))
+             (c (sh/exec-cmd (cons cc (append flags (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_fenv.c"
+                                                           "tests/ml_mobile/kernels_harness.c" "-o" bin))) "")))
+        (if (not (fx= (at c 0) 0))
+          (progn (print-err (cat "[FAIL] ASan+UBSan compile: " (at c 2))) 1)
+          (let ((r (sh/exec-cmd (list bin vec-path) "")))
+            (if (fx= (at r 0) 0)
+              (progn (print (cat "[PASS] scalar tier ASan+UBSan: " (s-trim (at r 1)))) 0)
+              (progn (print-err (cat "[FAIL] scalar tier ASan+UBSan: " (at r 2))) 1))))))))
+
+;; Run the harness once with trapping UBSan, which needs no sanitizer runtime, when clang is present.
+(def- run-ubsan-trap ((dir str) (vec-path str)) -> i64 (!io !fs-ro !exec)
+  (let ((cl (sh/sys-which "clang")))
+    (if (null cl)
+      (progn (print "[SKIP] bit-exact kernels trapping UBSan: clang not found") 0)
+      (let* ((bin (cat dir "/harness-ubsan-trap"))
+             (flags (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
+                          "-fsanitize=undefined" "-fsanitize-trap=undefined" "-Iext/ml_mobile"))
+             (c (sh/exec-cmd (cons cl (append flags (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_fenv.c"
+                                                           "tests/ml_mobile/kernels_harness.c" "-o" bin))) "")))
+        (if (not (fx= (at c 0) 0))
+          (progn (print-err (cat "[FAIL] trapping UBSan compile: " (at c 2))) 1)
+          (let ((r (sh/exec-cmd (list bin vec-path) "")))
+            (if (fx= (at r 0) 0)
+              (progn (print (cat "[PASS] scalar tier trapping UBSan: " (s-trim (at r 1)))) 0)
+              (progn (print-err (cat "[FAIL] scalar tier trapping UBSan (rc=" (cat (str (at r 0)) (cat "): " (at r 2))))) 1))))))))
+
+;; The available C compilers among clang and gcc.
+(def- compilers () -> (list str) (!exec !fs-ro)
+  (let ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")))
+    (append (if (null cl) nil (list cl)) (if (null gc) nil (list gc)))))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+  (let* ((args (cdr (sys-argv)))
+         (dir (if (null args) "/tmp/ampk-kernels" (car args)))
+         (_ (sh/mkdir-p dir))
+         (vec-path (cat dir "/kernel_vectors.txt"))
+         (lines (all-lines))
+         (_ (write-file vec-path (cat (string-join lines "\n") "\n")))
+         (ccs (compilers)))
+    (print (cat "[INFO] wrote " (cat (str (len lines)) (cat " vector records to " vec-path))))
+    (if (null ccs)
+      (progn (print "[SKIP] bit-exact kernels: no C compiler (clang, gcc) found") 0)
+      (let ((fails (fx+ (run-all ccs dir vec-path) (fx+ (run-sanitized dir vec-path) (run-ubsan-trap dir vec-path)))))
+        (if (fx= fails 0)
+          (progn (print "[PASS] bit-exact kernels: scalar tier matches the Alien reference") 0)
+          (progn (print-err (cat "[FAIL] bit-exact kernels: " (cat (str fails) " build(s) mismatched"))) 1))))))
