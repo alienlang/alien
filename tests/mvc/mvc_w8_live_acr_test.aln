@@ -121,11 +121,33 @@
     (mvc/make-mvcresp (mvc/mvcresp-web (ctl/redirect-to "/")) (mvc/make-sessiondata (mvc/sessiondata-sid s) uid 1 (mvc/sessiondata-abs-exp s) (mvc/FlashNone) nil)
       (mvc/FlashNone))))
 
-;; Routes: home, login and a scoped :live mount.
+;; :init that raises when x-init-boom: 1 is sent (verifies immediate reservation release).
+(def- ctx-init ((_svc app/MvcServices) (ctx mvc/MvcCtx)) -> (res/Result Board str)
+  (if (equal (wt/req-header-get (mvc/mvcctx-req ctx) "x-init-boom") "1") (error "init boom") (res/Ok (make-board nil))))
+
+;; Services accessor sharing the :deps binder name ctx (pins deflive gensym deps hygiene).
+(def- ctx ((d AppDeps)) -> app/MvcServices (appdeps-svc d))
+
+;; Hygienic deflive whose :deps binder and :services accessor are both named ctx (proves zero symbol capture).
+(live/deflive CtxLive
+  (:deps (ctx AppDeps))
+  (:services ctx)
+  (:registry appdeps-live)
+  (:before require-login)
+  (:state Board)
+  (:init ctx-init)
+  (:events (ping ()))
+  (:handle ctx-handle)
+  (:render board-render))
+
+;; Handler for CtxLive.
+(def- ctx-handle ((_rc lc/LiveReqCtx) (s Board) (_ev CtxLiveEv)) -> (res/Result Board str) (res/Ok s))
+
+;; Routes: home, login and a scoped :live mount plus the hygienic CtxLive mount.
 (rt/defroutes probe-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro !fs)
   (:get "/" home :as home)
   (:post "/login" login :as login)
-  (:scope "/w" (:live "/board" BoardLive :as board)))
+  (:scope "/w" (:live "/board" BoardLive :as board) (:live "/ctx" CtxLive :as ctxlive)))
 
 ;; The channel MAC key.
 (def- key32 () -> str (crypto/sha256 "w8-live-acr-test-key"))
@@ -224,6 +246,7 @@
     (test-fences h c base inst)
     (test-tabs-and-prune port (lr/liveregistry-lane (cdr hr)))
     (test-render-raise port)
+    (test-init-raise-and-params port)
     (live/boot-cell-stop cell)
     (lr/live-registry-drain (cdr hr) 3000)
     (lr/live-registry-stop (cdr hr))
@@ -303,6 +326,22 @@
     (chk "a raising :render answers 500" (fx= (http/httpreply-status boom) 500))
     (chk "the raising session retired (404)" (fx= (http/httpreply-status gone) 404))
     (chk "a reload mounts a fresh incarnation" (and (fx= (http/httpreply-status pg2) 200) (not (equal inst2 inst))))))
+
+;; Raising :init releases its reservation immediately (immediate remount succeeds); duplicate/empty after returns 400.
+(def- test-init-raise-and-params ((port i64)) -> bool (!io !actors !try)
+  (let* ((c0 (http/httpreply-client (http/http-request (http/http-client port) "GET" "/" nil "")))
+         (c1 (http/httpreply-client (http/http-post-form c0 "/login" (list (cons "uid" "85")))))
+         (c2 (http/httpreply-client (http/http-request c1 "GET" "/" nil "")))
+         (boom (http/http-request c2 "GET" "/w/ctx" (list (cons "x-init-boom" "1")) ""))
+         (ok (http/http-request (http/httpreply-client boom) "GET" "/w/ctx" nil ""))
+         (pc (page-cfg (http/httpreply-body ok))) (base (car pc)) (inst (car (cdr pc)))
+         (c3 (http/httpreply-client ok))
+         (dup (http/http-request c3 "GET" (cat base "/render?inst=" inst "&after=0&after=1") (list (cons "Sec-Fetch-Site" "same-origin")) ""))
+         (emp (http/http-request c3 "GET" (cat base "/render?inst=" inst "&after=") (list (cons "Sec-Fetch-Site" "same-origin")) "")))
+    (chk "raising :init answers 500" (fx= (http/httpreply-status boom) 500))
+    (chk "raising :init released reservation immediately (no 503)" (fx= (http/httpreply-status ok) 200))
+    (chk "duplicate after query param returns 400" (fx= (http/httpreply-status dup) 400))
+    (chk "empty after query param returns 400" (fx= (http/httpreply-status emp) 400))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. A lossy lane: dropped acknowledgements, probe re-arm and LsStop during re-arm
@@ -658,6 +697,137 @@
     (chk "asset caps" (and (fx<= (len (live/live-client-js)) 4096) (fx<= (len (live/live-client-ev-js)) 2048)))
     (chk "append ops need a fragment" (null op))))
 
+;; Mint n live grants on ch at now-u and return how many were minted.
+(def- mint-many ((lane ms/StreamLiveLane) (ch str) (uid i64) (sid str) (i i64) (n i64) (acc i64)) -> i64 (!io !actors !try)
+  (if (fx>= i n) acc
+    (let* ((tok (sub (crypto/sha256-hex (cat ch ":" (str i))) 0 24))
+           (g (match (ms/stream-grant-make tok uid 1 sid ch 0 1700000000 60) ((res/Ok x) x) ((res/Err e) (error e))))
+           (ok (msl/stream-grant-mint-live lane g "t1" 0 1700000000 (fx+ i 2) (fx+ (net/acr-monotonic-ns) 2000000000))))
+      (mint-many lane ch uid sid (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+
+;; Send n LrStats calls rapidly through live-ctl and return how many succeeded.
+(def- rapid-stats ((reg lr/LiveRegistry) (n i64) (acc i64)) -> i64 (!io !actors !try)
+  (if (fx<= n 0) acc
+    (rapid-stats reg (fx- n 1) (if (not (null (lr/live-registry-stats reg))) (fx+ acc 1) acc))))
+
+;; Mint one live grant on ch at now-u; t iff minted.
+(def- mint-one ((lane ms/StreamLiveLane) (ch str) (uid i64) (sid str) (tag str) (now-u i64) (cs i64)) -> bool (!io !actors !try)
+  (let* ((tok (sub (crypto/sha256-hex (cat ch ":" tag)) 0 24))
+         (g (match (ms/stream-grant-make tok uid 1 sid ch 0 now-u 60) ((res/Ok x) x) ((res/Err e) (error e)))))
+    (msl/stream-grant-mint-live lane g "t1" 0 now-u cs (fx+ (net/acr-monotonic-ns) 2000000000))))
+
+;; Reserve key for (uid, sid) at auth-epoch ep with byte charge bytes.
+(def- reserve-ep ((reg lr/LiveRegistry) (uid i64) (sid str) (t0 str) (ep i64) (bytes i64)) -> lr/LiveReply (!io !actors !try)
+  (call reg (lambda ((r i64) (dl i64) (p (pid lr/LiveReply))) -> lr/LiveRegCmd
+              (lr/LrReserve r (lr/live-key uid sid "m") (lc/make-livebinding t0 uid ep "") sid "m"
+                (if (fx= uid 0) (cat "s:" sid) (cat "u:" (str uid))) t0 (fx= uid 0) bytes dl p))))
+
+;; Generation carried by LrReserved or LrExisting (-1 otherwise).
+(def- gen-of ((r lr/LiveReply)) -> i64 (match r ((lr/LrReserved _ g) g) ((lr/LrExisting _ g) g) (_ -1)))
+
+;; Bind key at gen to sp and return reply status.
+(def- bind-gen ((reg lr/LiveRegistry) (key str) (g i64) (sp (pid lr/LsMsg))) -> i64 (!io !actors !try)
+  (status (call reg (lambda ((r i64) (dl i64) (p (pid lr/LiveReply))) -> lr/LiveRegCmd (lr/LrBind r key g sp "0123456789abcdef" dl p)))))
+
+;; Reserve and bind a stand-in at auth-epoch ep; its gen, or -1.
+(def- bind-fake-ep ((reg lr/LiveRegistry) (uid i64) (sid str) (ep i64) (delay-ms i64) (answer bool)) -> i64 (!io !actors !try)
+  (match (reserve-ep reg uid sid "t1" ep 300000)
+    ((lr/LrReserved _ g)
+     (let* ((key (lr/live-key uid sid "m")) (core (lr/liveregistry-core reg))
+            ((sp (pid lr/LsMsg)) (spawn (lambda () -> bool (fake-session core key delay-ms answer)) nil)))
+       (if (fx= (bind-gen reg key g sp) 3) g -1)))
+    (_ -1)))
+
+;; Send n LrEvent messages without waiting for answers (used to hold inflight credits on a silent stand-in).
+(def- ev-nowait ((reg lr/LiveRegistry) (uid i64) (sid str) (n i64)) -> bool (!io !actors !try)
+  (if (fx<= n 0) t
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid lr/LiveReply)) (self)))
+      (lr/live-reg-send reg (lr/LrEvent ref (lr/live-key uid sid "m") (bnd uid "t1") (lc/make-liveevent "0123456789abcdef" "0123456789abcdef" 1 "a" nil)
+                              (lc/make-livereqctx uid 'none "t1" 1 0) (dummy-ctx) (fx+ ref 2000000000) me))
+      (ev-nowait reg uid sid (fx- n 1)))))
+
+;; Synchronous LrRender call for uid/sid.
+(def- render-call ((reg lr/LiveRegistry) (uid i64) (sid str)) -> lr/LiveReply (!io !actors !try)
+  (call reg (lambda ((r i64) (dl i64) (p (pid lr/LiveReply))) -> lr/LiveRegCmd (lr/LrRender r (lr/live-key uid sid "m") (bnd uid "t1") "0123456789abcdef" 0 dl p))))
+
+;; Current inflight count from registry stats (-1 on timeout).
+(def- inflight-of ((reg lr/LiveRegistry)) -> i64 (!io !actors !try)
+  (let ((s (lr/live-registry-stats reg))) (if (null s) -1 (lr/livestats-inflight s))))
+
+;; Security & concurrency hardening regressions: O(1) per-channel grant counters (cap, expiry purge, tombstone),
+;; revoke cancels joined reserve, lane-window < 64 credit stride, and heartbeat clamping on live inflight credits.
+(def- test-hardening () -> bool (!io !actors !try !fs-ro)
+  (let* ((br (reg-start (lr/livecfg-with-lane-window (lr/live-cfg-default (key32)) 16))) (brk (car br)) (reg (cdr br))
+         (lane (let ((l (ms/stream-broker-live-lane brk))) (if (null l) (error "FAIL: lane") l)))
+         (ch1 (lc/live-channel (key32) "m" "0123456789abcdef" 41 "s41"))
+         (ch2 (lc/live-channel (key32) "m" "fedcba9876543210" 42 "s42"))
+         (r1 (msl/stream-live-register lane 1 ch1 (ms/make-streamliverecord "m" "s41" "0123456789abcdef" 41 "t1" 1 0 'active) (fx+ (net/acr-monotonic-ns) 2000000000)))
+         (r2 (msl/stream-live-register lane 1 ch2 (ms/make-streamliverecord "m" "s42" "fedcba9876543210" 42 "t1" 1 0 'active) (fx+ (net/acr-monotonic-ns) 2000000000)))
+         (m1 (mint-many lane ch1 41 "s41" 0 20 0)) (m2 (mint-many lane ch2 42 "s42" 0 2 0))
+         (m1-exp (mint-one lane ch1 41 "s41" "after-exp" 1700000061 30))
+         (tomb2 (msl/stream-live-tombstone lane 31 ch2 "fedcba9876543210" (fx+ (net/acr-monotonic-ns) 2000000000)))
+         (st-ok (rapid-stats reg 40 0))
+         (g1 (bind-fake reg 51 "s51" "t1" 500 t)) ((me (pid FenceLog)) (self))
+         (_f (spawn (lambda () -> bool (progn (send me (FenceAt 1 (fence-wait reg (lr/live-key 51 "s51" "m") nil 2500 3000) (net/acr-monotonic-ns))) t)) nil))
+         (_w1 (sleep-ms 50))
+         (_j (spawn (lambda () -> bool (progn (send me (FenceAt 2 (status (reserve reg 51 "s51" "t1" 300000)) (net/acr-monotonic-ns))) t)) nil))
+         (_w2 (sleep-ms 50))
+         (rv (lr/live-registry-revoke-sid! reg "s51")) (logs (fence-logs 2 nil)) (st-after (lr/live-registry-stats reg))
+         (g2 (bind-fake reg 52 "s52" "t1" 0 nil)) (_ev (ev-nowait reg 52 "s52" 3)) (_w3 (sleep-ms 50))
+         (i0 (inflight-of reg))
+         (_hb1 (send (lr/liveregistry-core reg) (lr/LrHeartbeat (lr/live-key 52 "s52" "m") g2 -5))) (_w4 (sleep-ms 50))
+         (i1 (inflight-of reg)) (rc1 (status (render-call reg 52 "s52")))
+         (_hb2 (send (lr/liveregistry-core reg) (lr/LrHeartbeat (lr/live-key 52 "s52" "m") g2 -1152921504606846976))) (_w5 (sleep-ms 50))
+         (i2 (inflight-of reg))
+         (_hb3 (send (lr/liveregistry-core reg) (lr/LrHeartbeat (lr/live-key 52 "s52" "m") g2 2))) (_w6 (sleep-ms 50))
+         (i3 (inflight-of reg)))
+    (chk "per-channel grant cap bounds one session to 16 grants while another channel still mints"
+         (and (eq r1 'ok) (eq r2 'ok) (fx= m1 16) (fx= m2 2)))
+    (chk "expired grants lazy-purge and free O(1) per-channel grant counter; tombstone quiesces"
+         (and m1-exp (eq tomb2 'quiesced)))
+    (chk "lane-window 16 returns credits without stalling" (fx= st-ok 40))
+    (chk "revoke cancels joined reserve waiter and leaves zero sessions"
+         (and (fx> g1 0) rv (fx= (log-status logs 2) 404) (not (null st-after)) (fx= (lr/livestats-sessions st-after) 0)))
+    (chk "negative and minfx heartbeats cannot inflate non-zero inflight credits; positive done reduces inflight"
+         (and (fx> g2 0) (fx= i0 3) (fx= i1 3) (fx= rc1 200) (fx= i2 3) (fx= i3 2)))
+    (lr/live-registry-stop reg)
+    (ms/stream-broker-stop brk)
+    t))
+
+;; Additional registry edge regressions: dead-session on-bind immediate release, stale-gen non-release, admit-status
+;; non-positive byte guard, uid-epoch revocation vs joined reserves, and immediate expired-reservation re-admit.
+(def- test-hardening-extra () -> bool (!io !actors !try !fs-ro)
+  (let* ((br (reg-start (lr/live-cfg-default (key32)))) (brk (car br)) (reg (cdr br))
+         (bad0 (status (reserve reg 60 "s60" "t1" 0))) (badn (status (reserve reg 60 "s60" "t1" -1)))
+         (k61 (lr/live-key 61 "s61" "m")) (r61 (reserve reg 61 "s61" "t1" 300000))
+         ((dead (pid lr/LsMsg)) (spawn (lambda () -> bool t) nil)) (_wd (sleep-ms 50))
+         (bdead (bind-gen reg k61 (gen-of r61) dead)) (st61 (lr/live-registry-stats reg))
+         (re61 (reserve reg 61 "s61" "t1" 300000))
+         (bstale (bind-gen reg k61 (gen-of r61) dead)) (st61b (lr/live-registry-stats reg))
+         (g71 (bind-fake-ep reg 71 "s71" 1 400 t)) ((me (pid FenceLog)) (self))
+         (_j71 (spawn (lambda () -> bool (progn (send me (FenceAt 1 (status (reserve-ep reg 71 "s71" "t2" 1 300000)) (net/acr-monotonic-ns))) t)) nil))
+         (_w71 (sleep-ms 80)) (rv71 (lr/live-registry-revoke-uid! reg 71 2)) (l71 (fence-logs 1 nil))
+         (g72 (bind-fake-ep reg 72 "s72" 1 400 t))
+         (_j72 (spawn (lambda () -> bool (progn (send me (FenceAt 2 (status (reserve-ep reg 72 "s72" "t2" 2 300000)) (net/acr-monotonic-ns))) t)) nil))
+         (_w72 (sleep-ms 80)) (rv72 (lr/live-registry-revoke-uid! reg 72 2)) (l72 (fence-logs 1 nil))
+         (k63 (lr/live-key 63 "s63" "m")) (r63a (reserve reg 63 "s63" "t1" 300000))
+         (_we (sleep-ms 5050)) (r63b (reserve reg 63 "s63" "t1" 300000))
+         (core (lr/liveregistry-core reg))
+         ((sp63 (pid lr/LsMsg)) (spawn (lambda () -> bool (fake-session core k63 0 t)) nil))
+         (bold (bind-gen reg k63 (gen-of r63a) sp63)) (bnew (bind-gen reg k63 (gen-of r63b) sp63)))
+    (chk "non-positive reserve byte charges are refused 503" (and (fx= bad0 503) (fx= badn 503)))
+    (chk "dead-PID on-bind returns 503 and releases reservation at once"
+         (and (fx= bdead 503) (not (null st61)) (fx= (lr/livestats-sessions st61) 0) (fx= (status re61) 1)))
+    (chk "stale-gen on-bind returns 503 without freeing active newer reservation"
+         (and (fx= bstale 503) (not (null st61b)) (fx= (lr/livestats-sessions st61b) 1)))
+    (chk "uid revocation cancels stale-epoch joined reserve and preserves fresh-epoch joined reserve"
+         (and (fx> g71 0) rv71 (fx= (log-status l71 1) 404) (fx> g72 0) rv72 (fx= (log-status l72 2) 1)))
+    (chk "expired reservation re-admits immediately after 5 s TTL; old-gen bind 503, new-gen bind 3"
+         (and (fx= (status r63a) 1) (fx= (status r63b) 1) (fx> (gen-of r63b) (gen-of r63a)) (fx= bold 503) (fx= bnew 3)))
+    (lr/live-registry-stop reg)
+    (ms/stream-broker-stop brk)
+    t))
+
 ;; Run every section; 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (test-cfg)
@@ -670,5 +840,7 @@
   (test-broker-opts)
   (test-credits)
   (test-attach-flood)
+  (test-hardening)
+  (test-hardening-extra)
   (print "ALL MVC W8 LIVE ACR TESTS PASSED!")
   42)
