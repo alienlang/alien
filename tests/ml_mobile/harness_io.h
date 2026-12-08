@@ -17,6 +17,10 @@ void hx_put_hex32(int fd, uint32_t v);
 /* Read a whole file into a static buffer, NUL-terminated; returns its length, or -1 on any error. */
 long hx_read_file(const char *path, char **out);
 
+/* bytes accessible bytes that end exactly where an inaccessible page begins (a guard page), so any access past
+ * them faults; a null pointer when the platform cannot provide one. */
+void *hx_guarded(size_t bytes);
+
 /* The auxiliary vector of the process (AT_HWCAP and friends), or 0 when unknown. */
 unsigned long hx_getauxval(unsigned long type);
 

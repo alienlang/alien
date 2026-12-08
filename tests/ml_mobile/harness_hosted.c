@@ -1,7 +1,14 @@
 /* Hosted (POSIX) entry and I/O for the ml_mobile C test programs; see harness_io.h. */
+#define _DEFAULT_SOURCE 1  /* MAP_ANONYMOUS on glibc */
+#define _DARWIN_C_SOURCE 1 /* MAP_ANON on Apple platforms */
 #define _POSIX_C_SOURCE 200809L
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
+
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 #if defined(__linux__)
 #include <sys/auxv.h>
@@ -70,6 +77,17 @@ long hx_read_file(const char *path, char **out) {
     g_file[len] = '\0';
     *out = g_file;
     return (long)len;
+}
+
+void *hx_guarded(size_t bytes) {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return 0;
+    size_t pg = (size_t)page, data = (bytes + pg - 1) / pg * pg;
+    if (data == 0) data = pg;
+    unsigned char *base = mmap(0, data + pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return 0;
+    if (mprotect(base + data, pg, PROT_NONE) != 0) return 0;
+    return base + data - bytes;
 }
 
 unsigned long hx_getauxval(unsigned long type) {
