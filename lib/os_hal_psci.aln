@@ -1,0 +1,359 @@
+;;; lib/os_hal_psci.aln -- Pure Arm64 PSCI 1.x / 0.2 control-plane transducers
+;;;
+;;; Model-first pure control-plane transducers (--caps none, zero anonymous lambdas)
+;;; for ARM DEN0022 PSCI over HVC or SMC conduits: PSCI_VERSION, PSCI_FEATURES (gated to >= 1.0),
+;;; CPU_ON with bounded AFFINITY_INFO polling and secondary entry acknowledgement, CPU_OFF,
+;;; SYSTEM_OFF and SYSTEM_RESET (fail-closed on any return), plus PlatformOps wiring.
+;;; Imports result, os_hal_core and os_hal_types only.
+;;; Specification: docs/ALIEN-OS-HW-HAL-DESIGN.md (Sections 3.3, 4.2, 7.6, A.1).
+
+(module os_hal_psci
+  (export
+    ;; Exact ARM DEN0022 FIDs and return codes
+    PSCI-FID-VERSION PSCI-FID-CPU-OFF PSCI-FID-CPU-ON PSCI-FID-AFFINITY-INFO
+    PSCI-FID-SYSTEM-OFF PSCI-FID-SYSTEM-RESET PSCI-FID-FEATURES
+    PSCI-RET-SUCCESS PSCI-RET-NOT-SUPPORTED PSCI-RET-INVALID-PARAMS PSCI-RET-DENIED
+    PSCI-RET-ALREADY-ON PSCI-RET-ON-PENDING PSCI-RET-INTERNAL-FAILURE
+    PSCI-AFF-ON PSCI-AFF-OFF PSCI-AFF-ON-PENDING
+    PSCI-CPU-OFF PSCI-CPU-BOOTING PSCI-CPU-ONLINE PSCI-CPU-FAILED
+    ;; Conduit, version, return-code and CPU-table helpers
+    psci-conduit-from-method psci-conduit-valid-p
+    psci-version-major psci-version-minor psci-version-pack psci-version-ok-p psci-supports-features-p
+    psci-decode-ret psci-encode-ret psci-ret-to-outcome
+    psci-cpu-record-outcome psci-cpu-schedulable-p
+    ;; Transducer start states and shared step
+    psci-version-begin psci-features-begin psci-cpu-on-begin psci-cpu-off-begin
+    psci-system-off-begin psci-system-reset-begin psci-step
+    ;; PlatformOps wiring (zero anonymous lambdas)
+    psci-reset-begin-hvc psci-reset-begin-smc psci-off-begin-hvc psci-off-begin-smc
+    psci-cpu-on-begin-hvc psci-cpu-on-begin-smc psci-platform-ops)
+
+  (import result :as res)
+  (import os_hal_core :as hc)
+  (import os_hal_types :as ht)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. ARM DEN0022 constants (Section 7.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; PSCI_VERSION (SMC32/HVC32): 0x84000000.
+  (def PSCI-FID-VERSION () -> i64 2214592512)
+  ;; CPU_OFF (SMC32/HVC32): 0x84000002.
+  (def PSCI-FID-CPU-OFF () -> i64 2214592514)
+  ;; CPU_ON (SMC64/HVC64): 0xC4000003.
+  (def PSCI-FID-CPU-ON () -> i64 3288334339)
+  ;; AFFINITY_INFO (SMC64/HVC64): 0xC4000004.
+  (def PSCI-FID-AFFINITY-INFO () -> i64 3288334340)
+  ;; SYSTEM_OFF (SMC32/HVC32): 0x84000008.
+  (def PSCI-FID-SYSTEM-OFF () -> i64 2214592520)
+  ;; SYSTEM_RESET (SMC32/HVC32): 0x84000009.
+  (def PSCI-FID-SYSTEM-RESET () -> i64 2214592521)
+  ;; PSCI_FEATURES (SMC32/HVC32, PSCI >= 1.0 only): 0x8400000A.
+  (def PSCI-FID-FEATURES () -> i64 2214592522)
+
+  ;; PSCI return code: SUCCESS (0).
+  (def PSCI-RET-SUCCESS () -> i64 0)
+  ;; PSCI return code: NOT_SUPPORTED (-1).
+  (def PSCI-RET-NOT-SUPPORTED () -> i64 -1)
+  ;; PSCI return code: INVALID_PARAMS (-2).
+  (def PSCI-RET-INVALID-PARAMS () -> i64 -2)
+  ;; PSCI return code: DENIED (-3).
+  (def PSCI-RET-DENIED () -> i64 -3)
+  ;; PSCI return code: ALREADY_ON (-4).
+  (def PSCI-RET-ALREADY-ON () -> i64 -4)
+  ;; PSCI return code: ON_PENDING (-5).
+  (def PSCI-RET-ON-PENDING () -> i64 -5)
+  ;; PSCI return code: INTERNAL_FAILURE (-6).
+  (def PSCI-RET-INTERNAL-FAILURE () -> i64 -6)
+
+  ;; AFFINITY_INFO state: ON (0).
+  (def PSCI-AFF-ON () -> i64 0)
+  ;; AFFINITY_INFO state: OFF (1).
+  (def PSCI-AFF-OFF () -> i64 1)
+  ;; AFFINITY_INFO state: ON_PENDING (2).
+  (def PSCI-AFF-ON-PENDING () -> i64 2)
+
+  ;; Secondary CPU bring-up states for scheduling admission.
+  (def PSCI-CPU-OFF () -> i64 0)
+  ;; CPU bring-up in progress (never schedulable until entry ack).
+  (def PSCI-CPU-BOOTING () -> i64 1)
+  ;; CPU acknowledged its own entry and may be scheduled.
+  (def PSCI-CPU-ONLINE () -> i64 2)
+  ;; CPU failed bring-up or timed out on entry ack (never schedulable).
+  (def PSCI-CPU-FAILED () -> i64 3)
+
+  ;; Internal op kind tags stored in DrvState.words[0].
+  (def- OP-VERSION () -> i64 1)
+  ;; Internal op kind: PSCI_FEATURES.
+  (def- OP-FEATURES () -> i64 2)
+  ;; Internal op kind: CPU_ON + AFFINITY_INFO + secondary ack.
+  (def- OP-CPU-ON () -> i64 3)
+  ;; Internal op kind: CPU_OFF.
+  (def- OP-CPU-OFF () -> i64 4)
+  ;; Internal op kind: SYSTEM_OFF.
+  (def- OP-SYSTEM-OFF () -> i64 5)
+  ;; Internal op kind: SYSTEM_RESET.
+  (def- OP-SYSTEM-RESET () -> i64 6)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Conduit, version, return-code and CPU-table helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x is inside [lo, hi].
+  (def- inr ((x i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= x lo) (fx<= x hi)))
+
+  ;; True iff conduit is FW-HVC (1) or FW-SMC (2).
+  (def psci-conduit-valid-p ((conduit i64)) -> bool
+    (or (fx= conduit (ht/FW-HVC)) (fx= conduit (ht/FW-SMC))))
+
+  ;; Validate /psci method string ("hvc" or "smc") into a BusOp conduit; refuses unknown methods.
+  (def psci-conduit-from-method ((method str)) -> (res/Result i64 str)
+    (cond
+      ((equal method "hvc") (res/Ok (ht/FW-HVC)))
+      ((equal method "smc") (res/Ok (ht/FW-SMC)))
+      (t (res/Err "ERR_ARG"))))
+
+  ;; Decode major version from packed PSCI_VERSION (bits [30:16]).
+  (def psci-version-major ((v i64)) -> i64
+    (fxand (fxshr v 16) 32767))
+
+  ;; Decode minor version from packed PSCI_VERSION (bits [15:0]).
+  (def psci-version-minor ((v i64)) -> i64
+    (fxand v 65535))
+
+  ;; Pack (major, minor) into PSCI_VERSION format (major << 16 | minor).
+  (def psci-version-pack ((major i64) (minor i64)) -> i64
+    (fxor (fxshl (fxand major 32767) 16) (fxand minor 65535)))
+
+  ;; True iff v is a non-negative supported PSCI version (>= 0.2; refuses 0.1 and negative errors).
+  (def psci-version-ok-p ((v i64)) -> bool
+    (and (inr v 0 2147483647)
+         (let ((maj (psci-version-major v))
+               (min (psci-version-minor v)))
+           (or (fx>= maj 1) (and (fx= maj 0) (fx>= min 2))))))
+
+  ;; True iff v supports PSCI_FEATURES (PSCI version >= 1.0).
+  (def psci-supports-features-p ((v i64)) -> bool
+    (and (psci-version-ok-p v) (fx>= (psci-version-major v) 1)))
+
+  ;; Decode an unsigned 32-bit x0 low half from EvRead into a signed 32-bit PSCI return code.
+  (def psci-decode-ret ((raw-lo i64)) -> i64
+    (let ((u (fxand raw-lo 4294967295)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Encode a signed 32-bit PSCI return code into an unsigned 32-bit EvRead lo value.
+  (def psci-encode-ret ((code i64)) -> i64
+    (fxand code 4294967295))
+
+  ;; Map any signed PSCI error code (-1..-6 or other fault) to DevErrClean ERR_DEV_FAULT with code in diag.
+  (def psci-ret-to-outcome ((signed-code i64)) -> ht/DevOutcome
+    (hc/hal-err 1 "ERR_DEV_FAULT" signed-code))
+
+  ;; Record the outcome of a CPU_ON transducer in a per-CPU state map; unacknowledged or failed CPUs
+  ;; transition to PSCI-CPU-FAILED and are never schedulable.
+  (def psci-cpu-record-outcome ((cpus (map i64 i64)) (mpidr i64) (out ht/DevOutcome)) -> (map i64 i64)
+    (if (fx= (ht/dev-outcome-tag out) 0)
+      (put cpus mpidr (PSCI-CPU-ONLINE))
+      (put cpus mpidr (PSCI-CPU-FAILED))))
+
+  ;; True iff CPU mpidr acknowledged entry (PSCI-CPU-ONLINE) and may be scheduled.
+  (def psci-cpu-schedulable-p ((cpus (map i64 i64)) (mpidr i64)) -> bool
+    (if (has cpus mpidr) (fx= (get cpus mpidr) (PSCI-CPU-ONLINE)) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Transducer start states
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build start state for PSCI_VERSION query over conduit (FW-HVC or FW-SMC).
+  (def psci-version-begin ((conduit i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec (OP-VERSION) conduit) ""))
+
+  ;; Build start state for PSCI_FEATURES(query-fid), gated to version >= 1.0.
+  (def psci-features-begin ((conduit i64) (version i64) (query-fid i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec (OP-FEATURES) conduit version query-fid) ""))
+
+  ;; Build start state for CPU_ON(target-mpidr, entry-paddr, ctx-id) with bounded AFFINITY_INFO polling
+  ;; and secondary entry acknowledgement wait. known-on is 1 iff kernel already knows target-mpidr's state.
+  ;; words = [OP-CPU-ON, conduit, target-mpidr, entry-paddr, ctx-id, known-on, max-aff-polls, ack-us, polls].
+  (def psci-cpu-on-begin ((conduit i64) (target-mpidr i64) (entry-paddr i64) (ctx-id i64)
+                          (known-on i64) (max-aff-polls i64) (ack-deadline-us i64)) -> ht/DrvState
+    (ht/make-drvstate 0
+      (vec (OP-CPU-ON) conduit target-mpidr entry-paddr ctx-id known-on max-aff-polls ack-deadline-us 0) ""))
+
+  ;; Build start state for CPU_OFF over conduit.
+  (def psci-cpu-off-begin ((conduit i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec (OP-CPU-OFF) conduit) ""))
+
+  ;; Build start state for SYSTEM_OFF over conduit (any return fails closed with ERR_DEV_FAULT).
+  (def psci-system-off-begin ((conduit i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec (OP-SYSTEM-OFF) conduit) ""))
+
+  ;; Build start state for SYSTEM_RESET over conduit (any return fails closed with ERR_DEV_FAULT).
+  (def psci-system-reset-begin ((conduit i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec (OP-SYSTEM-RESET) conduit) ""))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Shared PSCI transducer step
+  ;; ---------------------------------------------------------------------------
+
+  ;; Rebuild CPU_ON state with updated phase and AFFINITY_INFO poll count.
+  (def- cpu-on-next ((ws (vec i64)) (ph i64) (polls i64)) -> ht/DrvState
+    (ht/make-drvstate ph
+      (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) (at ws 7) polls) ""))
+
+  ;; Validate CPU_ON arguments packed in ws.
+  (def- cpu-on-args-ok ((ws (vec i64))) -> bool
+    (and (fx>= (len ws) 9)
+         (psci-conduit-valid-p (at ws 1))
+         (inr (at ws 2) 0 4503599627370495)
+         (inr (at ws 3) 0 4503599627370495)
+         (inr (at ws 4) 0 4503599627370495)
+         (inr (at ws 5) 0 1)
+         (inr (at ws 6) 1 100000)
+         (inr (at ws 7) 1 (ht/WAIT-US-MAX))))
+
+  ;; Handle EvStart for any PSCI operation kind.
+  (def- psci-start ((st ht/DrvState) (ws (vec i64))) -> ht/DrvStep
+    (let ((op (at ws 0))
+          (cd (at ws 1)))
+      (cond
+        ((not (and (fx= (ht/drvstate-phase st) 0) (psci-conduit-valid-p cd)))
+         (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0)))
+        ((fx= op (OP-VERSION))
+         (ht/drv-continue (ht/drvstate-with-phase st 1)
+           (list (ht/FwCall cd (PSCI-FID-VERSION) 0 0 0 1))))
+        ((fx= op (OP-FEATURES))
+         (cond
+           ((or (fx< (len ws) 4) (not (inr (at ws 3) 0 4294967295)))
+            (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0)))
+           ((not (psci-supports-features-p (at ws 2)))
+            (ht/drv-finish st (psci-ret-to-outcome (PSCI-RET-NOT-SUPPORTED))))
+           (t
+            (ht/drv-continue (ht/drvstate-with-phase st 1)
+              (list (ht/FwCall cd (PSCI-FID-FEATURES) (at ws 3) 0 0 2))))))
+        ((fx= op (OP-CPU-ON))
+         (if (not (cpu-on-args-ok ws))
+           (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0))
+           (ht/drv-continue (cpu-on-next ws 1 0)
+             (list (ht/FwCall cd (PSCI-FID-CPU-ON) (at ws 2) (at ws 3) (at ws 4) 3)))))
+        ((fx= op (OP-CPU-OFF))
+         (ht/drv-continue (ht/drvstate-with-phase st 1)
+           (list (ht/FwCall cd (PSCI-FID-CPU-OFF) 0 0 0 5))))
+        ((fx= op (OP-SYSTEM-OFF))
+         (ht/drv-continue (ht/drvstate-with-phase st 1)
+           (list (ht/FwCall cd (PSCI-FID-SYSTEM-OFF) 0 0 0 6))))
+        ((fx= op (OP-SYSTEM-RESET))
+         (ht/drv-continue (ht/drvstate-with-phase st 1)
+           (list (ht/FwCall cd (PSCI-FID-SYSTEM-RESET) 0 0 0 7))))
+        (t (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0))))))
+
+  ;; Handle EvRead during CPU_ON (phase 1 CPU_ON return, phase 2 AFFINITY_INFO polling).
+  (def- psci-cpu-on-read ((st ht/DrvState) (ws (vec i64)) (ph i64) (rd-id i64) (sret i64)) -> ht/DrvStep
+    (let ((cd (at ws 1)) (mpidr (at ws 2)) (known-on (at ws 5))
+          (max-polls (at ws 6)) (ack-us (at ws 7)) (polls (at ws 8)))
+      (cond
+        ((and (fx= ph 1) (fx= rd-id 3))
+         (cond
+           ((or (fx= sret (PSCI-RET-SUCCESS)) (fx= sret (PSCI-RET-ON-PENDING)))
+            (ht/drv-continue (cpu-on-next ws 2 0)
+              (list (ht/FwCall cd (PSCI-FID-AFFINITY-INFO) mpidr 0 0 4))))
+           ((fx= sret (PSCI-RET-ALREADY-ON))
+            (if (fx= known-on 1)
+              (ht/drv-finish st (hc/hal-ok (ht/DvInt mpidr) 0))
+              (ht/drv-finish st (psci-ret-to-outcome (PSCI-RET-ALREADY-ON)))))
+           (t (ht/drv-finish st (psci-ret-to-outcome sret)))))
+        ((and (fx= ph 2) (fx= rd-id 4))
+         (cond
+           ((fx= sret (PSCI-AFF-ON))
+            (ht/drv-continue (cpu-on-next ws 3 polls)
+              (list (ht/WaitEvent (ht/WAIT-COMPLETION) ack-us))))
+           ((or (fx= sret (PSCI-AFF-ON-PENDING)) (fx= sret (PSCI-AFF-OFF)))
+            (if (fx>= polls max-polls)
+              (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_TIMEOUT" sret))
+              (ht/drv-continue (cpu-on-next ws 2 (fx+ polls 1))
+                (list (ht/DelayUs 100) (ht/FwCall cd (PSCI-FID-AFFINITY-INFO) mpidr 0 0 4)))))
+           (t (ht/drv-finish st (psci-ret-to-outcome sret)))))
+        (t (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" rd-id))))))
+
+  ;; Handle EvRead for any PSCI operation kind.
+  (def- psci-read ((st ht/DrvState) (ws (vec i64)) (rd-id i64) (lo i64)) -> ht/DrvStep
+    (let ((op (at ws 0))
+          (ph (ht/drvstate-phase st))
+          (sret (psci-decode-ret lo)))
+      (cond
+        ((and (fx= op (OP-VERSION)) (fx= ph 1) (fx= rd-id 1))
+         (if (or (fx< sret 0) (not (psci-version-ok-p lo)))
+           (ht/drv-finish st (psci-ret-to-outcome sret))
+           (ht/drv-finish st (hc/hal-ok (ht/DvInt lo) 0))))
+        ((and (fx= op (OP-FEATURES)) (fx= ph 1) (fx= rd-id 2))
+         (if (fx< sret 0)
+           (ht/drv-finish st (psci-ret-to-outcome sret))
+           (ht/drv-finish st (hc/hal-ok (ht/DvInt sret) 0))))
+        ((fx= op (OP-CPU-ON)) (psci-cpu-on-read st ws ph rd-id sret))
+        ((and (fx= op (OP-CPU-OFF)) (fx= ph 1) (fx= rd-id 5))
+         (ht/drv-finish st (psci-ret-to-outcome sret)))
+        ((and (fx= op (OP-SYSTEM-OFF)) (fx= ph 1) (fx= rd-id 6))
+         (ht/drv-finish st (psci-ret-to-outcome sret)))
+        ((and (fx= op (OP-SYSTEM-RESET)) (fx= ph 1) (fx= rd-id 7))
+         (ht/drv-finish st (psci-ret-to-outcome sret)))
+        (t (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" rd-id))))))
+
+  ;; Total transducer step for all PSCI operations (shared with PlatformOps.step).
+  (def psci-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ws (ht/drvstate-words st))
+          (ph (ht/drvstate-phase st)))
+      (if (fx< (len ws) 2)
+        (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))
+        (match ev
+          ((ht/EvStart) (psci-start st ws))
+          ((ht/EvRead rd-id lo _hi) (psci-read st ws rd-id lo))
+          ((ht/EvComplete cid status)
+           (if (and (fx= (at ws 0) (OP-CPU-ON)) (fx= ph 3) (fx>= (len ws) 9))
+             (if (and (fx= cid (at ws 2)) (fx= status 0))
+               (ht/drv-finish st (hc/hal-ok (ht/DvInt cid) 0))
+               (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_FAULT" status)))
+             (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))))
+          ((ht/EvTimeout k) (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_TIMEOUT" k)))
+          ((ht/EvFault c) (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_FAULT" c)))
+          (_ (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. PlatformOps wiring (zero anonymous lambdas)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Named PlatformOps reset-begin for HVC conduit (method bit 1 = PSCI SYSTEM_RESET).
+  (def psci-reset-begin-hvc ((method i64)) -> ht/DrvState
+    (if (fx= method 1) (psci-system-reset-begin (ht/FW-HVC)) (ht/make-drvstate 0 (vec 0 0) "")))
+
+  ;; Named PlatformOps reset-begin for SMC conduit (method bit 1 = PSCI SYSTEM_RESET).
+  (def psci-reset-begin-smc ((method i64)) -> ht/DrvState
+    (if (fx= method 1) (psci-system-reset-begin (ht/FW-SMC)) (ht/make-drvstate 0 (vec 0 0) "")))
+
+  ;; Named PlatformOps off-begin for HVC conduit (method bit 1 = PSCI SYSTEM_OFF).
+  (def psci-off-begin-hvc ((method i64)) -> ht/DrvState
+    (if (fx= method 1) (psci-system-off-begin (ht/FW-HVC)) (ht/make-drvstate 0 (vec 0 0) "")))
+
+  ;; Named PlatformOps off-begin for SMC conduit (method bit 1 = PSCI SYSTEM_OFF).
+  (def psci-off-begin-smc ((method i64)) -> ht/DrvState
+    (if (fx= method 1) (psci-system-off-begin (ht/FW-SMC)) (ht/make-drvstate 0 (vec 0 0) "")))
+
+  ;; Named PlatformOps cpu-on-begin for HVC conduit with bounded AFFINITY_INFO polls and 100 ms ack wait.
+  (def psci-cpu-on-begin-hvc ((mpidr i64) (entry i64)) -> ht/DrvState
+    (psci-cpu-on-begin (ht/FW-HVC) mpidr entry 0 0 64 100000))
+
+  ;; Named PlatformOps cpu-on-begin for SMC conduit with bounded AFFINITY_INFO polls and 100 ms ack wait.
+  (def psci-cpu-on-begin-smc ((mpidr i64) (entry i64)) -> ht/DrvState
+    (psci-cpu-on-begin (ht/FW-SMC) mpidr entry 0 0 64 100000))
+
+  ;; Construct a validated AArch64 ht/PlatformOps backed by PSCI (refuses invalid conduit, version < 0.2 or cpu-count).
+  (def psci-platform-ops ((conduit i64) (version i64) (dma-reset-qualified bool) (cpu-count i64))
+      -> (res/Result ht/PlatformOps str)
+    (if (not (and (psci-conduit-valid-p conduit) (psci-version-ok-p version) (inr cpu-count 1 4096)))
+      (res/Err "ERR_ARG")
+      (let ((po (if (fx= conduit (ht/FW-HVC))
+                  (ht/make-platformops 2 1 1 conduit version -1 -1 dma-reset-qualified cpu-count
+                    psci-reset-begin-hvc psci-off-begin-hvc psci-cpu-on-begin-hvc psci-step)
+                  (ht/make-platformops 2 1 1 conduit version -1 -1 dma-reset-qualified cpu-count
+                    psci-reset-begin-smc psci-off-begin-smc psci-cpu-on-begin-smc psci-step))))
+        (if (hc/hal-platform-ok-p po) (res/Ok po) (res/Err "ERR_ARG"))))))
