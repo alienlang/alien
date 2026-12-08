@@ -3244,13 +3244,18 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
                 snprintf(errbuf, sizeof(errbuf), "KERNEL_LAUNCH too few args");
             } else {
                 int64_t kid = 0, gx = 0, gy = 0, gz = 0, bx = 0, by = 0, bz = 0, chk = 0, nargs = 0;
+                uint32_t dyn_smem = 0u;
+                bool smem_ok = true;
                 if (!rt_parse_i64(op_toks[i][1], &kid) || !rt_parse_i64(op_toks[i][2], &gx) ||
                     !rt_parse_i64(op_toks[i][3], &gy) || !rt_parse_i64(op_toks[i][4], &gz) ||
                     !rt_parse_i64(op_toks[i][5], &bx) || !rt_parse_i64(op_toks[i][6], &by) ||
                     !rt_parse_i64(op_toks[i][7], &bz) || !rt_parse_i64(op_toks[i][8], &chk) ||
                     !rt_parse_i64(op_toks[i][9], &nargs) ||
                     kid <= 0 || kid >= RT_MAX_KERNELS || (chk != 0 && chk != 1) || nargs < 0 || nargs > 48 ||
-                    op_ntoks[i] != 10 + (int)nargs ||
+                    (op_ntoks[i] != 10 + (int)nargs &&
+                     !(op_ntoks[i] == 11 + (int)nargs &&
+                       (smem_ok = rt_parse_smem_opt(op_toks[i][10 + (int)nargs], &dyn_smem)))) ||
+                    !smem_ok ||
                     gx < 1 || gx > (int64_t)UINT32_MAX || gy < 1 || gy > (int64_t)UINT32_MAX ||
                     gz < 1 || gz > (int64_t)UINT32_MAX || bx < 1 || bx > (int64_t)UINT32_MAX ||
                     by < 1 || by > (int64_t)UINT32_MAX || bz < 1 || bz > (int64_t)UINT32_MAX) {
@@ -3284,7 +3289,7 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
                         RtSlot *kptrs[48];
                         rt_kernel_slot_ptrs(st, (int)nargs, kslots, kptrs);
                         step_ok = rt_kernel_launch(st, (int)kid, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
-                                                   (uint32_t)bx, (uint32_t)by, (uint32_t)bz, chk != 0,
+                                                   (uint32_t)bx, (uint32_t)by, (uint32_t)bz, dyn_smem, chk != 0,
                                                    false, false, (int)nargs, kargs, kptrs, &eflag, &submitted,
                                                    errcode, errbuf, sizeof(errbuf));
                         if (submitted && writes_ext) mutated_external = true;
@@ -5060,11 +5065,16 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         int64_t kid = 0, gx = 0, gy = 0, gz = 0, bx = 0, by = 0, bz = 0, chk = 0, nargs = 0;
+        uint32_t dyn_smem = 0u;
+        bool smem_ok = true;
         if (!rt_parse_i64(toks[3], &kid) || !rt_parse_i64(toks[4], &gx) || !rt_parse_i64(toks[5], &gy) ||
             !rt_parse_i64(toks[6], &gz) || !rt_parse_i64(toks[7], &bx) || !rt_parse_i64(toks[8], &by) ||
             !rt_parse_i64(toks[9], &bz) || !rt_parse_i64(toks[10], &chk) || !rt_parse_i64(toks[11], &nargs) ||
             kid <= 0 || kid >= RT_MAX_KERNELS || (chk != 0 && chk != 1) ||
-            nargs < 0 || nargs > RT_MAX_KERNEL_ARGS || ntoks != 12 + (int)nargs ||
+            nargs < 0 || nargs > RT_MAX_KERNEL_ARGS ||
+            (ntoks != 12 + (int)nargs &&
+             !(ntoks == 13 + (int)nargs && (smem_ok = rt_parse_smem_opt(toks[12 + (int)nargs], &dyn_smem)))) ||
+            !smem_ok ||
             gx < 1 || gx > (int64_t)UINT32_MAX || gy < 1 || gy > (int64_t)UINT32_MAX ||
             gz < 1 || gz > (int64_t)UINT32_MAX || bx < 1 || bx > (int64_t)UINT32_MAX ||
             by < 1 || by > (int64_t)UINT32_MAX || bz < 1 || bz > (int64_t)UINT32_MAX) {
@@ -5088,7 +5098,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         RtSlot *kptrs[RT_MAX_KERNEL_ARGS];
         rt_kernel_slot_ptrs(st, (int)nargs, kslots, kptrs);
         if (!rt_kernel_launch(st, (int)kid, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
-                              (uint32_t)bx, (uint32_t)by, (uint32_t)bz, chk != 0,
+                              (uint32_t)bx, (uint32_t)by, (uint32_t)bz, dyn_smem, chk != 0,
                               !st->cu.is_capturing, false, (int)nargs, kargs, kptrs, &eflag, NULL, errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL"), errbuf);
             return true;

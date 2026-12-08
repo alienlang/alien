@@ -134,6 +134,8 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     rt_cuda_load_opt_sym(h, "cuDeviceGetCount", &cu.cuDeviceGetCount);
     rt_cuda_load_opt_sym(h, "cuDeviceGetName", &cu.cuDeviceGetName);
     rt_cuda_load_opt_sym(h, "cuDeviceGetAttribute", &cu.cuDeviceGetAttribute);
+    rt_cuda_load_opt_sym(h, "cuFuncGetAttribute", &cu.cuFuncGetAttribute);
+    rt_cuda_load_opt_sym(h, "cuFuncSetAttribute", &cu.cuFuncSetAttribute);
     rt_cuda_load_opt_sym(h, "cuEventElapsedTime", &cu.cuEventElapsedTime);
     rt_cuda_load_opt_sym(h, "cuMemsetD16Async", &cu.cuMemsetD16Async);
     rt_cuda_load_opt_sym(h, "cuMemsetD16_v2", &cu.cuMemsetD16_v2);
@@ -207,12 +209,24 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
 
     char sm_arch[16];
     snprintf(sm_arch, sizeof(sm_arch), "sm_80");
+    cu.max_smem_per_block = 49152;
+    cu.max_smem_per_block_optin = 49152;
     if (cu.cuDeviceGetAttribute) {
         int cc_major = 0, cc_minor = 0;
         if (cu.cuDeviceGetAttribute(&cc_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cu.dev) == CUDA_SUCCESS &&
             cu.cuDeviceGetAttribute(&cc_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cu.dev) == CUDA_SUCCESS &&
             cc_major > 0 && cc_major < 100 && cc_minor >= 0 && cc_minor < 10) {
             snprintf(sm_arch, sizeof(sm_arch), "sm_%d%d", cc_major, cc_minor);
+        }
+        int smem_std = 0, smem_opt = 0;
+        if (cu.cuDeviceGetAttribute(&smem_std, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, cu.dev) == CUDA_SUCCESS &&
+            smem_std > 0) {
+            cu.max_smem_per_block = smem_std;
+            cu.max_smem_per_block_optin = smem_std;
+        }
+        if (cu.cuDeviceGetAttribute(&smem_opt, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, cu.dev) == CUDA_SUCCESS &&
+            smem_opt > cu.max_smem_per_block_optin) {
+            cu.max_smem_per_block_optin = smem_opt;
         }
     }
 
@@ -1078,6 +1092,15 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         k->cu_fn = fn;
         k->ptx_nparams = ptx_nparams;
         k->cpu_nargs = -1;
+        k->static_smem_bytes = 0u;
+        k->configured_max_dyn_smem = 0u;
+        if (st->cu.cuFuncGetAttribute) {
+            int st_smem = 0;
+            if (st->cu.cuFuncGetAttribute(&st_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn) == CUDA_SUCCESS &&
+                st_smem > 0) {
+                k->static_smem_bytes = (uint32_t)st_smem;
+            }
+        }
         /* CR5-W1: only a byte-exact generated axis sum reroutes to the tiled kernel, which is
          * loaded now (never mid-capture). A user kernel sharing the name runs as loaded. */
         k->colred = rt_colred_kernel_tag(code, code_len, name, ptx_nparams, bx, by, bz, naliases);
@@ -1325,9 +1348,78 @@ static void rt_kernel_slot_ptrs(RtState *st, int nargs, const int *slots, RtSlot
         out[i] = (slots[i] > 0 && slots[i] < RT_MAX_SLOTS) ? &st->slots[slots[i]] : NULL;
 }
 
+/* Parses an optional trailing "smem=<u32>" token for KERNEL_LAUNCH. */
+static bool rt_parse_smem_opt(const char *tok, uint32_t *out_smem) {
+    if (!tok || !out_smem || strncmp(tok, "smem=", 5) != 0 || tok[5] == '\0') return false;
+    uint64_t v = 0;
+    if (!rt_parse_u64(tok + 5, &v) || v > (uint64_t)UINT32_MAX) return false;
+    *out_smem = (uint32_t)v;
+    return true;
+}
+
+/* Validates dynamic shared memory against device opt-in limits and configures cuFuncSetAttribute
+ * before CUDA Graph capture when total smem exceeds the 48 KiB default limit. */
+static bool rt_cuda_kernel_prepare_smem(RtState *st, RtKernel *k, uint32_t smem_bytes,
+                                        char *errcode, char *errbuf, size_t errsz) {
+    if (smem_bytes == 0u) return true;
+    if (!k || !k->is_ptx) {
+        if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "dynamic smem=%u requires PTX kernel", smem_bytes);
+        return false;
+    }
+    if (!st->is_cuda || !st->cu.loaded) {
+        if (errcode) strcpy(errcode, "ERR_NO_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
+        return false;
+    }
+    uint32_t base_max = st->cu.max_smem_per_block > 0 ? (uint32_t)st->cu.max_smem_per_block : 49152u;
+    uint32_t optin_max = st->cu.max_smem_per_block_optin > 0 ? (uint32_t)st->cu.max_smem_per_block_optin : base_max;
+    if (optin_max < base_max) optin_max = base_max;
+    uint64_t total_smem = (uint64_t)smem_bytes + (uint64_t)k->static_smem_bytes;
+    if (total_smem > (uint64_t)optin_max || smem_bytes > (uint32_t)INT_MAX) {
+        if (errcode) strcpy(errcode, "ERR_BAD_ARG");
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "dynamic smem=%u + static=%u exceeds device max optin=%u",
+                     smem_bytes, k->static_smem_bytes, optin_max);
+        }
+        return false;
+    }
+    if (total_smem > (uint64_t)base_max && smem_bytes > k->configured_max_dyn_smem) {
+        if (!st->cu.cuFuncSetAttribute) {
+            if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
+            if (errbuf && errsz > 0) {
+                snprintf(errbuf, errsz, "dynamic smem=%u exceeds %u and cuFuncSetAttribute unavailable",
+                         smem_bytes, base_max);
+            }
+            return false;
+        }
+        if (st->cu.is_capturing) {
+            if (errcode) strcpy(errcode, "ERR_CAPTURE");
+            if (errbuf && errsz > 0) {
+                snprintf(errbuf, errsz, "dynamic smem=%u must be configured before CUDA Graph capture", smem_bytes);
+            }
+            return false;
+        }
+        CUresult r = st->cu.cuFuncSetAttribute(k->cu_fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                               (int)smem_bytes);
+        if (r != CUDA_SUCCESS) {
+            if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
+            if (errbuf && errsz > 0) {
+                snprintf(errbuf, errsz, "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES=%u) failed: %d",
+                         smem_bytes, r);
+            }
+            return false;
+        }
+        (void)st->cu.cuFuncSetAttribute(k->cu_fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+        k->configured_max_dyn_smem = smem_bytes;
+    }
+    return true;
+}
+
 static bool rt_kernel_launch(RtState *st, int kid,
                              uint32_t gx, uint32_t gy, uint32_t gz,
                              uint32_t bx, uint32_t by, uint32_t bz,
+                             uint32_t dyn_smem_bytes,
                              bool checked, bool sync_after, bool plan_launch, int nargs,
                              const AlienArg *args, RtSlot *const *arg_slot_ptrs,
                              uint32_t *out_err_flag, bool *submitted,
@@ -1449,6 +1541,10 @@ static bool rt_kernel_launch(RtState *st, int kid,
             if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
             return false;
         }
+        if (dyn_smem_bytes > 0u &&
+            !rt_cuda_kernel_prepare_smem(st, k, dyn_smem_bytes, errcode, errbuf, errsz)) {
+            return false;
+        }
 
         /* The driver copies argument values during cuLaunchKernel, even though
          * execution is deferred. The protocol already bounds nargs. */
@@ -1480,7 +1576,8 @@ static bool rt_kernel_launch(RtState *st, int kid,
         }
         /* CR5-W1: a generated axis sum whose launch is proven equivalent runs block-tiled. */
         bool colred_ok = false;
-        if (rt_colred_kernel_hook(st, k, gx, gy, gz, checked, sync_after, nargs, args, arg_slot_ptrs,
+        if (dyn_smem_bytes == 0u &&
+            rt_colred_kernel_hook(st, k, gx, gy, gz, checked, sync_after, nargs, args, arg_slot_ptrs,
                                   submitted, &colred_ok, errcode, errbuf, errsz))
             return colred_ok;
         if (checked) {
@@ -1494,10 +1591,10 @@ static bool rt_kernel_launch(RtState *st, int kid,
             params[p_idx++] = &err_dev;
         }
 
-        /* ptx_emit.aln declares all :smem arrays as static .shared, so pass 0
-         * for dynamic sharedMemBytes to avoid doubling per-block smem allocation. */
+        /* ptx_emit.aln declares :smem arrays as static .shared (dyn_smem_bytes == 0);
+         * explicit smem=<bytes> passes dynamic shared memory (up to device opt-in). */
         CUresult r = st->cu.cuLaunchKernel(k->cu_fn, gx, gy, gz, bx, by, bz,
-                                           0, st->cu.stream, params, NULL);
+                                           dyn_smem_bytes, st->cu.stream, params, NULL);
         if (r == CUDA_SUCCESS) {
             if (submitted) *submitted = true;
             st->cuda_launches++;
@@ -1519,6 +1616,12 @@ static bool rt_kernel_launch(RtState *st, int kid,
         }
         if (out_err_flag) *out_err_flag = err_val;
         return true;
+    }
+
+    if (dyn_smem_bytes > 0u) {
+        if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "dynamic smem=%u requires PTX kernel", dyn_smem_bytes);
+        return false;
     }
 
     _Atomic uint32_t err_flag = 0;
