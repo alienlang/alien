@@ -34,11 +34,21 @@ static int32_t q4(CGFloat x) {
   return (int32_t)llround(MIN((CGFloat)INT32_MAX, MAX((CGFloat)INT32_MIN, units)));
 }
 static UIColor *color(int32_t rgba) {
+  static int32_t cacheKeys[64];
+  static BOOL cacheValid[64];
+  static UIColor *cacheVals[64];
   uint32_t u = (uint32_t)rgba;
-  return [UIColor colorWithRed:((u >> 24) & 255) / 255.0
-                         green:((u >> 16) & 255) / 255.0
-                          blue:((u >> 8) & 255) / 255.0
-                         alpha:(u & 255) / 255.0];
+  uint32_t slot = (u ^ (u >> 8) ^ (u >> 16) ^ (u >> 24)) & 63U;
+  if (cacheValid[slot] && cacheKeys[slot] == rgba)
+    return cacheVals[slot];
+  UIColor *c = [UIColor colorWithRed:((u >> 24) & 255) / 255.0
+                               green:((u >> 16) & 255) / 255.0
+                                blue:((u >> 8) & 255) / 255.0
+                               alpha:(u & 255) / 255.0];
+  cacheKeys[slot] = rgba;
+  cacheValid[slot] = YES;
+  cacheVals[slot] = c;
+  return c;
 }
 static UIFontWeight weight(int32_t w) {
   if (w >= 800)
@@ -147,8 +157,19 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) BOOL isIcon;
 @property(nonatomic) BOOL hasFgColor;
 @property(nonatomic, strong) UIColor *fgColor;
+@property(nonatomic) int32_t lastFgRgba;
 @property(nonatomic) int32_t lastBgRgba;
 @property(nonatomic) BOOL hasBgRgba;
+@property(nonatomic) int32_t lastBorderRgba;
+@property(nonatomic) BOOL hasBorderRgba;
+@property(nonatomic) int32_t lastBorderWQ4;
+@property(nonatomic) BOOL hasBorderWQ4;
+@property(nonatomic) int32_t lastRadiusQ4;
+@property(nonatomic) BOOL hasRadiusQ4;
+@property(nonatomic) int32_t lastOpacityQ8;
+@property(nonatomic) BOOL hasOpacityQ8;
+@property(nonatomic) BOOL hasFontSize;
+@property(nonatomic) BOOL hasFontWeight;
 @property(nonatomic) int32_t imageFit;
 @property(nonatomic) BOOL hasImageFit;
 @property(nonatomic) BOOL chromeTinted;
@@ -711,11 +732,13 @@ static void applyChromeRootTheme(AMUIKitViewController *vc, AMUIKitNode *n, BOOL
   if (styleChanged) {
     vc.themeSwitching = YES;
     vc.overrideUserInterfaceStyle = st;
-    [vc setNeedsStatusBarAppearanceUpdate];
     __weak AMUIKitViewController *wvc = vc;
     dispatch_async(dispatch_get_main_queue(), ^{
       AMUIKitViewController *svc = wvc;
-      if (svc) svc.themeSwitching = NO;
+      if (svc) {
+        svc.themeSwitching = NO;
+        [svc setNeedsStatusBarAppearanceUpdate];
+      }
     });
   }
   vc.view.backgroundColor = canvas;
@@ -938,9 +961,12 @@ static int ui_frame(void *c, uint32_t id, int32_t x, int32_t y, int32_t w,
   AMUIKitNode *n = N(vc, id);
   if (!n)
     return AM_ERR_INVALID;
+  CGRect next = CGRectMake(pt(x), pt(y), pt(w), pt(h));
+  if (n.hasAppliedInitialFrame && CGRectEqualToRect(n.layoutFrame, next))
+    return AM_OK;
   BOOL wasSuppressed = vc.suppressCallbacks;
   vc.suppressCallbacks = YES;
-  n.layoutFrame = CGRectMake(pt(x), pt(y), pt(w), pt(h));
+  n.layoutFrame = next;
   applyFrame(vc, n);
   if (n.kind == AM_VIEW_SCROLL_VIEW || n.kind == AM_VIEW_LAZY_LIST) {
     UIScrollView *s = (UIScrollView *)n.view;
@@ -969,10 +995,19 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     if (chromeOwnsBackground(n.chromeRole))
       break;
     UIColor *bg = color(x);
-    applyVisualProps(vc, n, ^{ v.backgroundColor = bg; }, YES);
+    if (vc.suppressAnimations || vc.themeSwitching ||
+        am_ios_host_is_bulk_update(vc.alienHost) ||
+        !n.hasAppliedInitialFrame || n.animDurationMs <= 0) {
+      v.backgroundColor = bg;
+    } else {
+      applyVisualProps(vc, n, ^{ v.backgroundColor = bg; }, YES);
+    }
     break;
   }
   case AM_PROP_FG_RGBA:
+    if (n.hasFgColor && n.lastFgRgba == x)
+      break;
+    n.lastFgRgba = x;
     n.fgColor = color(x);
     n.hasFgColor = YES;
     if (n.kind == AM_VIEW_TEXT)
@@ -985,28 +1020,57 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
       ((UIImageView *)v).tintColor = n.fgColor;
     break;
   case AM_PROP_FONT_SIZE_Q4:
+    if (n.hasFontSize && n.fontSize == x)
+      break;
     n.fontSize = x;
+    n.hasFontSize = YES;
     applyFont(n);
     break;
   case AM_PROP_FONT_WEIGHT:
+    if (n.hasFontWeight && n.fontWeight == x)
+      break;
     n.fontWeight = x;
+    n.hasFontWeight = YES;
     applyFont(n);
     break;
   case AM_PROP_RADIUS_Q4:
+    if (n.hasRadiusQ4 && n.lastRadiusQ4 == x)
+      break;
+    n.lastRadiusQ4 = x;
+    n.hasRadiusQ4 = YES;
     v.layer.cornerRadius = pt(x);
     if (@available(iOS 13.0, *))
       v.layer.cornerCurve = kCACornerCurveContinuous;
-    syncChromeLayout(vc, n);
+    if (n.blurView || !n.chromeTinted)
+      syncChromeLayout(vc, n);
     break;
   case AM_PROP_BORDER_W_Q4:
+    if (n.hasBorderWQ4 && n.lastBorderWQ4 == x)
+      break;
+    n.lastBorderWQ4 = x;
+    n.hasBorderWQ4 = YES;
     v.layer.borderWidth = pt(x);
     break;
   case AM_PROP_BORDER_RGBA:
+    if (n.hasBorderRgba && n.lastBorderRgba == x)
+      break;
+    n.lastBorderRgba = x;
+    n.hasBorderRgba = YES;
     v.layer.borderColor = color(x).CGColor;
     break;
   case AM_PROP_OPACITY_Q8: {
+    if (n.hasOpacityQ8 && n.lastOpacityQ8 == x)
+      break;
+    n.lastOpacityQ8 = x;
+    n.hasOpacityQ8 = YES;
     CGFloat alpha = (CGFloat)x / 255.0;
-    applyVisualProps(vc, n, ^{ v.alpha = alpha; }, YES);
+    if (vc.suppressAnimations || vc.themeSwitching ||
+        am_ios_host_is_bulk_update(vc.alienHost) ||
+        !n.hasAppliedInitialFrame || n.animDurationMs <= 0) {
+      v.alpha = alpha;
+    } else {
+      applyVisualProps(vc, n, ^{ v.alpha = alpha; }, YES);
+    }
     break;
   }
   case AM_PROP_Z_INDEX:
@@ -1155,9 +1219,11 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
     return AM_ERR_INVALID;
   NSString *x = S(s, z);
   if (p == AM_PROP_TEXT) {
-    if (n.kind == AM_VIEW_TEXT)
-      ((UILabel *)n.view).text = x;
-    else if (n.kind == AM_VIEW_BUTTON)
+    if (n.kind == AM_VIEW_TEXT) {
+      UILabel *lbl = (UILabel *)n.view;
+      if (!lbl.text || ![lbl.text isEqualToString:x])
+        lbl.text = x;
+    } else if (n.kind == AM_VIEW_BUTTON)
       [(UIButton *)n.view setTitle:x forState:UIControlStateNormal];
     else if (n.kind == AM_VIEW_TEXT_FIELD) {
       n.pendingText = x;
@@ -1173,10 +1239,16 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       CGFloat symPt = [n.chromeRole isEqualToString:@"chrome:heart_burst"] ? 68.0 : 20.0;
       UIImageSymbolWeight symW = ([sf hasSuffix:@".fill"] ? UIImageSymbolWeightSemibold
                                                           : UIImageSymbolWeightMedium);
-      UIImageSymbolConfiguration *cfg =
-          [UIImageSymbolConfiguration configurationWithPointSize:symPt weight:symW];
-      UIImage *sym = [UIImage systemImageNamed:sf withConfiguration:cfg];
-      iv.image = [sym imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+      NSString *sfKey = [NSString stringWithFormat:@"sf:%@:%.0f:%ld", sf, symPt, (long)symW];
+      UIImage *tmpl = [photoAssetCache() objectForKey:sfKey];
+      if (!tmpl) {
+        UIImageSymbolConfiguration *cfg =
+            [UIImageSymbolConfiguration configurationWithPointSize:symPt weight:symW];
+        UIImage *sym = [UIImage systemImageNamed:sf withConfiguration:cfg];
+        tmpl = [sym imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        if (tmpl) [photoAssetCache() setObject:tmpl forKey:sfKey];
+      }
+      if (iv.image != tmpl) iv.image = tmpl;
       iv.contentMode = UIViewContentModeScaleAspectFit;
       iv.clipsToBounds = NO;
       iv.tintColor = n.hasFgColor ? n.fgColor : UIColor.labelColor;
@@ -2235,7 +2307,10 @@ AMUIKitOps am_uikit_host_ops(void) {
 #ifndef ALIEN_TOUCH_RELEASE
 - (int)hotReloadDiffWithBytecodeData:(NSData *)d {
   if (!_alienHost || !d.length) return AM_ERR_INVALID;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
   int rc = am_ios_host_hot_reload_diff(_alienHost, d.bytes, d.length, NULL, 0);
+  [CATransaction commit];
   if (rc == AM_OK) {
     [self clearDevErrorHud];
     [self dispatchCommittedEffects];
@@ -2245,7 +2320,10 @@ AMUIKitOps am_uikit_host_ops(void) {
 - (int)hotReloadLiveWithBytecodeData:(NSData *)d flags:(uint32_t)flags {
   if (!_alienHost || !d.length) return AM_ERR_INVALID;
   AmLiveReloadReport rep;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
   int rc = am_ios_host_hot_reload_live(_alienHost, d.bytes, d.length, flags, &rep);
+  [CATransaction commit];
   if (rc == AM_OK) {
     [self clearDevErrorHud];
     [self dispatchCommittedEffects];
