@@ -369,9 +369,21 @@
   (def- kv-val ((snap st/DbSnap) (k i64)) -> i64
     (match (st/db-snap-get snap 1 k) ((res/Ok r) (int-at r 1)) ((res/Err _) 0)))
 
-  ;; A delta write (expected version -1) needs an existing row whose value stays non-negative after adding d.
+  ;; True when every write targets a non-negative distinct key (zero-alloc fast path for single-key writes).
+  (def- writes-unique-ok-p ((ws (list KvW)) (seen (list i64))) -> bool
+    (cond ((null ws) t)
+          ((fx< (kvw-key (car ws)) 0) nil)
+          ((null (cdr ws)) (not (has-int seen (kvw-key (car ws)))))
+          ((has-int seen (kvw-key (car ws))) nil)
+          (t (writes-unique-ok-p (cdr ws) (cons (kvw-key (car ws)) seen)))))
+
+  ;; A delta write (expected version -1) needs an existing row whose non-wrapping i61 sum stays non-negative.
   (def- delta-ok ((snap st/DbSnap) (k i64) (d i64)) -> bool
-    (and (fx> (kv-ver snap k) 0) (fx>= (fx+ (kv-val snap k) d) 0)))
+    (if (fx<= (kv-ver snap k) 0)
+      nil
+      (let ((v (kv-val snap k)))
+        (and (if (fx>= d 0) (fx<= v (fx- (dbt/DB-I61-MAX) d)) (fx>= v (fx- (dbt/DB-I61-MIN) d)))
+             (fx>= (fx+ v d) 0)))))
 
   ;; Committed KV row produced by write (k, ver, val): the new value with ver + 1, or for a delta (ver -1) the current
   ;; value plus val with the current version + 1 (the key is locked or certified, so neither moved since the check).
@@ -388,11 +400,14 @@
   ;; -1 is a commutative delta (add val, keep the row non-negative) that needs no prior read.
   (def- plan-prepare ((snap st/DbSnap) (hash bool) (b str)) -> Plan
     (let* ((txid (dan-rd-i61 b 0)) (prim (dan-rd-i61 b 8)) (n (rd-u32 b 16)))
-      (cond ((or (fx< n 1) (fx> n 16) (fx< txid 1) (fx> txid (dan-txid-max))) (PlanReply 2 ""))
+      (cond ((or (fx< n 1) (fx> n 16) (fx< txid 1) (fx> txid 36028797018963967)) (PlanReply 2 ""))
             ((not (null (txn-intents snap txid))) (PlanReply 0 ""))
             ((fx>= (decision snap txid) 0) (PlanReply 3 ""))
-            (t (let* ((ws (dec-writes b 20 n nil)) (sc (check-writes snap (own-of snap) hash (all-rows snap 2) txid ws)))
-                 (if (fx> sc 0) (PlanReply sc "") (PlanTxn (intent-muts txid prim ws 0 nil) nil "" nil)))))))
+            (t (let ((ws (dec-writes b 20 n nil)))
+                 (if (not (writes-unique-ok-p ws nil))
+                   (PlanReply 2 "")
+                   (let ((sc (check-writes snap (own-of snap) hash (all-rows snap 2) txid ws)))
+                     (if (fx> sc 0) (PlanReply sc "") (PlanTxn (intent-muts txid prim ws 0 nil) nil "" nil)))))))))
 
   ;; Committed KV puts of certified writes (each version bumped).
   (def- la-muts ((snap st/DbSnap) (ws (list KvW)) (acc (list Mut))) -> (list Mut)
@@ -403,12 +418,15 @@
   ;; prepared. A repeat answers 0 once committed; an abort tombstone (left by recovery) answers 1.
   (def- plan-commit-la ((snap st/DbSnap) (hash bool) (b str)) -> Plan
     (let* ((txid (dan-rd-i61 b 0)) (n (rd-u32 b 16)) (d (decision snap txid)))
-      (cond ((or (fx< n 1) (fx> n 16) (fx< txid 1) (fx> txid (dan-txid-max))) (PlanReply 2 ""))
+      (cond ((or (fx< n 1) (fx> n 16) (fx< txid 1) (fx> txid 36028797018963967)) (PlanReply 2 ""))
             ((fx= d 1) (PlanReply 0 ""))
             ((fx= d 0) (PlanReply 1 ""))
             ((not (null (txn-intents snap txid))) (PlanReply 2 ""))
-            (t (let* ((ws (dec-writes b 20 n nil)) (sc (check-writes snap (own-of snap) hash (all-rows snap 2) txid ws)))
-                 (if (fx> sc 0) (PlanReply sc "") (PlanTxn (cons (MPut 4 (decision-row txid 1)) (la-muts snap ws nil)) nil "" nil)))))))
+            (t (let ((ws (dec-writes b 20 n nil)))
+                 (if (not (writes-unique-ok-p ws nil))
+                   (PlanReply 2 "")
+                   (let ((sc (check-writes snap (own-of snap) hash (all-rows snap 2) txid ws)))
+                     (if (fx> sc 0) (PlanReply sc "") (PlanTxn (cons (MPut 4 (decision-row txid 1)) (la-muts snap ws nil)) nil "" nil)))))))))
 
   ;; Intents applied as committed KV versions plus intent deletes.
   (def- commit-muts ((snap st/DbSnap) (rows (list dbt/DbRow)) (acc (list Mut))) -> (list Mut)
@@ -418,24 +436,36 @@
 
   ;; COMMIT applies staged intents; with none staged it is 0 when committed here earlier, else 1 (aborted).
   (def- plan-commit ((snap st/DbSnap) (gid i64) (b str)) -> Plan
-    (let* ((txid (dan-rd-i61 b 0)) (rows (txn-intents snap txid)))
-      (if (null rows) (PlanReply (if (done-p snap txid) 0 1) "")
-        (let ((ms (commit-muts snap rows nil)))
-          (PlanTxn (if (fx= (int-at (car rows) 5) gid) (cons (MPut 4 (decision-row txid 1)) ms) ms)
-            nil "" nil)))))
+    (if (not (fx= (len b) 8))
+      (PlanReply 2 "")
+      (let ((txid (dan-rd-i61 b 0)))
+        (if (or (fx< txid 1) (fx> txid 36028797018963967))
+          (PlanReply 2 "")
+          (let ((rows (txn-intents snap txid)))
+            (if (null rows) (PlanReply (if (done-p snap txid) 0 1) "")
+              (let ((ms (commit-muts snap rows nil)))
+                (PlanTxn (if (fx= (int-at (car rows) 5) gid) (cons (MPut 4 (decision-row txid 1)) ms) ms)
+                  nil "" nil))))))))
 
   ;; Intent deletes for rows.
   (def- del-muts ((tid i64) (rows (list dbt/DbRow)) (acc (list Mut))) -> (list Mut)
     (if (null rows) acc (del-muts tid (cdr rows) (cons (MDel tid (dbt/dbrow-pk (car rows))) acc))))
 
-  ;; ABORT drops staged intents; an already committed txid is refused with status 3. Aborting a txid with nothing
-  ;; staged leaves a durable tombstone so a late PREPARE or COMMIT_LA of it can never succeed afterwards.
-  (def- plan-abort ((snap st/DbSnap) (b str)) -> Plan
-    (let* ((txid (dan-rd-i61 b 0)) (rows (txn-intents snap txid)) (d (decision snap txid)))
-      (cond ((not (null rows)) (PlanTxn (del-muts 2 rows nil) nil "" nil))
-            ((fx= d 1) (PlanReply 3 ""))
-            ((fx= d 0) (PlanReply 0 ""))
-            (t (PlanTxn (list (MPut 4 (decision-row txid 0))) nil "" nil)))))
+  ;; ABORT drops staged intents and records a durable abort tombstone at the primary participant (or when no intents
+  ;; are staged, so recovery/reaper fences a late PREPARE or COMMIT_LA); an already committed txid is refused (3).
+  (def- plan-abort ((snap st/DbSnap) (gid i64) (b str)) -> Plan
+    (if (not (fx= (len b) 8))
+      (PlanReply 2 "")
+      (let ((txid (dan-rd-i61 b 0)))
+        (if (or (fx< txid 1) (fx> txid 36028797018963967))
+          (PlanReply 2 "")
+          (let ((rows (txn-intents snap txid)) (d (decision snap txid)))
+            (cond ((not (null rows))
+                   (let ((ds (del-muts 2 rows nil)))
+                     (PlanTxn (if (fx= (int-at (car rows) 5) gid) (cons (MPut 4 (decision-row txid 0)) ds) ds) nil "" nil)))
+                  ((fx= d 1) (PlanReply 3 ""))
+                  ((fx= d 0) (PlanReply 0 ""))
+                  (t (PlanTxn (list (MPut 4 (decision-row txid 0))) nil "" nil))))))))
 
   ;; DOCPUT stores the encoded vector and text of an owned document.
   (def- plan-docput ((snap st/DbSnap) (hash bool) (b str)) -> Plan
@@ -647,7 +677,7 @@
           ((fx= op 32) (plan-prepare snap hash b))
           ((fx= op 37) (plan-commit-la snap hash b))
           ((fx= op 33) (plan-commit snap gid b))
-          ((fx= op 34) (plan-abort snap b))
+          ((fx= op 34) (plan-abort snap gid b))
           ((fx= op 40) (plan-docput snap hash b))
           ((fx= op 48) (plan-export snap hash b))
           ((fx= op 49) (plan-import snap hash b))
@@ -730,8 +760,12 @@
     (cond ((fx= op 2) (read-get snap hash b))
           ((fx= op 5) (read-range snap hash b))
           ((fx= op 6) (read-agg snap b))
-          ((fx= op 35) (let ((txid (dan-rd-i61 b 0)))
-                         (reply 0 (bytes-byte (cond ((done-p snap txid) 0) ((null (txn-intents snap txid)) 2) (t 1))))))
+          ((fx= op 35) (if (not (fx= (len b) 8))
+                         (reply 2 "")
+                         (let ((txid (dan-rd-i61 b 0)))
+                           (if (or (fx< txid 1) (fx> txid 36028797018963967))
+                             (reply 2 "")
+                             (reply 0 (bytes-byte (cond ((done-p snap txid) 0) ((null (txn-intents snap txid)) 2) (t 1))))))))
           ((fx= op 36) (let ((m (prep-list (all-rows snap 2) (map)))) (reply 0 (dan-enc-i61s (prep-flat m (map-keys m) nil)))))
           ((fx= op 56) (health snap gid primary))
           ((pq/daq-push-op-p op) (push-read snap hash op b))
