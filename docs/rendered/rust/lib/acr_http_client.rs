@@ -627,12 +627,15 @@ pub mod acr_http_client {
     }
 
     /// HttpReadEx of a failed -dl read: 'too-large becomes big, a clean EOF or read failure before any byte of the first
-    /// head becomes 'closed / 'reset, and every other failure 'timeout, 'reset or 'protocol.
+    /// head becomes 'closed / 'reset0. EOF or transport failure after any response bytes is 'reset.
     // local
     fn ex_fail(r: Dlres, first: bool, big: Symbol) -> HttpReadEx {
         let tg = dlres_tag(r);
         make_httpreadex(
-            (if al_eq(tg, sym("timeout")) { sym("timeout") } else { (if al_eq(tg, sym("too-large")) { big } else { (if (al_truthy(&(first)) && al_eq(tg, sym("eof"))) { sym("closed") } else { (if (al_truthy(&(first)) && al_eq(tg, sym("err"))) { sym("reset0") } else { (if (al_eq(tg, sym("err")) || al_eq(tg, sym("err-partial"))) { sym("reset") } else { sym("protocol") }) }) }) }) }),
+            (if al_eq(tg, sym("timeout")) { sym("timeout") } else { (if al_eq(tg, sym("too-large")) { big } else { (if (al_truthy(&(first)) && al_eq(tg, sym("eof"))) { sym("closed") } else { (if (al_truthy(&(first)) && al_eq(tg, sym("err"))) { sym("reset0") } else { (if (al_eq(tg, sym("err")) ||
+                al_eq(tg, sym("err-partial")) ||
+                al_eq(tg, sym("eof")) ||
+                al_eq(tg, sym("eof-partial"))) { sym("reset") } else { sym("protocol") }) }) }) }) }),
             dlres_data(r),
             None,
             "",
@@ -750,7 +753,18 @@ pub mod acr_http_client {
                         if al_truthy(&((if al_truthy(&(has_te)) { has_te } else { has_cl }))) {
                             if (dlres_rest(br).len() == 0) {
                                 if (!(al_truthy(&(has_te)) && (ver == "HTTP/1.0"))) {
-                                    http_should_keep_alive_p(ver, hm)
+                                    if al_truthy(&({
+                                            let __xar_m = dlres_src(br);
+                                            if false {
+                                                (tls::acr_tls_read_ahead(c).len() == 0)
+                                            } else {
+                                                true
+                                            }
+                                        })) {
+                                        http_should_keep_alive_p(ver, hm)
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }
