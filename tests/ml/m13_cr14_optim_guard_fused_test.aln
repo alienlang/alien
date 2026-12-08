@@ -6,7 +6,11 @@
 ;;;   * ml.cuda_optim_guard_fused builds under --caps none and holds zero !dyn; zero bra.uni in every kernel.
 ;;;   * Fail-closed dtype / shape / resident-handle / cast / hyperparameter / missing-kernel checks, plan-line
 ;;;     structure (tick op, launch arg counts == PTX param counts) and the run-length schedule.
-;;;   * ptxas -v: every kernel variant has 0 stack, 0 spill and 0 warnings on sm_80 / sm_86 / sm_90 / sm_100.
+;;;   * ptxas -v: every kernel variant has 0 stack, 0 spill and 0 warnings on sm_80 / sm_86 / sm_89 / sm_90 / sm_100 /
+;;;     sm_120.
+;;;   * Launch guards: every check / update kernel traps before its first global access unless blockDim.x == 256, and
+;;;     every 16-bit tensor of a check kernel peels a 2-byte-aligned first element (element-aligned caller views are
+;;;     checked, not reported non-finite).
 ;;; Gate 2 (live CUDA daemon; [SKIP] on CPU-CI unless ALIEN_ML_REQUIRE_CUDA=1):
 ;;;   * 100-step guarded dense AdamW + sparse rowwise Adagrad loops (dW = X^T dY GEMM in the plan, NaN batch on
 ;;;     steps 9, 29, .., Inf batch on 19, 39, ..) on odd and aligned shapes, f32 and bf16 parameters, fused bf16
@@ -221,6 +225,63 @@
     (print "[PASS] Gate 1c: plan structure (tick, launch / PTX param parity, multi-tensor, schedule, 0 bra.uni)")
     t))
 
+;; Index of the first line of ls containing any of pats, or -1.
+(def- first-line ((ls (list str)) (pats (list str)) (i i64)) -> i64
+  (cond ((null ls) -1) ((any-sub (car ls) pats) i) (t (first-line (cdr ls) pats (fx+ i 1)))))
+
+;; True when s contains any of pats.
+(def- any-sub ((s str) (pats (list str))) -> bool
+  (cond ((null pats) nil) ((s/contains s (car pats)) t) (t (any-sub s (cdr pats)))))
+
+;; Number of lines of ls equal to l.
+(def- count-line ((ls (list str)) (l str) (acc i64)) -> i64
+  (if (null ls) acc (count-line (cdr ls) l (if (equal (car ls) l) (fx+ acc 1) acc))))
+
+;; Number of 16-bit (bf16 / f16) kinds of a check kernel.
+(def- n16 ((kinds (list sym))) -> i64
+  (cond ((null kinds) 0) ((or (eq (car kinds) 'bf16) (eq (car kinds) 'f16)) (fx+ 1 (n16 (cdr kinds)))) (t (n16 (cdr kinds)))))
+
+;; One kernel's launch guard: blockDim.x != 256 traps before the first global access.
+(def- ntid-guard! ((ls (list str))) -> bool
+  (let* ((nm (car ls)) (ti (first-line ls (list "  @%p31 trap;") 0)) (gi (first-line ls (list "ld.global" "st.global" "atom.global" "red.global") 0)))
+    (check (cat nm " blockDim guard") (fx= (fx+ (first-line ls (list "  setp.ne.u32 %p31, %r41, 256;") 0) 1) ti))
+    (check (cat nm " traps before its first global access") (and (fx>= ti 0) (fx>= gi 0) (fx< ti gi)))))
+
+;; A check kernel of kinds peels the first half of every 16-bit tensor whose base is 2 mod 4 (thread 0 checks it,
+;; then base + 2 / length - 1) before the tensor's 4-byte alignment test; returns the peel count.
+(def- peel-guard! ((kinds (list sym)) (ls (list str))) -> i64
+  (let ((np (count-line ls "  @%p5 ld.global.nc.b16 %hs1, [%rd1];" 0)))
+    (check (cat (car ls) " peels every 16-bit tensor") (fx= np (n16 kinds)))
+    (check (cat (car ls) " peel advances base and length")
+           (and (fx= np (count-line ls "  setp.eq.u64 %p4, %rd6, 2;" 0)) (fx= np (count-line ls "  @%p4 add.u64 %rd1, %rd1, 2;" 0))
+                (fx= np (count-line ls "  @%p4 sub.u64 %rd8, %rd8, 1;" 0)) (fx>= (count-line ls "  setp.eq.u64 %p5, %rd40, 0;" 0) np)))
+    np))
+
+;; Gate 1e: every check / update kernel traps on a non-256 CTA before touching memory, and the 16-bit check path
+;; accepts element-aligned (2 mod 4) bases instead of reporting them as non-finite.
+(def- gate1-guards! () -> bool !io
+  (let* ((cks (list (list 'f32) (list 'bf16) (list 'f16) (list 'f32-bf16) (list 'f32-f16) (list 'bf16 'f16) (list 'f32-f16 'bf16 'f16 'f32)))
+         (ces (map-kinds cks)) (ues (upd-entries (list (list 'f32 'f32 'f32 'cast) (list 'bf16 'bf16 'bf16 'bf16) (list 'none 'none 'f32 'bf16)
+                                                       (list 'bf16 'f16 'none 'none))
+                                                 nil))
+         (np (peel-all cks ces 0)))
+    (guard-all (append ces ues))
+    (print (cat "[PASS] Gate 1e: blockDim guards in " (str (fx+ (length ces) (length ues))) " kernels; " (str np)
+                " 16-bit tensors peel a 2-byte-aligned first element"))
+    t))
+
+;; Check kernels (book + state) of every kind list.
+(def- map-kinds ((ks (list (list sym)))) -> (list (list str))
+  (if (null ks) nil (cons (s/split-lines (string-join (ogf/ogf-check-ptx (car ks) t t) "\n")) (map-kinds (cdr ks)))))
+
+;; Sums peel-guard! over parallel kind lists and kernels.
+(def- peel-all ((ks (list (list sym))) (es (list (list str))) (acc i64)) -> i64
+  (if (null ks) acc (peel-all (cdr ks) (cdr es) (fx+ acc (peel-guard! (car ks) (car es))))))
+
+;; Runs ntid-guard! over every kernel (lines).
+(def- guard-all ((es (list (list str)))) -> bool
+  (if (null es) t (progn (ntid-guard! (s/split-lines (string-join (car es) "\n"))) (guard-all (cdr es)))))
+
 ;; Total bra.uni count across kernels.
 (def- sum-bra-uni ((ks (list ogf/OgfKernel)) (acc i64)) -> i64
   (if (null ks) acc (sum-bra-uni (cdr ks) (fx+ acc (ogf/ogf-bra-uni-count (ogf/ogfkernel-ptx (car ks)))))))
@@ -272,7 +333,7 @@
          (check (cat "ptxas " arch " kernel count") (fx= n (count-sub out "Compiling entry function" 0 0)))
          t))))
 
-;; ptxas -v certification of every variant across sm_80 / sm_86 / sm_90 / sm_100.
+;; ptxas -v certification of every variant across sm_80 / sm_86 / sm_89 / sm_90 / sm_100 / sm_120.
 (def- gate1-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((ptxas (find-ptxas)))
     (if (null ptxas)
@@ -283,9 +344,11 @@
         (check "0 bra.uni in all variants" (fx= 0 (ogf/ogf-bra-uni-count mod)))
         (ptxas-arch! ptxas pfile cfile "sm_80" (length es))
         (ptxas-arch! ptxas pfile cfile "sm_86" (length es))
+        (ptxas-arch! ptxas pfile cfile "sm_89" (length es))
         (ptxas-arch! ptxas pfile cfile "sm_90" (length es))
         (ptxas-arch! ptxas pfile cfile "sm_100" (length es))
-        (print (cat "[PASS] Gate 1d: ptxas -v 0 stack / 0 spill / 0 warnings on sm_80/86/90/100 (" (str (length es)) " kernels)"))
+        (ptxas-arch! ptxas pfile cfile "sm_120" (length es))
+        (print (cat "[PASS] Gate 1d: ptxas -v 0 stack / 0 spill / 0 warnings on sm_80/86/89/90/100/120 (" (str (length es)) " kernels)"))
         t))))
 
 ;; ---------------------------------------------------------------------------
@@ -922,7 +985,8 @@
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr14-w2"))
-         (_g1a (gate1-caps! dir)) (_g1b (gate1-fail-closed!)) (_g1c (gate1-structure!)) (_g1d (gate1-ptxas! dir)))
+         (_g1a (gate1-caps! dir)) (_g1b (gate1-fail-closed!)) (_g1c (gate1-structure!)) (_g1d (gate1-ptxas! dir))
+         (_g1e (gate1-guards!)))
     (if (cuda-masked-p)
       (if (cuda-required-p)
         (error "CR14-W2: ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")

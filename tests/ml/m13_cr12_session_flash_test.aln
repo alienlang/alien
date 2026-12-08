@@ -6,8 +6,12 @@
 ;;;     kernels or inputs, malformed SDPA windows).
 ;;;   * plan-fuse-sdpa-lines rewrites a real ml-plan-compile! SDPA window (BMM -> softmax chain -> BMM) into one
 ;;;     FlashAttention-2 launch with every later register renumbered; the fused session plans write plan registers only.
+;;;   * Fail-closed launch guards, evaluated GPU-free on each kernel's own PTX: every attention / Session kernel traps
+;;;     before its first global access when any slice is one element short, blockDim differs, a grid does not match
+;;;     the kernel layout, more than 2^32 rows or a 32-bit-overflowing row block is launched; element-aligned bases,
+;;;     strides or column offsets take the scalar path (which has no vector access) instead of faulting.
 ;;;   * ptxas -v: every kernel variant (16-bit / f32 forward + backward, Session kernels) has 0 stack, 0 spill and
-;;;     0 warnings on sm_80 / sm_86 / sm_90 / sm_100 ([SKIP] without ptxas or for an unknown arch).
+;;;     0 warnings on sm_80 / sm_86 / sm_89 / sm_90 / sm_100 / sm_120 ([SKIP] without ptxas or for an unknown arch).
 ;;; Gate 2 (live CUDA; [SKIP] without a CUDA daemon unless ALIEN_ML_REQUIRE_CUDA=1):
 ;;;   * FlashAttention-2 forward (O, L, pooled mean, value pushdown) and backward (dO tensor and pooled) against the
 ;;;     FP64 reference for bf16 / f16 / strict f32 (rel_l2 < 1e-2 / 1e-3 / 1e-5), B = 512, S = 64, D = 256 plus odd
@@ -348,14 +352,329 @@
   (list (fa/fa16-fwd-ptx dt 64 256 'o) (fa/fa16-fwd-ptx dt 64 256 'ol) (fa/fa16-fwd-ptx dt 64 256 'm) (fa/fa16-fwd-ptx dt 64 256 'ml)
         (fa/fa16-fwd-ptx dt 64 256 'mh) (fa/fa16-fwd-ptx dt 64 256 'mxh)))
 
-;; Writes and certifies every group on sm_80 / sm_86 / sm_90 / sm_100.
+;; Writes and certifies every group on sm_80 / sm_86 / sm_89 / sm_90 / sm_100 / sm_120.
 (def- cert-all! ((ptxas str) (dir str) (gs (list any)) (n i64)) -> i64 (!io !fs !exec !try)
   (if (null gs) n
     (let* ((lbl (car (car gs))) (es (cdr (car gs))) (p (sh/path-join dir (cat lbl ".ptx")))
            (_w (check (cat "write " lbl) (sh/write-atomic p (fa/fa-ptx-module es) 420))))
       (ptxas-arch! ptxas p dir "sm_80" (length es) lbl) (ptxas-arch! ptxas p dir "sm_86" (length es) lbl)
-      (ptxas-arch! ptxas p dir "sm_90" (length es) lbl) (ptxas-arch! ptxas p dir "sm_100" (length es) lbl)
+      (ptxas-arch! ptxas p dir "sm_89" (length es) lbl) (ptxas-arch! ptxas p dir "sm_90" (length es) lbl)
+      (ptxas-arch! ptxas p dir "sm_100" (length es) lbl) (ptxas-arch! ptxas p dir "sm_120" (length es) lbl)
       (cert-all! ptxas dir (cdr gs) (fx+ n (length es))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1f: fail-closed launch guards, evaluated GPU-free
+;; ---------------------------------------------------------------------------
+
+;; Lines of kernel entry e, one PTX line each.
+(def- klines ((e (list str))) -> (list str)
+  (s/split-lines (string-join e "\n")))
+
+;; Value of operand x in guard state m: a register or special register (unset reads 0) or a decimal immediate.
+(def- gval ((m (map str i64)) (x str)) -> i64
+  (if (fx= (byte x 0) 37) (get-or m x 0) (s/parse-int-strict x)))
+
+;; 1 when b holds, else 0.
+(def- b01 ((b bool)) -> i64
+  (if b 1 0))
+
+;; Guard state m after the instruction op with operands a (destination first), params read from env by name.
+(def- gstep ((m (map str i64)) (env (map str i64)) (op str) (a (list str))) -> (map str i64)
+  (let* ((d (car a))
+         (x1
+           (cond
+             ((null (cdr a)) 0)
+             ((s/starts-with (nth 1 a) "[") 0)
+             (t (gval m (nth 1 a)))))
+         (x2 (if (fx< (length a) 3) 0 (gval m (nth 2 a)))))
+    (cond
+      ((or (equal op "ld.param.u64") (equal op "ld.param.u32"))
+       (let ((p (sub (nth 1 a) 1 (fx- (len (nth 1 a)) 1))))
+         (check (cat "guard param " p " supplied") (has env p))
+         (put m d (get env p))))
+      ((or (equal op "ld.param.f32") (equal op "cvta.to.global.u64")) m)
+      ((or (equal op "mov.u32") (equal op "mov.u64") (equal op "cvt.u64.u32")) (put m d x1))
+      ((or (equal op "mul.wide.u32") (equal op "mul.lo.u64")) (put m d (fx* x1 x2)))
+      ((equal op "add.u64") (put m d (fx+ x1 x2)))
+      ((or (equal op "sub.u64") (equal op "sub.u32")) (put m d (fx- x1 x2)))
+      ((equal op "max.u32") (put m d (if (fx> x1 x2) x1 x2)))
+      ((equal op "selp.b64") (put m d (if (fx= 1 (gval m (nth 3 a))) x1 x2)))
+      ((or (equal op "setp.ne.u32") (equal op "setp.ne.u64")) (put m d (b01 (not (fx= x1 x2)))))
+      ((or (equal op "setp.eq.u32") (equal op "setp.eq.u64")) (put m d (b01 (fx= x1 x2))))
+      ((equal op "setp.lt.u64") (put m d (b01 (fx< x1 x2))))
+      ((equal op "setp.gt.u64") (put m d (b01 (fx> x1 x2))))
+      ((or (equal op "or.pred") (equal op "or.b64") (equal op "or.b32")) (put m d (fxor x1 x2)))
+      ((or (equal op "and.pred") (equal op "and.b64") (equal op "and.b32")) (put m d (fxand x1 x2)))
+      (t (error (cat "m13_cr12_session_flash_test: guard instruction outside the evaluated subset: " op))))))
+
+;; Runs a kernel's launch guard (parameter loads, checks, trap, then the %p127 lines up to the scalar-path branch)
+;; under env: 'trap when it traps, else 'vec / 'scalar by %p127, or 'ok for a kernel without a scalar path.
+(def- guard-eval ((ls (list str)) (env (map str i64)) (m (map str i64)) (on bool)) -> sym
+  (if (null ls) (error "m13_cr12_session_flash_test: kernel without a launch guard")
+    (let ((l (car ls)))
+      (cond
+        ((not on) (guard-eval (cdr ls) env m (equal l "{")))
+        ((s/starts-with l "  .") (guard-eval (cdr ls) env m t))
+        ((equal l "  @%p125 trap;")
+         (cond ((fx= 1 (get-or m "%p125" 0)) 'trap)
+               ((and (not (null (cdr ls))) (equal (cadr ls) "  mov.u64 %rd75, 0;")) (guard-eval (cdr ls) env m t))
+               (t 'ok)))
+        ((equal l "  @!%p127 bra.uni Lfa_scalar;") (if (fx= 1 (get-or m "%p127" 0)) 'vec 'scalar))
+        (t (let* ((tl (s/trim l)) (body (sub tl 0 (fx- (len tl) 1))) (sp (s/index-of body " ")))
+             (guard-eval (cdr ls) env (gstep m env (sub body 0 sp) (s/split-str (sub body (fx+ sp 1) (len body)) ", ")) t)))))))
+
+;; Parameter names of kernel lines ls by kind: (slices . u32s), header order.
+(def- kparams ((ls (list str))) -> (pair (list str) (list str))
+  (let* ((hdr (string-join (take-until-brace ls nil) " ")) (ps (cdr (s/split-str hdr ".param ."))))
+    (kparams-loop ps nil nil)))
+
+;; Header lines of ls before the "{" line.
+(def- take-until-brace ((ls (list str)) (acc (list str))) -> (list str)
+  (if (or (null ls) (equal (car ls) "{")) (reverse acc) (take-until-brace (cdr ls) (cons (car ls) acc))))
+
+;; Splits ".param ." pieces ("u64 p_q, ") into slice and u32 names.
+(def- kparams-loop ((ps (list str)) (sl (list str)) (us (list str))) -> (pair (list str) (list str))
+  (if (null ps) (cons (reverse sl) (reverse us))
+    (let* ((p (car ps)) (ty (sub p 0 3)) (a (fx+ (s/index-of p "p_") 2))
+           (e (let ((c (string-find p "," a)) (r (string-find p ")" a)))
+                (cond ((fx< c 0) (if (fx< r 0) (len (s/trim-right p)) r)) ((fx< r 0) c) ((fx< c r) c) (t r))))
+           (nm (sub p a e)))
+      (cond ((and (equal ty "u64") (not (s/ends-with nm "_len"))) (kparams-loop (cdr ps) (cons nm sl) us))
+            ((equal ty "u32") (kparams-loop (cdr ps) sl (cons nm us)))
+            (t (kparams-loop (cdr ps) sl us))))))
+
+;; Launch env of a guard run: special registers (block, grid), slice bases (16-byte aligned plus bump) and lengths
+;; (need minus short), u32 values.
+(def- genv ((sl (list str)) (needs (map str i64)) (us (map str i64)) (bump (map str i64)) (short (map str i64))
+            (ntid i64) (gx i64) (gy i64)) -> (pair (map str i64) (map str i64))
+  (cons (genv-slices sl needs bump short 1 us)
+        (put (put (put (map) "%ntid.x" ntid) "%nctaid.x" gx) "%nctaid.y" gy)))
+
+;; Adds p_<slice> / p_<slice>_len entries to env.
+(def- genv-slices ((sl (list str)) (needs (map str i64)) (bump (map str i64)) (short (map str i64)) (i i64)
+                   (env (map str i64))) -> (map str i64)
+  (if (null sl) env
+    (let ((n (car sl)))
+      (check (cat "guard spec covers slice " n) (has needs n))
+      (genv-slices (cdr sl) needs bump short (fx+ i 1)
+                   (put (put env (cat "p_" n) (fx+ (fx* i 65536) (get-or bump n 0)))
+                        (cat "p_" n "_len") (fx- (get needs n) (get-or short n 0)))))))
+
+;; Prefixes every key of u32 value map us with "p_".
+(def- pfx-keys ((ks (list str)) (us (map str i64)) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc (pfx-keys (cdr ks) us (put acc (cat "p_" (car ks)) (get-or us (car ks) 0)))))
+
+;; One guard run of kernel ls (slices sl, u32 names un) under the case; returns the guard verdict.
+(def- grun ((ls (list str)) (sl (list str)) (un (list str)) (needs (map str i64)) (us (map str i64)) (bump (map str i64))
+            (short (map str i64)) (ntid i64) (gx i64) (gy i64)) -> sym
+  (let ((e (genv sl needs us bump short ntid gx gy)))
+    (guard-eval ls (merge-maps (car e) (pfx-keys un us (map))) (cdr e) nil)))
+
+;; Map a with every entry of b added.
+(def- merge-maps ((a (map str i64)) (b (map str i64))) -> (map str i64)
+  (merge-loop (map-keys b) b a))
+
+;; Copies keys ks of b into a.
+(def- merge-loop ((ks (list any)) (b (map str i64)) (a (map str i64))) -> (map str i64)
+  (if (null ks) a (merge-loop (cdr ks) b (put a (car ks) (get b (car ks))))))
+
+;; Map of the alist kvs.
+(def- amap ((kvs (list any))) -> (map str i64)
+  (if (null kvs) (map) (put (amap (cdr kvs)) (car (car kvs)) (cdr (car kvs)))))
+
+;; FlashAttention u32 argument values (strides / offsets, multiples of 8 elements) for head dim d.
+(def- fa-u32s ((d i64)) -> (map str i64)
+  (amap (list (cons "ld" (fx+ (fx* 3 d) 8)) (cons "ldv" (fx+ d 8)) (cons "ldo" (fx+ d 16)) (cons "ldd" (fx+ (fx* 3 d) 8))
+              (cons "qoff" 0) (cons "koff" d) (cons "voff" (fx* 2 d)) (cons "dooff" 8) (cons "dqoff" 0) (cons "dkoff" d)
+              (cons "dvoff" (fx* 2 d)))))
+
+;; Documented element counts of every FlashAttention slice at B heads: row blocks (B s - 1) ld + off + d of q / k / v /
+;; do / o / dqkv at their strides and offsets, l = B s, m / g = B d, bias = nb.
+(def- fa-needs ((sl (list str)) (un (list str)) (us (map str i64)) (b i64) (s i64) (d i64) (nb i64)) -> (map str i64)
+  (let* ((r1 (fx- (fx* b s) 1))
+         (u (lambda ((k str)) -> i64 (get-or us k 0)))
+         (row (lambda ((ld str) (off i64)) -> i64 (fx+ (fx+ (fx* r1 (funcall u ld)) off) d)))
+         (dmax
+           (let ((a (funcall u "dqoff"))
+                 (k (funcall u "dkoff"))
+                 (v (funcall u "dvoff")))
+             (cond
+               ((fx> a k) (if (fx> a v) a v))
+               ((fx> k v) k)
+               (t v)))))
+    (amap (map-list (lambda ((n str)) -> any
+                      (cons n (cond ((equal n "q") (funcall row "ld" (funcall u "qoff")))
+                                    ((equal n "k") (funcall row "ld" (funcall u "koff")))
+                                    ((equal n "v") (funcall row (if (member-str "ldv" un) "ldv" "ld") (funcall u "voff")))
+                                    ((equal n "do") (funcall row "ldo" (funcall u "dooff")))
+                                    ((equal n "o") (funcall row "ldo" 0))
+                                    ((equal n "dqkv") (funcall row "ldd" dmax))
+                                    ((equal n "l") (fx* b s))
+                                    ((equal n "bias") nb)
+                                    (t (fx* b d)))))
+                    sl))))
+
+;; True when x is in xs.
+(def- member-str ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal (car xs) x) t) (t (member-str x (cdr xs)))))
+
+;; Maps f over xs.
+(def- map-list ((f (fn (str) any)) (xs (list str))) -> (list any)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; Guard cases of one FlashAttention kernel e (dtype dt, S, D, nb bias elements): exact sizes take the vector path;
+;; any slice one element short, a wrong blockDim, more than 2^32 rows or a 32-bit-overflowing row block traps; an
+;; element-aligned base or a stride / offset off the vector unit takes the scalar path. Returns the case count.
+(def- fa-guard-cases ((nm str) (e (list str)) (dt sym) (s i64) (d i64) (nb i64)) -> i64
+  (let* ((ls (klines e)) (kp (kparams ls)) (sl (car kp)) (un (cdr kp)) (us (fa-u32s d)) (th (fa/fa-threads dt s))
+         (nd (lambda ((u (map str i64)) (b i64)) -> (map str i64) (fa-needs sl un u b s d nb)))
+         (run (lambda ((u (map str i64)) (b i64) (bump (map str i64)) (short (map str i64)) (nt i64)) -> sym
+                (grun ls sl un (funcall nd u b) u bump short nt b 1)))
+         (big (fx+ (fx/ 4294967296 s) 1)))
+    (check (cat nm " exact sizes take the vector path") (eq 'vec (funcall run us 3 (map) (map) th)))
+    (check (cat nm " blockDim - 32 traps") (eq 'trap (funcall run us 3 (map) (map) (fx- th 32))))
+    (check (cat nm " blockDim + 32 traps") (eq 'trap (funcall run us 3 (map) (map) (fx+ th 32))))
+    (check (cat nm " more than 2^32 rows traps") (eq 'trap (funcall run us big (map) (map) th)))
+    (check (cat nm " a 32-bit-overflowing row block traps") (eq 'trap (funcall run (put us "ld" 2147483648) 3 (map) (map) th)))
+    (fx+ 5 (fx+ (fa-short-cases nm sl run us th) (fa-align-cases nm sl un run us th)))))
+
+;; Every slice one element short traps.
+(def- fa-short-cases ((nm str) (sl (list str)) (run (fn ((map str i64) i64 (map str i64) (map str i64) i64) sym))
+                      (us (map str i64)) (th i64)) -> i64
+  (if (null sl) 0
+    (progn (check (cat nm " " (car sl) " one element short traps") (eq 'trap (funcall run us 3 (map) (put (map) (car sl) 1) th)))
+           (fx+ 1 (fa-short-cases nm (cdr sl) run us th)))))
+
+;; Every vector-accessed base 4 bytes past 16-byte alignment, and every u32 argument plus one, takes the scalar path.
+(def- fa-align-cases ((nm str) (sl (list str)) (un (list str)) (run (fn ((map str i64) i64 (map str i64) (map str i64) i64) sym))
+                      (us (map str i64)) (th i64)) -> i64
+  (cond
+    ((not (null sl))
+     (let ((n (car sl)))
+       (if (or (equal n "l") (equal n "m"))
+         (fa-align-cases nm (cdr sl) un run us th)
+         (progn (check (cat nm " " n " at +4 bytes takes the scalar path") (eq 'scalar (funcall run us 3 (put (map) n 4) (map) th)))
+                (fx+ 1 (fa-align-cases nm (cdr sl) un run us th))))))
+    ((not (null un))
+     (let ((u (car un)))
+       (check (cat nm " " u " + 1 takes the scalar path") (eq 'scalar (funcall run (put us u (fx+ 1 (get-or us u 0))) 3 (map) (map) th)))
+       (fx+ 1 (fa-align-cases nm nil (cdr un) run us th))))
+    (t 0)))
+
+;; Index of the first line of ls containing any of pats, or -1.
+(def- first-line ((ls (list str)) (pats (list str)) (i i64)) -> i64
+  (cond ((null ls) -1) ((any-sub (car ls) pats) i) (t (first-line (cdr ls) pats (fx+ i 1)))))
+
+;; True when s contains any of pats.
+(def- any-sub ((s str) (pats (list str))) -> bool
+  (cond ((null pats) nil) ((s/contains s (car pats)) t) (t (any-sub s (cdr pats)))))
+
+;; True when no line of ls from the "Lfa_scalar:" label on is a vector global access or a cp.async copy (its empty
+;; commit / wait groups stay).
+(def- scalar-path-clean-p ((ls (list str)) (on bool)) -> bool
+  (cond ((null ls) t)
+        ((not on) (scalar-path-clean-p (cdr ls) (equal (car ls) "Lfa_scalar:")))
+        ((or (s/contains (car ls) "cp.async.ca") (s/contains (car ls) "cp.async.cg")) nil)
+        ((and (s/contains (car ls) ".global.") (or (s/contains (car ls) ".v2.") (s/contains (car ls) ".v4."))) nil)
+        (t (scalar-path-clean-p (cdr ls) t))))
+
+;; The trap of kernel lines ls precedes its first global access (and, with a scalar path, that path is scalar-only).
+(def- guard-static! ((nm str) (ls (list str))) -> bool
+  (let ((ti (first-line ls (list "  @%p125 trap;") 0))
+        (gi (first-line ls (list "ld.global" "st.global" "cp.async" "red.global" "atom.global") 0)))
+    (check (cat nm " traps before its first global access") (and (fx>= ti 0) (fx>= gi 0) (fx< ti gi)))
+    (check (cat nm " scalar path has no vector access")
+           (or (fx< (first-line ls (list "Lfa_scalar:") 0) 0) (scalar-path-clean-p ls nil)))))
+
+;; FlashAttention variants of Gate 1f: (name dt s d nb entry).
+(def- fa-guard-variants () -> (list any)
+  (append (map-modes (lambda ((m sym)) -> any (list (cat "fa16-fwd bf16 s33 d64 " (str m)) 'bf16 33 64 0 (fa/fa16-fwd-ptx 'bf16 33 64 m)))
+                     (list 'o 'ol 'm 'ml 'mh 'mx 'mxh))
+          (list (list "fa16-fwd f16 s17 d96 ol" 'f16 17 96 0 (fa/fa16-fwd-ptx 'f16 17 96 'ol))
+                (list "fa16-bwd bf16 s33 d64 g" 'bf16 33 64 0 (fa/fa16-bwd-ptx 'bf16 33 64 'g))
+                (list "fa16-bwd f16 s17 d96 p" 'f16 17 96 0 (fa/fa16-bwd-ptx 'f16 17 96 'p))
+                (list "fa32-fwd s33 d128 o" 'f32 33 128 0 (fa/fa32-fwd-ptx 33 128 'o nil))
+                (list "fa32-fwd s33 d128 ol bias" 'f32 33 128 384 (fa/fa32-fwd-ptx 33 128 'ol t))
+                (list "fa32-fwd s17 d64 ml bias" 'f32 17 64 192 (fa/fa32-fwd-ptx 17 64 'ml t))
+                (list "fa32-fwd s17 d64 mx bias" 'f32 17 64 128 (fa/fa32-fwd-ptx 17 64 'mx t))
+                (list "fa32-bwd s33 d64 g bias" 'f32 33 64 192 (fa/fa32-bwd-ptx 33 64 'g t))
+                (list "fa32-bwd s64 d64 p bias" 'f32 64 64 192 (fa/fa32-bwd-ptx 64 64 'p t))
+                (list "fa32-bwd s5 d64 p" 'f32 5 64 0 (fa/fa32-bwd-ptx 5 64 'p nil)))))
+
+;; Maps f over modes ms.
+(def- map-modes ((f (fn (sym) any)) (ms (list sym))) -> (list any)
+  (if (null ms) nil (cons (funcall f (car ms)) (map-modes f (cdr ms)))))
+
+;; Session kernel cases of Gate 1f: (name entry u32-alist needs-alist gx gy).
+(def- sess-guard-specs () -> (list any)
+  (list (list "emb-ln-fwd bf16 dt mean" (fa/emb-ln-fwd-ptx 'bf16 5 64 'dt t) (list (cons "vocab" 7))
+              (list (cons "ids" 15) (cons "items" 448) (cons "pos" 320) (cons "w" 64) (cons "b" 64) (cons "ydt" 960) (cons "xmean" 192)) 3 1)
+        (list "emb-ln-fwd f16 both" (fa/emb-ln-fwd-ptx 'f16 3 32 'both nil) (list (cons "vocab" 7))
+              (list (cons "ids" 9) (cons "items" 224) (cons "pos" 96) (cons "w" 32) (cons "b" 32) (cons "y" 288) (cons "ydt" 288)) 3 1)
+        (list "ln-bwd-emb rows" (fa/ln-bwd-emb-ptx 5 64 t) (list (cons "nbatch" 11) (cons "vocab" 7))
+              (list (cons "ids" 55) (cons "items" 448) (cons "pos" 320) (cons "w" 64) (cons "dy" 3520) (cons "gp" 704) (cons "ditems" 448)
+                    (cons "dpos" 2560) (cons "dw" 2560) (cons "db" 2560)) 5 8)
+        (list "ln-bwd-emb pooled" (fa/ln-bwd-emb-ptx 3 32 nil) (list (cons "nbatch" 11) (cons "vocab" 7))
+              (list (cons "ids" 33) (cons "items" 224) (cons "pos" 96) (cons "w" 32) (cons "gp" 352) (cons "ditems" 224) (cons "dpos" 768)
+                    (cons "dw" 768) (cons "db" 768)) 3 8)
+        (list "colsum f32" (fa/colsum-ptx 'f32) (list (cons "rows" 70) (cons "cols" 300) (cons "rps" 16))
+              (list (cons "x" 21000) (cons "out" 1500)) 2 5)
+        (list "colsum bf16" (fa/colsum-ptx 'bf16) (list (cons "rows" 9) (cons "cols" 40) (cons "rps" 64)) (list (cons "x" 360) (cons "out" 40)) 1 1)
+        (list "pack-qkv f32 bf16" (fa/pack-qkv-ptx 'f32 'bf16) (list (cons "n" 1024) (cons "nb" 32))
+              (list (cons "w0" 1024) (cons "w1" 1024) (cons "w2" 1024) (cons "b0" 32) (cons "b1" 32) (cons "b2" 32) (cons "wqkv" 3072)
+                    (cons "bqkv" 96)) 12 1)
+        (list "res-mean-concat bf16 s1 two" (fa/res-mean-concat-ptx 'bf16 1 t) (list (cons "d" 40) (cons "fu" 9))
+              (list (cons "xa" 120) (cons "xb" 120) (cons "user" 27) (cons "feat" 147)) 3 1)
+        (list "res-mean-concat f32 s3" (fa/res-mean-concat-ptx 'f32 3 nil) (list (cons "d" 40) (cons "fu" 9))
+              (list (cons "xa" 360) (cons "user" 27) (cons "feat" 147)) 3 1)
+        (list "bce" (fa/bce-ptx) (list (cons "n" 300)) (list (cons "z" 300) (cons "y" 300) (cons "dz" 300) (cons "loss" 1)) 1 1)
+        (list "head-bwd" (fa/head-bwd-ptx) (list (cons "nbatch" 13) (cons "hid" 37))
+              (list (cons "dl" 13) (cons "w1" 37) (cons "h1" 481) (cons "dz1" 481)) 2 1)
+        (list "pool-bwd" (fa/pool-bwd-ptx) (list (cons "rows" 11) (cons "w" 33) (cons "ldi" 45)) (list (cons "x" 483) (cons "out" 363)) 1 1)))
+
+;; Guard cases of one session kernel: exact sizes pass, any slice one element short and blockDim 128 trap; the
+;; ln-bwd-emb grid must be (s, 8) and the colsum grid must cover every row and column. Returns the case count.
+(def- sess-guard-cases ((sp (list any))) -> i64
+  (let* ((nm (nth 0 sp)) (ls (klines (nth 1 sp))) (kp (kparams ls)) (sl (car kp)) (un (cdr kp)) (us (amap (nth 2 sp)))
+         (needs (amap (nth 3 sp))) (gx (nth 4 sp)) (gy (nth 5 sp))
+         (run (lambda ((u (map str i64)) (short (map str i64)) (nt i64) (x i64) (y i64)) -> sym
+                (grun ls sl un needs u (map) short nt x y))))
+    (guard-static! nm ls)
+    (check (cat nm " exact sizes pass") (eq 'ok (funcall run us (map) 256 gx gy)))
+    (check (cat nm " blockDim 128 traps") (eq 'trap (funcall run us (map) 128 gx gy)))
+    (check (cat nm " ln-bwd-emb grid (s, 8) enforced")
+           (or (not (s/starts-with nm "ln-bwd-emb"))
+               (and (eq 'trap (funcall run us (map) 256 (fx+ gx 1) gy)) (eq 'trap (funcall run us (map) 256 gx 4))
+                    (eq 'trap (funcall run us (map) 256 gx 9)))))
+    (check (cat nm " colsum grid covers every row and column")
+           (or (not (equal nm "colsum f32"))
+               (and (eq 'trap (funcall run (put us "rps" 13) (map) 256 gx gy)) (eq 'trap (funcall run us (map) 256 1 gy)))))
+    (fx+ 4 (sess-short-cases nm sl run us gx gy))))
+
+;; Every session slice one element short traps.
+(def- sess-short-cases ((nm str) (sl (list str)) (run (fn ((map str i64) (map str i64) i64 i64 i64) sym)) (us (map str i64))
+                        (gx i64) (gy i64)) -> i64
+  (if (null sl) 0
+    (progn (check (cat nm " " (car sl) " one element short traps") (eq 'trap (funcall run us (put (map) (car sl) 1) 256 gx gy)))
+           (fx+ 1 (sess-short-cases nm (cdr sl) run us gx gy)))))
+
+;; Sums the FlashAttention guard cases (static checks included) over vs.
+(def- fa-guard-all ((vs (list any)) (n i64)) -> i64
+  (if (null vs) n
+    (let* ((v (car vs)) (nm (nth 0 v)) (e (nth 5 v)))
+      (guard-static! nm (klines e))
+      (fa-guard-all (cdr vs) (fx+ n (fa-guard-cases nm e (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v)))))))
+
+;; Sums the session guard cases over sps.
+(def- sess-guard-all ((sps (list any)) (n i64)) -> i64
+  (if (null sps) n (sess-guard-all (cdr sps) (fx+ n (sess-guard-cases (car sps))))))
+
+;; Gate 1f: every FlashAttention and Session kernel guard, evaluated on its own PTX lines without a GPU.
+(def- gate1-guards! () -> bool !io
+  (let* ((fv (fa-guard-variants)) (nf (fa-guard-all fv 0)) (sps (sess-guard-specs)) (ns (sess-guard-all sps 0)))
+    (print (cat "[PASS] Gate 1f: fail-closed launch guards: " (str (length fv)) " attention kernels (" (str nf) " cases: exact / short / "
+                "blockDim / rows / 32-bit / element-aligned scalar path) and " (str (length sps)) " session kernels (" (str ns) " cases)"))
+    t))
 
 ;; Gate 1.
 (def- gate1! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -363,11 +682,12 @@
   (fail-closed!)
   (sdpa-rewrite!)
   (plan-structure!)
+  (gate1-guards!)
   (let ((ptxas (find-ptxas)))
     (if (null ptxas)
       (print "[SKIP] Gate 1e: ptxas not found")
       (print (cat "[PASS] Gate 1e: " (str (cert-all! ptxas dir (cert-groups) 0))
-                  " kernels 0-stack / 0-spill / 0-warning on sm_80 / sm_86 / sm_90 / sm_100"))))
+                  " kernels 0-stack / 0-spill / 0-warning on sm_80 / sm_86 / sm_89 / sm_90 / sm_100 / sm_120"))))
   t)
 
 ;; ---------------------------------------------------------------------------

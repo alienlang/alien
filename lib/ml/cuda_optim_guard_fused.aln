@@ -196,10 +196,12 @@
           (ins (cat "ld.param.u64 " lreg ", [p_" name "_len]"))
           (ins (cat "cvta.to.global.u64 " preg ", " preg))))
 
-  ;; Global thread index (%rd40) and grid-wide stride (%rd41) of a 1-D launch.
+  ;; Global thread index (%rd40) and grid-wide stride (%rd41) of a 1-D launch. A CTA of any other size than the 8
+  ;; warps both kernels index (per-warp verdict slots, one Adagrad row per warp, full-warp vote / shuffle masks) traps
+  ;; before the first global access (fail closed).
   (def- gtid-lines () -> (list str)
     (list (ins "mov.u32 %r40, %ctaid.x") (ins "mov.u32 %r41, %ntid.x") (ins "mov.u32 %r42, %tid.x")
-          (ins "mov.u32 %r43, %nctaid.x")
+          (ins "mov.u32 %r43, %nctaid.x") (ins (cat "setp.ne.u32 %p31, %r41, " (str (ogf-threads)))) (ins "@%p31 trap")
           (ins "mul.wide.u32 %rd40, %r40, %r41") (ins "cvt.u64.u32 %rd42, %r42") (ins "add.u64 %rd40, %rd40, %rd42")
           (ins "mul.wide.u32 %rd41, %r43, %r41")))
 
@@ -263,14 +265,16 @@
     (list (ins "and.b64 %rd6, %rd1, 15") (ins "setp.ne.u64 %p4, %rd6, 0") (ins "@%p4 mov.u64 %rd3, 0")))
 
   ;; Check code of tensor i: an f32 kind checks len words; a 16-bit kind checks len/2 words plus the odd
-  ;; last half (thread 0) so the 4-byte allocation padding is never read as data. A 16-bit base that is not
-  ;; 4-byte aligned (never produced by the runtime allocator) fails closed as non-finite without a load.
+  ;; last half (thread 0) so the 4-byte allocation padding is never read as data. A 2-byte-aligned 16-bit base
+  ;; (an element-aligned caller view) has its first half checked by thread 0 and the rest from the next 4-byte
+  ;; boundary; an odd base (never element-aligned) fails closed as non-finite without a load.
   (def- check-tensor ((i i64) (k sym)) -> (list str)
     (let* ((lb (cat "LC" (str i))) (thr (kind-thr k)) (nm (cat "g" (str i))))
       (if (word32-kind-p k)
         (append (ld-slice nm "%rd1" "%rd2") (list (ins "shr.u64 %rd3, %rd2, 2")) (vec-align-guard)
                 (word-loops lb (lambda ((w str)) -> (list str) (nf32 w thr))))
-        (append (ld-slice nm "%rd1" "%rd8") (list (ins "shr.u64 %rd2, %rd8, 1") (ins "shr.u64 %rd3, %rd2, 2")) (vec-align-guard)
+        (append (ld-slice nm "%rd1" "%rd8") (peel16 thr) (list (ins "shr.u64 %rd2, %rd8, 1") (ins "shr.u64 %rd3, %rd2, 2"))
+                (vec-align-guard)
                 (list (ins "and.b64 %rd6, %rd1, 3") (ins "setp.ne.u64 %p4, %rd6, 0") (ins "selp.u32 %r6, 1, 0, %p4")
                       (ins "or.b32 %r9, %r9, %r6") (ins "@%p4 mov.u64 %rd2, 0") (ins "@%p4 mov.u64 %rd8, 0"))
                 (word-loops lb (lambda ((w str)) -> (list str) (nf16 w thr)))
@@ -279,6 +283,14 @@
                       (ins "shl.b64 %rd5, %rd2, 2") (ins "add.u64 %rd5, %rd1, %rd5") (ins "ld.global.nc.b16 %hs1, [%rd5]")
                       (ins "cvt.u32.u16 %r1, %hs1") (ins "and.b32 %r5, %r1, 0x7FFF") (ins (cat "setp.ge.u32 %p2, %r5, " thr))
                       (ins "selp.u32 %r6, 1, 0, %p2") (ins "or.b32 %r9, %r9, %r6") (cat lb "_O:"))))))
+
+  ;; Peels the first half of a 16-bit tensor (base %rd1, length %rd8) whose base is 2 mod 4: global thread 0 ORs its
+  ;; non-finite test (threshold thr) into %r9, then the base advances by one element and the length shrinks by one.
+  (def- peel16 ((thr str)) -> (list str)
+    (list (ins "and.b64 %rd6, %rd1, 3") (ins "setp.eq.u64 %p4, %rd6, 2") (ins "setp.ne.u64 %p5, %rd8, 0") (ins "and.pred %p4, %p4, %p5")
+          (ins "setp.eq.u64 %p5, %rd40, 0") (ins "and.pred %p5, %p5, %p4") (ins "mov.u32 %r1, 0") (ins "@%p5 ld.global.nc.b16 %hs1, [%rd1]")
+          (ins "@%p5 cvt.u32.u16 %r1, %hs1") (ins "and.b32 %r5, %r1, 0x7FFF") (ins (cat "setp.ge.u32 %p2, %r5, " thr))
+          (ins "selp.u32 %r6, 1, 0, %p2") (ins "or.b32 %r9, %r9, %r6") (ins "@%p4 add.u64 %rd1, %rd1, 2") (ins "@%p4 sub.u64 %rd8, %rd8, 1")))
 
   ;; Tensor check code for every kind, numbered from i.
   (def- check-all ((kinds (list sym)) (i i64) (acc (list (list str)))) -> (list str)
