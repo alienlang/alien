@@ -1413,6 +1413,10 @@
                (eval-add-tail toks (JNum (f64- a b)) p1 r1 lims depth))))
           (other other)))))
 
+  ;; True when v is an IEEE-754 NaN number (never equal to anything under == or ===).
+  (def- nan-val? ((v JsVal)) -> bool
+    (match v ((JNum x) (not (f64= x x))) (_ nil)))
+
   ;; Comparison level (one relational/equality operator over additive expressions).
   (def- eval-cmp ((toks (vec bi/JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (match (eval-add toks pos r lims (+ depth 1))
@@ -1434,8 +1438,11 @@
                            ((equal op ">=") (or (f64> a b) (f64= a b)))
                            ((equal op "===") (js-val-strict-eq? lhs rhs))
                            ((equal op "!==") (not (js-val-strict-eq? lhs rhs)))
-                           ((equal op "==") (equal (js-val-to-str lhs) (js-val-to-str rhs)))
-                           (t (not (equal (js-val-to-str lhs) (js-val-to-str rhs)))))))
+                           ((equal op "==")
+                            (and (not (nan-val? lhs)) (not (nan-val? rhs))
+                                 (equal (js-val-to-str lhs) (js-val-to-str rhs))))
+                           (t (or (nan-val? lhs) (nan-val? rhs)
+                                  (not (equal (js-val-to-str lhs) (js-val-to-str rhs))))))))
                 (StepOk (JBool bv) p2 r2)))
              (other other)))))
       (other other)))
