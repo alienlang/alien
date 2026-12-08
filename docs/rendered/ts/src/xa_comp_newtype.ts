@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 153 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1210,9 +1210,28 @@ export function xaNtCastType(args: unknown): unknown {
   }
 }
 
-/** Nominal (or base) code a cast evaluates to, normalized through stypes `st`. */
-export function xaNtCastCode(args: unknown, st: unknown): unknown {
-  return xaNormTypeIn(xaNtCastType(args), st, true, null, true);
+/**
+ * Nominal (or base) code a cast evaluates to, normalized through stypes `st` in the scope of the enclosing generated
+ * helper `fn`: its own header parameters erase to `any` even where a declared nullary type shares one's name.
+ */
+export function xaNtCastCode(args: unknown, st: unknown, fn: unknown): unknown {
+  const tps = xaNtFnPlainTps(fn, st);
+  return xaNormTypeIn(
+    xaNtCastType(args),
+    st,
+    true,
+    ((tps === null) ? null : xaStrListToAvl(tps, null)),
+    true
+  );
+}
+
+/** Plain (non-effect) explicit header parameters of function `fn` (` ?gfntp:<fn>`), or nil. */
+export function xaNtFnPlainTps(fn: unknown, st: unknown): unknown {
+  if (((st === null) || (stringp(fn) === null))) {
+    return null;
+  } else {
+    return xaNtPlainTps(xaSbGetVal((" ?gfntp:" + fn), st), null);
+  }
 }
 
 /** Canonical disjointness class of a mono code: `"*"` overlaps every class. */
@@ -1805,9 +1824,14 @@ export function xaNtStripStructPfx(s: unknown, acc: unknown): unknown {
   }
 }
 
-/** Generic term of a cast's quoted raw type. */
+/**
+ * Generic term of a cast's quoted raw type, in the scope of the enclosing generated helper: its own header
+ * parameters read as their rigid skolems even where a declared nullary type shares one's name.
+ */
 export function xaNtGcastTerm(args: unknown, state: unknown): unknown {
-  return xaGtypRawEval(xaNtCastType(args), null, al_vec_ref(state, 3n), null);
+  const st0 = al_vec_ref(state, 3n);
+  const tps = xaNtFnPlainTps(al_vec_ref(state, 0n), st0);
+  return xaGtypRawEval(xaNtCastType(args), ((tps === null) ? null : xaGtypSkolemTmap(tps, null)), st0, null);
 }
 
 /** True for the internal unique wrapper `(__xa_ntu RawNominal BaseBang)`. */

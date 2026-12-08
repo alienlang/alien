@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 194 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 197 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2760,6 +2760,24 @@ pub fn xa_all_tparams_has_p(low: Val, stbl: Val, isstypes: Val) -> Val {
     }
 }
 
+/// Tests whether a lowercase name is a struct, ADT or newtype the unit declares with no type parameters, so a bare
+/// mention of it in a type position is that declared type.
+pub fn xa_tparam_shadowed_p(low: Val, stbl: Val, isstypes: Val) -> Val {
+    let td = xa_lookup_tdecl_info(low, stbl, isstypes);
+    ((!td.is_none()) && (nth(1, td) == 0))
+}
+
+/// `xa-all-tparams-has-p` for a type-name position: a generic declaration's header parameter is implicitly in scope
+/// outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
+/// `(struct (Box foo) ...)` keeps `Foo` meaning the struct); callers consult the enclosing header's own scope first.
+pub fn xa_all_tparams_type_p(low: Val, stbl: Val, isstypes: Val) -> Val {
+    if al_truthy(&(xa_all_tparams_has_p(low, stbl, isstypes))) {
+        (xa_tparam_shadowed_p(low, stbl, isstypes)).is_none()
+    } else {
+        None
+    }
+}
+
 /// Pushes type arguments onto an explicit validation worklist tagged with `intarg` context.
 pub fn xa_push_targs_tag(xs: Val, tag: Val, stk: Val) -> Val {
     if xs.is_none() {
@@ -2858,7 +2876,7 @@ pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allo
                 }
             } else if ((!tpset.is_none()) && (!(xa_sb_has_p(s, tpset)).is_none())) {
                 xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
-            } else if (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_has_p(s, stbl, isstypes)))) {
+            } else if (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_type_p(s, stbl, isstypes)))) {
                 xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
             } else {
                 let td = xa_lookup_tdecl_info(s, stbl, isstypes);
@@ -3046,7 +3064,7 @@ pub fn xa_norm_type_validate_core(stk: Val, stbl: Val, isstypes: Val, tpset: Val
                     xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 }
             } else if (((!tpset.is_none()) && (!(xa_sb_has_p(s, tpset)).is_none())) ||
-                (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_has_p(s, stbl, isstypes))))) {
+                (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_type_p(s, stbl, isstypes))))) {
                 xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             } else {
                 let td = xa_lookup_tdecl_info(s, stbl, isstypes);
@@ -3356,6 +3374,18 @@ pub fn xa_norm_or_type_in(ms: Val, stbl: Val, isstypes: Val, tpset: Val, allow_a
     xa_norm_or_members(ms, stbl, isstypes, tpset, allow_alltp, cons(None, None))
 }
 
+/// Tests whether a raw type is a bare symbol naming one of the enclosing header's own type parameters, which a
+/// same-named newtype must not capture inside that header's scope.
+pub fn xa_norm_own_tparam_p(typ: Val, tpset: Val) -> Val {
+    (
+        symbolp(typ) &&
+        (
+            (!typ.is_none()) &&
+            ((!tpset.is_none()) && (!(xa_sb_has_p(string_downcase(typ.to_string()), tpset)).is_none()))
+        )
+    )
+}
+
 /// Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val) -> Val {
     let resolved = if stbl.is_none() {
@@ -3371,7 +3401,7 @@ pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_all
         xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
     } else if (al_truthy(&(xa_nt_ntu_p(typ))) || al_truthy(&(xa_nt_ntb_p(typ)))) {
         xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
-    } else if (!(xa_nt_code_of_raw(typ, stbl)).is_none()) {
+    } else if ((!(xa_nt_code_of_raw(typ, stbl)).is_none()) && (xa_norm_own_tparam_p(typ, tpset)).is_none()) {
         xa_nt_norm_code(typ, stbl)
     } else if al_truthy(&(xa_bor_type_p(typ))) {
         xa_norm_type_in(xa_bor_erase(typ), stbl, isstypes, tpset, allow_alltp)
@@ -3398,7 +3428,7 @@ pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_all
     } else if symbolp(typ) {
         let s = string_downcase(typ.to_string());
         if (((!tpset.is_none()) && (!(xa_sb_has_p(s, tpset)).is_none())) ||
-            (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_has_p(s, stbl, isstypes))))) {
+            (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_type_p(s, stbl, isstypes))))) {
             0
         } else if (al_truthy(&(xa_num_prim_name_p(s))) &&
             ((!(xa_lookup_tdecl_info(s, stbl, isstypes)).is_none()) ||

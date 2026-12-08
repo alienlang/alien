@@ -1235,7 +1235,7 @@ def xa_mac_mat_resolve(rt, stbl):
         return None
     elif symbolp(rt):
         s = string_downcase(str(rt))
-        if (al_truthy(xa_all_tparams_has_p(s, stbl, None)) or al_truthy(xa_mac_fn_tparam_p(s, stbl))):
+        if (al_truthy(xa_all_tparams_type_p(s, stbl, None)) or al_truthy(xa_mac_fn_tparam_p(s, stbl))):
             return None
         else:
             d = xa_sb_get_val(("__data_type:" + s), stbl)

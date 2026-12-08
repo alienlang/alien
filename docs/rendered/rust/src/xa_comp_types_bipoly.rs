@@ -918,7 +918,7 @@ pub fn xa_gtyp_fresh_uvs_cont(val: Val, tmap: Val, uvmap: Val, kstk: Val, gid: V
 /// Refreshes skolem `"tp"` parameters and `"uv"` variables in an inferred generic/function/nullable/values/union type at each call site.
 pub fn xa_gtyp_fresh_uvs_eval(tp: Val, tmap: Val, uvmap: Val, kstk: Val, gid: Val) -> Val {
     if (pairp(tp) && (head(tp) == "tp") && (!tmap.is_none())) {
-        let th = (if stringp(nth(1, tp)) { xa_avl_get(nth(1, tp), tmap) } else { None });
+        let th = (if stringp(nth(1, tp)) { xa_gtyp_lr_get(nth(1, tp), tmap) } else { None });
         xa_gtyp_fresh_uvs_cont((if th.is_none() { tp } else { tail(th) }), tmap, uvmap, kstk, gid)
     } else if (pairp(tp) && (head(tp) == "uv")) {
         let uk = (nth(1, tp)).to_string();
@@ -2950,7 +2950,7 @@ pub fn xa_gtyp_fn_ref_type(nm: Val, state: Val, dyn_: Val) -> Val {
         let fneff = xa_sb_get_val(concat(" ?gfneff:", nm), st0);
         let fr0 = xa_gtyp_fresh_from_list(fntps, None, tail(dyn_));
         let alltp = xa_sb_get_val(" ?all_tparams", st0);
-        let fr = xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, head(fr0), tail(fr0));
+        let fr = xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, head(fr0), tail(fr0), st0);
         let tmap1 = head(fr);
         let gid1 = tail(fr);
         let subst1 = xa_vlu_note_tmap_names(

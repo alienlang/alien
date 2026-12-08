@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 168 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -165,6 +165,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 func alValues(xs ...any) []any { return xs }
 func alNarrow[T any](x any) T {
 	var zero T
@@ -3055,6 +3062,42 @@ func xaeSmapAddAllTparams(smap XaeSymMap, tps XaeStrList) XaeSymMap {
 		cur := alMapGetOr(smap, alSym("__all_tparams"), map[any]any{})
 		return alNarrow[XaeSymMap](alPut(smap, alSym("__all_tparams"), xaeTparamSet(vtps, cur)))
 	}
+}
+
+// The implicit type-parameter scope of a definition without a generic header: every generic struct and ADT parameter
+// (`__all_tparams`). A name the program also declares as a nullary type (struct, ADT, newtype or alias) keeps its
+// declared meaning outside its own header in type-name positions, as in the compiler (`xa-all-tparams-type-p`), so it
+// stays in scope only as a vector length or record row variable, under its `xae-lr-key`.
+func xaeImplicitTpset(smap XaeSymMap) XaeStrSet {
+	all := alMapGetOr(smap, alSym("__all_tparams"), map[any]any{})
+	return xaeImplicitTpsetLoop(mapKeys(all), smap, all)
+}
+
+// Moves each name of `ks` that `smap` declares as a nullary type from `acc` to its `xae-lr-key`.
+func xaeImplicitTpsetLoop(ks any, smap XaeSymMap, acc XaeStrSet) XaeStrSet {
+	if (ks == nil) {
+		return acc
+	} else if alEqual(alGet(smap, alSym(alCat("__typ_decl:", alHead(ks)))), 0) {
+		return xaeImplicitTpsetLoop(
+			alTail(ks),
+			smap,
+			alPut(alDel(acc, alHead(ks)), xaeLrKey(alHead(ks)), true),
+		)
+	} else {
+		return xaeImplicitTpsetLoop(alTail(ks), smap, acc)
+	}
+}
+
+// `tpset` key of an implicit parameter that a declared nullary type shadows in type-name positions
+// (`xae-implicit-tpset`); no type name can spell it, and only the length and row variable checks read it.
+func xaeLrKey(nm string) string {
+	return alCat(" lr:", nm)
+}
+
+// True when `nm` is in scope under `tpset` as a vector length or record row variable: a header or implicit
+// parameter, including one a declared nullary type shadows in type-name positions.
+func xaeLrTpP(tpset any, nm string) bool {
+	return (alHas(tpset, nm) || alHas(tpset, xaeLrKey(nm)))
 }
 
 // Builds a lookup set map from a list of keys to erase generic type parameters during normalization.

@@ -727,14 +727,14 @@ def xae_smv_domains(raws, tps, targs):
         return None
 
 # Mirrors xa-mac-mat-resolve: (data-record . type-args) for a column type naming a declared ADT; a type parameter
-# (any generic struct/data tparam or the definition's own), a builtin, a struct, an alias-wrapped `(struct Name)` or an
-# unknown (0) type is an open domain (nil).
+# (the definition's own, or a generic struct/data tparam no declared nullary type of the same name shadows), a builtin,
+# a struct, an alias-wrapped `(struct Name)` or an unknown (0) type is an open domain (nil).
 def xae_smv_resolve(rt, tbl, fntps):
     if (rt is None):
         return None
     elif symbolp(rt):
         s = string_downcase(str(rt))
-        if ((s in tbl.get(" tp")) or (s in fntps)):
+        if (((s in tbl.get(" tp")) and (not al_equal(tbl.get(("n:" + s)), 0))) or (s in fntps)):
             return None
         else:
             d = tbl.get(("d:" + s))

@@ -1306,12 +1306,14 @@ xa_gtyp_eff_tp_chk_call(Hn, Tps, Tmap, State, Dyn) ->
     end.
 
 %% Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
-%% as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+%% as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading; a length
+%% or row variable instantiated under `xa-gtyp-lr-key` is marked by its own name, the one its body reads. Returns
 %% `dyn`, its work clock advanced in a sandbox.
-xa_gtyp_eff_tp_recheck_if(Hn, Frec, Ghit, Bound, Neg, State, Dyn) ->
-    case (Bound =:= nil orelse Bound =:= []) of
+xa_gtyp_eff_tp_recheck_if(Hn, Frec, Ghit, Bound0, Neg, State, Dyn) ->
+    case (Bound0 =:= nil orelse Bound0 =:= []) of
         true -> Dyn;
         false ->
+            Bound = xa_gtyp_lr_plain_list(Bound0, nil),
             Prev = xa_sb_get_val(
                 (case al_truthy(Neg) of
                     true -> " ?effntp-active:";

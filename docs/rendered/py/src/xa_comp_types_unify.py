@@ -952,12 +952,14 @@ def xa_gtyp_eff_tp_chk_call(hn, tps, tmap, state, dyn):
             return xa_gtyp_eff_tp_recheck_if(hn, frec, ghit, nbound, True, state, xa_gtyp_eff_tp_recheck_if(hn, frec, ghit, bound, None, state, dyn))
 
 # Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
-# as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+# as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading; a length
+# or row variable instantiated under `xa-gtyp-lr-key` is marked by its own name, the one its body reads. Returns
 # `dyn`, its work clock advanced in a sandbox.
-def xa_gtyp_eff_tp_recheck_if(hn, frec, ghit, bound, neg, state, dyn):
-    if (bound is None):
+def xa_gtyp_eff_tp_recheck_if(hn, frec, ghit, bound0, neg, state, dyn):
+    if (bound0 is None):
         return dyn
     else:
+        bound = xa_gtyp_lr_plain_list(bound0, None)
         prev = xa_sb_get_val(((" ?effntp-active:" if al_truthy(neg) else " ?efftp-active:") + hn), state[3])
         if al_truthy(xa_gtyp_str_list_in_avl_p(bound, prev)):
             return dyn
