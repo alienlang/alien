@@ -348,9 +348,9 @@
 ;; depth constants, increment and guard order, and the validated-tree premise
 ;; before updating these digests (including when adopting the UI profile core).
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "22b5d8cd2585da2dbf0d5ef9f5c15ce2a64991efd61285e68f1a258ac93a6b69")
-        (tuple "am_reconcile.c" "1a8e31728e09aaed2b956d6541e21ea8704a817c01a2696c7a9e412508d8df9b")
-        (tuple "am_vm.c" "e5d92662e3a3892a518a52aace274724002e09177a12f3b56076bea58789b288")
+  (list (tuple "am_layout.c" "e2019cbb3aaec39c88b71d87ea4079c773a899abc9fccae7238adba8d13fea59")
+        (tuple "am_reconcile.c" "5c9fa5fff328861f7caec2ca54edf252da91dda7413ee5885eca03a2573b698c")
+        (tuple "am_vm.c" "03e6c0196008a9fc6620e8e52bcdc5b9c0270737dff8b7631c27a154f7bdb39f")
         (tuple "am_codec.c" "f9d005c4c2dadfd45a595126a9984e61412a8ea2dcfe64e532d3a1062221fab1")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
