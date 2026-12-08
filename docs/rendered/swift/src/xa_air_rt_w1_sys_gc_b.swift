@@ -633,7 +633,11 @@ private func xaAirRtW1sRtGcRunPathBForm(_ acrPoolP: Any?) -> Any? {
             ["==", "maj_req", 0],
             ["!=", "ns", 0],
             ["!=", "os", 0],
-            ["u<=", ["+", "ob", "used_n"], "oe"]
+            [
+                "u<=",
+                ["+", "ob", "used_n"],
+                (acrPoolP != nil ? ["call", "rt_acr_old_soft_end", "tc", "os", "oe", "nsz"] : "oe")
+            ]
         ],
         [
             "let",
@@ -695,7 +699,7 @@ private func xaAirRtW1sRtGcRunPathBForm(_ acrPoolP: Any?) -> Any? {
                         ["tc-store", "old-alt-end", 0]
                     ]
                 ],
-                alUnquoteSplice((acrPoolP != nil ? [xaAirRtW1sAcrGrowYoung()] : nil)),
+                alUnquoteSplice((acrPoolP != nil ? [xaAirRtW1sAcrGrowYoung(["-", "new_ob", "scan_s"])] : nil)),
                 ["set!", "ne", ["call", "rt_w1s_nursery_next_end", "ns", "ne", ["-", "new_ob", "scan_s"]]],
                 ["tc-store", "nursery-end", "ne"],
                 ["hp-set", "ns"],
@@ -717,8 +721,9 @@ private func xaAirRtW1sRtGcRunPathBForm(_ acrPoolP: Any?) -> Any? {
     ]
 }
 
-/// Move an emptied ACR nursery only after all roots and weak objects have been processed.
-private func xaAirRtW1sAcrGrowYoung() -> Any? {
+/// Move an emptied ACR nursery only after all roots and weak objects have been processed; surv-expr names the bytes
+/// the collection promoted (a minor one's, 0 after a major one), rt_acr_nursery_grow's evidence of surviving data.
+private func xaAirRtW1sAcrGrowYoung(_ survExpr: Any?) -> Any? {
     return [
         "let",
         [
@@ -738,7 +743,7 @@ private func xaAirRtW1sAcrGrowYoung() -> Any? {
             ],
             [
                 "let",
-                [["next", "i64", ["call", "rt_acr_nursery_grow", "ns", "nsz", "large"]]],
+                [["next", "i64", ["call", "rt_acr_nursery_grow", "ns", "nsz", "large", survExpr]]],
                 [
                     "if",
                     ["!=", "next", 0],
@@ -749,7 +754,7 @@ private func xaAirRtW1sAcrGrowYoung() -> Any? {
     ]
 }
 
-/// Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 512 KiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
+/// Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 2 MiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
 private func xaAirRtW1sRtGcRunPathCAlloc(_ acrPoolP: Any?) -> Any? {
     if acrPoolP != nil {
         return [
@@ -769,7 +774,17 @@ private func xaAirRtW1sRtGcRunPathCAlloc(_ acrPoolP: Any?) -> Any? {
                             "if",
                             ["u<=", "new_sz", 262144],
                             ["set!", "new_sz", 262144],
-                            ["if", ["u<=", "new_sz", 524288], ["set!", "new_sz", 524288]]
+                            [
+                                "if",
+                                ["u<=", "new_sz", 524288],
+                                ["set!", "new_sz", 524288],
+                                [
+                                    "if",
+                                    ["u<=", "new_sz", 1048576],
+                                    ["set!", "new_sz", 1048576],
+                                    ["if", ["u<=", "new_sz", 2097152], ["set!", "new_sz", 2097152]]
+                                ]
+                            ]
                         ]
                     ]
                 ],
@@ -995,14 +1010,14 @@ private func xaAirRtW1sRtGcRunPathCFreeOs(_ acrPoolP: Any?) -> Any? {
     }
 }
 
-/// Path C plain to-space trim statement: stock trims all plain old-gens; ACR leaves pooled <= 512 KiB power-of-2 slabs untrimmed so they recycle intact.
+/// Path C plain to-space trim statement: stock trims all plain old-gens; ACR leaves pooled <= 2 MiB power-of-2 slabs untrimmed so they recycle intact (rt_acr_old_soft_end then bounds what minor collections promote into one).
 private func xaAirRtW1sRtGcRunPathCTrim(_ acrPoolP: Any?) -> Any? {
     if acrPoolP != nil {
         return [
             "if",
             [
                 "or",
-                ["u>", "new_sz", 524288],
+                ["u>", "new_sz", 2097152],
                 ["u<", "new_sz", 65536],
                 ["!=", ["and", "new_sz", ["-", "new_sz", 1]], 0]
             ],
@@ -1115,7 +1130,7 @@ private func xaAirRtW1sRtGcRunPathCInner(_ acrPoolP: Any?) -> Any? {
             ],
             ["tc-store", "old-alt-start", 0],
             ["tc-store", "old-alt-end", 0],
-            alUnquoteSplice((acrPoolP != nil ? [xaAirRtW1sAcrGrowYoung()] : nil)),
+            alUnquoteSplice((acrPoolP != nil ? [xaAirRtW1sAcrGrowYoung(0)] : nil)),
             [
                 "if",
                 ["!=", "ns", 0],

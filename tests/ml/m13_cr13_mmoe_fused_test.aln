@@ -1181,10 +1181,13 @@
   (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
     (and (stringp cvd) (equal cvd ""))))
 
-;; ALIEN_ML_RT_BIN or the source-fingerprinted daemon.
+;; ALIEN_ML_RT_BIN (must be executable when set) or the source-fingerprinted daemon.
 (def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
   (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error (cat "ALIEN_ML_RT_BIN is not executable: " bin))))))
 
 ;; Writes a launcher wrapper enabling CUDA Graph plan replay.
 (def- cg-launcher! ((dir str) (bin str)) -> str (!fs !try)

@@ -1198,15 +1198,24 @@ fun xaBeA64EmitShift(skind: Any?, dty: Any?, dstXloc: Any?, opA: Any?, opB: Any?
     }
 }
 
-// Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; must guard div0!)
-fun xaBeA64EmitDivrem(opstr: Any?, d0Ty: Any?, dstXloc: Any?, opA: Any?, opB: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: Any?, st: Any?): Any? {
+// Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; guards div0 unless `(attr nz t)`).
+// Uses 32-bit `udiv32` when `(attr u32 t)` proves both operands fit in [0, 2^32-1], and stages constant operands
+// in scratch `x16`/`x17` when `not rem-p` to avoid spilling live allocated GPRs.
+fun xaBeA64EmitDivrem(opstr: Any?, d0Ty: Any?, dstXloc: Any?, opA: Any?, opB: Any?, attrs: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: Any?, st: Any?): Any? {
     val signedP = (opstr == "l.sdiv" || opstr == "l.srem")
     val remP = (opstr == "l.srem" || opstr == "l.urem")
+    val nzP = xaBeA64AttrFlagP(attrs, "nz")
+    val u32P = (!(signedP != null) &&
+        !(remP != null) &&
+        d0Ty.toString() == "i64" &&
+        xaBeA64AttrFlagP(attrs, "u32") != null)
     val wty = d0Ty.toString()
+    val sub64P = (wty == "i8" || wty == "i16" || wty == "i32")
     val dg = xaBeA64OpGprId(dstXloc)
     val ag = if (xaAirVOpTag(opA) == "var") xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opA), locMap, vmap, fr)) else -1L
     val bg = if (xaAirVOpTag(opB) == "var") xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opB), locMap, vmap, fr)) else -1L
-    val needT0 = (remP != null || ag < 0L || bg < 0L)
+    val aConstP = xaAirVOpTag(opA) == "imm-i"
+    val bConstP = xaAirVOpTag(opB) == "imm-i"
     val forb = run {
         val f0 = if (dg >= 0L) listOf(dg) else null
         val f1 = if (ag >= 0L) Pair(ag, f0) else f0
@@ -1220,15 +1229,43 @@ fun xaBeA64EmitDivrem(opstr: Any?, d0Ty: Any?, dstXloc: Any?, opA: Any?, opB: An
     val t1 = xaBeA64PickGprTemp(Pair(t0, forb))
     val tmp0 = xaBeA64FrTmp0(fr)
     val tmp1 = xaBeA64FrTmp1(fr)
-    val ra = if (ag >= 0L && !(wty == "i8" || wty == "i16" || wty == "i32")) ag else t0
-    val rb = if (bg >= 0L && !(wty == "i8" || wty == "i16" || wty == "i32")) bg else t1
-    val saveT0 = !(ra == ag)
-    val saveT1 = !(rb == bg)
+    val useS16A = (!(remP != null) && !(sub64P != null) && ag < 0L && aConstP != null)
+    val useS17B = (!(remP != null) && !(sub64P != null) && bg < 0L && bConstP != null)
+    val ra = run {
+        when {
+            (ag >= 0L && !(sub64P != null)) -> {
+                ag
+            }
+            useS16A != null -> {
+                16L
+            }
+            else -> {
+                t0
+            }
+        }
+    }
+    val rb = run {
+        when {
+            (bg >= 0L && !(sub64P != null)) -> {
+                bg
+            }
+            useS17B != null -> {
+                17L
+            }
+            else -> {
+                t1
+            }
+        }
+    }
+    val saveT0 = (!(ra == ag) && !(useS16A != null))
+    val saveT1 = (!(rb == bg) && !(useS17B != null))
+    val loadA = !(ra == ag)
+    val loadB = !(rb == bg)
     val rD = if (dg >= 0L) dg else 16L
     val s0 = if (saveT0 != null) xaBeA64EmitStoreOff("x", ra, 29L, tmp0, 17L, st) else st
     val s1 = if (saveT1 != null) xaBeA64EmitStoreOff("x", rb, 29L, tmp1, 17L, s0) else s0
     val s2 = run {
-        if (saveT0 != null) {
+        if (loadA != null) {
             val __th_1 = s1
             val __th_2 = xaBeA64LoadOpGpr(opA, ra, locMap, vmap, fr, null, dataMap, __th_1)
             xaBeA64WrapRegWidth(ra, wty, signedP, __th_2)
@@ -1237,7 +1274,7 @@ fun xaBeA64EmitDivrem(opstr: Any?, d0Ty: Any?, dstXloc: Any?, opA: Any?, opB: An
         }
     }
     val s3 = run {
-        if (saveT1 != null) {
+        if (loadB != null) {
             val __th_1 = s2
             val __th_2 = xaBeA64LoadOpGpr(opB, rb, locMap, vmap, fr, null, dataMap, __th_1)
             xaBeA64WrapRegWidth(rb, wty, signedP, __th_2)
@@ -1245,14 +1282,30 @@ fun xaBeA64EmitDivrem(opstr: Any?, d0Ty: Any?, dstXloc: Any?, opA: Any?, opB: An
             s2
         }
     }
-    val divOp = if (signedP != null) "sdiv" else "udiv"
-    val lzR = xaBeA64NewLbl(".La_divz_", s3)
-    val ldivz = lzR.first
+    val divOp = run {
+        when {
+            signedP != null -> {
+                "sdiv"
+            }
+            u32P != null -> {
+                "udiv32"
+            }
+            else -> {
+                "udiv"
+            }
+        }
+    }
     val s4 = run {
-        val __th_1 = lzR.second
-        val __th_2 = xaBeA64Emit(listOf("cbz", rb, ldivz), __th_1)
-        val __th_3 = xaBeA64EmitCold(listOf("lbl", ldivz), __th_2)
-        xaBeA64EmitTrapCallCold("rt_div_zero", fr, __th_3)
+        if (nzP != null) {
+            s3
+        } else {
+            val lzR = xaBeA64NewLbl(".La_divz_", s3)
+            val ldivz = lzR.first
+            val __th_1 = lzR.second
+            val __th_2 = xaBeA64Emit(listOf("cbz", rb, ldivz), __th_1)
+            val __th_3 = xaBeA64EmitCold(listOf("lbl", ldivz), __th_2)
+            xaBeA64EmitTrapCallCold("rt_div_zero", fr, __th_3)
+        }
     }
     val s5 = run {
         if (remP != null) {

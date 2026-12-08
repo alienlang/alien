@@ -5277,14 +5277,14 @@ fun xaAirOptLFn(fn0: Any?): Any? {
             f1
         }
     }
-    return xaAirWproofLCheck(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2))))))
+    return xaAirWproofLCheck(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))))))
 }
 
 // The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 // strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 // reduction folds the branches they decide.
 fun xaAirOptLFnCore(fn0: Any?): Any? {
-    val fn = xaAirOptLDomPropFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0))))
+    val fn = xaAirOptLDomPropFn(xaAirOptKdFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0)))))
     val blocks0 = xaAirFnBlocks(fn)
     val valtbl0 = xaAirFnValtbl(fn)
     val blkidx0 = xaAirFnBlkidx(fn)
@@ -5424,7 +5424,8 @@ fun xaAirOptLMod(lmod: Any?): Any? {
     if (!(pairp(lmod) && lmod.first == "air-mod")) {
         return xaAirErr("xa-air-opt-l-mod: expected air-mod record")
     } else {
-        val fns1 = xaAirOptLFnsLoop(xaAirModFuncs(lmod), null)
+        val fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod))
+        val fns1 = xaAirOptLFnsLoop(fns0, null)
         val privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
         val fns = xaAirLFixEffectsOpts(fns1, privP)
         return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))

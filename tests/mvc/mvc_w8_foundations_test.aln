@@ -989,6 +989,109 @@
     (mdl/mvc-repo-stop repo)
     t))
 
+;; Read ALIEN_ACR_MAX_MBOX from /proc/self/environ (default 1000000 when unset or invalid).
+(def- read-mbox-cap () -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file "/proc/self/environ")))))
+    (if (and (vecp r) (eq (at r 0) 'ok))
+      (let ((v (msl/stream-live-env-max-mbox (str (at r 1))))) (if (fx> v 0) v 1000000))
+      1000000)))
+
+;; Build n OpPutRow ops for Marker rows so seeding completes in one batch.
+(def- mk-marker-batch ((i i64) (n i64) (acc (list mdl/RepoWriteOp))) -> (list mdl/RepoWriteOp)
+  (if (fx> i n) (reverse acc)
+    (mk-marker-batch (fx+ i 1) n
+      (cons (mdl/OpPutRow (marker-table-id) (marker->dbrow (make-marker 0 1 1700090000 "seed" 1)) (marker-table-id)) acc))))
+
+;; Build n SubPkScanAsc(200) ops to keep a Reader busy inside exec-compound-loop.
+(def- mk-heavy-reads ((n i64) (acc (list mdl/ReadSubOp))) -> (list mdl/ReadSubOp)
+  (if (fx<= n 0) acc (mk-heavy-reads (fx- n 1) (cons (mdl/SubPkScanAsc (marker-table-id) 0 200) acc))))
+
+;; Spawn n actors that each issue one repo-get under xa-try and notify notify-pid iff the Reader mailbox was full.
+(def- flood-reader ((repo mdl/MvcRepo) (n i64) (notify (pid sym))) -> bool (!io !actors !try)
+  (if (fx<= n 0) t
+    (progn
+      (spawn (lambda () -> bool
+               (let ((r (xa-try (lambda () -> bool (progn (mdl/repo-get repo (marker-table-id) 1) t)))))
+                 (if (and (vecp r) (eq (at r 0) 'err))
+                   (progn (xa-try (lambda () -> bool (progn (send notify 'full) t))) t)
+                   t)))
+             nil)
+      (flood-reader repo (fx- n 1) notify))))
+
+;; Wait up to dl-ms for symbol want on this actor's mailbox; returns t iff received before deadline.
+(def- await-sym ((want sym) (dl-ms i64)) -> bool (!io !actors)
+  (let ((left (fx- dl-ms (fx/ (net/acr-monotonic-ns) 1000000))))
+    (if (fx<= left 0) nil
+      (recv-match
+        (m (if (eq m want) t (await-sym want dl-ms)))
+        ((:after left) nil)))))
+
+;; B2-M9 regression: a full Reader mailbox during RevokeBarrier must NOT crash the Writer.
+;; The Writer keeps committed state, leaves RevokeWm degraded, serves auth fail-closed and writes normally,
+;; and resynchronizes the Reader once its mailbox drains so a later RevokeBarrier clears degraded.
+(def- test-b2-m9-full-reader-mbox () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((cap (read-mbox-cap))
+         (_cap (chk "b2-m9 main-mbox needs ALIEN_ACR_MAX_MBOX <= 256" (fx<= cap 256)))
+         (repo (open-repo 1700000000000))
+         (_seed (must "b2-m9 seed" (res/result-map-err
+                                     (mdl/repo-write-batch-sync repo nil (mk-marker-batch 1 200 nil))
+                                     (lambda ((e core/RepoErr)) -> str (core/repo-err-msg e)))))
+         (heavy (mk-heavy-reads 1500 nil))
+         ((me (pid sym)) (self))
+         (_busy (spawn (lambda () -> bool
+                         (xa-try (lambda () -> bool (progn (mdl/repo-compound-read repo heavy) t)))
+                         (xa-try (lambda () -> bool (progn (send me 'done) t)))
+                         t)
+                       nil))
+         (_w1 (sleep-ms 10))
+         (_fl (flood-reader repo (fx+ cap 24) me))
+         (got-full (await-sym 'full (fx+ (fx/ (net/acr-monotonic-ns) 1000000) 2000)))
+         ;; Reader 0 mailbox is now at capacity; trigger a synchronous RevokeBarrier on the Writer.
+         (t0 (fx/ (net/acr-monotonic-ns) 1000000))
+         (rev1 (mdl/repo-revoke-sid! repo 7 "b2-m9-sid-1" 1700090000))
+         (dt-rev1 (fx- (fx/ (net/acr-monotonic-ns) 1000000) t0))
+         (wm1 (mdl/repo-revoke-watermark repo))
+         ;; Auth routes to the live Writer because RevokeWm stays degraded, and rejects the revoked SID.
+         (auth1 (mdl/repo-check-session-auth repo 7 1 "b2-m9-sid-1" 1700000000))
+         ;; Subsequent async write and authoritative Writer read succeed while Reader is full/behind.
+         (pk-after (put-marker repo 99 1700090000 "after"))
+         (wread (mdl/repo-compound-read-writer repo (list (mdl/SubGet (marker-table-id) pk-after))))
+         ;; Wait for the slow compound read to finish and Reader 0 to drain its mailbox.
+         (got-done (await-sym 'done (fx+ (fx/ (net/acr-monotonic-ns) 1000000) 5000)))
+         (_w2 (sleep-ms 50))
+         ;; Next write triggers Writer resync-mask push (ReaderFullSnap) to Reader 0; Reader serves new rows.
+         (pk-resync (put-marker repo 99 1700090000 "resync"))
+         (rget1 (mdl/repo-get-at repo (marker-table-id) pk-after 0))
+         (rget2 (mdl/repo-get-at repo (marker-table-id) pk-resync 0))
+         ;; A subsequent RevokeBarrier now succeeds and clears the degraded watermark.
+         (rev2 (mdl/repo-revoke-sid! repo 7 "b2-m9-sid-2" 1700090000))
+         (wm2 (mdl/repo-revoke-watermark repo))
+         (stopped (mdl/mvc-repo-stop repo)))
+    (chk "b2-m9 reader mailbox confirmed full" got-full)
+    (chk "b2-m9 revoke barrier degrades immediately on full mailbox instead of crashing Writer"
+      (and (match rev1 ((res/Err (core/RepoErrTimeout _)) t) (_ nil)) (fx< dt-rev1 400)))
+    (chk "b2-m9 revoke watermark stays degraded after failed barrier delivery"
+      (and (fx> (mdl/revokewmsnap-min-tx wm1) 0) (mdl/revokewmsnap-degraded wm1)))
+    (chk "b2-m9 revoked SID rejected fail-closed by live Writer while degraded"
+      (match auth1 ((res/Err (core/RepoErrConflict _)) t) (_ nil)))
+    (chk "b2-m9 Writer survives and commits subsequent writes" (fx> pk-after 200))
+    (chk "b2-m9 Writer authoritative read sees post-degrade write"
+      (match wread ((res/Ok (list (mdl/ValOptRow r))) (not (null r))) (_ nil)))
+    (chk "b2-m9 busy Reader finished and drained" got-done)
+    (chk "b2-m9 Reader resynchronized and serves post-degrade rows"
+      (and (match rget1 ((res/Ok r) (not (null r))) (_ nil))
+           (match rget2 ((res/Ok r) (not (null r))) (_ nil))))
+    (chk "b2-m9 subsequent RevokeBarrier succeeds and clears degraded flag"
+      (and (res/ok-p rev2) (not (mdl/revokewmsnap-degraded wm2))))
+    (chk "b2-m9 repo stops cleanly" (and stopped (mdl/mvc-repo-stopped-p repo)))
+    t))
+
+;; Entry run under a small ALIEN_ACR_MAX_MBOX (tests/mvc/run_mvc_tests.aln sets 64); 42 on success.
+(def main-mbox () -> i64 (!io !actors !try !fs-ro !fs)
+  (test-b2-m9-full-reader-mbox)
+  (print "MVC W8 FULL-MAILBOX REPO TEST PASSED!")
+  42)
+
 ;; Run every section; 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (test-btree-after)
@@ -998,6 +1101,7 @@
     (test-s4 repo)
     (mdl/mvc-repo-stop repo))
   (test-pinned-revoke-invalidates-wm)
+  (if (fx<= (read-mbox-cap) 256) (test-b2-m9-full-reader-mbox) t)
   (test-schema)
   (test-default-broker)
   (test-opts)

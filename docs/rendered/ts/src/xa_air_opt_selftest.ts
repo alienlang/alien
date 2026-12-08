@@ -2743,7 +2743,7 @@ export function xaAirOptStScanIvSelftest(): unknown {
         ],
         xaAirOptStSrngBinopChecks()
       ),
-      xaAirOptSuSelftest()
+      append(xaAirOptSuSelftest(), xaAirOptKdSelftest())
     );
   }
 }
