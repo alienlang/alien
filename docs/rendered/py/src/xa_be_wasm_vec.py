@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 19 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 21 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -24,6 +24,14 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
@@ -278,8 +286,10 @@ def xa_be_wasm_sdot_fixture_cli():
     return 0
 
 # Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
+# The maximum must hold the static image plus the startup heap (xa-be-wasm-init-heap-pages), and an imported memory
+# owns the `env.memory` import name, which no function import of `imports` may reuse (the module could never link).
 # Placed in this shard to keep xa_be_wasm.aln below the 3,000-line file cap.
-def xa_be_wasm_mem_plan(image_pages, wasi, mc):
+def xa_be_wasm_mem_plan(image_pages, wasi, imports, mc):
     raw_max = xa_be_wasm_o(mc, "max-pages")
     max_pages = (raw_max if numberp(raw_max) else xa_be_wasm_max_pages())
     _mchk = (
@@ -293,6 +303,11 @@ def xa_be_wasm_mem_plan(image_pages, wasi, mc):
         if (al_truthy(imp_mem) and al_truthy(wasi))
         else True
     )
+    _cchk = (
+        raise_err(("xa-be-wasm: --wasm-import-memory reserves the env.memory import, but extern-c symbol " + "\"memory\" also imports env.memory (rename the extern-c symbol)"))
+        if (al_truthy(imp_mem) and al_truthy(xa_be_wasm_env_import_p(imports, "memory")))
+        else True
+    )
     raw_min = xa_be_wasm_o(mc, "min-pages")
     min_pages = (raw_min if numberp(raw_min) else (max_pages if (max_pages < 128) else 128))
     _nchk = (
@@ -301,8 +316,26 @@ def xa_be_wasm_mem_plan(image_pages, wasi, mc):
         else True
     )
     init_pages = (image_pages if (image_pages > min_pages) else min_pages)
+    need_pages = al_wrap((image_pages + xa_be_wasm_init_heap_pages(mc)))
     if (image_pages >= max_pages):
         raise RuntimeError(("xa-be-wasm: static image (" + str(image_pages) + " pages) meets or exceeds wasm32 memory maximum (" + str(max_pages) + " pages)"))
+    elif (need_pages > max_pages):
+        raise RuntimeError(("xa-be-wasm: wasm32 memory maximum (" + str(max_pages) + " pages) cannot hold the static image (" + str(image_pages) + " pages) plus the runtime startup heap; it needs at least " + str(need_pages) + " pages"))
     else:
         return [init_pages, max_pages, imp_mem]
+
+# Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
+# nursery and the 135168-byte symbol table. A smaller maximum builds a module whose initialization always fails.
+def xa_be_wasm_init_heap_pages(mc):
+    nb = xa_be_wasm_mg(mc, "nursery")
+    return al_div(al_wrap((al_wrap(((nb if numberp(nb) else 4194304) + 135168)) + 65535)), 65536)
+
+# True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
+def xa_be_wasm_env_import_p(imps, field):
+    if (imps is None):
+        return None
+    elif (al_equal(nth(0, head(imps)), "env") and al_equal(nth(1, head(imps)), field)):
+        return True
+    else:
+        return xa_be_wasm_env_import_p(tail(imps), field)
 

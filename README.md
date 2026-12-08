@@ -124,30 +124,24 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
 Alien is a pure, zero-libc native language compiling S-expression ASTs through **AIR** to **[10 targets](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** (x86-64, AArch64, `wasm32`).
 Green actors, gradual-to-strict types, machine-checked proofs, and 9-language rendering come built in.
 
-<!-- BENCH:HIGHLIGHTS_SPEED:START -->
 - **Fast Compilation & Native Speed:**
   - Compiles **9.7x–53.8x faster** than C `-O2` / Rust `-O` (**~45 ms** cold)
   - Beats C `-O2`, Rust `-O` (**1.9x–6.3x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)
-<!-- BENCH:HIGHLIGHTS_SPEED:END -->
-<!-- BENCH:HIGHLIGHTS_TOKENS:START -->
 - **Zero Syntax Overhead & Lowest Token Cost:**
   - **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) than Go, Rust, and C
   - **2.0x–2.5x fewer LOC** than Go, Rust, and C
-<!-- BENCH:HIGHLIGHTS_TOKENS:END -->
-<!-- BENCH:HIGHLIGHTS_CONC:START -->
 - **Lock-Free Parallelism & Green Actors (`--acr` · [ACR](docs/ACR.md) · [Benchmarks](bench/acr/conc_bench/README.md)):**
   - **667.6k req/s** HTTP/1.1 keep-alive
   - **0.92 KB/actor** at 50k actors
   - **70.7 ns/hop** actor ping-pong
   - Beats Go **1.2x–3.2x**, Erlang **2.7x–7.4x**, and Node **1.1x–4.8x**
-<!-- BENCH:HIGHLIGHTS_CONC:END -->
 - **Compact Standalone Native Binaries:**
   - Emits **355-380 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
   - **15x** smaller than Go (`5.65 MB`) and **28x** smaller than Rust (`10.78 MB`), second only to dynamic C (`66 KB`).
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static hazards (vs **146** Rust, **968** C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
   - **189-module** compiler (**169** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
-- **Built-in Cryptography (new & still hardening):**
+- **Built-in Cryptography:**
   - Zero-dependency post-quantum stack (ML-KEM-768, ML-DSA-65, TLS 1.3) with **1,000+** Lean 4 `0 sorry` proofs ([Cryptography](docs/CRYPTOGRAPHY.md)).
   - **1.8x-3.3x** faster than OpenSSL 3.5.9 (up to **4.6x** Go) on 1-core ML-KEM/ML-DSA ([benchmarks](bench/crypto/README.md)).
   - **1,435 MB/s** SHA-256 throughput.

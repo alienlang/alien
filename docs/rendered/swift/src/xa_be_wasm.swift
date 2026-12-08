@@ -4639,7 +4639,7 @@ func xaBeWasmCompileMod(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: A
     let impR = xaBeWasmImportTypes(imports, mc5, nil)
     let mc6 = impR.1
     let imagePages = mmapBase / 65536
-    let mplan = xaBeWasmMemPlan(imagePages, wasi, mc6)
+    let mplan = xaBeWasmMemPlan(imagePages, wasi, imports, mc6)
     let initPages = nth(0, mplan)
     let maxPages = nth(1, mplan)
     let impMem = nth(2, mplan)

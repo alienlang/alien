@@ -994,12 +994,7 @@ private fun xaAcrRtNurseryRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_nursery_grow",
-            listOf(
-                listOf("ns", "i64"),
-                listOf("size", "i64"),
-                listOf("large", "i64"),
-                listOf("surv", "i64")
-            ),
+            listOf(listOf("ns", "i64"), listOf("size", "i64"), listOf("want", "i64"), listOf("surv", "i64")),
             "->",
             listOf("i64"),
             listOf("attrs", "noguard"),
@@ -1021,7 +1016,8 @@ private fun xaAcrRtNurseryRoutines(): Any? {
                         "base_size",
                         "i64",
                         listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nursery_bytes")), 0L)
-                    )
+                    ),
+                    listOf("sb", "i64", listOf("tc-load", "sandbox"))
                 ),
                 listOf(
                     "if",
@@ -1031,8 +1027,12 @@ private fun xaAcrRtNurseryRoutines(): Any? {
                         listOf("==", "ns", 0L),
                         listOf("u<", "size", "base_size"),
                         listOf("u>=", "size", "cap"),
-                        listOf("u<", listOf("tc-load", "gc-bytes-alloc"), listOf("shl", "size", 2L)),
-                        listOf("!=", listOf("tc-load", "sandbox"), 0L),
+                        listOf(
+                            "and",
+                            listOf("==", "want", 0L),
+                            listOf("u<", listOf("tc-load", "gc-bytes-alloc"), listOf("shl", "size", 2L))
+                        ),
+                        listOf("and", listOf("!=", "sb", 0L), listOf("!=", "sb", 3L)),
                         listOf("==", listOf("load", "i64", listOf("i64->ptr", "tc"), 122896L), 0L)
                     ),
                     listOf("ret", 0L)
@@ -1040,73 +1040,137 @@ private fun xaAcrRtNurseryRoutines(): Any? {
                 listOf(
                     "let*",
                     listOf(
-                        listOf(
-                            "target",
-                            "i64",
-                            listOf("if", listOf("u<", listOf("shl", "size", 1L), "cap"), listOf("shl", "size", 1L), "cap")
-                        ),
-                        listOf("act", "i64", listOf("load", "i64", listOf("i64->ptr", "tc"), 122888L)),
-                        listOf(
-                            "stk",
-                            "i64",
-                            listOf("if", listOf("==", "act", 0L), 0L, listOf("load", "i64", listOf("i64->ptr", "act"), 40L))
-                        )
+                        listOf("need2", "i64", listOf("shl", "want", 1L)),
+                        listOf("target", "i64", listOf("shl", "size", 1L))
                     ),
-                    listOf("if", listOf("==", "stk", 0L), listOf("ret", 0L)),
+                    listOf(
+                        "while",
+                        listOf("and", listOf("u<", "target", "need2"), listOf("u<", "target", "cap")),
+                        listOf("set!", "target", listOf("shl", "target", 1L))
+                    ),
+                    listOf("if", listOf("u>", "target", "cap"), listOf("set!", "target", "cap")),
                     listOf(
                         "let*",
                         listOf(
+                            listOf("act", "i64", listOf("load", "i64", listOf("i64->ptr", "tc"), 122888L)),
                             listOf(
-                                "cns",
+                                "stk",
                                 "i64",
-                                listOf("+", listOf("+", "stk", listOf("load", "i64", listOf("i64->ptr", "act"), 48L)), 3456L)
-                            ),
-                            listOf("held", "i64", listOf("if", listOf("==", "ns", "cns"), 0L, "size")),
-                            listOf(
-                                "next",
-                                "i64",
-                                listOf(
-                                    "if",
-                                    listOf(
-                                        "and",
-                                        listOf("<", "policy", 0L),
-                                        listOf("u>", "target", 65536L),
-                                        listOf("==", "large", 0L)
-                                    ),
-                                    listOf("call", "rt_acr_nursery_auto", "target", "held", "surv", "size"),
-                                    "target"
-                                )
+                                listOf("if", listOf("==", "act", 0L), 0L, listOf("load", "i64", listOf("i64->ptr", "act"), 40L))
                             )
                         ),
-                        listOf("if", listOf("u>=", "size", "next"), listOf("ret", 0L)),
+                        listOf("if", listOf("==", "stk", 0L), listOf("ret", 0L)),
                         listOf(
-                            "let",
-                            listOf(listOf("mem", "i64", listOf("sys", "mmap", 0L, "next", 3L, 34L, -1L, 0L))),
+                            "let*",
                             listOf(
-                                "if",
-                                listOf("or", listOf("<=", "mem", 0L), listOf("u>", "mem", -4096L)),
-                                listOf("ret", 0L)
+                                listOf(
+                                    "cns",
+                                    "i64",
+                                    listOf("+", listOf("+", "stk", listOf("load", "i64", listOf("i64->ptr", "act"), 48L)), 3456L)
+                                ),
+                                listOf("held", "i64", listOf("if", listOf("==", "ns", "cns"), 0L, "size")),
+                                listOf(
+                                    "next",
+                                    "i64",
+                                    listOf(
+                                        "if",
+                                        listOf("<", "policy", 0L),
+                                        listOf(
+                                            "if",
+                                            listOf("!=", "want", 0L),
+                                            listOf("call", "rt_acr_nursery_auto_want", "target", "held"),
+                                            listOf(
+                                                "if",
+                                                listOf("u>", "target", 65536L),
+                                                listOf("call", "rt_acr_nursery_auto", "target", "held", "surv", "size"),
+                                                "target"
+                                            )
+                                        ),
+                                        "target"
+                                    )
+                                )
                             ),
+                            listOf("if", listOf("u>=", "size", "next"), listOf("ret", 0L)),
                             listOf(
-                                "if",
-                                listOf("==", "ns", "cns"),
-                                listOf("call-void", "rt_acr_madvise_inward", "ns", listOf("+", "ns", "size")),
-                                listOf("sys-void", "munmap", "ns", "size")
-                            ),
-                            listOf(
-                                "xadd",
-                                "i64",
-                                listOf("i64->ptr", listOf("sym-addr", "acr_nur_grown")),
-                                0L,
-                                listOf("-", "next", "held")
-                            ),
-                            listOf("tc-store", "nursery-start", "mem"),
-                            listOf("tc-store", "nursery-end", listOf("+", "mem", "next")),
-                            listOf("tc-store", "nursery-size", "next"),
-                            listOf("ret", "mem")
+                                "let",
+                                listOf(listOf("mem", "i64", listOf("sys", "mmap", 0L, "next", 3L, 34L, -1L, 0L))),
+                                listOf(
+                                    "if",
+                                    listOf("or", listOf("<=", "mem", 0L), listOf("u>", "mem", -4096L)),
+                                    listOf("ret", 0L)
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf("==", "ns", "cns"),
+                                    listOf("call-void", "rt_acr_madvise_inward", "ns", listOf("+", "ns", "size")),
+                                    listOf("sys-void", "munmap", "ns", "size")
+                                ),
+                                listOf(
+                                    "xadd",
+                                    "i64",
+                                    listOf("i64->ptr", listOf("sym-addr", "acr_nur_grown")),
+                                    0L,
+                                    listOf("-", "next", "held")
+                                ),
+                                listOf("tc-store", "nursery-start", "mem"),
+                                listOf("tc-store", "nursery-end", listOf("+", "mem", "next")),
+                                listOf("tc-store", "nursery-size", "next"),
+                                listOf("ret", "mem")
+                            )
                         )
                     )
                 )
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_acr_nursery_auto_want",
+            listOf(listOf("target", "i64"), listOf("held", "i64")),
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "let",
+                listOf(
+                    listOf(
+                        "live",
+                        "i64",
+                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_live_actors")), 0L)
+                    ),
+                    listOf(
+                        "grown",
+                        "i64",
+                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nur_grown")), 0L)
+                    ),
+                    listOf(
+                        "bud",
+                        "i64",
+                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nur_budget")), 0L)
+                    )
+                ),
+                listOf(
+                    "if",
+                    listOf(
+                        "or",
+                        listOf("u<=", listOf("*", "live", "target"), 4194304L),
+                        listOf("<=", listOf("+", listOf("-", "grown", "held"), "target"), "bud")
+                    ),
+                    listOf("ret", "target")
+                ),
+                listOf(
+                    "if",
+                    listOf(
+                        "and",
+                        listOf("u>", "target", 65536L),
+                        listOf(
+                            "or",
+                            listOf("u<=", listOf("*", "live", 65536L), 4194304L),
+                            listOf("<=", listOf("+", listOf("-", "grown", "held"), 65536L), "bud")
+                        )
+                    ),
+                    listOf("ret", 65536L)
+                ),
+                listOf("ret", 0L)
             )
         ),
         listOf(
@@ -5863,6 +5927,7 @@ private fun xaAcrRtExpectedSigsW9b(): Any? {
         listOf("rt_acr_old_pool_drain", null, null),
         listOf("rt_acr_gc_run", null, null),
         listOf("rt_acr_nursery_grow", listOf("i64", "i64", "i64", "i64"), listOf("i64")),
+        listOf("rt_acr_nursery_auto_want", listOf("i64", "i64"), listOf("i64")),
         listOf("rt_acr_nursery_auto", listOf("i64", "i64", "i64", "i64"), listOf("i64")),
         listOf("rt_acr_nursery_unspill", listOf("i64", "i64"), null),
         listOf("rt_acr_auxv_ehdr", null, listOf("i64")),

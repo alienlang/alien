@@ -8424,6 +8424,26 @@ private fun xavAirNegGroup51(): List<Any?> {
             listOf(1L, 4L, 5L),
             listOf(19L, 5L),
             listOf(21L)
+        ),
+        xavAmirNeg(
+            "air-mir-neg-div32-raw-root",
+            "xfn_div32_1",
+            1L,
+            true,
+            listOf(0L, "xfn_div32_1"),
+            listOf(18L, 5L),
+            listOf(1L, 5L, 4L),
+            listOf(20L, 1L),
+            listOf(12L, 4L, 8L),
+            listOf(142L, 5L, -16L, 7L),
+            listOf(4L, 0L, 8L),
+            listOf(163L, 2L, 2L),
+            listOf(238L, 11L),
+            listOf(3L, 5L, -16L, 0L),
+            listOf(9L, "rt_b_cons"),
+            listOf(1L, 4L, 5L),
+            listOf(19L, 5L),
+            listOf(21L)
         )
     )
 }

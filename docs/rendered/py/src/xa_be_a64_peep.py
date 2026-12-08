@@ -1059,7 +1059,16 @@ def xa_be_a64_hc_count_insts(insts: list[Any], i: int, n: int, valtbl, cnt_m, ks
                 al_equal(str(xa_air_v_dst_type(head(dsts))), "i64") or
                 (
                     al_equal(str(xa_air_v_dst_type(head(dsts))), "b1") and
-                    (pairp(args) and al_equal(str(xa_air_v_op_type(nth(0, args), valtbl)), "i64"))
+                    (
+                        pairp(args) and
+                        (
+                            pairp(tail(args)) and
+                            (
+                                al_equal(str(xa_air_v_op_type(nth(0, args), valtbl)), "i64") and
+                                al_equal(str(xa_air_v_op_type(nth(1, args), valtbl)), "i64")
+                            )
+                        )
+                    )
                 )
             )
         )
@@ -1136,7 +1145,16 @@ def xa_be_a64_hc_rw_insts(insts: list[Any], i: int, n: int, valtbl, km, acc, chg
                 al_equal(str(xa_air_v_dst_type(head(dsts))), "i64") or
                 (
                     al_equal(str(xa_air_v_dst_type(head(dsts))), "b1") and
-                    (pairp(args) and al_equal(str(xa_air_v_op_type(nth(0, args), valtbl)), "i64"))
+                    (
+                        pairp(args) and
+                        (
+                            pairp(tail(args)) and
+                            (
+                                al_equal(str(xa_air_v_op_type(nth(0, args), valtbl)), "i64") and
+                                al_equal(str(xa_air_v_op_type(nth(1, args), valtbl)), "i64")
+                            )
+                        )
+                    )
                 )
             )
         )

@@ -158,10 +158,10 @@ private fun xaAirRtW1sRtW1sGcScanMinorLoopPairScan(): Any? {
                                                             listOf("u>=", "ctot", 56L),
                                                             listOf(
                                                                 "let",
-                                                                listOf(listOf("off", "i64", listOf("-", "ctot", 16L))),
+                                                                listOf(listOf("end", "i64", listOf("-", "ctot", 32L)), listOf("off", "i64", 8L)),
                                                                 listOf(
                                                                     "while",
-                                                                    listOf(">=", "off", 8L),
+                                                                    listOf("<", "off", "end"),
                                                                     listOf(
                                                                         "vstore",
                                                                         listOf("vec", "i8", 16L),
@@ -169,14 +169,28 @@ private fun xaAirRtW1sRtW1sGcScanMinorLoopPairScan(): Any? {
                                                                         "off",
                                                                         listOf("vload", listOf("vec", "i8", 16L), "op", "off")
                                                                     ),
-                                                                    listOf("set!", "off", listOf("-", "off", 16L))
+                                                                    listOf(
+                                                                        "vstore",
+                                                                        listOf("vec", "i8", 16L),
+                                                                        "to_p",
+                                                                        listOf("+", "off", 16L),
+                                                                        listOf("vload", listOf("vec", "i8", 16L), "op", listOf("+", "off", 16L))
+                                                                    ),
+                                                                    listOf("set!", "off", listOf("+", "off", 32L))
                                                                 ),
                                                                 listOf(
                                                                     "vstore",
                                                                     listOf("vec", "i8", 16L),
                                                                     "to_p",
-                                                                    8L,
-                                                                    listOf("vload", listOf("vec", "i8", 16L), "op", 8L)
+                                                                    "end",
+                                                                    listOf("vload", listOf("vec", "i8", 16L), "op", "end")
+                                                                ),
+                                                                listOf(
+                                                                    "vstore",
+                                                                    listOf("vec", "i8", 16L),
+                                                                    "to_p",
+                                                                    listOf("+", "end", 16L),
+                                                                    listOf("vload", listOf("vec", "i8", 16L), "op", listOf("+", "end", 16L))
                                                                 )
                                                             )
                                                         )
@@ -306,10 +320,10 @@ private fun xaAirRtW1sRtW1sGcScanMinorLoopPairScan(): Any? {
                                                             listOf("u>=", "ctot", 56L),
                                                             listOf(
                                                                 "let",
-                                                                listOf(listOf("off", "i64", listOf("-", "ctot", 16L))),
+                                                                listOf(listOf("end", "i64", listOf("-", "ctot", 32L)), listOf("off", "i64", 8L)),
                                                                 listOf(
                                                                     "while",
-                                                                    listOf(">=", "off", 8L),
+                                                                    listOf("<", "off", "end"),
                                                                     listOf(
                                                                         "vstore",
                                                                         listOf("vec", "i8", 16L),
@@ -317,14 +331,28 @@ private fun xaAirRtW1sRtW1sGcScanMinorLoopPairScan(): Any? {
                                                                         "off",
                                                                         listOf("vload", listOf("vec", "i8", 16L), "op", "off")
                                                                     ),
-                                                                    listOf("set!", "off", listOf("-", "off", 16L))
+                                                                    listOf(
+                                                                        "vstore",
+                                                                        listOf("vec", "i8", 16L),
+                                                                        "to_p",
+                                                                        listOf("+", "off", 16L),
+                                                                        listOf("vload", listOf("vec", "i8", 16L), "op", listOf("+", "off", 16L))
+                                                                    ),
+                                                                    listOf("set!", "off", listOf("+", "off", 32L))
                                                                 ),
                                                                 listOf(
                                                                     "vstore",
                                                                     listOf("vec", "i8", 16L),
                                                                     "to_p",
-                                                                    8L,
-                                                                    listOf("vload", listOf("vec", "i8", 16L), "op", 8L)
+                                                                    "end",
+                                                                    listOf("vload", listOf("vec", "i8", 16L), "op", "end")
+                                                                ),
+                                                                listOf(
+                                                                    "vstore",
+                                                                    listOf("vec", "i8", 16L),
+                                                                    "to_p",
+                                                                    listOf("+", "end", 16L),
+                                                                    listOf("vload", listOf("vec", "i8", 16L), "op", listOf("+", "end", 16L))
                                                                 )
                                                             )
                                                         )
@@ -352,7 +380,8 @@ private fun xaAirRtW1sRtW1sGcScanMinorLoopPairScan(): Any? {
     )
 }
 
-// Generic (sub!=8) branch of the minor-loop scanner: picks the slot range `[sb,se)` by object kind then walks it through the same forwarding/copy cascade.
+// Generic (sub!=8) branch of the minor-loop scanner: skips all pointer-free leaves in one bitmask test (577282104 =
+// union of non-pair pointer-bearing subtags 24,32,40,104,120,152,168,176,200,232), then scans container slots.
 private fun xaAirRtW1sRtW1sGcScanMinorLoopGenericScan(): Any? {
     return listOf(
         "let",
@@ -360,6 +389,11 @@ private fun xaAirRtW1sRtW1sGcScanMinorLoopGenericScan(): Any? {
             listOf("totb", "i64", listOf("shr", "hdr", 8L)),
             listOf("sb", "i64", 0L),
             listOf("se", "i64", 0L)
+        ),
+        listOf(
+            "if",
+            listOf("==", listOf("and", listOf("shr", 577282104L, listOf("shr", "sub", 3L)), 1L), 0L),
+            listOf("progn", listOf("set!", "scan", listOf("+", "scan", "totb")), listOf("continue"))
         ),
         listOf(
             "if",
@@ -371,43 +405,33 @@ private fun xaAirRtW1sRtW1sGcScanMinorLoopGenericScan(): Any? {
             ),
             listOf(
                 "if",
-                listOf("==", "sub", 16L),
-                listOf("progn", listOf("set!", "scan", listOf("+", "scan", "totb")), listOf("continue")),
+                listOf("==", "sub", 104L),
+                listOf(
+                    "let",
+                    listOf(listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "scan"), 8L))),
+                    listOf("set!", "sb", listOf("+", "scan", 16L)),
+                    listOf("set!", "se", listOf("+", listOf("+", "scan", 16L), listOf("shl", "n", 3L)))
+                ),
                 listOf(
                     "if",
-                    listOf("==", "sub", 104L),
+                    listOf("==", "sub", 168L),
                     listOf(
-                        "let",
-                        listOf(listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "scan"), 8L))),
+                        "progn",
                         listOf("set!", "sb", listOf("+", "scan", 16L)),
-                        listOf("set!", "se", listOf("+", listOf("+", "scan", 16L), listOf("shl", "n", 3L)))
+                        listOf("set!", "se", listOf("+", "scan", 24L))
                     ),
                     listOf(
                         "if",
-                        listOf("==", "sub", 168L),
+                        listOf("==", "sub", 32L),
                         listOf(
                             "progn",
-                            listOf("set!", "sb", listOf("+", "scan", 16L)),
-                            listOf("set!", "se", listOf("+", "scan", 24L))
+                            listOf("set!", "sb", listOf("+", "scan", 32L)),
+                            listOf("set!", "se", listOf("+", "scan", "totb"))
                         ),
                         listOf(
-                            "if",
-                            listOf("==", "sub", 32L),
-                            listOf(
-                                "progn",
-                                listOf("set!", "sb", listOf("+", "scan", 32L)),
-                                listOf("set!", "se", listOf("+", "scan", "totb"))
-                            ),
-                            listOf(
-                                "if",
-                                listOf("!=", listOf("and", listOf("shr", 38305832L, listOf("shr", "sub", 3L)), 1L), 0L),
-                                listOf(
-                                    "progn",
-                                    listOf("set!", "sb", listOf("+", "scan", 8L)),
-                                    listOf("set!", "se", listOf("+", "scan", 16L))
-                                ),
-                                listOf("progn", listOf("set!", "scan", listOf("+", "scan", "totb")), listOf("continue"))
-                            )
+                            "progn",
+                            listOf("set!", "sb", listOf("+", "scan", 8L)),
+                            listOf("set!", "se", listOf("+", "scan", 16L))
                         )
                     )
                 )
@@ -525,10 +549,10 @@ private fun xaAirRtW1sRtW1sGcScanMinorLoopGenericScan(): Any? {
                                                                     listOf("u>=", "ctot", 56L),
                                                                     listOf(
                                                                         "let",
-                                                                        listOf(listOf("off", "i64", listOf("-", "ctot", 16L))),
+                                                                        listOf(listOf("end", "i64", listOf("-", "ctot", 32L)), listOf("off", "i64", 8L)),
                                                                         listOf(
                                                                             "while",
-                                                                            listOf(">=", "off", 8L),
+                                                                            listOf("<", "off", "end"),
                                                                             listOf(
                                                                                 "vstore",
                                                                                 listOf("vec", "i8", 16L),
@@ -536,14 +560,28 @@ private fun xaAirRtW1sRtW1sGcScanMinorLoopGenericScan(): Any? {
                                                                                 "off",
                                                                                 listOf("vload", listOf("vec", "i8", 16L), "op", "off")
                                                                             ),
-                                                                            listOf("set!", "off", listOf("-", "off", 16L))
+                                                                            listOf(
+                                                                                "vstore",
+                                                                                listOf("vec", "i8", 16L),
+                                                                                "to_p",
+                                                                                listOf("+", "off", 16L),
+                                                                                listOf("vload", listOf("vec", "i8", 16L), "op", listOf("+", "off", 16L))
+                                                                            ),
+                                                                            listOf("set!", "off", listOf("+", "off", 32L))
                                                                         ),
                                                                         listOf(
                                                                             "vstore",
                                                                             listOf("vec", "i8", 16L),
                                                                             "to_p",
-                                                                            8L,
-                                                                            listOf("vload", listOf("vec", "i8", 16L), "op", 8L)
+                                                                            "end",
+                                                                            listOf("vload", listOf("vec", "i8", 16L), "op", "end")
+                                                                        ),
+                                                                        listOf(
+                                                                            "vstore",
+                                                                            listOf("vec", "i8", 16L),
+                                                                            "to_p",
+                                                                            listOf("+", "end", 16L),
+                                                                            listOf("vload", listOf("vec", "i8", 16L), "op", listOf("+", "end", 16L))
                                                                         )
                                                                     )
                                                                 )
@@ -602,38 +640,58 @@ private fun xaAirRtW1sRtGcRunPiece1(): Any? {
 // Piece 2 of the oversized `rt_gc_run` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-gc-run-form-for; constructs the top-level `(let* ...)` with same-shard sub-helpers for the Path A/B/C bodies so each `def-` stays <= 140 LOC.
 private fun xaAirRtW1sRtGcRunPiece2(acrPoolP: Any?): Any? {
     return listOf(
-        Pair("let*", Pair(listOf(
-            listOf("tc", "i64", listOf("tc-load", "base")),
-            listOf("ns", "i64", listOf("tc-load", "nursery-start")),
-            listOf("ne", "i64", listOf("tc-load", "nursery-end")),
-            listOf("sz0", "i64", listOf("tc-load", "nursery-size")),
+        Pair("let*", Pair(append(
             listOf(
-                "nsz",
-                "i64",
+                listOf("tc", "i64", listOf("tc-load", "base")),
+                listOf("ns", "i64", listOf("tc-load", "nursery-start")),
+                listOf("ne", "i64", listOf("tc-load", "nursery-end")),
+                listOf("sz0", "i64", listOf("tc-load", "nursery-size")),
                 listOf(
-                    "if",
-                    listOf("==", "sz0", 0L),
-                    listOf("if", listOf("u>", "ne", "ns"), listOf("-", "ne", "ns"), 65536L),
-                    "sz0"
-                )
-            ),
-            listOf("cur_hp", "i64", listOf("hp-get")),
-            listOf(
-                "used_n",
-                "i64",
+                    "nsz",
+                    "i64",
+                    listOf(
+                        "if",
+                        listOf("==", "sz0", 0L),
+                        listOf("if", listOf("u>", "ne", "ns"), listOf("-", "ne", "ns"), 65536L),
+                        "sz0"
+                    )
+                ),
+                listOf("cur_hp", "i64", listOf("hp-get")),
                 listOf(
-                    "if",
-                    listOf("and", listOf("!=", "ns", 0L), listOf("u>=", "cur_hp", "ns")),
-                    listOf("-", "cur_hp", "ns"),
-                    0L
-                )
+                    "used_n",
+                    "i64",
+                    listOf(
+                        "if",
+                        listOf("and", listOf("!=", "ns", 0L), listOf("u>=", "cur_hp", "ns")),
+                        listOf("-", "cur_hp", "ns"),
+                        0L
+                    )
+                ),
+                listOf("os", "i64", listOf("tc-load", "old-start")),
+                listOf("oe", "i64", listOf("tc-load", "old-end")),
+                listOf("ob", "i64", listOf("tc-load", "old-bump")),
+                listOf("alt_s", "i64", listOf("tc-load", "old-alt-start")),
+                listOf("alt_e", "i64", listOf("tc-load", "old-alt-end")),
+                listOf("maj_req", "i64", listOf("tc-load", "is-major"))
             ),
-            listOf("os", "i64", listOf("tc-load", "old-start")),
-            listOf("oe", "i64", listOf("tc-load", "old-end")),
-            listOf("ob", "i64", listOf("tc-load", "old-bump")),
-            listOf("alt_s", "i64", listOf("tc-load", "old-alt-start")),
-            listOf("alt_e", "i64", listOf("tc-load", "old-alt-end")),
-            listOf("maj_req", "i64", listOf("tc-load", "is-major"))
+            run {
+                if (acrPoolP != null) {
+                    listOf(
+                        listOf(
+                            "want_sz",
+                            "i64",
+                            listOf(
+                                "if",
+                                listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122888L)), 0L), 0L),
+                                listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 123000L)), 0L),
+                                0L
+                            )
+                        )
+                    )
+                } else {
+                    null
+                }
+            }
         ), append(
             xaAirRtW1sRtGcRunPreambleStmts(acrPoolP),
             listOf(
@@ -735,9 +793,61 @@ private fun xaAirRtW1sRtGcRunInitOldStmt(acrPoolP: Any?): Any? {
     }
 }
 
-// Preamble statements of `rt_gc_run` body: consume the pending major-GC request, drop a stale ring spare, re-check escalation triggers, bump gc-bytes-alloc, and lazily initialize the 2-gen old-gen on the first GC.
+// Preamble statements of `rt_gc_run` body: consume the pending major-GC request, clear any ACR medium-alloc hint
+// (growing an empty nursery in O(1) without allocating old-gen), drop a stale ring spare, re-check escalation
+// triggers, bump gc-bytes-alloc, and lazily initialize the 2-gen old-gen on the first GC.
 private fun xaAirRtW1sRtGcRunPreambleStmts(acrPoolP: Any?): Any? {
     return append(
+        run {
+            if (acrPoolP != null) {
+                listOf(
+                    listOf(
+                        "if",
+                        listOf("!=", "want_sz", 0L),
+                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 123000L)), 0L, 0L)
+                    ),
+                    listOf(
+                        "if",
+                        listOf(
+                            "and",
+                            listOf("!=", "want_sz", 0L),
+                            listOf("!=", "ns", 0L),
+                            listOf("==", "maj_req", 0L),
+                            listOf("==", "used_n", 0L),
+                            listOf("==", listOf("tc-load", "remset-count"), 0L),
+                            listOf("==", "alt_s", 0L),
+                            listOf("u>=", "nsz", 16384L),
+                            listOf("u>=", "want_sz", listOf("shr", "nsz", 1L)),
+                            listOf("u<=", "want_sz", 131072L)
+                        ),
+                        listOf(
+                            "let",
+                            listOf(listOf("next", "i64", listOf("call", "rt_acr_nursery_grow", "ns", "nsz", "want_sz", 0L))),
+                            listOf(
+                                "if",
+                                listOf("!=", "next", 0L),
+                                listOf(
+                                    "let",
+                                    listOf(listOf("nne", "i64", listOf("tc-load", "nursery-end"))),
+                                    listOf("tc-store", "gc-minor-cnt", listOf("+", listOf("tc-load", "gc-minor-cnt"), 1L)),
+                                    listOf("hp-set", "next"),
+                                    listOf("hl-set", "nne"),
+                                    listOf("call-void", "rt_w1s_sync_arenas", "tc", "next"),
+                                    listOf("ret")
+                                ),
+                                listOf(
+                                    "progn",
+                                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 122992L)), 0L, "nsz"),
+                                    listOf("ret")
+                                )
+                            )
+                        )
+                    )
+                )
+            } else {
+                null
+            }
+        },
         listOf(
             listOf("tc-store", "is-major", 0L),
             listOf(
@@ -1003,19 +1113,16 @@ private fun xaAirRtW1sRtGcRunPathBForm(acrPoolP: Any?): Any? {
 // the collection promoted (a minor one's, 0 after a major one), rt_acr_nursery_grow's evidence of surviving data.
 private fun xaAirRtW1sAcrGrowYoung(survExpr: Any?): Any? {
     return listOf(
-        "let",
+        "let*",
         listOf(
+            listOf("req_w", "i64", listOf("if", listOf("!=", "want_sz", 0L), "want_sz", "maj_req")),
             listOf(
-                "large",
+                "want",
                 "i64",
                 listOf(
                     "if",
-                    listOf(
-                        "and",
-                        listOf("u>=", "maj_req", listOf("shr", "nsz", 1L)),
-                        listOf("u<=", "maj_req", 131072L)
-                    ),
-                    1L,
+                    listOf("and", listOf("u>=", "req_w", listOf("shr", "nsz", 1L)), listOf("u<=", "req_w", 131072L)),
+                    "req_w",
                     0L
                 )
             )
@@ -1026,11 +1133,11 @@ private fun xaAirRtW1sAcrGrowYoung(survExpr: Any?): Any? {
                 "and",
                 listOf("==", "alt_s", 0L),
                 listOf("u>=", "nsz", 16384L),
-                listOf("or", listOf("u>=", "used_n", listOf("shr", "nsz", 1L)), listOf("!=", "large", 0L))
+                listOf("or", listOf("u>=", "used_n", listOf("shr", "nsz", 1L)), listOf("!=", "want", 0L))
             ),
             listOf(
                 "let",
-                listOf(listOf("next", "i64", listOf("call", "rt_acr_nursery_grow", "ns", "nsz", "large", survExpr))),
+                listOf(listOf("next", "i64", listOf("call", "rt_acr_nursery_grow", "ns", "nsz", "want", survExpr))),
                 listOf(
                     "if",
                     listOf("!=", "next", 0L),
@@ -1038,6 +1145,11 @@ private fun xaAirRtW1sAcrGrowYoung(survExpr: Any?): Any? {
                         "progn",
                         listOf("set!", "ns", "next"),
                         listOf("set!", "ne", listOf("tc-load", "nursery-end"))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", "want_sz", 0L),
+                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 122992L)), 0L, "nsz")
                     )
                 )
             )
@@ -1513,7 +1625,36 @@ private fun xaAirRtW1sRtGcRunPathCInner(acrPoolP: Any?): Any? {
             ),
             listOf("tc-store", "old-alt-start", 0L),
             listOf("tc-store", "old-alt-end", 0L),
-            alUnquoteSplice(if (acrPoolP != null) listOf(xaAirRtW1sAcrGrowYoung(0L)) else null),
+            alUnquoteSplice(run {
+                if (acrPoolP != null) {
+                    listOf(
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122888L)), 0L), 0L),
+                            listOf(
+                                "let",
+                                listOf(
+                                    listOf(
+                                        "pol",
+                                        "i64",
+                                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nursery_max")), 0L)
+                                    )
+                                ),
+                                listOf(
+                                    "store",
+                                    "i64",
+                                    listOf("i64->ptr", listOf("+", "tc", 122992L)),
+                                    0L,
+                                    listOf("if", listOf("<", "pol", 0L), listOf("-", 0L, "pol"), "pol")
+                                )
+                            )
+                        ),
+                        xaAirRtW1sAcrGrowYoung(0L)
+                    )
+                } else {
+                    null
+                }
+            }),
             listOf(
                 "if",
                 listOf("!=", "ns", 0L),
@@ -2609,17 +2750,20 @@ private fun xaAirRtW1sGcArenaRoutinesBPart01(): Any? {
                                 listOf("set!", "se", listOf("+", "scan", 24L))
                             ),
                             listOf(
-                                "if",
-                                listOf("==", "sub", 232L),
+                                "progn",
                                 listOf(
-                                    "progn",
-                                    listOf("set!", "sb", listOf("+", "scan", 16L)),
-                                    listOf("set!", "se", listOf("+", "scan", "totb"))
+                                    "if",
+                                    listOf("==", listOf("and", listOf("shr", 577282104L, listOf("shr", "sub", 3L)), 1L), 0L),
+                                    listOf("progn", listOf("set!", "scan", listOf("+", "scan", "totb")), listOf("continue"))
                                 ),
                                 listOf(
                                     "if",
-                                    listOf("==", "sub", 16L),
-                                    listOf("progn", listOf("set!", "scan", listOf("+", "scan", "totb")), listOf("continue")),
+                                    listOf("==", "sub", 232L),
+                                    listOf(
+                                        "progn",
+                                        listOf("set!", "sb", listOf("+", "scan", 16L)),
+                                        listOf("set!", "se", listOf("+", "scan", "totb"))
+                                    ),
                                     listOf(
                                         "if",
                                         listOf("==", "sub", 104L),
@@ -2646,22 +2790,9 @@ private fun xaAirRtW1sGcArenaRoutinesBPart01(): Any? {
                                                     listOf("set!", "se", listOf("+", "scan", "totb"))
                                                 ),
                                                 listOf(
-                                                    "if",
-                                                    listOf(
-                                                        "or",
-                                                        listOf("==", "sub", 24L),
-                                                        listOf("==", "sub", 40L),
-                                                        listOf("==", "sub", 120L),
-                                                        listOf("==", "sub", 152L),
-                                                        listOf("==", "sub", 176L),
-                                                        listOf("==", "sub", 200L)
-                                                    ),
-                                                    listOf(
-                                                        "progn",
-                                                        listOf("set!", "sb", listOf("+", "scan", 8L)),
-                                                        listOf("set!", "se", listOf("+", "scan", 16L))
-                                                    ),
-                                                    listOf("progn", listOf("set!", "scan", listOf("+", "scan", "totb")), listOf("continue"))
+                                                    "progn",
+                                                    listOf("set!", "sb", listOf("+", "scan", 8L)),
+                                                    listOf("set!", "se", listOf("+", "scan", 16L))
                                                 )
                                             )
                                         )
@@ -2784,26 +2915,44 @@ private fun xaAirRtW1sGcArenaRoutinesBPart01(): Any? {
                                                                                     listOf("store", "i64", "to_p", 40L, listOf("load", "i64", "op", 40L))
                                                                                 ),
                                                                                 listOf(
-                                                                                    "let",
-                                                                                    listOf(listOf("end", "i64", listOf("-", "ctot", 16L)), listOf("off", "i64", 8L)),
+                                                                                    "if",
+                                                                                    listOf("u>=", "ctot", 56L),
                                                                                     listOf(
-                                                                                        "vstore",
-                                                                                        listOf("vec", "i8", 16L),
-                                                                                        "to_p",
-                                                                                        "end",
-                                                                                        listOf("vload", listOf("vec", "i8", 16L), "op", "end")
-                                                                                    ),
-                                                                                    listOf(
-                                                                                        "while",
-                                                                                        listOf("<", "off", "end"),
+                                                                                        "let",
+                                                                                        listOf(listOf("end", "i64", listOf("-", "ctot", 32L)), listOf("off", "i64", 8L)),
+                                                                                        listOf(
+                                                                                            "while",
+                                                                                            listOf("<", "off", "end"),
+                                                                                            listOf(
+                                                                                                "vstore",
+                                                                                                listOf("vec", "i8", 16L),
+                                                                                                "to_p",
+                                                                                                "off",
+                                                                                                listOf("vload", listOf("vec", "i8", 16L), "op", "off")
+                                                                                            ),
+                                                                                            listOf(
+                                                                                                "vstore",
+                                                                                                listOf("vec", "i8", 16L),
+                                                                                                "to_p",
+                                                                                                listOf("+", "off", 16L),
+                                                                                                listOf("vload", listOf("vec", "i8", 16L), "op", listOf("+", "off", 16L))
+                                                                                            ),
+                                                                                            listOf("set!", "off", listOf("+", "off", 32L))
+                                                                                        ),
                                                                                         listOf(
                                                                                             "vstore",
                                                                                             listOf("vec", "i8", 16L),
                                                                                             "to_p",
-                                                                                            "off",
-                                                                                            listOf("vload", listOf("vec", "i8", 16L), "op", "off")
+                                                                                            "end",
+                                                                                            listOf("vload", listOf("vec", "i8", 16L), "op", "end")
                                                                                         ),
-                                                                                        listOf("set!", "off", listOf("+", "off", 16L))
+                                                                                        listOf(
+                                                                                            "vstore",
+                                                                                            listOf("vec", "i8", 16L),
+                                                                                            "to_p",
+                                                                                            listOf("+", "end", 16L),
+                                                                                            listOf("vload", listOf("vec", "i8", 16L), "op", listOf("+", "end", 16L))
+                                                                                        )
                                                                                     )
                                                                                 )
                                                                             )
@@ -3251,10 +3400,10 @@ private fun xaAirRtW1sGcArenaRoutinesBPart02(): Any? {
                                                                             listOf("u>=", "ctot", 56L),
                                                                             listOf(
                                                                                 "let",
-                                                                                listOf(listOf("off", "i64", listOf("-", "ctot", 16L))),
+                                                                                listOf(listOf("end", "i64", listOf("-", "ctot", 32L)), listOf("off", "i64", 8L)),
                                                                                 listOf(
                                                                                     "while",
-                                                                                    listOf(">=", "off", 8L),
+                                                                                    listOf("<", "off", "end"),
                                                                                     listOf(
                                                                                         "vstore",
                                                                                         listOf("vec", "i8", 16L),
@@ -3262,14 +3411,28 @@ private fun xaAirRtW1sGcArenaRoutinesBPart02(): Any? {
                                                                                         "off",
                                                                                         listOf("vload", listOf("vec", "i8", 16L), "op", "off")
                                                                                     ),
-                                                                                    listOf("set!", "off", listOf("-", "off", 16L))
+                                                                                    listOf(
+                                                                                        "vstore",
+                                                                                        listOf("vec", "i8", 16L),
+                                                                                        "to_p",
+                                                                                        listOf("+", "off", 16L),
+                                                                                        listOf("vload", listOf("vec", "i8", 16L), "op", listOf("+", "off", 16L))
+                                                                                    ),
+                                                                                    listOf("set!", "off", listOf("+", "off", 32L))
                                                                                 ),
                                                                                 listOf(
                                                                                     "vstore",
                                                                                     listOf("vec", "i8", 16L),
                                                                                     "to_p",
-                                                                                    8L,
-                                                                                    listOf("vload", listOf("vec", "i8", 16L), "op", 8L)
+                                                                                    "end",
+                                                                                    listOf("vload", listOf("vec", "i8", 16L), "op", "end")
+                                                                                ),
+                                                                                listOf(
+                                                                                    "vstore",
+                                                                                    listOf("vec", "i8", 16L),
+                                                                                    "to_p",
+                                                                                    listOf("+", "end", 16L),
+                                                                                    listOf("vload", listOf("vec", "i8", 16L), "op", listOf("+", "end", 16L))
                                                                                 )
                                                                             )
                                                                         )

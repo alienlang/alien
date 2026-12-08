@@ -5597,7 +5597,7 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	impR := xaBeWasmImportTypes(imports, mc5, nil)
 	mc6 := alTail(impR)
 	imagePages := alDiv(mmapBase, 65536)
-	mplan := xaBeWasmMemPlan(imagePages, wasi, mc6)
+	mplan := xaBeWasmMemPlan(imagePages, wasi, imports, mc6)
 	initPages := nth(0, mplan)
 	maxPages := nth(1, mplan)
 	impMem := nth(2, mplan)

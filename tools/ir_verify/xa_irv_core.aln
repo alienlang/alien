@@ -1180,8 +1180,8 @@
      (if (and (fx= alen 3) (xav-lbl-operand-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid mov-ripr operand")))
-    ;; 18,19,57,58,59,60,61,62,63,64,65,66,67,138,207,235,236: (op r)
-    ((18 19 57 58 59 60 61 62 63 64 65 66 67 138 207 235 236)
+    ;; 18,19,57,58,59,60,61,62,63,64,65,66,67,138,207,235,236,238: (op r)
+    ((18 19 57 58 59 60 61 62 63 64 65 66 67 138 207 235 236 238)
      (if (and (fx= alen 2) (xav-reg-ok-p (xav-i1 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid unary reg operand in op " (str op))))

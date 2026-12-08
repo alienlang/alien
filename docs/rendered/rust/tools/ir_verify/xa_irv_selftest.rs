@@ -3929,7 +3929,7 @@ fn xav_air_neg_expected_group_06() -> XaiStrPairList {
             "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         ),
         cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..237: 182"),
+        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..238: 182"),
         cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         cons(
             "air-mir-neg-w10-nhr-wrong-slot",
@@ -5333,6 +5333,10 @@ fn xav_air_neg_expected_group_18() -> XaiStrPairList {
         cons(
             "air-mir-neg-d4a-rdrand-raw-root",
             "xfn_d4a_3@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-div32-raw-root",
+            "xfn_div32_1@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         )
     ]
 }
