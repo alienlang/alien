@@ -1623,14 +1623,67 @@
       (equal opstr "tailcall")
       (equal opstr "tailcall.u")))
 
-;; Module function an op charges at its effective mask: a direct call's callee, or an h.clo.new target other than a
-;; (dyn Trait) thunk (whose packing charges nothing); nil for anything else.
+;; Module function an op charges at its effective mask: a direct call's callee, or the module function an h.clo.new
+;; packs (xa-air-v-clo-local) other than a (dyn Trait) thunk (whose packing charges nothing); nil for anything else.
 (def xa-air-v-eff-dep (opstr args fn-map)
-  (let ((cn (if (or (xa-air-v-call-op-p opstr) (equal opstr "h.clo.new")) (xa-air-v-callee-name args) nil)))
-    (if (and (stringp cn) (not (null (xa-sb-get-val cn fn-map)))
-             (not (and (equal opstr "h.clo.new") (xa-air-v-dyn-thunk-p cn))))
+  (let* ((clo (equal opstr "h.clo.new"))
+         (cn (if (or clo (xa-air-v-call-op-p opstr)) (xa-air-v-callee-name args) nil)))
+    (if (and (stringp cn) (not (and clo (xa-air-v-dyn-thunk-p cn)))
+             (not (null (if clo (xa-air-v-clo-local cn fn-map) (xa-sb-get-val cn fn-map)))))
       cn
       nil)))
+
+;; True for an h.clo.new target name that never denotes a module function: a `__xa_b_*` builtin alias, which every
+;; backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
+;; map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
+(def xa-air-v-clo-builtin-name-p (name)
+  (or (string-eq-at name 0 "__xa_b_") (string-eq-at name 0 "__acr_b_")))
+
+;; Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
+;; closure name (xa-air-v-clo-builtin-name-p), even when a module function has that name.
+(def xa-air-v-clo-local (name fn-map)
+  (if (and (stringp name) (not (xa-air-v-clo-builtin-name-p name))) (xa-sb-get-val name fn-map) nil))
+
+;; Compiler-validated sibling signature `(arity rets caps)` an h.clo.new of `name` packs when it names neither a module
+;; function nor a builtin closure, or nil.
+(def xa-air-v-clo-ext (name fn-map)
+  (if (and (stringp name) (not (xa-air-v-clo-builtin-name-p name)) (null (xa-sb-get-val name fn-map)))
+    (xa-sb-get-val name (xa-sb-get-val 'xa-verify-extern-sigs fn-map))
+    nil))
+
+;; True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
+;; and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+(def xa-air-v-dyn-thunk-p (nm)
+  (and (stringp nm) (> (len nm) 10) (equal (sub nm 0 10) "__xat_dyn_")))
+
+;; True for a capability mask, a fixnum in 0..1023.
+(def xa-air-v-cap-mask-p (m)
+  (and (numberp m) (>= m 0) (<= m 1023)))
+
+;; Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
+;; copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
+(def xa-air-v-clo-decl-mask (opstr args fn-map)
+  (let* ((dep (if (equal opstr "h.clo.new") (xa-air-v-eff-dep opstr args fn-map) nil))
+         (d (if (null dep) nil (xa-air-fn-caps (xa-sb-get-val dep fn-map)))))
+    (if (xa-air-v-cap-mask-p d) d 0)))
+
+;; Capabilities an op's (cap ...) / (caps ...) attrs may name: the function's own, plus, once the module's effective
+;; masks are attached to `fn-map`, the declared caps of the module function an h.clo.new packs (xa-air-v-clo-decl-mask).
+;; Unknown names and bits beyond both still fail, and the target's effective mask is charged separately.
+(def xa-air-v-attr-allowed (opstr args fn-caps fn-map)
+  (if (and (equal opstr "h.clo.new") (xa-air-v-cap-mask-p fn-caps)
+           (not (null (xa-sb-get-val 'xa-verify-eff-caps fn-map))))
+    (fxor fn-caps (xa-air-v-clo-decl-mask opstr args fn-map))
+    fn-caps))
+
+;; Bits of the mask `req` that `allowed` does not grant (fs-rw also granting fs-ro, as xa-air-cap-allowed-p reads it).
+(def xa-air-v-cap-minus (req allowed)
+  (fx- req (fxand req (if (fx= (fxand allowed 4) 0) allowed (fxor allowed 2)))))
+
+;; The function map a module's functions are verified against, with an unprivileged module's effective capability masks
+;; (xa-air-v-eff-caps-map) attached; every module-level verifier entry builds it this way, so they agree.
+(def xa-air-v-attach-eff-caps (funcs fn-map priv-p)
+  (if priv-p fn-map (put fn-map 'xa-verify-eff-caps (xa-air-v-eff-caps-map funcs fn-map))))
 
 ;; Mask a capability requirement charges (nil, a mask, a name or a list of them) OR'ed onto `acc`.
 (def xa-air-v-req-mask (req acc)
