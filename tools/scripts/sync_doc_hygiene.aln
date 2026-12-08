@@ -1574,61 +1574,138 @@
            (semi (string-find no-c ";" 0)))
       (if (fx>= semi 0) (sub no-c 0 semi) no-c)))
 
-  ;; Advances past non-whitespace bytes in txt[i..n) for Makefile prerequisite tokenization.
+  ;; Returns t when byte b separates Makefile prerequisites (space, tab, or order-only '|').
+  (def- sdh-prereq-sep-p ((b i64)) -> bool
+    (or (sdh-hws-p b) (fx= b 124)))
+
+  ;; Advances past prerequisite separators (space, tab, '|') in txt[i..n).
+  (def- sdh-skip-prereq-sep ((txt str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (sdh-prereq-sep-p (byte txt i)))
+      (sdh-skip-prereq-sep txt (fx+ i 1) n)
+      i))
+
+  ;; Advances past non-separator bytes in txt[i..n) for Makefile prerequisite tokenization.
+  (def- sdh-scan-prereq-end ((txt str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (sdh-prereq-sep-p (byte txt i))))
+      (sdh-scan-prereq-end txt (fx+ i 1) n)
+      i))
+
+  ;; Advances past non-whitespace bytes in txt[i..n) for Makefile target/keyword tokenization.
   (def- sdh-scan-non-ws ((txt str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (not (sdh-hws-p (byte txt i))))
       (sdh-scan-non-ws txt (fx+ i 1) n)
       i))
 
-  ;; Extracts the prerequisites RHS when logical line is a 'verify:' or 'verify::' rule (not a recipe, comment, or assignment), else nil.
+  ;; Finds the first unescaped ':' in line[i..n), returning -1 if absent or if '=' appears before ':' (assignment).
+  (def- sdh-find-rule-colon ((line str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte line i)))
+        (cond
+          ((fx= b 92) (sdh-find-rule-colon line (fx+ i 2) n))
+          ((fx= b 61) -1)
+          ((fx= b 58) i)
+          (t (sdh-find-rule-colon line (fx+ i 1) n))))))
+
+  ;; Returns t when "verify" is one of the whitespace-separated target names in body[i..col).
+  (def- sdh-lhs-has-verify-p ((body str) (i i64) (col i64)) -> bool
+    (let ((st (sdh-skip-hws body i col)))
+      (if (fx>= st col)
+        nil
+        (let ((en (sdh-scan-non-ws body st col)))
+          (if (and (fx= (fx- en st) 6) (string-eq-at body st "verify"))
+            t
+            (sdh-lhs-has-verify-p body en col))))))
+
+  ;; Returns +1 for a GNU Make define directive, -1 for endef, or 0 otherwise (skipping override/export/private).
+  (def- sdh-make-define-delta-loop ((body str) (i i64) (n i64) (had-mod bool)) -> i64
+    (let ((st (sdh-skip-hws body i n)))
+      (if (fx>= st n)
+        0
+        (let* ((en (sdh-scan-non-ws body st n))
+               (tok (sub body st en)))
+          (cond
+            ((and (not had-mod) (equal tok "endef"))
+             (if (fx>= (sdh-skip-hws body en n) n) -1 0))
+            ((or (equal tok "override") (equal tok "export") (equal tok "private"))
+             (sdh-make-define-delta-loop body en n t))
+            ((equal tok "define")
+             (if (fx< (sdh-skip-hws body en n) n) 1 0))
+            (t 0))))))
+
+  ;; Classifies a non-recipe Makefile logical line for GNU Make define/endef block tracking.
+  (def- sdh-make-define-delta ((logical str)) -> i64
+    (if (or (fx= (len logical) 0) (fx= (byte logical 0) 9))
+      0
+      (let ((body (sdh-strip-comment-and-recipe logical)))
+        (sdh-make-define-delta-loop body 0 (len body) nil))))
+
+  ;; Extracts the prerequisites RHS when logical line is a rule targeting 'verify' (single or multi-target, ':' or '::'), else nil.
   (def- sdh-match-verify-rule-rhs ((logical str)) -> (? str)
     (let ((n (len logical)))
       (if (or (fx= n 0) (fx= (byte logical 0) 9))
         nil
         (let* ((body (sdh-strip-comment-and-recipe logical))
                (bn (len body))
-               (st (sdh-skip-hws body 0 bn)))
-          (if (or (fx>= st bn) (not (s/starts-with (sub body st bn) "verify")))
+               (col (sdh-find-rule-colon body 0 bn)))
+          (if (or (fx<= col 0) (not (sdh-lhs-has-verify-p body 0 col)))
             nil
-            (let ((after-name (fx+ st 6)))
-              (if (and (fx< after-name bn) (sdh-target-char-p (byte body after-name)))
+            (let ((after-col (fx+ col 1)))
+              (if (and (fx< after-col bn) (fx= (byte body after-col) 61))
                 nil
-                (let ((col (sdh-skip-hws body after-name bn)))
-                  (if (or (fx>= col bn) (not (fx= (byte body col) 58)))
-                    nil
-                    (let ((after-col (fx+ col 1)))
-                      (if (and (fx< after-col bn) (fx= (byte body after-col) 61))
-                        nil
-                        (let* ((rhs-st (if (and (fx< after-col bn) (fx= (byte body after-col) 58))
-                                         (fx+ after-col 1)
-                                         after-col))
-                               (rhs (sub body rhs-st bn)))
-                          (if (fx>= (string-find rhs "=" 0) 0) nil rhs)))))))))))))
+                (let* ((rhs-st (if (and (fx< after-col bn) (fx= (byte body after-col) 58))
+                                 (fx+ after-col 1)
+                                 after-col))
+                       (rhs (sub body rhs-st bn)))
+                  (if (fx>= (string-find rhs "=" 0) 0) nil rhs)))))))))
 
-  ;; Splits whitespace-separated tokens from text[i..n) and keeps valid verify-* target names.
+  ;; Splits whitespace- and '|'-separated tokens from text[i..n) and keeps valid verify-* target names.
   (def- sdh-extract-verify-toks-loop ((txt str) (i i64) (n i64) (acc (list str))) -> (list str)
-    (let ((st (sdh-skip-hws txt i n)))
+    (let ((st (sdh-skip-prereq-sep txt i n)))
       (if (fx>= st n)
         (reverse acc)
-        (let* ((en (sdh-scan-non-ws txt st n))
+        (let* ((en (sdh-scan-prereq-end txt st n))
                (tok (sub txt st en))
                (keep (and (s/starts-with tok "verify-")
                           (fx> (len tok) 7)
                           (sdh-valid-target-loop tok 0 (len tok)))))
           (sdh-extract-verify-toks-loop txt en n (if keep (cons tok acc) acc))))))
 
-  ;; Scans Makefile logical lines for all verify: rule headers and collects their verify-* prerequisites.
-  (def- sdh-parse-makefile-verify-loop ((lines (list str)) (acc (list str))) -> (list str)
+  ;; Scans Makefile logical lines outside define/endef blocks for all verify rules and collects verify-* prerequisites.
+  (def- sdh-parse-makefile-verify-loop ((lines (list str)) (def-depth i64) (acc (list str))) -> (list str)
     (if (null lines)
       acc
       (let* ((lr (sdh-read-make-logical-line (car lines) (cdr lines) nil))
              (logical (car lr))
              (rest (cdr lr))
-             (rhs (sdh-match-verify-rule-rhs logical)))
-        (if (null rhs)
-          (sdh-parse-makefile-verify-loop rest acc)
-          (let ((toks (sdh-extract-verify-toks-loop rhs 0 (len rhs) nil)))
-            (sdh-parse-makefile-verify-loop rest (append toks acc)))))))
+             (dd (sdh-make-define-delta logical)))
+        (cond
+          ((fx> dd 0) (sdh-parse-makefile-verify-loop rest (fx+ def-depth 1) acc))
+          ((and (fx< dd 0) (fx> def-depth 0)) (sdh-parse-makefile-verify-loop rest (fx- def-depth 1) acc))
+          ((fx> def-depth 0) (sdh-parse-makefile-verify-loop rest def-depth acc))
+          (t
+           (let ((rhs (sdh-match-verify-rule-rhs logical)))
+             (if (null rhs)
+               (sdh-parse-makefile-verify-loop rest 0 acc)
+               (let ((toks (sdh-extract-verify-toks-loop rhs 0 (len rhs) nil)))
+                 (sdh-parse-makefile-verify-loop rest 0 (append toks acc))))))))))
+
+  ;; Strips HTML comments outside fenced code blocks across a Markdown doc so comments never satisfy [VERIFY-TARGET-DOC].
+  (def- sdh-doc-visible-lines-loop ((lines (list str)) fence-state (in-comm bool) (acc (list str))) -> str
+    (if (null lines)
+      (string-join (reverse acc) "\n")
+      (let* ((line (car lines))
+             (fr (if in-comm (vec nil fence-state nil) (sdh-step-fence line fence-state)))
+             (in-fence (at fr 0))
+             (next-fence (at fr 1))
+             (cr (if (not in-fence) (sdh-strip-html-comments line in-comm) (vec line in-comm)))
+             (vis (at cr 0))
+             (next-comm (at cr 1)))
+        (sdh-doc-visible-lines-loop (cdr lines) next-fence next-comm (cons vis acc)))))
+
+  ;; Returns the visible text of a Markdown document with HTML comments stripped (fenced code preserved).
+  (def- sdh-doc-visible-text ((txt str)) -> str
+    (sdh-doc-visible-lines-loop (s/split-lines txt) nil nil nil))
 
   ;; Deduplicates an already sorted list of strings.
   (def- sdh-dedup-sorted ((xs (list str)) (prev (? str)) (acc (list str))) -> (list str)
@@ -1682,7 +1759,7 @@
              (let ((txt (sdh-read-file-fast raw-p)))
                (if (null txt)
                  (list (cat "[ERROR] " doc-rel ": failed to read doc file"))
-                 (sdh-check-doc-verify-toks doc-rel txt toks nil)))))))))
+                 (sdh-check-doc-verify-toks doc-rel (sdh-doc-visible-text txt) toks nil)))))))))
 
   ;; Verifies that every verify-* prerequisite on Makefile verify: is documented in cli-and-tooling and verification-and-security.
   (def sdh-check-verify-targets ((root str)) -> (list str) (!fs-ro !try)
@@ -1703,7 +1780,7 @@
                (if (null raw)
                  (list "[ERROR] Makefile: failed to read Makefile")
                  (let ((toks (sdh-dedup-sorted
-                               (s/sort-strings (sdh-parse-makefile-verify-loop (s/split-lines raw) nil))
+                               (s/sort-strings (sdh-parse-makefile-verify-loop (s/split-lines raw) 0 nil))
                                nil
                                nil)))
                    (if (null toks)
