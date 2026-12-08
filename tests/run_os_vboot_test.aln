@@ -1,0 +1,895 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_vboot_test.aln -- AlienOS boot control (AOSC): codec, scan, selection, BCB-RESET, steps and crash cuts
+;;;
+;;; Verifies lib/os_boot_ctl.aln (track bpk-3, docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Sections 6.2 step 7, 7.2, 7.4
+;;; and Appendix B.7):
+;;;   1. Appendix C items 10 and 18: the demo record and the reset record decode, re-encode byte for byte and carry
+;;;      their CRCs; R_c computed from the demo envelopes equals item 18, its Stage 1 step 7 successor equals the item
+;;;      18 successor, and the flag-only mutation is not a legal successor.
+;;;   2. The validity predicate field by field at every bound, the successor rule and both publication ledgers.
+;;;   3. The slot and block classification and every row of the selection table (trailing torn slots, CONFLICT in
+;;;      either or both blocks, row 1 overriding the bit-2 trigger), and the predecessor check.
+;;;   4. The record transitions of Stage 1 step 7, W1, W3, C2 and C5: no-ops, refusals and bit 3.
+;;;   5. The publication and reset plans (the bit-2 R_c publication included) run on a simulated two-block medium
+;;;      with a volatile write cache: cut before every operation (cache dropped or drained, the cut operation torn,
+;;;      an erase that keeps arbitrary old slots) and with every flush or readback failing: every outcome leaves a
+;;;      medium whose next scan selects the predecessor or the new record (a reset may also leave an old record or a
+;;;      reset selectable), commit evidence implies the new record is selected, and a complete run is DURABLE-DUAL.
+;;;   6. The exact op shapes of every plan (normal publication, rollover Steps 1 to 4 with the peer sync, the
+;;;      post-commit re-classification, BCB-RESET) and the commit-evidence boundaries.
+
+(import str :as s)
+(import result :as res)
+(import os_boot_access :as ba)
+(import os_boot_ctl :as ctl)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Assert ok; prints [FAIL] with msg and returns nil on failure, else passes `passed` through.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+      passed
+    (progn (print-err (cat "[FAIL] os_boot_ctl: " msg)) nil)))
+
+;; True when every element is true.
+(def- all-p ((xs (list bool))) -> bool
+  (or (null xs) (and (car xs) (all-p (cdr xs)))))
+
+;; Raw bytes of a hex string ("" when malformed).
+(def- unhex ((h str)) -> str
+  (let ((b (s/hex-to-bytes h)))
+    (if (null b) "" b)))
+
+;; The fenced blocks of a text, each joined without whitespace.
+(def- fenced ((ls (list str)) (in bool) (cur str) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) (reverse acc))
+    ((s/starts-with (s/trim (car ls)) "```") (if in (fenced (cdr ls) nil "" (cons cur acc)) (fenced (cdr ls) t "" acc)))
+    (in (fenced (cdr ls) t (cat cur (s/trim (car ls))) acc))
+    (t (fenced (cdr ls) nil cur acc))))
+
+;; The Appendix C fenced blocks of the design document, as raw bytes.
+(def- appc-blocks () -> (list str) (!io !fs-ro)
+  (let* ((doc (read-file "docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md"))
+         (a (string-find doc "\n## Appendix C" 0)) (b (string-find doc "\n## Appendix D" a)))
+    (if (or (fx< a 0) (fx< b 0)) nil (unhex-all (fenced (s/split-lines (sub doc a b)) nil "" nil) nil))))
+
+;; Raw bytes of each hex text.
+(def- unhex-all ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (unhex-all (cdr xs) (cons (unhex (car xs)) acc))))
+
+;; The fenced block of Appendix C whose bytes start with "AOSC" and carry crc at 124 (unique), or "".
+(def- aosc-block ((bs (list str)) (crc i64)) -> str
+  (cond
+    ((null bs) "")
+    ((and (fx= (len (car bs)) 128) (equal (sub (car bs) 0 4) "AOSC") (fx= (rd32 (car bs) 124) crc)) (car bs))
+    (t (aosc-block (cdr bs) crc))))
+
+;; u32 little-endian at p.
+(def- rd32 ((b str) (p i64)) -> i64
+  (fx+ (fx+ (byte b p) (fxshl (byte b (fx+ p 1)) 8)) (fx+ (fxshl (byte b (fx+ p 2)) 16) (fxshl (byte b (fx+ p 3)) 24))))
+
+;; b with byte i xor mask.
+(def- flip ((b str) (i i64) (mask i64)) -> str
+  (cat (sub b 0 i) (bytes-byte (fxxor (byte b i) mask)) (sub b (fx+ i 1) (len b))))
+
+;; b with bytes at i replaced by x.
+(def- splice ((b str) (i i64) (x str)) -> str
+  (cat (sub b 0 i) x (sub b (fx+ i (len x)) (len b))))
+
+;; b with byte i set to v and its CRC recomputed (a well-formed record whose fields may be invalid).
+(def- set-byte ((b str) (i i64) (v i64)) -> str
+  (recrc (splice b i (bytes-byte v))))
+
+;; b with its CRC recomputed over [0..124).
+(def- recrc ((b str)) -> str
+  (cat (sub b 0 124) (le32 (bytes-crc32c b 0 124))))
+
+;; u32 little-endian bytes.
+(def- le32 ((x i64)) -> str
+  (cat (bytes-byte (fxand x 255)) (bytes-byte (fxand (fxshr x 8) 255)) (bytes-byte (fxand (fxshr x 16) 255))
+       (bytes-byte (fxand (fxshr x 24) 255))))
+
+;; u64 little-endian bytes (0 <= x < 2^62).
+(def- le64 ((x i64)) -> str
+  (cat (le32 (fxand x 4294967295)) (le32 (fxshr x 32))))
+
+;; n copies of byte v.
+(def- fill ((v i64) (n i64)) -> str
+  (fill-acc v n ""))
+
+;; Accumulate fill.
+(def- fill-acc ((v i64) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (fill-acc v (fx- n 1) (cat acc (bytes-byte v)))))
+
+;; A record with the given sequences, flags, active slot and slot states and tries; a non-EMPTY slot gets a fixed
+;; release digest per slot (A 0x11.., B 0x22..), svn 1 and rel_seq 1.
+(def- rec ((bcb i64) (boot i64) (flags i64) (act i64) (sa i64) (ta i64) (sb i64) (tb i64)) -> ctl/BootControl
+  (ctl/make-bootcontrol flags bcb boot act sa ta sb tb (if (fx= sa 0) (fill 0 32) (fill 17 32)) (if (fx= sb 0) (fill 0 32) (fill 34 32))
+                        (if (fx= sa 0) 0 1) (if (fx= sb 0) 0 1) (if (fx= sa 0) 0 1) (if (fx= sb 0) 0 1)))
+
+;; The encoding of rec.
+(def- recw ((bcb i64) (boot i64) (flags i64) (act i64) (sa i64) (ta i64) (sb i64) (tb i64)) -> str
+  (ctl/bpk-aosc-encode (rec bcb boot flags act sa ta sb tb)))
+
+;; True when r decodes.
+(def- dec-ok-p ((w str)) -> bool
+  (res/ok-p (ctl/bpk-aosc-decode w)))
+
+;; True when two records encode identically.
+(def- same-p ((a ctl/BootControl) (b ctl/BootControl)) -> bool
+  (equal (ctl/bpk-aosc-encode a) (ctl/bpk-aosc-encode b)))
+
+;; A blank slot read.
+(def- blank () -> ctl/SlotRead
+  (ctl/make-slotread 0 ""))
+
+;; A data slot read.
+(def- data ((w str)) -> ctl/SlotRead
+  (ctl/make-slotread 1 w))
+
+;; An unreadable slot.
+(def- unreadable () -> ctl/SlotRead
+  (ctl/make-slotread 2 ""))
+
+;; A torn slot: the first 64 bytes of w then 0xFF (fails its CRC).
+(def- torn ((w str)) -> ctl/SlotRead
+  (ctl/make-slotread 1 (cat (sub w 0 64) (fill 255 64))))
+
+;; n blank slot reads.
+(def- blanks ((n i64)) -> (list ctl/SlotRead)
+  (if (fx<= n 0) nil (cons (blank) (blanks (fx- n 1)))))
+
+;; The simulated geometry: two 2,048-byte blocks of four 512-byte slots.
+(def- geom () -> ctl/BootGeom
+  (ctl/make-bootgeom 2048 512 4 0 2048))
+
+;; xs padded with blank reads (or cut) to the four slots of the geometry.
+(def- pad ((xs (list ctl/SlotRead))) -> (list ctl/SlotRead)
+  (pad-acc xs 4))
+
+;; The first n reads of xs, padded with blanks.
+(def- pad-acc ((xs (list ctl/SlotRead)) (n i64)) -> (list ctl/SlotRead)
+  (cond
+    ((fx<= n 0) nil)
+    ((null xs) (blanks n))
+    (t (cons (car xs) (pad-acc (cdr xs) (fx- n 1))))))
+
+;; The scan of a block's reads, padded to the geometry.
+(def- bscan ((xs (list ctl/SlotRead))) -> ctl/BlockScan
+  (ctl/bpk-block-scan (geom) (pad xs)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Appendix C items 10 and 18
+;; ---------------------------------------------------------------------------
+
+;; Item 10 (CRC 0x3091a2aa), item 18 (0xe9697372) and its successor (0x06b0bc52), located by their CRCs.
+(def- test-vectors ((bs (list str))) -> bool !io
+  (let* ((w10 (aosc-block bs 814850730)) (w18 (aosc-block bs 3916002162)) (ws (aosc-block bs 112245842))
+         (d10 (ctl/bpk-aosc-decode w10)) (d18 (ctl/bpk-aosc-decode w18)) (dsu (ctl/bpk-aosc-decode ws)))
+    (if (not (chk (and (res/ok-p d10) (res/ok-p d18) (res/ok-p dsu)) "Appendix C items 10 and 18 are present and decode" t))
+        nil
+      (let* ((r10 (res/ok-val d10)) (r18 (res/ok-val d18)) (aosu1 (ctl/bootcontrol-release-a r10))
+             (ea (ctl/make-envelope t aosu1 1 1 nil)) (eb (ctl/make-envelope nil (fill 0 32) 0 0 nil))
+             (rc (ctl/bpk-reset-record ea eb 1 1)) (st7 (ctl/bpk-publish-step7 (ctl/pub-record rc) 0 nil nil nil))
+             (mut (set-byte w18 6 0)))
+        (all-p
+         (list (chk (and (equal (ctl/bpk-aosc-encode r10) w10) (equal (ctl/bpk-aosc-encode r18) w18) (equal (ctl/bpk-aosc-encode (res/ok-val dsu)) ws))
+                    "items 10 and 18 re-encode byte for byte" t)
+               (chk (and (fx= (ctl/bpk-crc32c (sub w10 0 124)) 814850730) (fx= (ctl/bootcontrol-state-a r10) (ctl/BPK-ST-GOOD))
+                         (fx= (ctl/bootcontrol-tries-a r10) 3) (fx= (ctl/bootcontrol-state-b r10) (ctl/BPK-ST-EMPTY)))
+                    "item 10 is the demo record (slot A GOOD with 3 tries, slot B EMPTY)" t)
+               (chk (and (fx= (ctl/bootcontrol-flags r18) 8) (fx= (ctl/bootcontrol-bcb-seq r18) 2) (fx= (ctl/bootcontrol-boot-seq r18) 2))
+                    "item 18 carries flags 8 (bit 3 accepted), bcb_seq 2 and boot_seq 2" t)
+               (chk (and (fx= (ctl/pub-kind rc) (ctl/BPK-PUB-WRITE)) (equal (ctl/bpk-aosc-encode (ctl/pub-record rc)) w18))
+                    "R_c from the demo envelopes over item 10 (N = 1, boot_seq 1) equals item 18" t)
+               (chk (and (fx= (ctl/pub-kind st7) (ctl/BPK-PUB-WRITE)) (equal (ctl/bpk-aosc-encode (ctl/pub-record st7)) ws))
+                    "the same boot's step 7 publication choosing slot A equals the item 18 successor" t)
+               (chk (and (fx= (ctl/bpk-crc32c (sub mut 0 124)) 4122855328) (dec-ok-p mut)
+                         (not (same-p (res/ok-val (ctl/bpk-aosc-decode mut)) (ctl/pub-record rc)))
+                         (not (ctl/bpk-aosc-successor-p r18 (res/ok-val (ctl/bpk-aosc-decode mut)) nil))
+                         (not (ctl/bpk-aosc-successor-p r18 (res/ok-val (ctl/bpk-aosc-decode mut)) t)))
+                    "the flag-only mutation (crc32c 0xf5bdc7a0) decodes but is neither the reset record nor a successor of item 18" t)
+               (chk (and (ctl/bpk-aosc-successor-p r10 r18 t) (ctl/bpk-aosc-successor-p r18 (res/ok-val dsu) nil)
+                         (not (ctl/bpk-aosc-successor-p r18 (res/ok-val dsu) t)))
+                    "item 18 succeeds item 10 at a first publication and its successor follows within the boot" t)
+               (chk (not (dec-ok-p (flip w10 40 1))) "a flipped bit in AOSC bytes [0..124) fails its CRC (INVALID)" t)
+               (chk (test-dual-slot-fixture)
+                    "an independent both-slots-nonempty wire fixture (distinct SVNs, rel_seq_b > 2^32) decodes every field and re-encodes identically" t)))))))
+
+;; Independent hand-built wire fixture with both slots nonempty, distinct SVNs and release sequences (rel_seq_b > 2^32).
+(def- test-dual-slot-fixture () -> bool
+  (let* ((w (unhex (cat "414f534301000300070000000200000009000000010000000102030105000000"
+                        "1111111111111111111111111111111111111111111111111111111111111111"
+                        "2222222222222222222222222222222222222222222222222222222222222222"
+                        "44332211887766550a00000003000000785634120500000000000000d04cb362")))
+         (d (ctl/bpk-aosc-decode w)))
+    (and (res/ok-p d)
+         (let ((r (res/ok-val d)))
+           (and (fx= (ctl/bootcontrol-flags r) 3) (fx= (ctl/bootcontrol-bcb-seq r) 8589934599) (fx= (ctl/bootcontrol-boot-seq r) 4294967305)
+                (fx= (ctl/bootcontrol-active r) 1) (fx= (ctl/bootcontrol-state-a r) 2) (fx= (ctl/bootcontrol-tries-a r) 3)
+                (fx= (ctl/bootcontrol-state-b r) 1) (fx= (ctl/bootcontrol-tries-b r) 5) (equal (ctl/bootcontrol-release-a r) (fill 17 32))
+                (equal (ctl/bootcontrol-release-b r) (fill 34 32)) (fx= (ctl/bootcontrol-svn-a r) 287454020)
+                (fx= (ctl/bootcontrol-svn-b r) 1432778632) (fx= (ctl/bootcontrol-rel-seq-a r) 12884901898)
+                (fx= (ctl/bootcontrol-rel-seq-b r) 21780256376) (equal (ctl/bpk-aosc-encode r) w))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. The validity predicate, the successor rule and the ledgers
+;; ---------------------------------------------------------------------------
+
+;; Every field bound of Appendix B.7 on a re-CRCed record (each mutation is well formed, so only the predicate or the
+;; header check can refuse it).
+(def- test-predicate () -> bool !io
+  (let ((w (recw 5 4 0 1 2 3 1 2)) (e (recw 5 4 0 0 2 3 0 0)))
+    (all-p
+     (list (chk (and (dec-ok-p w) (dec-ok-p e)) "the base records decode" t)
+           (chk (and (dec-ok-p (set-byte w 6 15)) (not (dec-ok-p (set-byte w 6 16))) (not (dec-ok-p (set-byte w 7 1))))
+                "flags uses only bits 0 to 3" t)
+           (chk (and (not (dec-ok-p (recrc (splice w 8 (le64 0))))) (dec-ok-p (recrc (splice w 8 (le64 (ba/BA-MAX-ID)))))
+                     (not (dec-ok-p (recrc (splice w 8 (le64 (fx+ (ba/BA-MAX-ID) 1)))))))
+                "1 <= bcb_seq <= BA-MAX-ID" t)
+           (chk (and (not (dec-ok-p (recrc (splice w 16 (le64 0))))) (dec-ok-p (recrc (splice w 16 (le64 (ba/BA-MAX-ID)))))
+                     (not (dec-ok-p (recrc (splice w 16 (le64 (fx+ (ba/BA-MAX-ID) 1)))))))
+                "1 <= boot_seq <= BA-MAX-ID" t)
+           (chk (and (dec-ok-p (set-byte w 24 0)) (not (dec-ok-p (set-byte w 24 2)))) "active is 0 or 1" t)
+           (chk (and (dec-ok-p (set-byte w 25 3)) (not (dec-ok-p (set-byte w 25 4))) (dec-ok-p (set-byte w 26 7)) (not (dec-ok-p (set-byte w 26 8)))
+                     (not (dec-ok-p (set-byte w 27 4))) (not (dec-ok-p (set-byte w 28 8))))
+                "states are 0..3 and tries 0..7 on both slots" t)
+           (chk (and (not (dec-ok-p (set-byte e 28 1))) (not (dec-ok-p (set-byte e 64 1))) (not (dec-ok-p (recrc (splice e 100 (le32 1)))))
+                     (not (dec-ok-p (recrc (splice e 112 (le64 1))))))
+                "an EMPTY slot has zero tries, release, svn and rel_seq" t)
+           (chk (and (not (dec-ok-p (recrc (splice w 32 (fill 0 32))))) (not (dec-ok-p (recrc (splice w 96 (le32 0)))))
+                     (dec-ok-p (recrc (splice w 96 (le32 (ba/BA-MAX-U32))))) (not (dec-ok-p (recrc (splice w 104 (le64 0)))))
+                     (dec-ok-p (recrc (splice w 104 (le64 (ba/BA-MAX-ID))))) (not (dec-ok-p (recrc (splice w 104 (le64 (fx+ (ba/BA-MAX-ID) 1)))))))
+                "a non-EMPTY slot has a non-zero release, 1 <= svn <= BA-MAX-U32 and 1 <= rel_seq <= BA-MAX-ID" t)
+           (chk (and (not (dec-ok-p (set-byte w 29 1))) (not (dec-ok-p (set-byte w 31 1))) (not (dec-ok-p (set-byte w 120 1)))
+                     (not (dec-ok-p (set-byte w 123 1))))
+                "every reserved byte is zero" t)
+           (chk (and (not (dec-ok-p (recrc (splice w 0 "AOSD")))) (not (dec-ok-p (set-byte w 4 2))) (not (dec-ok-p (set-byte w 5 1)))
+                     (not (dec-ok-p (sub w 0 127))) (not (dec-ok-p (cat w (bytes-byte 0)))))
+                "magic, version and the 128-byte length are exact" t)))))
+
+;; The successor rule and both ledgers at their boundaries.
+(def- test-ledgers () -> bool !io
+  (let* ((m (ba/BA-MAX-ID)) (o (rec 7 9 0 0 2 3 0 0)))
+    (all-p
+     (list (chk (and (ctl/bpk-aosc-successor-p o (rec 8 10 0 0 2 2 0 0) t) (ctl/bpk-aosc-successor-p o (rec 8 9 0 0 2 2 0 0) nil)
+                     (not (ctl/bpk-aosc-successor-p o (rec 8 9 0 0 2 2 0 0) t)) (not (ctl/bpk-aosc-successor-p o (rec 9 10 0 0 2 2 0 0) t)))
+                "bcb_seq advances by one; boot_seq advances only at the boot's first publication" t)
+           (chk (and (ctl/bpk-aosc-successor-p (rec 3 m 0 0 2 3 0 0) (rec 4 m 0 0 2 3 0 0) t)
+                     (not (ctl/bpk-aosc-successor-p (rec m 3 0 0 2 3 0 0) (rec m 4 0 0 2 3 0 0) t)))
+                "boot_seq saturates at BA-MAX-ID and no record succeeds bcb_seq BA-MAX-ID" t)
+           (chk (and (ctl/bpk-ledger-ok-p (fx- m 11) 1 7 1) (not (ctl/bpk-ledger-ok-p (fx- m 10) 1 7 1))
+                     (ctl/bpk-ledger-ok-p (fx- m 4) 1 2 0) (not (ctl/bpk-ledger-ok-p (fx- m 3) 1 2 0))
+                     (ctl/bpk-ledger-ok-p (fx- m 6) 2 2 0) (not (ctl/bpk-ledger-ok-p 0 3 0 0)) (not (ctl/bpk-ledger-ok-p 0 1 8 0))
+                     (not (ctl/bpk-ledger-ok-p 0 1 1 2)) (not (ctl/bpk-ledger-ok-p -1 1 1 0)))
+                "the W3 ledger n + p + t + 1 + 2r <= BA-MAX-ID at its boundary, with p <= 2, t <= 7 and r <= 1" t)
+           (chk (and (ctl/bpk-remaining-ledger-ok-p (fx- m 2) 0 0) (not (ctl/bpk-remaining-ledger-ok-p (fx- m 1) 0 0))
+                     (ctl/bpk-remaining-ledger-ok-p (fx- m 11) 7 1) (not (ctl/bpk-remaining-ledger-ok-p (fx- m 10) 7 1)))
+                "the remaining ledger n + 1 + o + 1 + 2r <= BA-MAX-ID at its boundary" t)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Classification and the selection table
+;; ---------------------------------------------------------------------------
+
+;; The selection over two blocks of slot reads (each padded to the geometry).
+(def- sel ((b0 (list ctl/SlotRead)) (b1 (list ctl/SlotRead))) -> ctl/Selection
+  (ctl/bpk-select (bscan b0) (bscan b1)))
+
+;; True when s has row, outcome, block and reset as given, and (when block >= 0) selects record r.
+(def- sel-is-p ((s0 ctl/Selection) (row i64) (outcome i64) (blk i64) (reset bool) (r ctl/BootControl)) -> bool
+  (and (fx= (ctl/selection-row s0) row) (fx= (ctl/selection-outcome s0) outcome) (fx= (ctl/selection-block s0) blk)
+       (eq (ctl/selection-reset s0) reset) (or (fx< blk 0) (same-p (ctl/selection-record s0) r))))
+
+;; Slot and block classes.
+(def- test-classes () -> bool !io
+  (let* ((w5 (recw 5 3 0 0 2 3 0 0)) (w6 (recw 6 3 0 0 2 2 0 0)) (w6b (recw 6 3 0 1 2 2 2 3)) (g (geom)))
+    (all-p
+     (list (chk (and (fx= (car (ctl/bpk-slot-class (blank))) (ctl/BPK-SL-BLANK)) (fx= (car (ctl/bpk-slot-class (data w5))) (ctl/BPK-SL-VALID))
+                     (fx= (car (ctl/bpk-slot-class (torn w5))) (ctl/BPK-SL-INVALID)) (fx= (car (ctl/bpk-slot-class (unreadable))) (ctl/BPK-SL-UNKNOWN))
+                     (fx= (car (ctl/bpk-slot-class (data (fill 255 128)))) (ctl/BPK-SL-INVALID)))
+                "slots classify BLANK, VALID, INVALID (torn or erased-looking without a blank certificate) and UNKNOWN" t)
+           (chk (fx= (ctl/blockscan-class (bscan (blanks 4))) (ctl/BPK-BK-BLANK)) "an all-blank block is BLANK" t)
+           (chk (let ((b (bscan (list (data w5) (data w6) (torn w6) (blank)))))
+                  (and (fx= (ctl/blockscan-class b) (ctl/BPK-BK-VALID)) (same-p (ctl/blockscan-record b) (rec 6 3 0 0 2 2 0 0))
+                       (fx= (ctl/blockscan-high b) 6)))
+                "a block is VALID at its highest sequence whatever torn slots trail it" t)
+           (chk (fx= (ctl/blockscan-class (bscan (list (data w6) (data w6)))) (ctl/BPK-BK-VALID)) "identical duplicates at the highest sequence count as one" t)
+           (chk (let ((b (bscan (list (data w5) (data w6) (data w6b)))))
+                  (and (fx= (ctl/blockscan-class b) (ctl/BPK-BK-CONFLICT)) (fx= (ctl/blockscan-high b) 6)))
+                "two different VALID records at the highest sequence are CONFLICT" t)
+           (chk (fx= (ctl/blockscan-class (bscan (list (data w6) (data w6b) (data (recw 7 3 0 0 2 1 0 0))))) (ctl/BPK-BK-VALID))
+                "a conflict below the highest sequence does not make the block CONFLICT" t)
+           (chk (fx= (ctl/blockscan-class (bscan (list (torn w5)))) (ctl/BPK-BK-NOVALID)) "a readable, non-blank block without a VALID slot is NOVALID" t)
+           (chk (fx= (ctl/blockscan-class (bscan (list (data w5) (unreadable)))) (ctl/BPK-BK-UNKNOWN)) "any UNKNOWN slot makes the block UNKNOWN" t)
+           (chk (and (fx= (ctl/blockscan-class (ctl/bpk-block-scan g (list (data w6) (blank) (blank)))) (ctl/BPK-BK-UNKNOWN))
+                     (fx= (ctl/blockscan-class (ctl/bpk-block-scan g (list (data w6) (blank) (blank) (blank) (blank)))) (ctl/BPK-BK-UNKNOWN))
+                     (fx= (ctl/blockscan-class (ctl/bpk-block-scan g nil)) (ctl/BPK-BK-UNKNOWN))
+                     (fx= (ctl/blockscan-class (ctl/bpk-block-scan (ctl/make-bootgeom 2048 64 4 0 2048) (blanks 4))) (ctl/BPK-BK-UNKNOWN)))
+                "an incomplete or overlong scan (not one read per slot), or an unusable geometry, classifies UNKNOWN" t)
+           (chk (fx= (ctl/blockscan-high-boot (bscan (list (data (recw 5 9 0 0 2 3 0 0)) (data w6)))) 9)
+                "the scan keeps the highest VALID boot_seq of the block" t)
+           (chk (and (equal (ctl/bpk-scan-sig g (pad (list (data w5) (data w6)))) (ctl/bpk-scan-sig g (pad (list (data w5) (data w6)))))
+                     (not (equal (ctl/bpk-scan-sig g (pad (list (data w6)))) (ctl/bpk-scan-sig g (pad (list (data w5) (data w6))))))
+                     (not (equal (ctl/bpk-scan-sig g (pad (list (data w6)))) (ctl/bpk-scan-sig g (pad (list (data (recw 6 3 0 0 2 1 0 0)))))))
+                     (not (equal (ctl/bpk-scan-sig g (pad (list (data w6)))) (ctl/bpk-scan-sig g (pad (list (data w6) (torn w6)))))))
+                "a scan signature distinguishes another record, a moved or added copy and a slot that turned INVALID, at one class and sequence" t)))))
+
+;; Every row of the selection table, the bit-2 trigger and the predecessor check.
+(def- test-select () -> bool !io
+  (let* ((r5 (rec 5 3 0 0 2 3 0 0)) (r6 (rec 6 3 0 0 2 2 0 0)) (r6b (rec 6 3 0 1 2 2 2 3)) (rq (rec 6 3 4 0 2 2 0 0))
+         (w5 (ctl/bpk-aosc-encode r5)) (w6 (ctl/bpk-aosc-encode r6)) (w6b (ctl/bpk-aosc-encode r6b)) (wq (ctl/bpk-aosc-encode rq))
+         (b6 (list (data w5) (data w6))) (b6b (list (data w5) (data w6b))) (bc (list (data w6) (data w6b))) (bu (list (data w6) (unreadable)))
+         (n (ctl/bpk-no-record)))
+    (all-p
+     (list (chk (sel-is-p (sel bu b6) 1 (ctl/BPK-SEL-RESTRICTED) 1 nil r6) "row 1: block 0 UNKNOWN routes by block 1's record, restricted" t)
+           (chk (sel-is-p (sel b6 bu) 1 (ctl/BPK-SEL-RESTRICTED) 0 nil r6) "row 1: block 1 UNKNOWN routes by block 0's record" t)
+           (chk (sel-is-p (sel bu (list (unreadable))) 1 (ctl/BPK-SEL-RESTRICTED) -1 nil n) "row 1: both UNKNOWN routes to recovery only" t)
+           (chk (sel-is-p (sel bu (list (data wq))) 1 (ctl/BPK-SEL-RESTRICTED) 1 nil rq) "row 1 overrides the bit-2 trigger" t)
+           (chk (and (sel-is-p (sel bc b6) 2 (ctl/BPK-SEL-RESET-CONFLICT) -1 t n) (sel-is-p (sel b6 bc) 2 (ctl/BPK-SEL-RESET-CONFLICT) -1 t n)
+                     (sel-is-p (sel bc bc) 2 (ctl/BPK-SEL-RESET-CONFLICT) -1 t n))
+                "row 2: a CONFLICT at H in either or both blocks resets" t)
+           (chk (sel-is-p (sel b6 (list (data w6))) 3 (ctl/BPK-SEL-DURABLE-DUAL) 2 nil r6) "row 3: identical records are DURABLE-DUAL" t)
+           (chk (sel-is-p (sel b6 b6b) 4 (ctl/BPK-SEL-RESET-CONFLICT) -1 t n) "row 4: different records at one sequence reset" t)
+           (chk (and (sel-is-p (sel b6 (list (data w5))) 5 (ctl/BPK-SEL-DURABLE-SINGLE) 0 nil r6)
+                     (sel-is-p (sel (list (data w5)) b6) 5 (ctl/BPK-SEL-DURABLE-SINGLE) 1 nil r6))
+                "row 5: different sequences select the record at H in either block" t)
+           (chk (and (sel-is-p (sel b6 (blanks 4)) 6 (ctl/BPK-SEL-DURABLE-SINGLE) 0 nil r6)
+                     (sel-is-p (sel (list (torn w6)) b6) 6 (ctl/BPK-SEL-DURABLE-SINGLE) 1 nil r6)
+                     (sel-is-p (sel (list (data w5) (data (recw 5 3 0 1 2 3 2 1))) (list (data w6) (torn w6))) 6 (ctl/BPK-SEL-DURABLE-SINGLE) 1 nil r6))
+                "row 6: one VALID block beside a BLANK, NOVALID or lower CONFLICT block, whatever torn slots trail it" t)
+           (chk (and (sel-is-p (sel (blanks 4) (blanks 4)) 7 (ctl/BPK-SEL-RESET-NO-SELECTION) -1 t n)
+                     (sel-is-p (sel (list (torn w5)) (blanks 4)) 7 (ctl/BPK-SEL-RESET-NO-SELECTION) -1 t n))
+                "row 7: no VALID block resets" t)
+           (chk (and (sel-is-p (sel (list (data wq)) (list (data wq))) 3 (ctl/BPK-SEL-DURABLE-DUAL) 2 t rq)
+                     (sel-is-p (sel (list (data wq)) (blanks 4)) 6 (ctl/BPK-SEL-DURABLE-SINGLE) 0 t rq))
+                "a selected record with flags bit 2 also runs BCB-RESET" t)
+           (chk (and (fx= (ctl/selection-high (sel b6 (list (data (recw 9 4 0 0 2 1 0 0)) (data (recw 9 4 0 1 2 1 2 1))))) 9)
+                     (fx= (ctl/selection-high-boot (sel b6 (list (data (recw 2 8 0 0 2 1 0 0))))) 8))
+                "H and the highest boot_seq span both blocks, a CONFLICT block included" t)
+           (chk (and (ctl/bpk-predecessor-ok-p (sel b6 (blanks 4)) r6) (not (ctl/bpk-predecessor-ok-p (sel b6 (blanks 4)) r5))
+                     (not (ctl/bpk-predecessor-ok-p (sel bu b6) r6)) (ctl/bpk-predecessor-ok-p (sel (list (data wq)) (blanks 4)) rq)
+                     (not (ctl/bpk-predecessor-ok-p (sel bc b6) r6)))
+                "the pre-publication check needs exactly the expected predecessor outside row 1 (a bit-2 record included)" t)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Record transitions
+;; ---------------------------------------------------------------------------
+
+;; True when p writes a record equal to r.
+(def- writes-p ((p ctl/Pub) (r ctl/BootControl)) -> bool
+  (and (fx= (ctl/pub-kind p) (ctl/BPK-PUB-WRITE)) (same-p (ctl/pub-record p) r)))
+
+;; True when p has kind k.
+(def- kind-p ((p ctl/Pub) (k i64)) -> bool
+  (fx= (ctl/pub-kind p) k))
+
+;; The reset record.
+(def- test-reset-record () -> bool !io
+  (let* ((m (ba/BA-MAX-ID)) (ea (ctl/make-envelope t (fill 17 32) 1 1 nil)) (eb (ctl/make-envelope t (fill 34 32) 1 1 nil))
+         (en (ctl/make-envelope nil (fill 51 32) 9 9 nil)) (er (ctl/make-envelope t (fill 34 32) 1 1 t)))
+    (all-p
+     (list (chk (and (writes-p (ctl/bpk-reset-record ea eb 4 7) (rec 5 8 8 0 1 1 1 1))
+                     (writes-p (ctl/bpk-reset-record ea (ctl/make-envelope t (fill 34 32) 2 1 nil) 4 7)
+                               (ctl/make-bootcontrol 8 5 8 1 1 1 1 1 (fill 17 32) (fill 34 32) 1 2 1 1))
+                     (writes-p (ctl/bpk-reset-record ea (ctl/make-envelope t (fill 34 32) 1 2 nil) 4 7)
+                               (ctl/make-bootcontrol 8 5 8 1 1 1 1 1 (fill 17 32) (fill 34 32) 1 1 1 2))
+                     (writes-p (ctl/bpk-reset-record en eb 0 0) (rec 1 1 8 1 0 0 1 1)) (writes-p (ctl/bpk-reset-record en en 0 0) (rec 1 1 8 0 0 0 0 0)))
+                "R_c: admissible slots PENDING with one try, the higher (svn, release_seq) active (ties to A, 0 when none)" t)
+           (chk (and (writes-p (ctl/bpk-reset-record ea en 3 m) (rec 4 m 8 0 1 1 0 0)) (kind-p (ctl/bpk-reset-record ea eb (fx- m 4) 1) (ctl/BPK-PUB-WRITE))
+                     (kind-p (ctl/bpk-reset-record ea eb (fx- m 3) 1) (ctl/BPK-PUB-REFUSED)) (kind-p (ctl/bpk-reset-record ea er (fx- m 6) 1) (ctl/BPK-PUB-WRITE))
+                     (kind-p (ctl/bpk-reset-record ea er (fx- m 5) 1) (ctl/BPK-PUB-REFUSED))
+                     (kind-p (ctl/bpk-reset-record en er (fx- m 5) 1) (ctl/BPK-PUB-WRITE)) (kind-p (ctl/bpk-reset-record en er (fx- m 4) 1) (ctl/BPK-PUB-REFUSED)))
+                "R_c saturates boot_seq and is refused when the ledger N + 2 + a + 2r does not fit (the exhausted path)" t)
+           (chk (and (kind-p (ctl/bpk-reset-record (ctl/make-envelope t (fill 0 32) 1 1 nil) eb 4 7) (ctl/BPK-PUB-INVALID))
+                     (kind-p (ctl/bpk-reset-record ea (ctl/make-envelope t (fill 34 31) 1 1 nil) 4 7) (ctl/BPK-PUB-INVALID))
+                     (kind-p (ctl/bpk-reset-record (ctl/make-envelope t (fill 17 32) 0 1 nil) eb 4 7) (ctl/BPK-PUB-INVALID))
+                     (kind-p (ctl/bpk-reset-record ea (ctl/make-envelope t (fill 34 32) 1 0 nil) 4 7) (ctl/BPK-PUB-INVALID))
+                     (kind-p (ctl/bpk-reset-record ea eb -1 7) (ctl/BPK-PUB-INVALID)) (kind-p (ctl/bpk-reset-record ea eb 4 (fx+ m 1)) (ctl/BPK-PUB-INVALID))
+                     (kind-p (ctl/bpk-reset-record (ctl/make-envelope nil (fill 0 31) 0 0 nil) eb 4 7) (ctl/BPK-PUB-WRITE)))
+                "a malformed admitting envelope or an out-of-range N or boot_seq is invalid input, distinct from exhaustion" t)))))
+
+;; Step 7 and the kernel steps.
+(def- test-steps () -> bool !io
+  (let* ((m (ba/BA-MAX-ID)) (g (rec 5 3 8 0 2 3 1 2)) (g0 (rec 5 3 0 0 2 3 1 2)) (e0 (rec 5 3 0 0 2 3 0 0)))
+    (all-p
+     (list (chk (and (writes-p (ctl/bpk-publish-step7 g 0 nil nil t) (rec 6 4 0 0 2 2 1 2)) (writes-p (ctl/bpk-publish-step7 g 1 nil nil nil) (rec 6 3 0 1 2 3 1 1))
+                     (writes-p (ctl/bpk-publish-step7 g 0 nil t t) (rec 6 4 0 0 2 2 3 2)) (writes-p (ctl/bpk-publish-step7 g 2 nil t t) (rec 6 4 0 0 2 3 3 2))
+                     (writes-p (ctl/bpk-publish-step7 g 4 nil nil t) (rec 6 4 0 0 2 3 1 2)))
+                "step 7 decrements the chosen slot, marks root-7 slots BAD and clears bit 3 (recovery and HALT only mark)" t)
+           (chk (and (kind-p (ctl/bpk-publish-step7 g0 3 nil nil t) (ctl/BPK-PUB-NOOP)) (kind-p (ctl/bpk-publish-step7 (rec 5 3 0 0 2 0 1 2) 0 nil nil t) (ctl/BPK-PUB-REFUSED))
+                     (kind-p (ctl/bpk-publish-step7 g 1 nil t t) (ctl/BPK-PUB-REFUSED)) (kind-p (ctl/bpk-publish-step7 (rec m 3 0 0 2 3 1 2) 0 nil nil t) (ctl/BPK-PUB-REFUSED)))
+                "step 7 is a no-op when nothing changes and refuses a choice without tries, a BAD choice and bcb_seq BA-MAX-ID" t)
+           (chk (and (kind-p (ctl/bpk-publish-step7 g 5 nil nil t) (ctl/BPK-PUB-INVALID)) (kind-p (ctl/bpk-publish-step7 g 0 t nil t) (ctl/BPK-PUB-INVALID))
+                     (kind-p (ctl/bpk-publish-step7 e0 0 nil t t) (ctl/BPK-PUB-INVALID)))
+                "step 7 treats an unknown choice and a root-7 flag on a slot that is not PENDING as invalid input" t)
+           (chk (and (writes-p (ctl/bpk-pub-w1-clear g0 1 t) (rec 6 4 0 0 2 3 0 0)) (kind-p (ctl/bpk-pub-w1-clear e0 1 t) (ctl/BPK-PUB-NOOP))
+                     (writes-p (ctl/bpk-pub-w1-clear g 1 nil) (rec 6 3 0 0 2 3 0 0)) (kind-p (ctl/bpk-pub-w1-clear (rec 5 3 8 0 2 3 0 0) 1 t) (ctl/BPK-PUB-NOOP))
+                     (kind-p (ctl/bpk-pub-w1-clear g0 2 t) (ctl/BPK-PUB-INVALID)))
+                "W1 clears the target and bit 3; an already EMPTY target is a no-op even with bit 3 set" t)
+           (chk (and (writes-p (ctl/bpk-pub-w3-arm e0 1 (fill 34 32) 1 1 3 nil t) (rec 6 4 0 1 2 3 1 3))
+                     (kind-p (ctl/bpk-pub-w3-arm (rec (fx- m 5) 3 0 0 2 3 0 0) 1 (fill 34 32) 1 1 3 nil t) (ctl/BPK-PUB-WRITE))
+                     (kind-p (ctl/bpk-pub-w3-arm (rec (fx- m 4) 3 0 0 2 3 0 0) 1 (fill 34 32) 1 1 3 nil t) (ctl/BPK-PUB-REFUSED))
+                     (kind-p (ctl/bpk-pub-w3-arm (rec (fx- m 7) 3 0 0 2 3 0 0) 1 (fill 34 32) 1 1 3 t t) (ctl/BPK-PUB-WRITE))
+                     (kind-p (ctl/bpk-pub-w3-arm (rec (fx- m 6) 3 0 0 2 3 0 0) 1 (fill 34 32) 1 1 3 t t) (ctl/BPK-PUB-REFUSED)))
+                "W3 arms the EMPTY peer PENDING with max_tries, active = target, only within the ledger" t)
+           (chk (and (kind-p (ctl/bpk-pub-w3-arm e0 0 (fill 17 32) 1 1 3 nil t) (ctl/BPK-PUB-REFUSED))
+                     (kind-p (ctl/bpk-pub-w3-arm g0 1 (fill 34 32) 1 1 3 nil t) (ctl/BPK-PUB-REFUSED))
+                     (kind-p (ctl/bpk-pub-w3-arm (rec m 3 0 1 2 3 1 3) 1 (fill 34 32) 1 1 3 nil t) (ctl/BPK-PUB-NOOP))
+                     (kind-p (ctl/bpk-pub-w3-arm e0 1 (fill 34 32) 1 1 8 nil t) (ctl/BPK-PUB-INVALID))
+                     (kind-p (ctl/bpk-pub-w3-arm e0 1 (fill 0 32) 1 1 3 nil t) (ctl/BPK-PUB-INVALID))
+                     (kind-p (ctl/bpk-pub-w3-arm e0 1 (fill 34 32) 4294967297 1 3 nil t) (ctl/BPK-PUB-INVALID))
+                     (kind-p (ctl/bpk-pub-w3-arm (rec 5 3 0 0 2 3 1 3) 1 (fill 34 32) 4294967297 1 3 nil t) (ctl/BPK-PUB-INVALID)))
+                "W3 refuses the active or a non-EMPTY target, is a no-op for the identical arming (before the ledger) and never aliases an out-of-range field" t)
+           (chk (and (writes-p (ctl/bpk-pub-c2-confirm (rec 5 3 0 1 2 3 1 2) 1 3 t) (rec 6 4 0 1 2 3 2 3))
+                     (kind-p (ctl/bpk-pub-c2-confirm e0 0 3 t) (ctl/BPK-PUB-NOOP)) (writes-p (ctl/bpk-pub-c2-confirm (rec 5 3 0 0 2 1 0 0) 0 3 nil) (rec 6 3 0 0 2 3 0 0))
+                     (kind-p (ctl/bpk-pub-c2-confirm (rec 5 3 0 0 3 1 0 0) 0 3 t) (ctl/BPK-PUB-REFUSED)) (kind-p (ctl/bpk-pub-c2-confirm e0 1 3 t) (ctl/BPK-PUB-REFUSED))
+                     (kind-p (ctl/bpk-pub-c2-confirm g0 1 3 t) (ctl/BPK-PUB-REFUSED)))
+                "C2 makes the active running slot GOOD with max_tries (a refresh of a GOOD slot; no-op when unchanged; any other slot refused)" t)
+           (chk (and (writes-p (ctl/bpk-pub-c5-retire g0 1 t t) (rec 6 4 0 0 2 3 0 0)) (kind-p (ctl/bpk-pub-c5-retire g0 1 nil t) (ctl/BPK-PUB-REFUSED))
+                     (kind-p (ctl/bpk-pub-c5-retire g0 0 t t) (ctl/BPK-PUB-REFUSED)))
+                "C5 retires the peer only on a proven failure, never the active slot" t)
+           (chk (kind-p (ctl/bpk-pub-w3-arm (rec 5 3 0 1 2 3 0 0) 1 (fill 34 32) 1 1 3 nil t) (ctl/BPK-PUB-REFUSED))
+                "W3 never arms the active slot, even an EMPTY one" t)
+           (chk (and (kind-p (ctl/bpk-pub-w1-clear g0 0 t) (ctl/BPK-PUB-REFUSED)) (kind-p (ctl/bpk-pub-w1-clear (rec 5 3 0 1 2 3 0 0) 1 t) (ctl/BPK-PUB-REFUSED)))
+                "W1 never clears the active (running) slot, EMPTY or not" t)
+           (chk (and (kind-p (ctl/bpk-pub-w3-arm (rec 5 3 0 0 1 3 0 0) 1 (fill 34 32) 1 1 3 nil t) (ctl/BPK-PUB-REFUSED))
+                     (kind-p (ctl/bpk-pub-w3-arm (rec 5 3 0 0 3 3 0 0) 1 (fill 34 32) 1 1 3 nil t) (ctl/BPK-PUB-REFUSED)))
+                "W3 needs a GOOD running slot" t)
+           (chk (let ((q (rec 5 3 4 0 2 3 1 2)))
+                  (and (kind-p (ctl/bpk-publish-step7 q 0 nil nil t) (ctl/BPK-PUB-INVALID)) (kind-p (ctl/bpk-pub-w1-clear q 1 t) (ctl/BPK-PUB-INVALID))
+                       (kind-p (ctl/bpk-pub-w3-arm (rec 5 3 4 0 2 3 0 0) 1 (fill 34 32) 1 1 3 nil t) (ctl/BPK-PUB-INVALID))
+                       (kind-p (ctl/bpk-pub-c2-confirm q 0 3 t) (ctl/BPK-PUB-INVALID)) (kind-p (ctl/bpk-pub-c5-retire q 1 t t) (ctl/BPK-PUB-INVALID))))
+                "a bit-2 predecessor (BCB-RESET pending) cannot precede any ordinary publication" t)
+           (chk (let ((z (rec 0 3 0 0 2 0 0 0)))
+                  (and (kind-p (ctl/bpk-pub-w1-clear z 1 t) (ctl/BPK-PUB-INVALID)) (kind-p (ctl/bpk-pub-c2-confirm z 1 3 t) (ctl/BPK-PUB-INVALID))
+                       (kind-p (ctl/bpk-pub-c5-retire z 0 nil t) (ctl/BPK-PUB-INVALID)) (kind-p (ctl/bpk-publish-step7 z 0 nil nil t) (ctl/BPK-PUB-INVALID))
+                       (not (ctl/bpk-aosc-successor-p z (rec 1 4 0 0 2 0 0 0) t)) (not (ctl/bpk-aosc-successor-p (rec 1 3 0 0 2 0 0 0) (ctl/bpk-no-record) t))))
+                "an invalid predecessor is invalid input before any no-op or precondition rule, and never has a successor" t)
+           (chk (and (kind-p (ctl/bpk-pub-w1-clear (rec 0 3 0 0 2 3 1 2) 1 t) (ctl/BPK-PUB-INVALID))
+                     (kind-p (ctl/bpk-pub-c2-confirm (rec 5 0 0 0 2 1 0 0) 0 3 t) (ctl/BPK-PUB-INVALID))
+                     (kind-p (ctl/bpk-publish-step7 (rec 5 3 0 0 2 3 1 (fx+ 7 1)) 0 nil nil t) (ctl/BPK-PUB-INVALID)))
+                "a transition over an invalid predecessor is invalid input, never a write" t)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. The dual-mirror plans on a simulated medium with a volatile write cache
+;; ---------------------------------------------------------------------------
+
+;; One unflushed write: block, slot and bytes.
+(struct Pend (blk i64) (slot i64) (bytes str))
+
+;; A simulated medium: the durable slot contents of both blocks and the pending (unflushed) writes, newest first.
+(struct Medium (b0 (list ctl/SlotRead)) (b1 (list ctl/SlotRead)) (pend (list Pend)))
+
+;; A medium without pending writes.
+(def- med ((b0 (list ctl/SlotRead)) (b1 (list ctl/SlotRead))) -> Medium
+  (make-medium (pad b0) (pad b1) nil))
+
+;; xs with element i replaced by v.
+(def- set-at ((xs (list ctl/SlotRead)) (i i64) (v ctl/SlotRead)) -> (list ctl/SlotRead)
+  (cond
+    ((null xs) nil)
+    ((fx= i 0) (cons v (cdr xs)))
+    (t (cons (car xs) (set-at (cdr xs) (fx- i 1) v)))))
+
+;; Slot i of xs (an unreadable slot beyond the end).
+(def- at-slot ((xs (list ctl/SlotRead)) (i i64)) -> ctl/SlotRead
+  (cond
+    ((null xs) (unreadable))
+    ((fx= i 0) (car xs))
+    (t (at-slot (cdr xs) (fx- i 1)))))
+
+;; True when every slot is blank.
+(def- all-blank-p ((xs (list ctl/SlotRead))) -> bool
+  (or (null xs) (and (fx= (ctl/slotread-status (car xs)) 0) (all-blank-p (cdr xs)))))
+
+;; The durable reads of block b.
+(def- dur ((m Medium) (b i64)) -> (list ctl/SlotRead)
+  (if (fx= b 0) (medium-b0 m) (medium-b1 m)))
+
+;; m with block b's durable reads replaced.
+(def- with-dur ((m Medium) (b i64) (xs (list ctl/SlotRead))) -> Medium
+  (if (fx= b 0) (make-medium xs (medium-b1 m) (medium-pend m)) (make-medium (medium-b0 m) xs (medium-pend m))))
+
+;; xs with the pending writes of block b applied (oldest first).
+(def- apply-pend ((xs (list ctl/SlotRead)) (ps (list Pend)) (b i64)) -> (list ctl/SlotRead)
+  (cond
+    ((null ps) xs)
+    ((fx= (pend-blk (car ps)) b) (set-at (apply-pend xs (cdr ps) b) (pend-slot (car ps)) (data (pend-bytes (car ps)))))
+    (t (apply-pend xs (cdr ps) b))))
+
+;; What a read of block b sees: the durable state with the cache applied.
+(def- view ((m Medium) (b i64)) -> (list ctl/SlotRead)
+  (apply-pend (dur m b) (medium-pend m) b))
+
+;; The medium after a flush: every pending write durable.
+(def- flushed ((m Medium)) -> Medium
+  (make-medium (view m 0) (view m 1) nil))
+
+;; The medium after power loss: the cache drained to the media, or dropped.
+(def- crash ((m Medium) (drain bool)) -> Medium
+  (if drain (flushed m) (make-medium (medium-b0 m) (medium-b1 m) nil)))
+
+;; Pending writes selected by bitmask mask (bit 0 = newest, bit 1 = next, ...).
+(def- select-pend ((ps (list Pend)) (mask i64)) -> (list Pend)
+  (cond
+    ((or (null ps) (fx= mask 0)) nil)
+    ((fx= (fxand mask 1) 1) (cons (car ps) (select-pend (cdr ps) (fxshr mask 1))))
+    (t (select-pend (cdr ps) (fxshr mask 1)))))
+
+;; The medium after power loss draining the pending-write subset selected by mask (0 drops all, (1<<k)-1 drains all).
+(def- crash-mask ((m Medium) (mask i64)) -> Medium
+  (let ((kept (select-pend (medium-pend m) mask)))
+    (make-medium (apply-pend (medium-b0 m) kept 0) (apply-pend (medium-b1 m) kept 1) nil)))
+
+;; The pending writes not to block b.
+(def- drop-pend ((ps (list Pend)) (b i64)) -> (list Pend)
+  (cond
+    ((null ps) nil)
+    ((fx= (pend-blk (car ps)) b) (drop-pend (cdr ps) b))
+    (t (cons (car ps) (drop-pend (cdr ps) b)))))
+
+;; The block and slot index of byte offset off.
+(def- locate ((g ctl/BootGeom) (off i64)) -> (pair i64 i64)
+  (if (fx>= off (ctl/bootgeom-off1 g))
+      (cons 1 (fx/ (fx- off (ctl/bootgeom-off1 g)) (ctl/bootgeom-stride g)))
+    (cons 0 (fx/ (fx- off (ctl/bootgeom-off0 g)) (ctl/bootgeom-stride g)))))
+
+;; The scan signature of block b as the medium reads now.
+(def- view-sig ((g ctl/BootGeom) (m Medium) (b i64)) -> str
+  (ctl/bpk-scan-sig g (view m b)))
+
+;; The effect of op o on m when it succeeds: (ok . medium).
+(def- apply-op ((g ctl/BootGeom) (m Medium) (o ctl/BootOp)) -> (pair bool Medium)
+  (let* ((k (ctl/bootop-kind o)) (loc (locate g (ctl/bootop-off o))) (b (car loc)) (i (cdr loc)) (v (view m b)))
+    (cond
+      ((fx= k (ctl/BPK-OP-ERASE)) (cons t (make-medium (if (fx= b 0) (blanks 4) (medium-b0 m)) (if (fx= b 1) (blanks 4) (medium-b1 m)) (drop-pend (medium-pend m) b))))
+      ((fx= k (ctl/BPK-OP-WRITE))
+       (if (fx= (ctl/slotread-status (at-slot v i)) 0) (cons t (make-medium (medium-b0 m) (medium-b1 m) (cons (make-pend b i (ctl/bootop-bytes o)) (medium-pend m)))) (cons nil m)))
+      ((fx= k (ctl/BPK-OP-FLUSH)) (cons t (flushed m)))
+      ((fx= k (ctl/BPK-OP-READBACK))
+       (cons (and (fx= (ctl/slotread-status (at-slot v i)) 1) (equal (ctl/slotread-bytes (at-slot v i)) (ctl/bootop-bytes o))) m))
+      ((fx= k (ctl/BPK-OP-BLANK)) (cons (all-blank-p v) m))
+      ((fx= k (ctl/BPK-OP-BLANK-SLOT)) (cons (fx= (ctl/slotread-status (at-slot v i)) 0) m))
+      ((fx= k (ctl/BPK-OP-SCAN)) (cons (and (equal (view-sig g m 0) (ctl/bootop-sig0 o)) (equal (view-sig g m 1) (ctl/bootop-sig1 o))) m))
+      (t (cons nil m)))))
+
+;; A block of n slots after a torn erase: alt nil keeps the first half blank and the rest erased-looking garbage; alt t
+;; blanks the even slots and keeps the odd slots' old contents (old records may survive anywhere).
+(def- torn-erase ((xs (list ctl/SlotRead)) (i i64) (n i64) (alt bool)) -> (list ctl/SlotRead)
+  (cond
+    ((null xs) nil)
+    (alt (cons (if (fx= (fxand i 1) 0) (blank) (car xs)) (torn-erase (cdr xs) (fx+ i 1) n alt)))
+    (t (cons (if (fx< i (fxshr n 1)) (blank) (data (fill 255 128))) (torn-erase (cdr xs) (fx+ i 1) n alt)))))
+
+;; The torn effect of op o when the power cut lands inside it (mode 1: torn write or half erase; mode 2: an erase that
+;; keeps the odd slots).
+(def- tear-op ((g ctl/BootGeom) (m Medium) (o ctl/BootOp) (mode i64)) -> Medium
+  (let* ((k (ctl/bootop-kind o)) (loc (locate g (ctl/bootop-off o))) (b (car loc)) (i (cdr loc)) (v (view m b)))
+    (cond
+      ((fx= k (ctl/BPK-OP-ERASE)) (make-medium (if (fx= b 0) (torn-erase v 0 4 (fx= mode 2)) (medium-b0 m)) (if (fx= b 1) (torn-erase v 0 4 (fx= mode 2)) (medium-b1 m))
+                                              (drop-pend (medium-pend m) b)))
+      ((and (fx= k (ctl/BPK-OP-WRITE)) (fx= mode 1) (fx= (ctl/slotread-status (at-slot v i)) 0))
+       (with-dur m b (set-at (dur m b) i (torn (ctl/bootop-bytes o)))))
+      (t m))))
+
+;; Run ops on m until the first failure or op number limit (from 0), which the mode treats: 0 a cut before it, 1 or
+;; 2 a cut inside it (torn), 3 it fails without effect, 4 it fails after taking effect (a flush that drained, a
+;; readback whose bytes are durable, a write or erase that happened), 5 it reports success without its effect and the
+;; run continues (an erase that left garbage). (ops that succeeded . medium before power loss).
+(def- run-ops ((g ctl/BootGeom) (m Medium) (ops (list ctl/BootOp)) (limit i64) (mode i64) (i i64)) -> (pair i64 Medium)
+  (cond
+    ((null ops) (cons i m))
+    ((and (fx= i limit) (fx= mode 5)) (run-ops g (lie-op g m (car ops)) (cdr ops) -1 0 (fx+ i 1)))
+    ((fx= i limit)
+     (cons i (cond ((or (fx= mode 1) (fx= mode 2)) (tear-op g m (car ops) mode)) ((fx= mode 4) (cdr (apply-op g m (car ops)))) (t m))))
+    (t (let ((r (apply-op g m (car ops))))
+         (if (car r) (run-ops g (cdr r) (cdr ops) limit mode (fx+ i 1)) (cons i m))))))
+
+;; Op o reported as successful without its effect on the media: an erase that left erased-looking garbage (so only
+;; the blank certificate can catch it); other ops are applied normally.
+(def- lie-op ((g ctl/BootGeom) (m Medium) (o ctl/BootOp)) -> Medium
+  (let* ((loc (locate g (ctl/bootop-off o))) (b (car loc)))
+    (if (fx= (ctl/bootop-kind o) (ctl/BPK-OP-ERASE))
+        (make-medium (if (fx= b 0) (torn-erase (blanks 4) 0 4 nil) (medium-b0 m)) (if (fx= b 1) (torn-erase (blanks 4) 0 4 nil) (medium-b1 m)) (drop-pend (medium-pend m) b))
+      (cdr (apply-op g m o)))))
+
+;; The selection of a medium (after power loss).
+(def- msel ((g ctl/BootGeom) (m Medium)) -> ctl/Selection
+  (ctl/bpk-select (ctl/bpk-block-scan g (medium-b0 m)) (ctl/bpk-block-scan g (medium-b1 m))))
+
+;; One outcome of a publication from prev (the writer's view, which may include cached writes) to new: after power
+;; loss draining any subset of the pending writes (out of order included), the next scan selects prev, new, or the
+;; record the durable media selected before the plan (a cached record without commit evidence may vanish), outside row
+;; 1 (a reset only for a bit-2 record still selected), and selects new once the plan's first mirror was verified
+;; (commit evidence).
+(def- pub-cut-ok-p ((g ctl/BootGeom) (m Medium) (plan (list ctl/BootOp)) (limit i64) (mode i64) (prev ctl/BootControl) (new ctl/BootControl)) -> bool
+  (let* ((r (run-ops g m plan limit mode 0)) (ev (ctl/bpk-pub-result plan (car r))) (old (ctl/selection-record (msel g (crash m nil))))
+         (lim (fxshl 1 (len (medium-pend (cdr r))))))
+    (pub-masks-ok-p g (cdr r) 0 lim ev old prev new)))
+
+;; Verify every pending-write drain subset mask in [mask..lim) for one publication cut.
+(def- pub-masks-ok-p ((g ctl/BootGeom) (m Medium) (mask i64) (lim i64) (ev i64) (old ctl/BootControl) (prev ctl/BootControl) (new ctl/BootControl))
+  -> bool
+  (if (fx>= mask lim)
+      t
+    (let* ((s0 (msel g (crash-mask m mask))) (rec0 (ctl/selection-record s0)))
+      (and (fx>= (ctl/selection-block s0) 0) (not (fx= (ctl/selection-row s0) 1)) (or (same-p rec0 prev) (same-p rec0 new) (same-p rec0 old))
+           (or (not (ctl/selection-reset s0)) (same-p rec0 prev) (same-p rec0 old)) (or (fx= ev 0) (same-p rec0 new))
+           (pub-masks-ok-p g m (fx+ mask 1) lim ev old prev new)))))
+
+;; Every outcome of plan (limits 0..len, modes 0..4, every pending-write subset) from prev to new over m, and the
+;; complete run (PUB-DUAL, DURABLE-DUAL new).
+(def- plan-cuts-ok-p ((g ctl/BootGeom) (m Medium) (plan (list ctl/BootOp)) (prev ctl/BootControl) (new ctl/BootControl)) -> bool
+  (let ((full (run-ops g m plan 1000000 0 0)))
+    (and (cuts-p g m plan 0 0 prev new) (fx= (car full) (len plan)) (fx= (ctl/bpk-pub-result plan (car full)) 2)
+         (sel-is-p (msel g (crash (cdr full) nil)) 3 (ctl/BPK-SEL-DURABLE-DUAL) 2 nil new))))
+
+;; Every outcome of the ordinary publication of new over m's selection.
+(def- pub-all-cuts-p ((g ctl/BootGeom) (m Medium) (new ctl/BootControl) (first-pub bool)) -> bool
+  (let* ((prev (ctl/selection-record (msel g (flushed m)))) (pr (ctl/bpk-publish-plan g (view m 0) (view m 1) prev (ctl/bpk-aosc-encode new) first-pub)))
+    (and (res/ok-p pr) (plan-cuts-ok-p g m (res/ok-val pr) prev new))))
+
+;; Every outcome of BCB-RESET over m's selected bit-2 record (R_c by the ordinary protocol, re-classified).
+(def- bit2-all-cuts-p ((g ctl/BootGeom) (m Medium) (ea ctl/Envelope) (eb ctl/Envelope)) -> bool
+  (let* ((s0 (msel g (flushed m))) (pr (ctl/bpk-reset-plan g (view m 0) (view m 1) ea eb)))
+    (and (ctl/selection-reset s0) (fx>= (ctl/selection-block s0) 0) (res/ok-p pr)
+         (plan-cuts-ok-p g m (car (res/ok-val pr)) (ctl/selection-record s0) (cdr (res/ok-val pr))))))
+
+;; The outcomes from (limit, mode) onwards.
+(def- cuts-p ((g ctl/BootGeom) (m Medium) (plan (list ctl/BootOp)) (i i64) (mode i64) (prev ctl/BootControl) (new ctl/BootControl)) -> bool
+  (cond
+    ((fx> i (len plan)) t)
+    ((fx> mode 4) (cuts-p g m plan (fx+ i 1) 0 prev new))
+    (t (and (pub-cut-ok-p g m plan i mode prev new) (cuts-p g m plan i (fx+ mode 1) prev new)))))
+
+;; One outcome of a record-less reset plan: after power loss draining any subset of the pending writes, the next scan
+;; selects R_c, a record that was already on the medium, or resets again (no reset-completion guarantee), and selects
+;; R_c, without a reset, once block 0's readback verified it.
+(def- reset-cut-ok-p ((g ctl/BootGeom) (m Medium) (plan (list ctl/BootOp)) (limit i64) (mode i64) (rc ctl/BootControl)) -> bool
+  (let* ((r (run-ops g m plan limit mode 0)) (ev (ctl/bpk-pub-result plan (car r))) (lim (fxshl 1 (len (medium-pend (cdr r))))))
+    (reset-masks-ok-p g m (cdr r) 0 lim ev rc)))
+
+;; Verify every pending-write drain subset mask in [mask..lim) for one reset cut.
+(def- reset-masks-ok-p ((g ctl/BootGeom) (orig Medium) (m Medium) (mask i64) (lim i64) (ev i64) (rc ctl/BootControl)) -> bool
+  (if (fx>= mask lim)
+      t
+    (let ((s0 (msel g (crash-mask m mask))))
+      (and (or (fx< (ctl/selection-block s0) 0) (same-p (ctl/selection-record s0) rc) (on-medium-p orig (ctl/selection-record s0)))
+           (not (fx= (ctl/selection-row s0) 1))
+           (or (fx= ev 0) (and (same-p (ctl/selection-record s0) rc) (not (ctl/selection-reset s0))))
+           (reset-masks-ok-p g orig m (fx+ mask 1) lim ev rc)))))
+
+;; True when record r is in some durable slot of m.
+(def- on-medium-p ((m Medium) (r ctl/BootControl)) -> bool
+  (let ((w (ctl/bpk-aosc-encode r)))
+    (or (has-bytes-p (medium-b0 m) w) (has-bytes-p (medium-b1 m) w))))
+
+;; True when some slot holds exactly w.
+(def- has-bytes-p ((xs (list ctl/SlotRead)) (w str)) -> bool
+  (and (not (null xs)) (or (equal (ctl/slotread-bytes (car xs)) w) (has-bytes-p (cdr xs) w))))
+
+;; Every outcome of the record-less reset plan over m, and the complete run; R_c equals bpk-reset-record's.
+(def- reset-all-cuts-p ((g ctl/BootGeom) (m Medium) (ea ctl/Envelope) (eb ctl/Envelope)) -> bool
+  (let* ((s0 (msel g m)) (p (ctl/bpk-reset-record ea eb (ctl/selection-high s0) (ctl/selection-high-boot s0)))
+         (pr (ctl/bpk-reset-plan g (medium-b0 m) (medium-b1 m) ea eb)))
+    (and (ctl/selection-reset s0) (fx< (ctl/selection-block s0) 0) (res/ok-p pr) (same-p (cdr (res/ok-val pr)) (ctl/pub-record p))
+         (let* ((plan (car (res/ok-val pr))) (rc (cdr (res/ok-val pr))) (full (run-ops g m plan 1000000 0 0)))
+           (and (reset-cuts-p g m plan 0 0 rc) (fx= (car full) (len plan))
+                (sel-is-p (msel g (crash (cdr full) nil)) 3 (ctl/BPK-SEL-DURABLE-DUAL) 2 nil rc))))))
+
+;; Reset outcomes from (limit, mode) onwards.
+(def- reset-cuts-p ((g ctl/BootGeom) (m Medium) (plan (list ctl/BootOp)) (i i64) (mode i64) (rc ctl/BootControl)) -> bool
+  (cond
+    ((fx> i (len plan)) t)
+    ((fx> mode 4) (reset-cuts-p g m plan (fx+ i 1) 0 rc))
+    (t (and (reset-cut-ok-p g m plan i mode rc) (reset-cuts-p g m plan i (fx+ mode 1) rc)))))
+
+;; m with slot i of block b made unreadable (durably).
+(def- unread-at ((m Medium) (b i64) (i i64)) -> Medium
+  (with-dur m b (set-at (dur m b) i (unreadable))))
+
+;; The 1-based index of the plan's first commit readback.
+(def- commit-index ((ops (list ctl/BootOp)) (i i64)) -> i64
+  (cond
+    ((null ops) (fx+ i 1))
+    ((and (fx= (ctl/bootop-kind (car ops)) (ctl/BPK-OP-READBACK)) (fx= (ctl/bootop-tag (car ops)) 1)) i)
+    (t (commit-index (cdr ops) (fx+ i 1)))))
+
+;; The 0-based index of the plan's first ERASE (from i), or -1.
+(def- erase-index ((ops (list ctl/BootOp)) (i i64)) -> i64
+  (cond
+    ((null ops) -1)
+    ((fx= (ctl/bootop-kind (car ops)) (ctl/BPK-OP-ERASE)) i)
+    (t (erase-index (cdr ops) (fx+ i 1)))))
+
+;; The ops of a plan from index i (0-based).
+(def- drop-ops ((ops (list ctl/BootOp)) (i i64)) -> (list ctl/BootOp)
+  (if (or (null ops) (fx<= i 0)) ops (drop-ops (cdr ops) (fx- i 1))))
+
+;; The plans on the simulated medium.
+(def- test-plans () -> bool !io
+  (let* ((g (geom)) (r4 (rec 4 2 0 0 2 3 0 0)) (r5 (rec 5 2 0 0 2 3 0 0)) (r5b (rec 5 2 0 1 2 3 2 3)) (rq (rec 5 2 4 0 2 3 0 0))
+         (w4 (ctl/bpk-aosc-encode r4)) (w5 (ctl/bpk-aosc-encode r5)) (w5b (ctl/bpk-aosc-encode r5b)) (wq (ctl/bpk-aosc-encode rq))
+         (new (ctl/pub-record (ctl/bpk-publish-step7 r5 0 nil nil t)))
+         (ea (ctl/make-envelope t (fill 17 32) 1 1 nil)) (eb (ctl/make-envelope t (fill 34 32) 2 1 nil))
+         (fresh (list (data w5))) (full (list (data w4) (data w4) (data w5))) (packed (list (data w4) (data w4) (data w4) (data w5))))
+    (all-p
+     (list (chk (ctl/bpk-geom-ok-p g) "the simulated geometry is usable" t)
+           (chk (and (not (ctl/bpk-geom-ok-p (ctl/make-bootgeom 2048 64 4 0 2048))) (not (ctl/bpk-geom-ok-p (ctl/make-bootgeom 2048 512 5 0 2048)))
+                     (not (ctl/bpk-geom-ok-p (ctl/make-bootgeom 2048 512 4 0 1024))) (not (ctl/bpk-geom-ok-p (ctl/make-bootgeom 2048 512 1 0 2048)))
+                     (not (ctl/bpk-geom-ok-p (ctl/make-bootgeom 256 128 2 1152921504606846848 1152921504606846848)))
+                     (not (ctl/bpk-geom-ok-p (ctl/make-bootgeom 2048 512 4 (fx- (ba/BA-MAX-ID) 2047) 0)))
+                     (ctl/bpk-geom-ok-p (ctl/make-bootgeom 2048 512 4 (fx- (ba/BA-MAX-ID) 2048) 0))
+                     (not (ctl/bpk-geom-ok-p (ctl/make-bootgeom 2147483648 512 4 0 2147483648))))
+                "a stride below 128, slots beyond the block, overlapping blocks, one slot, or offsets that could overflow are refused" t)
+           (chk (and (fx= (ctl/bpk-next-blank (pad fresh)) 1) (fx= (ctl/bpk-blanks-left (pad fresh)) 3) (fx= (ctl/bpk-blanks-left (pad full)) 1)
+                     (fx= (ctl/bpk-next-blank packed) -1) (fx= (ctl/bpk-blanks-left (list (blank) (data w5) (blank) (blank))) 2)
+                     (fx= (ctl/bpk-next-blank (blanks 4)) 0))
+                "blank slots count only after the highest non-blank slot" t)
+           (chk (pub-all-cuts-p g (med fresh fresh) new t) "DURABLE-DUAL append to both blocks: every outcome selects old or new" t)
+           (chk (pub-all-cuts-p g (med (list (data w4)) fresh) new t) "DURABLE-SINGLE (block 1 newer): block 0 first, every outcome safe" t)
+           (chk (pub-all-cuts-p g (med full fresh) new t) "block 0 full: rollover while block 1 pins the predecessor" t)
+           (chk (pub-all-cuts-p g (med packed full) new t) "both blocks full: rollover of both, each erase pinned by the peer" t)
+           (chk (pub-all-cuts-p g (med fresh (list (torn w5))) new t) "row 6 beside a NOVALID block: every outcome safe" t)
+           (chk (pub-all-cuts-p g (med (blanks 4) packed) new t) "row 6 with the selected block full and the other BLANK" t)
+           (chk (pub-all-cuts-p g (med (list (data w5) (torn w5)) packed) new t)
+                "rollover Step 1: a peer with a trailing INVALID slot gets a verified copy before the erase" t)
+           (chk (bit2-all-cuts-p g (med (list (data wq)) (list (data wq))) ea eb)
+                "BCB-RESET over a bit-2 record (DURABLE-DUAL): R_c by the ordinary protocol with re-classification, every outcome safe" t)
+           (chk (bit2-all-cuts-p g (med (list (data w4) (data w4) (data wq)) (list (data w4))) ea eb)
+                "BCB-RESET over a bit-2 record whose block rolls over last: every outcome safe" t)
+           (chk (reset-all-cuts-p g (med (list (data w5) (data w5b)) fresh) ea eb)
+                "RESET-CONFLICT (a CONFLICT block): every outcome of BCB-RESET is safe and the full run is DURABLE-DUAL R_c" t)
+           (chk (reset-all-cuts-p g (med fresh (list (data w5b))) ea eb) "RESET-CONFLICT (different records at one sequence): every outcome is safe" t)
+           (chk (reset-all-cuts-p g (med (list (torn w5)) (blanks 4)) ea eb) "RESET-NO-SELECTION: every outcome is safe" t)
+           (chk (let* ((plan (car (res/ok-val (ctl/bpk-reset-plan g (pad fresh) (pad (list (data w5b))) ea eb))))
+                       (moved (med fresh (list (data w5b) (data (recw 6 2 0 1 2 3 2 2))))) (r (run-ops g moved plan 1000000 0 0)))
+                  (and (fx= (car r) 0) (fx= (ctl/bpk-pub-result plan 0) 0) (equal (medium-b0 (cdr r)) (medium-b0 moved))))
+                "a reset whose snapshot changed (same classes, another record) stops at its first re-classification" t)
+           (chk (let* ((plan (res/ok-val (ctl/bpk-publish-plan g (pad fresh) (pad fresh) r5 (ctl/bpk-aosc-encode new) t)))
+                       (bad (med (list (data w5) (data w4)) fresh)) (r0 (run-ops g bad plan 1000000 0 0))
+                       (r1 (run-ops g bad (drop-ops plan 1) 1000000 0 0)))
+                  (and (fx= (car r0) 0) (fx= (ctl/bpk-pub-result plan (car r0)) 0)
+                       (fx= (car r1) 0) (same-p (ctl/selection-record (msel g (crash (cdr r1) t))) r5)))
+                "a slot that is no longer blank stops at the leading scan and also fails its blank certificate before any write" t)
+           (chk (let* ((plan (res/ok-val (ctl/bpk-publish-plan g (pad full) (pad fresh) r5 (ctl/bpk-aosc-encode new) t)))
+                       (stale (med (list (data w4) (data w4) (data w5) (data (ctl/bpk-aosc-encode new))) fresh))
+                       (r (run-ops g stale plan 1000000 0 0)))
+                  (and (fx= (car r) 0) (fx= (ctl/bpk-pub-result plan (car r)) 0) (equal (medium-b0 (cdr r)) (medium-b0 stale))
+                       (same-p (ctl/selection-record (msel g (crash (cdr r) nil))) new)))
+                "a stale rollover plan stops at its leading re-classification before erasing a block holding a newer committed record" t)
+           (chk (let* ((m (med fresh fresh)) (plan (res/ok-val (ctl/bpk-publish-plan g (medium-b0 m) (medium-b1 m) r5 (ctl/bpk-aosc-encode new) t)))
+                       (k (commit-index plan 1)) (r1 (run-ops g m plan k 0 0)) (lost (unread-at (cdr r1) 1 2))
+                       (r2 (run-ops g lost (drop-ops plan k) 1000000 0 0)))
+                  (and (fx= (car r1) k) (fx= (car r2) 0) (fx= (ctl/bpk-pub-result plan (fx+ (car r1) (car r2))) 1)
+                       (equal (medium-b1 (cdr r2)) (medium-b1 lost))))
+                "a second block found UNKNOWN by the post-commit re-classification stops the plan at PUB-SINGLE with no further write" t)
+           (chk (pub-all-cuts-p g (med (list (data w5) (torn w5) (torn w5) (torn w5)) (list (data w4) (data w4) (data w4))) new t)
+                "a pinned peer with trailing INVALID slots and no blank slot is flushed and read back (no sync), every outcome safe" t)
+           (chk (pub-all-cuts-p g (med (list (data w5) (torn w5)) (list (data w4) (data w4) (data w4))) new t)
+                "rollover Step 1 syncs a verified copy past the peer's trailing INVALID slot, every outcome safe" t)
+           (chk (pub-all-cuts-p g (make-medium (pad full) (pad (list (data w4))) (list (make-pend 1 1 w5))) new t)
+                "a peer copy still in the write cache is flushed before Step 1 reads it back, so the erase never loses the predecessor" t)
+           (chk (let* ((m (make-medium (pad (list (data w4) (data w4))) (pad (list (data w4))) (list (make-pend 1 1 w5) (make-pend 0 2 w5))))
+                       (m0 (crash-mask m 0)) (m1 (crash-mask m 1)) (m2 (crash-mask m 2)) (m3 (crash-mask m 3)))
+                  (and (not (has-bytes-p (medium-b0 m0) w5)) (not (has-bytes-p (medium-b1 m0) w5))
+                       (not (has-bytes-p (medium-b0 m1) w5)) (equal (ctl/slotread-bytes (at-slot (medium-b1 m1) 1)) w5)
+                       (equal (ctl/slotread-bytes (at-slot (medium-b0 m2) 2)) w5) (not (has-bytes-p (medium-b1 m2) w5))
+                       (equal (ctl/slotread-bytes (at-slot (medium-b0 m3) 2)) w5) (equal (ctl/slotread-bytes (at-slot (medium-b1 m3) 1)) w5)
+                       (pub-all-cuts-p g m new t)))
+                "two pending writes drained in any subset (masks 0..3 verified, including out of order) never lose the durable or committed record" t)
+           (chk (pub-all-cuts-p g (med fresh full) new t) "only the selected block short: block 0 appended first, block 1 rolled over last" t)
+           (chk (let* ((plan (car (res/ok-val (ctl/bpk-reset-plan g (pad fresh) (pad (list (data w5b))) ea eb))))
+                       (moved (med fresh (list (data w5b) (torn w5b)))) (r (run-ops g moved plan 1000000 0 0)))
+                  (and (fx= (car r) 0) (equal (medium-b0 (cdr r)) (medium-b0 moved))))
+                "a reset stops at its first re-classification when a slot of the pinned peer turned INVALID (same class and maxima)" t)
+           (chk (let* ((m (med full fresh)) (plan (res/ok-val (ctl/bpk-publish-plan g (medium-b0 m) (medium-b1 m) r5 (ctl/bpk-aosc-encode new) t)))
+                       (e (erase-index plan 0)) (r (run-ops g m plan e 5 0)))
+                  (and (fx>= e 0) (fx= (car r) (fx+ e 2)) (fx= (ctl/bpk-pub-result plan (car r)) 0) (not (has-bytes-p (medium-b0 (cdr r)) (ctl/bpk-aosc-encode new)))
+                       (same-p (ctl/selection-record (msel g (crash (cdr r) t))) r5)))
+                "an erase reported successful that left the block uncertified stops at the blank certificate, before any write" t)
+           (chk (not (ctl/bpk-predecessor-ok-p (sel (list (data w5)) (blanks 4)) (ctl/make-bootcontrol 65536 5 2 0 2 3 0 0 (fill 17 32) (fill 0 32) 1 0 1 0)))
+                "the predecessor check refuses a malformed expected record that would alias the selected one" t)
+           (chk (and (fx= (ctl/blockscan-class (ctl/bpk-block-scan g (pad (list (data w4) (ctl/make-slotread 1 (sub w5 0 100)))))) (ctl/BPK-BK-UNKNOWN))
+                     (res/err-p (ctl/bpk-publish-plan g (pad (list (data w4) (ctl/make-slotread 1 (sub w5 0 100)))) (pad (list (data w4))) r4
+                                                      (recw 5 3 0 0 2 2 0 0) t)))
+                "a short data read is an incomplete read (UNKNOWN), so no plan writes beside it" t)
+           (chk (and (res/err-p (ctl/bpk-publish-plan g (pad fresh) (pad fresh) r5 (ctl/bpk-aosc-encode (ctl/bpk-no-record)) t))
+                     (res/err-p (ctl/bpk-publish-plan g (pad fresh) (pad fresh) r5 (recw 7 3 0 0 2 2 0 0) t))
+                     (res/err-p (ctl/bpk-publish-plan g (pad fresh) (pad fresh) r5 (recw 6 1 0 0 2 2 0 0) t))
+                     (res/err-p (ctl/bpk-publish-plan g (pad fresh) (pad fresh) r5 (recw 6 3 0 0 2 2 0 0) nil))
+                     (res/err-p (ctl/bpk-publish-plan g (pad fresh) (pad fresh) r5 (recw 6 3 0 0 2 3 0 0) t))
+                     (res/err-p (ctl/bpk-publish-plan g (pad fresh) (pad fresh) r5 (recw 6 3 8 0 2 2 0 0) t))
+                     (res/err-p (ctl/bpk-publish-plan g (pad fresh) (pad fresh) r4 (ctl/bpk-aosc-encode new) t))
+                     (res/err-p (ctl/bpk-publish-plan g fresh (pad fresh) r5 (ctl/bpk-aosc-encode new) t))
+                     (res/err-p (ctl/bpk-publish-plan g (pad fresh) (list (data w5) (unreadable) (blank) (blank)) r5 (ctl/bpk-aosc-encode new) t))
+                     (res/err-p (ctl/bpk-publish-plan g (pad (list (data wq))) (pad (list (data wq))) rq (recw 6 3 0 0 2 2 0 0) t)))
+                "the ordinary planner refuses invalid bytes, a broken successor rule, a sequence-only change, bit 3, a stale predecessor, a wrong shape, row 1 and a bit-2 selection" t)
+           (chk (and (res/err-p (ctl/bpk-reset-plan g (pad fresh) (pad fresh) ea eb))
+                     (res/err-p (ctl/bpk-reset-plan g (pad (list (data w5) (data w5b))) (list (data w5) (unreadable) (blank) (blank)) ea eb))
+                     (res/err-p (ctl/bpk-reset-plan g (pad (list (data w5) (data w5b))) (pad fresh) (ctl/make-envelope t (fill 0 32) 1 1 nil) eb))
+                     (let ((x (ctl/bpk-reset-plan g (pad (list (data (recw (fx- (ba/BA-MAX-ID) 3) 2 0 0 2 3 0 0)) (data (recw (fx- (ba/BA-MAX-ID) 3) 2 0 1 2 3 2 3))))
+                                                  (pad fresh) ea eb)))
+                       (and (res/err-p x) (s/contains (res/err-err x) "ERR_LIMIT"))))
+                "the reset planner refuses a selection without a reset, row 1, a malformed envelope, and an exhausted ledger (ERR_LIMIT)" t)))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Plan shapes
+;; ---------------------------------------------------------------------------
+
+;; The op kinds of a plan, in order.
+(def- kinds ((ops (list ctl/BootOp)) (acc (list i64))) -> (list i64)
+  (if (null ops) (reverse acc) (kinds (cdr ops) (cons (ctl/bootop-kind (car ops)) acc))))
+
+;; The offsets of the plan's non-SCAN ops (FLUSH counts as 0), and the readback tags, flattened in order.
+(def- shape ((ops (list ctl/BootOp)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null ops) (reverse acc))
+    ((fx= (ctl/bootop-kind (car ops)) (ctl/BPK-OP-SCAN)) (shape (cdr ops) acc))
+    ((fx= (ctl/bootop-kind (car ops)) (ctl/BPK-OP-READBACK)) (shape (cdr ops) (cons (ctl/bootop-tag (car ops)) (cons (ctl/bootop-off (car ops)) acc))))
+    (t (shape (cdr ops) (cons (ctl/bootop-off (car ops)) acc)))))
+
+;; The plan of an ordinary first publication of w over (b0, b1) whose selection is prev.
+(def- plan-of ((b0 (list ctl/SlotRead)) (b1 (list ctl/SlotRead)) (prev ctl/BootControl) (w str)) -> (list ctl/BootOp)
+  (let ((r (ctl/bpk-publish-plan (geom) (pad b0) (pad b1) prev w t)))
+    (if (res/ok-p r) (res/ok-val r) nil)))
+
+;; The exact shapes of the plans and their commit-evidence boundaries.
+(def- test-plan-shapes () -> bool !io
+  (let* ((g (geom)) (r4 (rec 4 2 0 0 2 3 0 0)) (r5 (rec 5 2 0 0 2 3 0 0)) (w4 (ctl/bpk-aosc-encode r4)) (w5 (ctl/bpk-aosc-encode r5))
+         (w (recw 6 3 0 0 2 2 0 0)) (wq (recw 5 2 4 0 2 3 0 0))
+         (ea (ctl/make-envelope t (fill 17 32) 1 1 nil)) (eb (ctl/make-envelope t (fill 34 32) 2 1 nil))
+         (pa (plan-of (list (data w5)) (list (data w4) (data w5)) r5 w))
+         (pr (plan-of (list (data w4) (data w4) (data w5)) (list (data w5)) r5 w))
+         (p1 (plan-of (list (data w5)) (list (data w4) (data w4) (data w4)) r5 w))
+         (ps (plan-of (list (data w5) (torn w5)) (list (data w4) (data w4) (data w4)) r5 w))
+         (ps2 (plan-of (list (torn w5) (data w5)) (list (data w4) (data w4) (data w4)) r5 w))
+         (pz (plan-of (list (data w5)) (list (data w4) (data w4) (data w5)) r5 w))
+         (rp (car (res/ok-val (ctl/bpk-reset-plan g (pad (list (data w5) (data (recw 5 2 0 1 2 3 2 3)))) (pad (list (data w5))) ea eb))))
+         (pq (car (res/ok-val (ctl/bpk-reset-plan g (pad (list (data wq))) (pad (list (data wq))) ea eb))))
+         (wr (ctl/BPK-OP-WRITE)) (fl (ctl/BPK-OP-FLUSH)) (rb (ctl/BPK-OP-READBACK)) (er (ctl/BPK-OP-ERASE)) (bl (ctl/BPK-OP-BLANK))
+         (sc (ctl/BPK-OP-SCAN)) (bs (ctl/BPK-OP-BLANK-SLOT)))
+    (all-p
+     (list (chk (and (equal (kinds pa nil) (list sc bs wr fl rb sc bs wr fl rb)) (equal (shape pa nil) (list 512 512 0 512 1 3072 3072 0 3072 1)))
+                "normal publication: leading scan, fresh blank certificate, write, flush and readback per mirror, block 0 first, re-classification between" t)
+           (chk (and (equal (kinds pr nil) (list sc fl rb er fl bl bs wr fl rb sc bs wr fl rb))
+                     (equal (shape pr nil) (list 0 2048 0 0 0 0 0 0 0 0 1 2560 2560 0 2560 1)))
+                "rollover: leading scan, Step 1 flushes and reads the peer's predecessor back (tag 0), then erase, flush, blank certificate, slot 0, then the peer" t)
+           (chk (and (equal (kinds p1 nil) (list sc fl rb er fl bl bs wr fl rb sc bs wr fl rb))
+                     (equal (shape p1 nil) (list 0 0 0 2048 0 2048 2048 2048 0 2048 1 512 512 0 512 1)))
+                "the block without the selected record is written first, here rolled over while block 0 pins it" t)
+           (chk (and (equal (kinds pz nil) (list sc bs wr fl rb sc er fl bl bs wr fl rb)) (equal (shape pz nil) (list 512 512 0 512 1 2048 0 2048 2048 2048 0 2048 1)))
+                "only the selected block short: append the other block, re-classify, then roll the selected block over (Step 4)" t)
+           (chk (and (equal (kinds ps nil) (list sc bs wr fl rb er fl bl bs wr fl rb sc er fl bl bs wr fl rb))
+                     (equal (shape ps nil) (list 1024 1024 0 1024 0 2048 0 2048 2048 2048 0 2048 1 0 0 0 0 0 0 0 1)))
+                "rollover Step 1 appends a verified copy past a trailing INVALID slot, and Step 4 rolls that peer over" t)
+           (chk (and (equal (kinds ps2 nil) (list sc fl rb er fl bl bs wr fl rb sc er fl bl bs wr fl rb))
+                     (equal (shape ps2 nil) (list 0 512 0 2048 0 2048 2048 2048 0 2048 1 0 0 0 0 0 0 0 1)))
+                "rollover Step 4 rolls over a peer that keeps a stale INVALID slot even with two blank slots left" t)
+           (chk (and (equal (kinds rp nil) (list sc er fl bl sc bs wr fl rb sc er fl bl sc bs wr fl rb))
+                     (equal (shape rp nil) (list 0 0 0 0 0 0 0 1 2048 0 2048 2048 2048 0 2048 1)))
+                "BCB-RESET re-classifies both blocks before every erase and write, block 0 completely first" t)
+           (chk (equal (kinds pq nil) (list sc bs wr fl rb sc bs wr fl rb)) "the bit-2 R_c publication re-classifies both blocks before each write" t)
+           (chk (and (fx= (ctl/bpk-pub-result pa 4) 0) (fx= (ctl/bpk-pub-result pa 5) 1) (fx= (ctl/bpk-pub-result pa 9) 1) (fx= (ctl/bpk-pub-result pa 10) 2)
+                     (fx= (ctl/bpk-pub-result pr 3) 0) (fx= (ctl/bpk-pub-result pr 9) 0) (fx= (ctl/bpk-pub-result pr 10) 1)
+                     (fx= (ctl/bpk-pub-result ps 5) 0) (fx= (ctl/bpk-pub-result ps 12) 1)
+                     (fx= (ctl/bpk-pub-result rp 8) 0) (fx= (ctl/bpk-pub-result rp 9) 1) (fx= (ctl/bpk-pub-result rp 17) 1) (fx= (ctl/bpk-pub-result rp 18) 2)
+                     (fx= (ctl/bpk-pub-result nil 0) 0) (fx= (ctl/bpk-pub-result (list (ctl/make-bootop rb 0 w 0 "" "")) 1) 0)
+                     (fx= (ctl/bpk-pub-result (list (ctl/make-bootop rb 0 w 1 "" "")) 1) 1))
+                "commit evidence requires completed tag-1 readbacks (empty plan and predecessor readback give 0; PUB-DUAL needs both mirrors and every op)" t)))))
+
+;; ---------------------------------------------------------------------------
+;; Main
+;; ---------------------------------------------------------------------------
+
+;; Run every section; exit 0 when all pass.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let* ((bs (appc-blocks))
+         (ok (all-p (list (test-vectors bs) (test-predicate) (test-ledgers) (test-classes) (test-select) (test-reset-record) (test-steps)
+                          (test-plans) (test-plan-shapes)))))
+    (if ok
+        (progn (print "[PASS] run_os_vboot_test: Appendix C items 10 and 18, B.7 predicate, ledgers, selection table, steps, crash cuts, plan shapes") 0)
+      (progn (print-err "[FAIL] run_os_vboot_test") 1))))
