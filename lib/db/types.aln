@@ -21,10 +21,10 @@
     enc-u16 enc-u32 enc-u60 enc-i61 enc-str enc-bytes
     dec-u16 dec-u32 dec-u60 dec-i61 dec-str dec-bytes
     enc-dbval dec-dbval enc-dbrow dec-dbrow
-    u8-put-u16 u8-put-u32 u8-put-i61 dbrow-encoded-size u8-write-dbrow
-    crc32c-make-table crc32c-update crc32c-with-table crc32c
+    u8-put-u16 u8-put-u32 u8-put-i61 dbrow-encoded-size u8-write-dbvals u8-write-dbrow
+    crc32c-make-table crc32c-raw-loop crc32c-update crc32c-with-table crc32c
     crc32c-u8-update crc32c-u8-with-table
-    crc32c-fold-u8 crc32c-fold-u16 crc32c-fold-u32 crc32c-fold-i61 crc32c-fold-dbrow)
+    crc32c-fold-u8 crc32c-fold-u16 crc32c-fold-u32 crc32c-fold-i61 crc32c-fold-dbvals crc32c-fold-dbrow)
 
   (import result :as res)
 
@@ -580,7 +580,7 @@
     (crc32c-fill-table (i64-vec-make 1024 0) 0))
 
   ;; Advance raw CRC32C accumulator over s[i..end) using Slicing-by-4 table lookups.
-  (def- crc32c-raw-loop ((tbl i64-vec) (s str) (i i64) (end i64) (crc i64)) -> i64
+  (def crc32c-raw-loop ((tbl i64-vec) (s str) (i i64) (end i64) (crc i64)) -> i64
     (cond
       ((fx<= (fx+ i 4) end)
        (let ((x (fxxor crc (bytes-u32-at s i))))
@@ -697,34 +697,34 @@
         (t (dbvals-encoded-size-loop vs 0 (len vs) 14)))))
 
   ;; Write all validated DbVal slots into !u8-vec v starting at byte offset off in place.
-  (def- u8-write-dbvals-loop ((v !u8-vec) (off i64) (vs (vec DbVal)) (i i64) (n i64)) -> !u8-vec
+  (def u8-write-dbvals ((v !u8-vec) (off i64) (vs (vec DbVal)) (i i64) (n i64)) -> !u8-vec
     (if (fx>= i n)
       v
       (match (at vs i)
         (DbNull
-         (u8-write-dbvals-loop (u8-vec-set v off 0) (fx+ off 1) vs (fx+ i 1) n))
+         (u8-write-dbvals (u8-vec-set v off 0) (fx+ off 1) vs (fx+ i 1) n))
         ((DbBool b)
-         (u8-write-dbvals-loop
+         (u8-write-dbvals
            (u8-vec-set (u8-vec-set v off 1) (fx+ off 1) (if b 1 0))
            (fx+ off 2) vs (fx+ i 1) n))
         ((DbInt x)
-         (u8-write-dbvals-loop
+         (u8-write-dbvals
            (u8-put-i61 (u8-vec-set v off 2) (fx+ off 1) x)
            (fx+ off 9) vs (fx+ i 1) n))
         ((DbReal r)
          (let* ((txt (f64->str r))
                 (tlen (len txt)))
-           (u8-write-dbvals-loop
+           (u8-write-dbvals
              (u8-vec-copy-str (u8-put-u32 (u8-vec-set v off 3) (fx+ off 1) tlen) (fx+ off 5) txt)
              (fx+ off (fx+ 5 tlen)) vs (fx+ i 1) n)))
         ((DbText s)
          (let ((slen (len s)))
-           (u8-write-dbvals-loop
+           (u8-write-dbvals
              (u8-vec-copy-str (u8-put-u32 (u8-vec-set v off 4) (fx+ off 1) slen) (fx+ off 5) s)
              (fx+ off (fx+ 5 slen)) vs (fx+ i 1) n)))
         ((DbBytes bs)
          (let ((blen (len bs)))
-           (u8-write-dbvals-loop
+           (u8-write-dbvals
              (u8-vec-copy-str (u8-put-u32 (u8-vec-set v off 5) (fx+ off 1) blen) (fx+ off 5) bs)
              (fx+ off (fx+ 5 blen)) vs (fx+ i 1) n))))))
 
@@ -732,7 +732,7 @@
   (def u8-write-dbrow ((v !u8-vec) (off i64) (schema-ver i64) (row DbRow)) -> !u8-vec
     (let* ((vs (dbrow-vals row))
            (ncols (len vs)))
-      (u8-write-dbvals-loop
+      (u8-write-dbvals
         (u8-put-u16 (u8-put-i61 (u8-put-u32 v off schema-ver) (fx+ off 4) (dbrow-pk row)) (fx+ off 12) ncols)
         (fx+ off 14) vs 0 ncols)))
 
@@ -793,7 +793,7 @@
                     (i64-vec-ref tbl (fxand (fxshr hi 24) 255))))))
 
   ;; Fold all canonical encoded bytes of DbVal vector vs into a raw CRC32C accumulator.
-  (def- crc32c-fold-dbvals-loop ((tbl i64-vec) (crc i64) (vs (vec DbVal)) (i i64) (n i64)) -> i64
+  (def crc32c-fold-dbvals ((tbl i64-vec) (crc i64) (vs (vec DbVal)) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       crc
       (let ((cnext
@@ -814,7 +814,7 @@
                  (let* ((blen (len bs))
                         (c1 (crc32c-fold-u32 tbl (crc32c-fold-u8 tbl crc 5) blen)))
                    (crc32c-raw-loop tbl bs 0 blen c1))))))
-        (crc32c-fold-dbvals-loop tbl cnext vs (fx+ i 1) n))))
+        (crc32c-fold-dbvals tbl cnext vs (fx+ i 1) n))))
 
   ;; Fold all canonical encoded bytes of a pre-validated DbRow into a raw CRC32C accumulator.
   (def crc32c-fold-dbrow ((tbl i64-vec) (crc i64) (schema-ver i64) (row DbRow)) -> i64
@@ -823,4 +823,4 @@
            (c1 (crc32c-fold-u32 tbl crc schema-ver))
            (c2 (crc32c-fold-i61 tbl c1 (dbrow-pk row)))
            (c3 (crc32c-fold-u16 tbl c2 ncols)))
-      (crc32c-fold-dbvals-loop tbl c3 vs 0 ncols))))
+      (crc32c-fold-dbvals tbl c3 vs 0 ncols))))
