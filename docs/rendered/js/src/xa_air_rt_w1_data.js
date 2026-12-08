@@ -508,7 +508,18 @@ function xaAirRtW1dSha256BlockRoutine() {
                 [sym("+"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("stp"), 28n]], sym("h")]
               ]
             ]
-          ]
+          ],
+          [
+            sym("let"),
+            [[sym("wbase"), sym("i64"), [sym("ptr->i64"), sym("wbuf")]], [sym("wi"), sym("i64"), 0n]],
+            [
+              sym("while"),
+              [sym("<"), sym("wi"), 264n],
+              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("wbase"), sym("wi")]], 0n, 0n],
+              [sym("set!"), sym("wi"), [sym("+"), sym("wi"), 8n]]
+            ]
+          ],
+          [sym("fence")]
         ]
       ]
     ]

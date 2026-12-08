@@ -321,7 +321,18 @@ xa_air_rt_w1d_sha256_block_routine() ->
                         [store, i32, stp, 20, [trunc, i32, ['+', [zext, i64, [load, i32, stp, 20]], f]]],
                         [store, i32, stp, 24, [trunc, i32, ['+', [zext, i64, [load, i32, stp, 24]], g]]],
                         [store, i32, stp, 28, [trunc, i32, ['+', [zext, i64, [load, i32, stp, 28]], h]]]
-                    ]
+                    ],
+                    [
+                        'let',
+                        [[wbase, i64, ['ptr->i64', wbuf]], [wi, i64, 0]],
+                        [
+                            while,
+                            ['<', wi, 264],
+                            ['store-rel', i64, ['i64->ptr', ['+', wbase, wi]], 0, 0],
+                            ['set!', wi, ['+', wi, 8]]
+                        ]
+                    ],
+                    [fence]
                 ]
             ]
         ]

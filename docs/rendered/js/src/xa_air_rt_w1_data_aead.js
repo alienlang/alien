@@ -6047,7 +6047,8 @@ function xaAirRtW1dSha512BlockRoutine() {
         sym("st"),
         56n,
         [sym("+"), [sym("load"), sym("i64"), sym("st"), 56n], sym("h")]
-      ]
+      ],
+      [sym("call-void"), "rt_w1d_aead_zero_buf", sym("wp"), 128n]
     ]
   ];
 }
