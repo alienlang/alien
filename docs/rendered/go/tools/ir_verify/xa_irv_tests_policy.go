@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 83 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -9143,6 +9143,515 @@ func xavPolPosLinkCases() []any {
 	}
 }
 
+// Positive cases for raw-pointer vector software helpers (`rt_fma_soft_v2f64`, `rt_fma_soft_v4f32`, `rt_f16_narrow_v`,
+// `rt_f16_widen_v`) and exact boxed FMA/FP16 arities (`rt_b_f32_to_f16_bits`, `rt_b_f16_bits_to_f32`).
+// local
+func xavPolPosVscrCases() []any {
+	return []any{
+		[]any{
+			"vscr-pos-fma-v2f64",
+			true,
+			xavPolDump(
+				"xfn_vscrp1",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrp1"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 64},
+					[]any{14, 7, 5, -64},
+					[]any{98, 7, 0, 0},
+					[]any{98, 7, 16, 0},
+					[]any{98, 7, 32, 0},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"vscr-pos-fma-v4f32",
+			true,
+			xavPolDump(
+				"xfn_vscrp2",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrp2"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 64},
+					[]any{14, 7, 5, -64},
+					[]any{98, 7, 0, 0},
+					[]any{98, 7, 16, 0},
+					[]any{98, 7, 32, 0},
+					[]any{9, "rt_fma_soft_v4f32"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"vscr-pos-f16-narrow",
+			true,
+			xavPolDump(
+				"xfn_vscrp3",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrp3"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 48},
+					[]any{14, 7, 5, -48},
+					[]any{98, 7, 0, 0},
+					[]any{98, 7, 16, 0},
+					[]any{9, "rt_f16_narrow_v"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"vscr-pos-f16-widen-01",
+			true,
+			xavPolDump(
+				"xfn_vscrp4",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrp4"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 32},
+					[]any{14, 7, 5, -32},
+					[]any{98, 7, 0, 0},
+					[]any{163, 6, 6},
+					[]any{9, "rt_f16_widen_v"},
+					[]any{14, 7, 5, -32},
+					[]any{98, 7, 0, 0},
+					[]any{4, 8, 1},
+					[]any{1, 6, 8},
+					[]any{9, "rt_f16_widen_v"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"vscr-pos-rsp-base-fma",
+			true,
+			xavPolDump(
+				"xfn_vscrp5",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrp5"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 48},
+					[]any{14, 7, 4, 0},
+					[]any{98, 7, 0, 0},
+					[]any{98, 7, 16, 0},
+					[]any{98, 7, 32, 0},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"vscr-pos-f32-to-f16-dead-rsi",
+			true,
+			xavPolDump(
+				"xfn_vscrp6",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrp6"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 7},
+					[]any{14, 6, 5, -16},
+					[]any{9, "rt_b_f32_to_f16_bits"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+	}
+}
+
+// Negative cases for raw-pointer vector helpers (forged ptr, retaddr/GC/soffs/rsp overlap, uninit/fx output, OOB/TC
+// half selector, unframed CFI taint), returning pseudo-trap `rt_err_i64_msg`, and 3-arg `rt_b_f64_fma`/`rt_b_f32_fma`.
+// local
+func xavPolNegVscrCases() []any {
+	return []any{
+		[]any{
+			"vscr-neg-fma-forged-int",
+			true,
+			xavPolDump(
+				"xfn_vscrn1",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn1"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 4096},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"is not a known-offset frame pointer for rt_fma_soft_v2f64",
+		},
+		[]any{
+			"vscr-neg-fma-retaddr",
+			true,
+			xavPolDump(
+				"xfn_vscrn2",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn2"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{14, 7, 5, 8},
+					[]any{9, "rt_fma_soft_v4f32"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"overlaps protected frame header for rt_fma_soft_v4f32",
+		},
+		[]any{
+			"vscr-neg-f16n-tc",
+			true,
+			xavPolDump(
+				"xfn_vscrn3",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn3"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{70, 7, 0},
+					[]any{9, "rt_f16_narrow_v"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"thread-context pointer passed in rdi to rt_f16_narrow_v",
+		},
+		[]any{
+			"vscr-neg-f16w-half-oob",
+			true,
+			xavPolDump(
+				"xfn_vscrn4",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn4"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 32},
+					[]any{14, 7, 5, -32},
+					[]any{98, 7, 0, 0},
+					[]any{4, 6, 2},
+					[]any{9, "rt_f16_widen_v"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"rt_f16_widen_v half selector in rsi is not proven in {0, 1}",
+		},
+		[]any{
+			"vscr-neg-f16w-half-neg",
+			true,
+			xavPolDump(
+				"xfn_vscrn5",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn5"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 32},
+					[]any{14, 7, 5, -32},
+					[]any{98, 7, 0, 0},
+					[]any{4, 6, -1},
+					[]any{9, "rt_f16_widen_v"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"rt_f16_widen_v half selector in rsi is not proven in {0, 1}",
+		},
+		[]any{
+			"vscr-neg-f16w-half-tc",
+			true,
+			xavPolDump(
+				"xfn_vscrn6",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn6"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 32},
+					[]any{14, 7, 5, -32},
+					[]any{98, 7, 0, 0},
+					[]any{70, 6, 0},
+					[]any{9, "rt_f16_widen_v"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"rt_f16_widen_v half selector in rsi is not proven in {0, 1}",
+		},
+		[]any{
+			"vscr-neg-fma-below-rsp",
+			true,
+			xavPolDump(
+				"xfn_vscrn7",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn7"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 32},
+					[]any{14, 7, 5, -64},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"below allocated stack rsp for rt_fma_soft_v2f64",
+		},
+		[]any{
+			"vscr-neg-fma-gc-overlap",
+			true,
+			xavPolDump(
+				"xfn_vscrn8",
+				1,
+				[]any{
+					[]any{0, "xfn_vscrn8"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1},
+					[]any{20, 7},
+					[]any{12, 4, 48},
+					[]any{14, 7, 5, -56},
+					[]any{98, 7, 0, 0},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"overlaps GC-root slots for rt_fma_soft_v2f64",
+		},
+		[]any{
+			"vscr-neg-fma-soffs-overlap",
+			true,
+			xavPolDump(
+				"xfn_vscrn9",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn9"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 56},
+					[]any{3, 5, -16, 3},
+					[]any{14, 7, 5, -56},
+					[]any{98, 7, 0, 0},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{2, 3, 5, -16},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"overlaps saved callee-saved register slot for rt_fma_soft_v2f64",
+		},
+		[]any{
+			"vscr-neg-fma-uninit-out",
+			true,
+			xavPolDump(
+				"xfn_vscrn10",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn10"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 64},
+					[]any{14, 7, 5, -64},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"is not pre-initialized raw scratch for rt_fma_soft_v2f64",
+		},
+		[]any{
+			"vscr-neg-fma-fx-out",
+			true,
+			xavPolDump(
+				"xfn_vscrn11",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn11"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 64},
+					[]any{142, 5, -64, 8},
+					[]any{142, 5, -56, 8},
+					[]any{14, 7, 5, -64},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"is not pre-initialized raw scratch for rt_fma_soft_v2f64",
+		},
+		[]any{
+			"vscr-neg-fma-cfi-reload",
+			true,
+			xavPolDump(
+				"xfn_vscrn12",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn12"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 64},
+					[]any{14, 7, 5, -64},
+					[]any{98, 7, 0, 0},
+					[]any{98, 7, 16, 0},
+					[]any{98, 7, 32, 0},
+					[]any{9, "rt_fma_soft_v2f64"},
+					[]any{2, 10, 5, -64},
+					[]any{14, 11, 10, -4},
+					[]any{13, 11, 7},
+					[]any{5, "ne", "rt_err_notfn"},
+					[]any{2, 11, 10, 4},
+					[]any{59, 11},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"unverified call-r target r11",
+		},
+		[]any{
+			"vscr-neg-err-i64-msg",
+			true,
+			xavPolDump(
+				"xfn_vscrn13",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn13"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 0},
+					[]any{9, "rt_err_i64_msg"},
+					[]any{70, 11, 0},
+					[]any{4, 0, 999999999},
+					[]any{3, 11, 328, 0},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"non-user-callable runtime routine: rt_err_i64_msg",
+		},
+		[]any{
+			"vscr-neg-f64-fma-rdx-tc",
+			true,
+			xavPolDump(
+				"xfn_vscrn14",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn14"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{70, 2, 0},
+					[]any{9, "rt_b_f64_fma"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"thread-context pointer passed in rdx to rt_b_f64_fma",
+		},
+		[]any{
+			"vscr-neg-f32-fma-rdx-fp",
+			true,
+			xavPolDump(
+				"xfn_vscrn15",
+				0,
+				[]any{
+					[]any{0, "xfn_vscrn15"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{14, 2, 5, -16},
+					[]any{9, "rt_b_f32_fma"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"frame pointer passed in rdx to rt_b_f32_fma",
+		},
+	}
+}
+
 // Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 // the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
@@ -9167,7 +9676,10 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 										xavPolPosIsrCases(),
 										append(
 											append(xavPolPosTsvAll(), xavPolPosFp3Cases()),
-											append(xavPolPosBsxCases(), xavPolPosLinkCases()),
+											append(
+												append(xavPolPosBsxCases(), xavPolPosLinkCases()),
+												append(xavPolPosVscrCases(), xavPolPosVscrExtCases()),
+											),
 										),
 									),
 								),
@@ -9208,7 +9720,10 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 															append(xavPolNegTsvAll(), xavPolNegFp3Cases()),
 															append(
 																xavPolNegBsxCases(),
-																append(append(xavPolNegLinkCasesA(), xavPolNegLinkCasesB()), xavPolNegLinkAdrCases()),
+																append(
+																	append(xavPolNegLinkCasesA(), xavPolNegLinkCasesB()),
+																	append(xavPolNegLinkAdrCases(), append(xavPolNegVscrCases(), xavPolNegVscrExtCases())),
+																),
 															),
 														),
 													),
@@ -9228,19 +9743,24 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 	if (oku == nil) {
 		return nil, 0, 0, erru
 	} else {
-		okp, np, errp := xavRunPolPosLoop(poss, rtA, rtB, 0)
-		if (okp == nil) {
-			return nil, 0, 0, errp
+		okv, errv := xavRunVscrUnitTests()
+		if (okv == nil) {
+			return nil, 0, 0, errv
 		} else {
-			okn, nn, errn := xavRunPolNegLoop(negs, rtA, rtB, 0)
-			if (okn == nil) {
-				return nil, np, nn, errn
+			okp, np, errp := xavRunPolPosLoop(poss, rtA, rtB, 0)
+			if (okp == nil) {
+				return nil, 0, 0, errp
 			} else {
-				okf, nf, errf := xavPolFuzzLoop(0, 20261206, rtA, rtB)
-				if (okf == nil) {
-					return nil, np, alWrap((nn + nf)), errf
+				okn, nn, errn := xavRunPolNegLoop(negs, rtA, rtB, 0)
+				if (okn == nil) {
+					return nil, np, nn, errn
 				} else {
-					return true, np, alWrap((nn + nf)), nil
+					okf, nf, errf := xavPolFuzzLoop(0, 20261206, rtA, rtB)
+					if (okf == nil) {
+						return nil, np, alWrap((nn + nf)), errf
+					} else {
+						return true, np, alWrap((nn + nf)), nil
+					}
 				}
 			}
 		}

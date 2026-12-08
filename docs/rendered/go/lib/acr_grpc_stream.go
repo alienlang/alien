@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 108 fns, 20 structs | 67 effectful]
+// [Alien pure view (go) | 112 fns, 21 structs | 67 effectful]
 // effects: spawn=4
 package acr_grpc_stream
 
@@ -181,7 +181,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_grpc_stream
 
-// export: grpctlslink, make-grpctlslink, grpctlslink-transport, grpctlslink-ctl, grpctlslink-cipher, grpctlslink-alpn, grpctlslink-peer-cert, grpcstreamresponse, make-grpcstreamresponse, grpcstreamresponse-status, grpcstreamresponse-message, grpcstreamresponse-messages, grpcstreamresponse-headers, grpcstreamresponse-trailers, grpcrecvitem, grpcrecvmsg, grpcrecveof, grpcrecverr, grpcfeedres, make-grpcfeedres, grpcfeedres-buf, grpcfeedres-msgs, grpcfeedres-err, grpc-feed-frames, grpc-msgs-bytes, msgqueue, make-msgqueue, msgqueue-front, msgqueue-back, msgqueue-count, msgqueue-bytes, mq-empty, mq-empty-p, mq-push-one, mq-push-list, mq-pop, mq-peek, mq-to-list, mq-pressure-bytes, mq-max-queued-msgs, grpc-tls-link, grpc-h2-tls-transport, grpc-h2-start-tls, grpc-h2-connect-tls, grpc-h2-tls-rekey, grpc-status-name-impl, grpc-code-impl, gs-decode-frame-impl, gs-write-loop-impl, tls-opts-ok-impl, gs-hs-ms-impl, grpcresponse, make-grpcresponse, grpcresponse-status, grpcresponse-message, grpcresponse-payload, grpcresponse-headers, grpcresponse-trailers, grpcclient, make-grpcclient, grpcclient-h2, grpcclient-transport, grpcclient-ctl, grpcclient-authority, grpcclient-cipher, grpcclient-alpn, grpcclient-peer-cert, grpc-connect-impl, grpc-connect-tls-impl, grpc-call-raw-impl, grpc-call-stream-impl, grpc-call-impl, grpc-rekey-impl, grpc-close-impl, grpcstreamconn, grpcstreamconn-transport, grpcstreamconn-ctl, grpcstreamconn-authority, grpcstreamconn-cipher, grpcstreamconn-alpn, grpcstreamconn-peer-cert, grpcclientstream, grpcclientstream-sid, grpc-stream-connect, grpc-stream-connect-opts, grpc-stream-connect-tls, grpc-stream-connect-tls-opts, grpc-open-bidi, grpc-open-client-stream, grpc-client-send, grpc-client-close-send, grpc-client-recv, grpc-client-recv-timeout, grpc-client-cancel, grpc-client-finish, grpc-stream-rekey, grpc-stream-close, gsmgrmsg, gsmgraccept, gsmgracceptordone, gsmgrstop, gspoolmsg, gshsdone, gsacceptack, gsacceptacked, gsmgrreply, gsmgrstopped, gs-tcp-accept-loop, gs-tls-accept-loop
+// export: grpctlslink, make-grpctlslink, grpctlslink-transport, grpctlslink-ctl, grpctlslink-cipher, grpctlslink-alpn, grpctlslink-peer-cert, grpcstreamresponse, make-grpcstreamresponse, grpcstreamresponse-status, grpcstreamresponse-message, grpcstreamresponse-messages, grpcstreamresponse-headers, grpcstreamresponse-trailers, grpcrecvitem, grpcrecvmsg, grpcrecveof, grpcrecverr, grpcfeedres, grpcfeedres-buf, grpcfeedres-msgs, grpcfeedres-err, grpcinput, grpc-input-empty, grpc-input-pending-p, grpc-feed-frames, grpc-msgs-bytes, msgqueue, make-msgqueue, msgqueue-front, msgqueue-back, msgqueue-count, msgqueue-bytes, mq-empty, mq-empty-p, mq-push-one, mq-push-list, mq-pop, mq-peek, mq-to-list, mq-pressure-bytes, mq-max-queued-msgs, grpc-tls-link, grpc-h2-tls-transport, grpc-h2-start-tls, grpc-h2-connect-tls, grpc-h2-tls-rekey, grpc-status-name-impl, grpc-code-impl, gs-decode-frame-impl, gs-write-loop-impl, tls-opts-ok-impl, gs-hs-ms-impl, grpcresponse, make-grpcresponse, grpcresponse-status, grpcresponse-message, grpcresponse-payload, grpcresponse-headers, grpcresponse-trailers, grpcclient, make-grpcclient, grpcclient-h2, grpcclient-transport, grpcclient-ctl, grpcclient-authority, grpcclient-cipher, grpcclient-alpn, grpcclient-peer-cert, grpc-connect-impl, grpc-connect-tls-impl, grpc-call-raw-impl, grpc-call-stream-impl, grpc-call-impl, grpc-rekey-impl, grpc-close-impl, grpcstreamconn, grpcstreamconn-transport, grpcstreamconn-ctl, grpcstreamconn-authority, grpcstreamconn-cipher, grpcstreamconn-alpn, grpcstreamconn-peer-cert, grpcclientstream, grpcclientstream-sid, grpc-stream-connect, grpc-stream-connect-opts, grpc-stream-connect-tls, grpc-stream-connect-tls-opts, grpc-open-bidi, grpc-open-client-stream, grpc-client-send, grpc-client-close-send, grpc-client-recv, grpc-client-recv-timeout, grpc-client-cancel, grpc-client-finish, grpc-stream-rekey, grpc-stream-close, gsmgrmsg, gsmgraccept, gsmgracceptordone, gsmgrstop, gspoolmsg, gshsdone, gsacceptack, gsacceptacked, gsmgrreply, gsmgrstopped, gs-tcp-accept-loop, gs-tls-accept-loop
 
 // import acr_net as net
 
@@ -395,14 +395,28 @@ type GrpcRecvErr struct {
 
 func (GrpcRecvErr) isGrpcRecvItem() {}
 
+// Unfinished gRPC message. The prefix is at most four bytes; payload fragments are compacted in batches.
+type GrpcInput struct {
+	Prefix string
+	Size int64
+	Buffered int64
+	Blocks []string
+	Tail []string
+	TailBytes int64
+}
+
+func makeGrpcinput(prefix string, size int64, buffered int64, blocks []string, tail []string, tailBytes int64) GrpcInput {
+	return GrpcInput{Prefix: prefix, Size: size, Buffered: buffered, Blocks: blocks, Tail: tail, TailBytes: tailBytes}
+}
+
 // Result of feeding one DATA chunk into an incremental 5-byte gRPC frame decoder.
 type GrpcFeedRes struct {
-	Buf string
+	Buf GrpcInput
 	Msgs []string
 	Err *struct{ Head int64; Tail string }
 }
 
-func makeGrpcfeedres(buf string, msgs []string, err *struct{ Head int64; Tail string }) GrpcFeedRes {
+func makeGrpcfeedres(buf GrpcInput, msgs []string, err *struct{ Head int64; Tail string }) GrpcFeedRes {
 	return GrpcFeedRes{Buf: buf, Msgs: msgs, Err: err}
 }
 
@@ -511,49 +525,110 @@ func mqMaxQueuedMsgs() int64 {
 	return 4096
 }
 
-// Extract complete uncompressed gRPC frames from buf starting at off, enforcing max-recv.
+// Start at a message boundary with no retained bytes.
+func grpcInputEmpty() GrpcInput {
+	return makeGrpcinput("", -1, 0, nil, nil, 0)
+}
+
+// True for an unfinished prefix or payload (including a parsed prefix with no payload yet).
+func grpcInputPendingP(in GrpcInput) bool {
+	return ((grpcinputSize(in) >= 0) || (alLen(grpcinputPrefix(in)) > 0))
+}
+
+// Keep small fragments until 4 KiB is available, then compact once. Each stored block is at least
+// 4 KiB and each unmerged fragment is nonempty, bounding list overhead even on one-byte DATA.
 // local
-func feedLoop(buf string, off int64, n int64, maxRecv int64, acc []string) GrpcFeedRes {
-	if (alWrap((n - off)) < 5) {
-		return makeGrpcfeedres(
-			func() any { if (off == 0) { return buf }; return alSub(buf, off, n) }(),
-			reverse(acc),
-			nil,
-		)
+func inputPush(in GrpcInput, piece string) GrpcInput {
+	tail := grpcinputTail(in)
+	blocks := grpcinputBlocks(in)
+	pending := alWrap((grpcinputTailBytes(in) + alLen(piece)))
+	total := alWrap((grpcinputBuffered(in) + alLen(piece)))
+	size := grpcinputSize(in)
+	if (pending < 4096) {
+		return makeGrpcinput("", size, total, blocks, alCons(piece, tail), pending)
 	} else {
-		comp := alAt(buf, off)
-		mlen := gc.rdU32(buf, alWrap((off + 1)))
-		if (!(comp == 0)) {
-			return makeGrpcfeedres("", reverse(acc), alCons(13, "compressed message without grpc-encoding"))
-		} else if (mlen > maxRecv) {
-			return makeGrpcfeedres("", reverse(acc), alCons(8, "message exceeds max receive message size"))
-		} else if (alWrap((n - alWrap((off + 5)))) < mlen) {
+		block := func() any { if (tail == nil) { return piece }; return bytesConcat(reverse(alCons(piece, tail))) }()
+		return makeGrpcinput("", size, total, alCons(block, blocks), nil, 0)
+	}
+}
+
+// Flatten an entire payload once. Unfragmented messages need only the final slice.
+// local
+func inputFinish(in GrpcInput, last string) string {
+	blocks := grpcinputBlocks(in)
+	tail := grpcinputTail(in)
+	if ((blocks == nil) && (tail == nil)) {
+		return last
+	} else {
+		return bytesConcat(append(reverse(blocks), reverse(alCons(last, tail))))
+	}
+}
+
+// Parse each five-byte prefix once and walk new DATA by offset, retaining only unfinished payload segments.
+// local
+func feedLoop(in GrpcInput, chunk string, off int64, maxRecv int64, acc []string) GrpcFeedRes {
+	size := grpcinputSize(in)
+	avail := alWrap((alLen(chunk) - off))
+	if (avail == 0) {
+		return makeGrpcfeedres(in, reverse(acc), nil)
+	} else if (size < 0) {
+		prefix := grpcinputPrefix(in)
+		need := alWrap((5 - alLen(prefix)))
+		if (avail < need) {
 			return makeGrpcfeedres(
-				func() any { if (off == 0) { return buf }; return alSub(buf, off, n) }(),
+				makeGrpcinput(alCat(prefix, alSub(chunk, off, alLen(chunk))), -1, 0, nil, nil, 0),
 				reverse(acc),
 				nil,
 			)
 		} else {
-			end := alWrap((alWrap((off + 5)) + mlen))
-			return feedLoop(buf, end, n, maxRecv, alCons(alSub(buf, alWrap((off + 5)), end), acc))
+			end := alWrap((off + need))
+			buf := func() any { if (need == 5) { return chunk }; return alCat(prefix, alSub(chunk, off, end)) }()
+			start := func() any { if (need == 5) { return off }; return 0 }()
+			mlen := gc.rdU32(buf, alWrap((start + 1)))
+			if (!(alAt(buf, start) == 0)) {
+				return makeGrpcfeedres(
+					grpcInputEmpty(),
+					reverse(acc),
+					alCons(13, "compressed message without grpc-encoding"),
+				)
+			} else if (mlen > maxRecv) {
+				return makeGrpcfeedres(
+					grpcInputEmpty(),
+					reverse(acc),
+					alCons(8, "message exceeds max receive message size"),
+				)
+			} else if (mlen == 0) {
+				return feedLoop(grpcInputEmpty(), chunk, end, maxRecv, alCons("", acc))
+			} else {
+				return feedLoop(makeGrpcinput("", mlen, 0, nil, nil, 0), chunk, end, maxRecv, acc)
+			}
+		}
+	} else {
+		need := alWrap((size - grpcinputBuffered(in)))
+		if (avail < need) {
+			return makeGrpcfeedres(inputPush(in, alSub(chunk, off, alLen(chunk))), reverse(acc), nil)
+		} else {
+			end := alWrap((off + need))
+			return feedLoop(
+				grpcInputEmpty(),
+				chunk,
+				end,
+				maxRecv,
+				alCons(inputFinish(in, alSub(chunk, off, end)), acc),
+			)
 		}
 	}
 }
 
-// Append chunk to leftover buf, decode every complete frame, and flag truncated trailers on END_STREAM.
-func grpcFeedFrames(buf string, chunk string, maxRecv int64, es bool) GrpcFeedRes {
-	combined := func() any {
-		if (alLen(buf) == 0) {
-			return chunk
-		} else if (alLen(chunk) == 0) {
-			return buf
-		} else {
-			return alCat(buf, chunk)
-		}
-	}()
-	r := feedLoop(combined, 0, alLen(combined), maxRecv, nil)
-	if ((grpcfeedresErr(r) == nil) && alTruthy(es) && (alLen(grpcfeedresBuf(r)) > 0)) {
-		return makeGrpcfeedres("", grpcfeedresMsgs(r), alCons(13, "truncated grpc message frame"))
+// Decode all complete messages and reject an unfinished prefix or payload on END_STREAM.
+func grpcFeedFrames(buf GrpcInput, chunk string, maxRecv int64, es bool) GrpcFeedRes {
+	r := feedLoop(buf, chunk, 0, maxRecv, nil)
+	if ((grpcfeedresErr(r) == nil) && alTruthy(es) && alTruthy(grpcInputPendingP(grpcfeedresBuf(r)))) {
+		return makeGrpcfeedres(
+			grpcInputEmpty(),
+			grpcfeedresMsgs(r),
+			alCons(13, "truncated grpc message frame"),
+		)
 	} else {
 		return r
 	}
@@ -1164,7 +1239,7 @@ type GcStream struct {
 	HttpStatus int64
 	Headers map[string]string
 	Trailers map[string]string
-	InBuf string
+	InBuf GrpcInput
 	InMsgs MsgQueue
 	Done bool
 	Status int64
@@ -1176,7 +1251,7 @@ type GcStream struct {
 	FinishWaiter *struct{ Head AlPid[GcReply]; Tail int64 }
 }
 
-func makeGcstream(sendWin int64, out MsgQueue, outOff int64, outBytes int64, localClosing bool, localClosed bool, recvWin int64, unacked int64, headersDone bool, httpStatus int64, headers map[string]string, trailers map[string]string, inBuf string, inMsgs MsgQueue, done bool, status int64, message string, deadline int64, sendWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, closeWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, recvWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, finishWaiter *struct{ Head AlPid[GcReply]; Tail int64 }) GcStream {
+func makeGcstream(sendWin int64, out MsgQueue, outOff int64, outBytes int64, localClosing bool, localClosed bool, recvWin int64, unacked int64, headersDone bool, httpStatus int64, headers map[string]string, trailers map[string]string, inBuf GrpcInput, inMsgs MsgQueue, done bool, status int64, message string, deadline int64, sendWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, closeWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, recvWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, finishWaiter *struct{ Head AlPid[GcReply]; Tail int64 }) GcStream {
 	return GcStream{SendWin: sendWin, Out: out, OutOff: outOff, OutBytes: outBytes, LocalClosing: localClosing, LocalClosed: localClosed, RecvWin: recvWin, Unacked: unacked, HeadersDone: headersDone, HttpStatus: httpStatus, Headers: headers, Trailers: trailers, InBuf: inBuf, InMsgs: inMsgs, Done: done, Status: status, Message: message, Deadline: deadline, SendWaiter: sendWaiter, CloseWaiter: closeWaiter, RecvWaiter: recvWaiter, FinishWaiter: finishWaiter}
 }
 
@@ -1543,7 +1618,7 @@ func gcOnOpen(st GcConn, path string, md map[string]string, timeoutMs int64, rep
 			0,
 			map[any]any{},
 			map[any]any{},
-			"",
+			grpcInputEmpty(),
 			mqEmpty(),
 			nil,
 			0,
@@ -1801,7 +1876,7 @@ func gcFinishHeaders(st GcConn, sid int64, block string, es bool) *GcConn {
 			} else {
 				pr := gcParseRespHdrs(pairs, 0, map[any]any{})
 				trl := gc.mdDecode(alTail(pr))
-				fr := func() any { if (alLen(gcstreamInBuf(s)) > 0) { return alCons(13, "truncated grpc response frame") }; return nil }()
+				fr := func() any { if alTruthy(grpcInputPendingP(gcstreamInBuf(s))) { return alCons(13, "truncated grpc response frame") }; return nil }()
 				stMsg := func() any { if (!(fr == nil)) { return fr }; return gcResolveStatus(gcstreamHttpStatus(s), gcstreamHeaders(s), trl, nil) }()
 				return gcCompleteStream(st1, sid, alHead(stMsg), alTail(stMsg), trl)
 			}

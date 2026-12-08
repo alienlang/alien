@@ -1194,9 +1194,9 @@ def xav_build_set_loop[K](xs: list[K], m: dict[K, bool]) -> dict[K, bool]:
 def xav_build_mask_map_loop[K, V](xs: list[K], mask: V, m: dict[K, V]) -> dict[K, V]:
     return xav_list_fold((lambda acc, x: map_put(acc, x, mask)), m, xs)
 
-# Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
+# Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
 # in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
-# `rt_w1d_vec_writable`; x86-64 normally expands the first and last inline, but a real call stays raw).
+# `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
 def xav_rt_i64_unbox_p(tgt):
     return (
         al_equal(tgt, "rt_val_to_i64") or
@@ -1204,7 +1204,10 @@ def xav_rt_i64_unbox_p(tgt):
             al_equal(tgt, "rt_val_to_raw_i64") or
             (
                 al_equal(tgt, "rt_w1d_in_nursery") or
-                (al_equal(tgt, "rt_w1d_strbuf_writable") or al_equal(tgt, "rt_w1d_vec_writable"))
+                (
+                    al_equal(tgt, "rt_w1d_strbuf_writable") or
+                    (al_equal(tgt, "rt_w1d_vec_writable") or al_bool((xav_amir_vec_scratch_size(tgt) > 0)))
+                )
             )
         )
     )
@@ -1747,6 +1750,8 @@ def xav_call_clobber_masks(lbl, rt_tbls: list[Any], fn_mv_min: XaiStrIntMap) -> 
         return (4038, 1, 0, 0)
     elif (lbl in xmm_part):
         return (4038, 1, xmm_part.get(lbl), 0)
+    elif (xav_amir_vec_scratch_size(lbl) > 0):
+        return (4038, 65537, 65535, 0)
     else:
         return (4038, 1, 65535, 0)
 
@@ -2119,14 +2124,22 @@ def xav_inst_needs_ubnd_p(ins: list[Any], op: int) -> bool:
     elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and pairp(tail(ins)) and pairp(tail(tail(ins)))):
         tgt = xav_i2(ins)
         return (
-            (True if al_equal(tgt, "rt_call_clo") else xav_rt_variadic_name_p(tgt))
+            (
+                True
+                if al_equal(tgt, "rt_call_clo")
+                else (True if al_equal(tgt, "rt_f16_widen_v") else xav_rt_variadic_name_p(tgt))
+            )
             if stringp(tgt)
             else None
         )
     elif ((al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) and pairp(tail(ins))):
         tgt = xav_i1(ins)
         return (
-            (True if al_equal(tgt, "rt_call_clo") else xav_rt_variadic_name_p(tgt))
+            (
+                True
+                if al_equal(tgt, "rt_call_clo")
+                else (True if al_equal(tgt, "rt_f16_widen_v") else xav_rt_variadic_name_p(tgt))
+            )
             if stringp(tgt)
             else None
         )

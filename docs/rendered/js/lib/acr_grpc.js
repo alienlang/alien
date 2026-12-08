@@ -672,7 +672,7 @@ function AcrGrpc__GsPullRes(token, item) { return { tag: "AcrGrpc__GsPullRes", t
 /** @returns {AcrGrpc__GsReadAck} */
 function AcrGrpc__GsReadNext() { return { tag: "AcrGrpc__GsReadNext" }; }
 
-/** Incremental client-stream/bidi input buffer, O(1) FIFO message queue, and pull waiter state for one stream. */
+/** Incremental segmented input, O(1) FIFO message queue, and pull waiter state for one stream. */
 class AcrGrpc__GsInState {
   constructor(active, buf, msgs, err, waiter) {
     this.active = active;
@@ -2324,7 +2324,7 @@ function acr_grpc__gsOpenStream(st, sid, pairs, es, atNs) {
       null,
       acr_grpc__gsDeadline(st, hs, atNs),
       atNs,
-      acr_grpc__makeGsinstate(streamIn, "", gs.mqEmpty(), null, null)
+      acr_grpc__makeGsinstate(streamIn, gs.grpcInputEmpty(), gs.mqEmpty(), null, null)
     );
     const st1 = acr_grpc__gsPut(st, sid, s);
     if (al_truthy(acr_grpc__gsExpiredP(s, net.acrMonotonicNs()))) {

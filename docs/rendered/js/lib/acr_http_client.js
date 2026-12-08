@@ -678,14 +678,17 @@ class AcrHttpClient__HttpReadEx {
 
 /**
  * HttpReadEx of a failed -dl read: 'too-large becomes big, a clean EOF or read failure before any byte of the first
- * head becomes 'closed / 'reset, and every other failure 'timeout, 'reset or 'protocol.
+ * head becomes 'closed / 'reset0. EOF or transport failure after any response bytes is 'reset.
  */
 // local
 /** @param {Dlres} r @param {boolean} first @param {string} big @returns {AcrHttpClient__HttpReadEx} */
 function acr_http_client__exFail(r, first, big) {
   const tg = dlresTag(r);
   return acr_http_client__makeHttpreadex(
-    (al_eq(tg, sym("timeout")) ? sym("timeout") : (al_eq(tg, sym("too-large")) ? big : ((al_truthy(first) && al_eq(tg, sym("eof"))) ? sym("closed") : ((al_truthy(first) && al_eq(tg, sym("err"))) ? sym("reset0") : ((al_eq(tg, sym("err")) || al_eq(tg, sym("err-partial"))) ? sym("reset") : sym("protocol")))))),
+    (al_eq(tg, sym("timeout")) ? sym("timeout") : (al_eq(tg, sym("too-large")) ? big : ((al_truthy(first) && al_eq(tg, sym("eof"))) ? sym("closed") : ((al_truthy(first) && al_eq(tg, sym("err"))) ? sym("reset0") : ((al_eq(tg, sym("err")) ||
+      al_eq(tg, sym("err-partial")) ||
+      al_eq(tg, sym("eof")) ||
+      al_eq(tg, sym("eof-partial"))) ? sym("reset") : sym("protocol")))))),
     dlresData(r),
     null,
     "",
@@ -804,7 +807,21 @@ function acr_http_client__respExBody(s, rest, method, dl, maxBody, ver, status, 
               al_truthy((al_truthy(hasTe) ? hasTe : hasCl))
                 ? (
                   (al_len(dlresRest(br)) === 0n)
-                    ? ((!(al_truthy(hasTe) && al_equal(ver, "HTTP/1.0"))) ? httpShouldKeepAliveP(ver, hm) : null)
+                    ? (
+                      (!(al_truthy(hasTe) && al_equal(ver, "HTTP/1.0")))
+                        ? (
+                          al_truthy((() => {
+                            const __xar_m = dlresSrc(br);
+                            if (false) {
+                              return al_bool((al_len(tls.acrTlsReadAhead(c)) === 0n));
+                            }
+                            return true;
+                          })())
+                            ? httpShouldKeepAliveP(ver, hm)
+                            : null
+                        )
+                        : null
+                    )
                     : null
                 )
                 : null

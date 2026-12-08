@@ -569,16 +569,16 @@ pub mod acr_grpc {
         GsReadNext,
     }
 
-    /// Incremental client-stream/bidi input buffer, O(1) FIFO message queue, and pull waiter state for one stream.
+    /// Incremental segmented input, O(1) FIFO message queue, and pull waiter state for one stream.
     pub struct GsInState {
         pub active: bool,
-        pub buf: String,
+        pub buf: gs::Grpcinput,
         pub msgs: gs::Msgqueue,
         pub err: Option<(i64, String)>,
         pub waiter: Option<(Pid<GsAck>, i64)>,
     }
 
-    pub fn make_gsinstate(active: bool, buf: String, msgs: gs::Msgqueue, err: Option<(i64, String)>, waiter: Option<(Pid<GsAck>, i64)>) -> GsInState {
+    pub fn make_gsinstate(active: bool, buf: gs::Grpcinput, msgs: gs::Msgqueue, err: Option<(i64, String)>, waiter: Option<(Pid<GsAck>, i64)>) -> GsInState {
         GsInState { active, buf, msgs, err, waiter }
     }
 
@@ -2101,7 +2101,7 @@ pub mod acr_grpc {
                 None,
                 gs_deadline(st, hs, at_ns),
                 at_ns,
-                make_gsinstate(stream_in, "", gs::mq_empty(), None, None)
+                make_gsinstate(stream_in, gs::grpc_input_empty(), gs::mq_empty(), None, None)
             );
             let st1 = gs_put(st, sid, s);
             if al_truthy(&(gs_expired_p(s, net::acr_monotonic_ns()))) {

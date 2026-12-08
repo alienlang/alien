@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 11 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 14 fns, 0 structs | 4 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
--export([xav_sip_selftest/2]).
+-export([xav_sip_selftest/2, xav_pol_pos_vscr_ext_cases/0, xav_pol_neg_vscr_ext_cases/0, xav_run_vscr_unit_tests/0]).
 
 %% Two verified user functions with distinct tables, including a two-slot table with distinct local targets.
 % local
@@ -336,6 +336,427 @@ xav_sip_selftest(Comp, Td) ->
         end
     end.
 
+%% Additional positive vector-scratch cases: compiled Wave 311 `rax` buffer reload shape and `ubnd <= 2` half proof.
+% -spec xav_pol_pos_vscr_ext_cases() -> list().
+xav_pol_pos_vscr_ext_cases() ->
+    [
+        [
+            "vscr-pos-fma-ret-reload",
+            true,
+            xav_pol_dump(
+                "xfn_vscrep1",
+                0,
+                [
+                    [0, "xfn_vscrep1"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 64],
+                    [14, 7, 5, -64],
+                    [98, 7, 0, 0],
+                    [98, 7, 16, 0],
+                    [98, 7, 32, 0],
+                    [9, "rt_fma_soft_v2f64"],
+                    [1, 6, 0],
+                    [97, 0, 6, 0],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "vscr-pos-f16w-ubnd2",
+            true,
+            xav_pol_dump(
+                "xfn_vscrep2",
+                0,
+                [
+                    [0, "xfn_vscrep2"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 32],
+                    [14, 7, 5, -32],
+                    [98, 7, 0, 0],
+                    [10, 6, 2],
+                    [5, "ae", 1],
+                    [9, "rt_f16_widen_v"],
+                    [0, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
+        ]
+    ].
+
+%% Additional negative vector-scratch cases: returned `rax` frame provenance (retaddr/saved-rbp/escape), full 48/32B
+%% input-lane raw & R2-03 `'adr` checks, `'clob` spill overlap, `ubnd <= 3` half bound, and TC `rsi` under `ubnd <= 2`.
+% -spec xav_pol_neg_vscr_ext_cases() -> list().
+xav_pol_neg_vscr_ext_cases() ->
+    [
+        [
+            "vscr-neg-fma-ret-rax-retaddr",
+            true,
+            xav_pol_dump(
+                "xfn_vscren1",
+                0,
+                [
+                    [0, "xfn_vscren1"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 64],
+                    [14, 7, 5, -64],
+                    [98, 7, 0, 0],
+                    [98, 7, 16, 0],
+                    [98, 7, 32, 0],
+                    [9, "rt_fma_soft_v2f64"],
+                    [4, 1, 4702111234474983745],
+                    [3, 0, 72, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "overlaps protected frame header/retaddr"
+        ],
+        [
+            "vscr-neg-fma-ret-rax-savedrbp",
+            true,
+            xav_pol_dump(
+                "xfn_vscren2",
+                0,
+                [
+                    [0, "xfn_vscren2"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 64],
+                    [14, 7, 5, -64],
+                    [98, 7, 0, 0],
+                    [98, 7, 16, 0],
+                    [98, 7, 32, 0],
+                    [9, "rt_fma_soft_v2f64"],
+                    [4, 1, 4702111234474983745],
+                    [3, 0, 64, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "overlaps protected frame header/retaddr"
+        ],
+        [
+            "vscr-neg-fma-ret-rax-escape",
+            true,
+            xav_pol_dump(
+                "xfn_vscren3",
+                0,
+                [
+                    [0, "xfn_vscren3"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 64],
+                    [14, 7, 5, -64],
+                    [98, 7, 0, 0],
+                    [98, 7, 16, 0],
+                    [98, 7, 32, 0],
+                    [9, "rt_fma_soft_v2f64"],
+                    [3, 5, -24, 0],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "frame-derived address"
+        ],
+        [
+            "vscr-neg-f16w-ret-rax-retaddr",
+            true,
+            xav_pol_dump(
+                "xfn_vscren4",
+                0,
+                [
+                    [0, "xfn_vscren4"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 64],
+                    [14, 7, 5, -32],
+                    [98, 7, 0, 0],
+                    [163, 6, 6],
+                    [9, "rt_f16_widen_v"],
+                    [4, 1, 4702111234474983745],
+                    [3, 0, 40, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "overlaps protected frame header/retaddr"
+        ],
+        [
+            "vscr-neg-fma-uninit-input",
+            true,
+            xav_pol_dump(
+                "xfn_vscren5",
+                0,
+                [
+                    [0, "xfn_vscren5"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 64],
+                    [14, 7, 5, -64],
+                    [98, 7, 0, 0],
+                    [9, "rt_fma_soft_v2f64"],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "vector scratch footprint [rbp-64..-16) is not pre-initialized raw scratch for rt_fma_soft_v2f64"
+        ],
+        [
+            "vscr-neg-narrow-uninit-input",
+            true,
+            xav_pol_dump(
+                "xfn_vscren6",
+                0,
+                [
+                    [0, "xfn_vscren6"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 48],
+                    [14, 7, 5, -48],
+                    [98, 7, 0, 0],
+                    [9, "rt_f16_narrow_v"],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "vector scratch footprint [rbp-48..-16) is not pre-initialized raw scratch for rt_f16_narrow_v"
+        ],
+        [
+            "vscr-neg-fma-heap-ptr-input",
+            true,
+            xav_pol_dump(
+                "xfn_vscren7h",
+                1,
+                [
+                    [0, "xfn_vscren7h"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [20, 7],
+                    [12, 4, 96],
+                    [4, 7, 7],
+                    [4, 6, 7],
+                    [9, "rt_b_cons"],
+                    [14, 7, 5, -80],
+                    [98, 7, 0, 0],
+                    [98, 7, 16, 0],
+                    [98, 7, 32, 0],
+                    [3, 5, -48, 0],
+                    [9, "rt_fma_soft_v2f64"],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "vector scratch footprint [rbp-80..-32) is not pre-initialized raw scratch for rt_fma_soft_v2f64"
+        ],
+        [
+            "vscr-neg-fma-adr-input",
+            true,
+            xav_pol_dump(
+                "xfn_vscren7",
+                1,
+                [
+                    [0, "xfn_vscren7"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [20, 7],
+                    [12, 4, 96],
+                    [4, 7, 7],
+                    [4, 6, 7],
+                    [9, "rt_b_cons"],
+                    [31, 0, -8],
+                    [14, 7, 5, -80],
+                    [98, 7, 0, 0],
+                    [98, 7, 16, 0],
+                    [98, 7, 32, 0],
+                    [3, 5, -48, 0],
+                    [9, "rt_fma_soft_v2f64"],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "reads an address spill into unmarked raw output for rt_fma_soft_v2f64"
+        ],
+        [
+            "vscr-neg-f16w-adr-input",
+            true,
+            xav_pol_dump(
+                "xfn_vscren8",
+                1,
+                [
+                    [0, "xfn_vscren8"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [20, 7],
+                    [12, 4, 64],
+                    [4, 7, 7],
+                    [4, 6, 7],
+                    [9, "rt_b_cons"],
+                    [31, 0, -8],
+                    [14, 7, 5, -48],
+                    [98, 7, 0, 0],
+                    [3, 5, -40, 0],
+                    [4, 6, 1],
+                    [9, "rt_f16_widen_v"],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "reads an address spill into unmarked raw output for rt_f16_widen_v"
+        ],
+        [
+            "vscr-neg-fma-clob-overlap",
+            true,
+            xav_pol_fns_dump(
+                [
+                    [
+                        "xfn_vscren9a",
+                        0,
+                        80,
+                        true,
+                        [
+                            [0, "xfn_vscren9a"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 64],
+                            [9, "xfn_vscren9b"],
+                            [14, 7, 5, -64],
+                            [98, 7, 0, 0],
+                            [98, 7, 16, 0],
+                            [98, 7, 32, 0],
+                            [3, 5, -24, 6],
+                            [9, "rt_fma_soft_v2f64"],
+                            [4, 0, 7],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    ["xfn_vscren9b", 0, 80, true, [[0, "xfn_vscren9b"], [70, 6, 0], [4, 0, 7], [21]]]
+                ]
+            ),
+            "overlaps call-clobbered spill slot for rt_fma_soft_v2f64"
+        ],
+        [
+            "vscr-neg-f16w-half-ubnd3",
+            true,
+            xav_pol_dump(
+                "xfn_vscren10",
+                0,
+                [
+                    [0, "xfn_vscren10"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 32],
+                    [14, 7, 5, -32],
+                    [98, 7, 0, 0],
+                    [10, 6, 3],
+                    [5, "ae", 1],
+                    [9, "rt_f16_widen_v"],
+                    [0, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "rt_f16_widen_v half selector in rsi is not proven in {0, 1}"
+        ],
+        [
+            "vscr-neg-f16w-half-tc-ubnd2",
+            true,
+            xav_pol_dump(
+                "xfn_vscren11",
+                0,
+                [
+                    [0, "xfn_vscren11"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 32],
+                    [14, 7, 5, -32],
+                    [98, 7, 0, 0],
+                    [70, 6, 0],
+                    [10, 6, 2],
+                    [5, "ae", 1],
+                    [9, "rt_f16_widen_v"],
+                    [0, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "thread-context pointer passed in rsi to rt_f16_widen_v"
+        ]
+    ].
+
+%% Direct unit checks for vector-scratch CFI memory taint (`cfm`), helper arity/use-mask, and unframed end overlap.
+xav_run_vscr_unit_tests() ->
+    StCfi = xav_amir_st_cfi(
+        xav_amir_mk_st(-72, 0, 3, 4096, 0, 1515543125, 0, nil, 0, 0, al_put(#{}, 7, -72), #{}, 0, 0),
+        0,
+        0,
+        nil
+    ),
+    StUnf = xav_amir_mk_st(-64, 0, 0, 4096, 0, 1515543125, 0, nil, 0, 0, al_put(#{}, 7, -16), #{}, 0, 0),
+    UnfErr = xav_amir_vec_scratch_err(StUnf, 48, "rt_fma_soft_v2f64", "u_vscr", 0),
+    {values, _A, _B, M1, _E} = xav_amir_cfi_words([9, "rt_fma_soft_v2f64"], nil, StCfi, 0, 0, 1515543125, #{}, #{}),
+    case (((xav_cfm_get(M1, -72) band 1) =:= 0) orelse ((xav_cfm_get(M1, -64) band 1) =:= 0)) of
+        true -> {values, nil, "vscr unit failed: xav-amir-cfi-words did not taint [buf, buf+16) in cfm"};
+        false -> case (not ((xav_amir_rt_arity("rt_fma_soft_v2f64") =:= 1) andalso
+            (xav_amir_rt_arity("rt_fma_soft_v4f32") =:= 1) andalso
+            (xav_amir_rt_arity("rt_f16_narrow_v") =:= 1) andalso
+            (xav_amir_rt_arity("rt_f16_widen_v") =:= 2) andalso
+            (xav_amir_rt_use_mask("rt_fma_soft_v2f64") =:= 128) andalso
+            (xav_amir_rt_use_mask("rt_f16_widen_v") =:= 192))) of
+            true -> {values, nil, "vscr unit failed: vector scratch helper arity/use-mask mismatch"};
+            false -> case (not al_truthy(xav_str_contains_p(UnfErr, "unframed vector scratch buffer overlaps saved rbp/caller frame"))) of
+                true -> {values, nil, ("vscr unit failed: unframed end overlap check missed: " ++ UnfErr)};
+                false -> {values, true, nil}
+            end
+        end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -354,6 +775,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

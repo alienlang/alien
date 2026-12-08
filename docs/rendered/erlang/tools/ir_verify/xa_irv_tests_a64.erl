@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 63 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 64 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xav_run_a64_selftest/4]).
 
@@ -7671,6 +7671,46 @@ xav_a64_run_real_dumps(Comp, Td, RtA, RtB, Verbose) ->
         end
     end.
 
+%% AArch64 negative cases refusing the x86-64-only raw-pointer vector scratch helpers (direct `bl` and `adr-lbl`).
+% local
+% -spec xav_a64_neg_vscr_cases() -> list().
+xav_a64_neg_vscr_cases() ->
+    [
+        [
+            "a64-neg-vscr-fma-v2f64",
+            true,
+            xav_a64_w6_framed("xfn_a64vscr1", [['add-i', 0, 29, 0], [bl, "rt_fma_soft_v2f64"], [movz, 0, 7, 0]]),
+            "x86-64-only scratch helper on AArch64: rt_fma_soft_v2f64"
+        ],
+        [
+            "a64-neg-vscr-fma-v4f32",
+            true,
+            xav_a64_w6_framed("xfn_a64vscr2", [['add-i', 0, 29, 0], [bl, "rt_fma_soft_v4f32"], [movz, 0, 7, 0]]),
+            "x86-64-only scratch helper on AArch64: rt_fma_soft_v4f32"
+        ],
+        [
+            "a64-neg-vscr-f16-narrow",
+            true,
+            xav_a64_w6_framed("xfn_a64vscr3", [['mov-rr', 0, 28], [bl, "rt_f16_narrow_v"], [movz, 0, 7, 0]]),
+            "x86-64-only scratch helper on AArch64: rt_f16_narrow_v"
+        ],
+        [
+            "a64-neg-vscr-f16-widen",
+            true,
+            xav_a64_w6_framed(
+                "xfn_a64vscr4",
+                [['add-i', 0, 29, 0], [movz, 1, 999, 0], [bl, "rt_f16_widen_v"], [movz, 0, 7, 0]]
+            ),
+            "x86-64-only scratch helper on AArch64: rt_f16_widen_v"
+        ],
+        [
+            "a64-neg-vscr-adr-lbl",
+            true,
+            xav_a64_w6_framed("xfn_a64vscr5", [['adr-lbl', 10, "rt_fma_soft_v2f64"], [movz, 0, 7, 0]]),
+            "forbidden adr-lbl of runtime data or internal label: rt_fma_soft_v2f64"
+        ]
+    ].
+
 %% Synthetic AArch64 CT-verifier SIMD taint cases: secret in vn (pos 3) or vm (pos 4) must taint public vd (pos 2)
 %% through v-smin/v-smax/v-sub/v-and and trip the cbz sink, and v-fsub must reject a secret operand as an FP sink.
 % local
@@ -7852,7 +7892,7 @@ xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
     RtB = xav_make_rt_tables_opts(true),
     Negs = xav_a64_acr_neg(
         xav_pol_acr_internal(),
-        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ xav_a64_neg_r141c_cases())))))))))))))))))))))))))
+        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ (xav_a64_neg_r141c_cases() ++ xav_a64_neg_vscr_cases()))))))))))))))))))))))))))
     ),
     Poss = xav_a64_acr_pos(
         xav_pol_acr_public(),

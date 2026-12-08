@@ -134,12 +134,22 @@ export function xavFpmDelMaskLoop(fpm: XaiFpMap, mask: bigint, r: bigint): XaiFp
   }
 }
 
-/** Clear every GPR in bitmask `mask` from the rbp/rsp-derived pointer map `fpm`. */
+/**
+ * Clear every GPR in bitmask `mask` (bits 0..15) from the rbp/rsp-derived pointer map `fpm`. When bit 16 (`65536`) is
+ * set (vector scratch helpers that return their `rdi` buffer pointer in `rax`), copy `fpm[7]` onto `fpm[0]`.
+ */
 export function xavFpmDelMask(fpm: XaiFpMap, mask: bigint): XaiFpMap {
   if (((mask === 0n) || (al_len(fpm) === 0n))) {
     return fpm;
   } else {
-    return xavFpmDelMaskLoop(fpm, mask, 0n);
+    const retRdiFp = al_bool((!((mask & 65536n) === 0n)));
+    const be = (al_truthy(retRdiFp) ? al_map_get_or(fpm, 7n, null) : null);
+    const f1 = xavFpmDelMaskLoop(fpm, (mask & 65535n), 0n);
+    if ((al_truthy(retRdiFp) && (!(be === null)))) {
+      return mapPut(f1, 0n, be);
+    } else {
+      return f1;
+    }
   }
 }
 

@@ -238,12 +238,20 @@ func xavFpmDelMaskLoop(fpm XaiFpMap, mask int64, r int64) XaiFpMap {
 	}
 }
 
-// Clear every GPR in bitmask `mask` from the rbp/rsp-derived pointer map `fpm`.
+// Clear every GPR in bitmask `mask` (bits 0..15) from the rbp/rsp-derived pointer map `fpm`. When bit 16 (`65536`) is
+// set (vector scratch helpers that return their `rdi` buffer pointer in `rax`), copy `fpm[7]` onto `fpm[0]`.
 func xavFpmDelMask(fpm XaiFpMap, mask int64) XaiFpMap {
 	if ((mask == 0) || (alLen(fpm) == 0)) {
 		return fpm
 	} else {
-		return xavFpmDelMaskLoop(fpm, mask, 0)
+		retRdiFp := (!((mask & 65536) == 0))
+		be := func() any { if alTruthy(retRdiFp) { return alMapGetOr(fpm, 7, nil) }; return nil }()
+		f1 := xavFpmDelMaskLoop(fpm, (mask & 65535), 0)
+		if (alTruthy(retRdiFp) && (!(be == nil))) {
+			return alNarrow[XaiFpMap](alPut(f1, 0, be))
+		} else {
+			return f1
+		}
 	}
 }
 

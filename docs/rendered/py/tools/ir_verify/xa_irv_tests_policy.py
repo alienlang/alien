@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 81 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 83 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -6817,6 +6817,429 @@ def xav_pol_pos_link_cases() -> list[Any]:
         ]
     ]
 
+# Positive cases for raw-pointer vector software helpers (`rt_fma_soft_v2f64`, `rt_fma_soft_v4f32`, `rt_f16_narrow_v`,
+# `rt_f16_widen_v`) and exact boxed FMA/FP16 arities (`rt_b_f32_to_f16_bits`, `rt_b_f16_bits_to_f32`).
+# local
+def xav_pol_pos_vscr_cases() -> list[Any]:
+    return [
+        [
+            "vscr-pos-fma-v2f64",
+            True,
+            xav_pol_dump("xfn_vscrp1", 0, [
+                [0, "xfn_vscrp1"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 64],
+                [14, 7, 5, -64],
+                [98, 7, 0, 0],
+                [98, 7, 16, 0],
+                [98, 7, 32, 0],
+                [9, "rt_fma_soft_v2f64"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ])
+        ],
+        [
+            "vscr-pos-fma-v4f32",
+            True,
+            xav_pol_dump("xfn_vscrp2", 0, [
+                [0, "xfn_vscrp2"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 64],
+                [14, 7, 5, -64],
+                [98, 7, 0, 0],
+                [98, 7, 16, 0],
+                [98, 7, 32, 0],
+                [9, "rt_fma_soft_v4f32"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ])
+        ],
+        [
+            "vscr-pos-f16-narrow",
+            True,
+            xav_pol_dump("xfn_vscrp3", 0, [
+                [0, "xfn_vscrp3"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 48],
+                [14, 7, 5, -48],
+                [98, 7, 0, 0],
+                [98, 7, 16, 0],
+                [9, "rt_f16_narrow_v"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ])
+        ],
+        [
+            "vscr-pos-f16-widen-01",
+            True,
+            xav_pol_dump("xfn_vscrp4", 0, [
+                [0, "xfn_vscrp4"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 32],
+                [14, 7, 5, -32],
+                [98, 7, 0, 0],
+                [163, 6, 6],
+                [9, "rt_f16_widen_v"],
+                [14, 7, 5, -32],
+                [98, 7, 0, 0],
+                [4, 8, 1],
+                [1, 6, 8],
+                [9, "rt_f16_widen_v"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ])
+        ],
+        [
+            "vscr-pos-rsp-base-fma",
+            True,
+            xav_pol_dump("xfn_vscrp5", 0, [
+                [0, "xfn_vscrp5"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 48],
+                [14, 7, 4, 0],
+                [98, 7, 0, 0],
+                [98, 7, 16, 0],
+                [98, 7, 32, 0],
+                [9, "rt_fma_soft_v2f64"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ])
+        ],
+        [
+            "vscr-pos-f32-to-f16-dead-rsi",
+            True,
+            xav_pol_dump("xfn_vscrp6", 0, [
+                [0, "xfn_vscrp6"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 7],
+                [14, 6, 5, -16],
+                [9, "rt_b_f32_to_f16_bits"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ])
+        ]
+    ]
+
+# Negative cases for raw-pointer vector helpers (forged ptr, retaddr/GC/soffs/rsp overlap, uninit/fx output, OOB/TC
+# half selector, unframed CFI taint), returning pseudo-trap `rt_err_i64_msg`, and 3-arg `rt_b_f64_fma`/`rt_b_f32_fma`.
+# local
+def xav_pol_neg_vscr_cases() -> list[Any]:
+    return [
+        [
+            "vscr-neg-fma-forged-int",
+            True,
+            xav_pol_dump("xfn_vscrn1", 0, [
+                [0, "xfn_vscrn1"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 4096],
+                [9, "rt_fma_soft_v2f64"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "is not a known-offset frame pointer for rt_fma_soft_v2f64"
+        ],
+        [
+            "vscr-neg-fma-retaddr",
+            True,
+            xav_pol_dump("xfn_vscrn2", 0, [
+                [0, "xfn_vscrn2"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [14, 7, 5, 8],
+                [9, "rt_fma_soft_v4f32"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "overlaps protected frame header for rt_fma_soft_v4f32"
+        ],
+        [
+            "vscr-neg-f16n-tc",
+            True,
+            xav_pol_dump("xfn_vscrn3", 0, [
+                [0, "xfn_vscrn3"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [70, 7, 0],
+                [9, "rt_f16_narrow_v"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "thread-context pointer passed in rdi to rt_f16_narrow_v"
+        ],
+        [
+            "vscr-neg-f16w-half-oob",
+            True,
+            xav_pol_dump("xfn_vscrn4", 0, [
+                [0, "xfn_vscrn4"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 32],
+                [14, 7, 5, -32],
+                [98, 7, 0, 0],
+                [4, 6, 2],
+                [9, "rt_f16_widen_v"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "rt_f16_widen_v half selector in rsi is not proven in {0, 1}"
+        ],
+        [
+            "vscr-neg-f16w-half-neg",
+            True,
+            xav_pol_dump("xfn_vscrn5", 0, [
+                [0, "xfn_vscrn5"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 32],
+                [14, 7, 5, -32],
+                [98, 7, 0, 0],
+                [4, 6, -1],
+                [9, "rt_f16_widen_v"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "rt_f16_widen_v half selector in rsi is not proven in {0, 1}"
+        ],
+        [
+            "vscr-neg-f16w-half-tc",
+            True,
+            xav_pol_dump("xfn_vscrn6", 0, [
+                [0, "xfn_vscrn6"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 32],
+                [14, 7, 5, -32],
+                [98, 7, 0, 0],
+                [70, 6, 0],
+                [9, "rt_f16_widen_v"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "rt_f16_widen_v half selector in rsi is not proven in {0, 1}"
+        ],
+        [
+            "vscr-neg-fma-below-rsp",
+            True,
+            xav_pol_dump("xfn_vscrn7", 0, [
+                [0, "xfn_vscrn7"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 32],
+                [14, 7, 5, -64],
+                [9, "rt_fma_soft_v2f64"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "below allocated stack rsp for rt_fma_soft_v2f64"
+        ],
+        [
+            "vscr-neg-fma-gc-overlap",
+            True,
+            xav_pol_dump("xfn_vscrn8", 1, [
+                [0, "xfn_vscrn8"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 1],
+                [20, 7],
+                [12, 4, 48],
+                [14, 7, 5, -56],
+                [98, 7, 0, 0],
+                [9, "rt_fma_soft_v2f64"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "overlaps GC-root slots for rt_fma_soft_v2f64"
+        ],
+        [
+            "vscr-neg-fma-soffs-overlap",
+            True,
+            xav_pol_dump("xfn_vscrn9", 0, [
+                [0, "xfn_vscrn9"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 56],
+                [3, 5, -16, 3],
+                [14, 7, 5, -56],
+                [98, 7, 0, 0],
+                [9, "rt_fma_soft_v2f64"],
+                [2, 3, 5, -16],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "overlaps saved callee-saved register slot for rt_fma_soft_v2f64"
+        ],
+        [
+            "vscr-neg-fma-uninit-out",
+            True,
+            xav_pol_dump("xfn_vscrn10", 0, [
+                [0, "xfn_vscrn10"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 64],
+                [14, 7, 5, -64],
+                [9, "rt_fma_soft_v2f64"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "is not pre-initialized raw scratch for rt_fma_soft_v2f64"
+        ],
+        [
+            "vscr-neg-fma-fx-out",
+            True,
+            xav_pol_dump("xfn_vscrn11", 0, [
+                [0, "xfn_vscrn11"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 64],
+                [142, 5, -64, 8],
+                [142, 5, -56, 8],
+                [14, 7, 5, -64],
+                [9, "rt_fma_soft_v2f64"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "is not pre-initialized raw scratch for rt_fma_soft_v2f64"
+        ],
+        [
+            "vscr-neg-fma-cfi-reload",
+            True,
+            xav_pol_dump("xfn_vscrn12", 0, [
+                [0, "xfn_vscrn12"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 64],
+                [14, 7, 5, -64],
+                [98, 7, 0, 0],
+                [98, 7, 16, 0],
+                [98, 7, 32, 0],
+                [9, "rt_fma_soft_v2f64"],
+                [2, 10, 5, -64],
+                [14, 11, 10, -4],
+                [13, 11, 7],
+                [5, "ne", "rt_err_notfn"],
+                [2, 11, 10, 4],
+                [59, 11],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "unverified call-r target r11"
+        ],
+        [
+            "vscr-neg-err-i64-msg",
+            True,
+            xav_pol_dump("xfn_vscrn13", 0, [
+                [0, "xfn_vscrn13"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 0],
+                [9, "rt_err_i64_msg"],
+                [70, 11, 0],
+                [4, 0, 999999999],
+                [3, 11, 328, 0],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "non-user-callable runtime routine: rt_err_i64_msg"
+        ],
+        [
+            "vscr-neg-f64-fma-rdx-tc",
+            True,
+            xav_pol_dump("xfn_vscrn14", 0, [
+                [0, "xfn_vscrn14"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 7],
+                [4, 6, 7],
+                [70, 2, 0],
+                [9, "rt_b_f64_fma"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "thread-context pointer passed in rdx to rt_b_f64_fma"
+        ],
+        [
+            "vscr-neg-f32-fma-rdx-fp",
+            True,
+            xav_pol_dump("xfn_vscrn15", 0, [
+                [0, "xfn_vscrn15"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 7],
+                [4, 6, 7],
+                [14, 2, 5, -16],
+                [9, "rt_b_f32_fma"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "frame pointer passed in rdx to rt_b_f32_fma"
+        ]
+    ]
+
 # Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 # the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 def xav_run_v1_policy_tests(rt_a: list[Any]):
@@ -6839,7 +7262,10 @@ def xav_run_v1_policy_tests(rt_a: list[Any]):
                                     xav_pol_pos_isr_cases(),
                                     append(
                                         append(xav_pol_pos_tsv_all(), xav_pol_pos_fp3_cases()),
-                                        append(xav_pol_pos_bsx_cases(), xav_pol_pos_link_cases())
+                                        append(
+                                            append(xav_pol_pos_bsx_cases(), xav_pol_pos_link_cases()),
+                                            append(xav_pol_pos_vscr_cases(), xav_pol_pos_vscr_ext_cases())
+                                        )
                                     )
                                 )
                             )
@@ -6877,7 +7303,10 @@ def xav_run_v1_policy_tests(rt_a: list[Any]):
                                                         append(xav_pol_neg_tsv_all(), xav_pol_neg_fp3_cases()),
                                                         append(
                                                             xav_pol_neg_bsx_cases(),
-                                                            append(append(xav_pol_neg_link_cases_a(), xav_pol_neg_link_cases_b()), xav_pol_neg_link_adr_cases())
+                                                            append(
+                                                                append(xav_pol_neg_link_cases_a(), xav_pol_neg_link_cases_b()),
+                                                                append(xav_pol_neg_link_adr_cases(), append(xav_pol_neg_vscr_cases(), xav_pol_neg_vscr_ext_cases()))
+                                                            )
                                                         )
                                                     )
                                                 )
@@ -6896,17 +7325,21 @@ def xav_run_v1_policy_tests(rt_a: list[Any]):
     if (oku is None):
         return (None, 0, 0, erru)
     else:
-        okp, np, errp = xav_run_pol_pos_loop(poss, rt_a, rt_b, 0)
-        if (okp is None):
-            return (None, 0, 0, errp)
+        okv, errv = xav_run_vscr_unit_tests()
+        if (okv is None):
+            return (None, 0, 0, errv)
         else:
-            okn, nn, errn = xav_run_pol_neg_loop(negs, rt_a, rt_b, 0)
-            if (okn is None):
-                return (None, np, nn, errn)
+            okp, np, errp = xav_run_pol_pos_loop(poss, rt_a, rt_b, 0)
+            if (okp is None):
+                return (None, 0, 0, errp)
             else:
-                okf, nf, errf = xav_pol_fuzz_loop(0, 20261206, rt_a, rt_b)
-                if (okf is None):
-                    return (None, np, al_wrap((nn + nf)), errf)
+                okn, nn, errn = xav_run_pol_neg_loop(negs, rt_a, rt_b, 0)
+                if (okn is None):
+                    return (None, np, nn, errn)
                 else:
-                    return (True, np, al_wrap((nn + nf)), None)
+                    okf, nf, errf = xav_pol_fuzz_loop(0, 20261206, rt_a, rt_b)
+                    if (okf is None):
+                        return (None, np, al_wrap((nn + nf)), errf)
+                    else:
+                        return (True, np, al_wrap((nn + nf)), None)
 

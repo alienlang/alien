@@ -605,7 +605,7 @@ httpreadex_src(#httpreadex{src = Val}) -> Val.
 httpreadex_with_src(Rec, Val) -> Rec#httpreadex{src = Val}.
 
 %% HttpReadEx of a failed -dl read: 'too-large becomes big, a clean EOF or read failure before any byte of the first
-%% head becomes 'closed / 'reset, and every other failure 'timeout, 'reset or 'protocol.
+%% head becomes 'closed / 'reset0. EOF or transport failure after any response bytes is 'reset.
 % local
 % -spec ex_fail(dlres(), boolean(), atom()) -> httpreadex().
 ex_fail(R, First, Big) ->
@@ -619,7 +619,7 @@ ex_fail(R, First, Big) ->
                     true -> closed;
                     false -> case (al_truthy(First) andalso (Tg =:= err)) of
                         true -> reset0;
-                        false -> case ((Tg =:= err) orelse (Tg =:= 'err-partial')) of
+                        false -> case ((Tg =:= err) orelse (Tg =:= 'err-partial') orelse (Tg =:= eof) orelse (Tg =:= 'eof-partial')) of
                             true -> reset;
                             false -> protocol
                         end
@@ -812,7 +812,14 @@ resp_ex_body(S, Rest, Method, Dl, MaxBody, Ver, Status, Hm, Hl, Hb) ->
                                         true ->
                                             case (not (al_truthy(HasTe) andalso (Ver =:= "HTTP/1.0"))) of
                                                 true ->
-                                                    http_should_keep_alive_p(Ver, Hm);
+                                                    case al_truthy(case dlres_src(Br) of
+                                                        _ -> (al_len(acr_tls:acr_tls_read_ahead(c)) =:= 0);
+                                                        _ -> true
+                                                    end) of
+                                                        true ->
+                                                            http_should_keep_alive_p(Ver, Hm);
+                                                        false -> nil
+                                                    end;
                                                 false -> nil
                                             end;
                                         false -> nil

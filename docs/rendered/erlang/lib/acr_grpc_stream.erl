@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 108 fns, 20 structs | 67 effectful]
+% [Alien pure view (erlang) | 112 fns, 21 structs | 67 effectful]
 % effects: spawn=4
 -module(acr_grpc_stream).
--export([grpc_status_name_impl/1, grpc_code_impl/1, gs_decode_frame_impl/1, gs_write_loop_impl/4, tls_opts_ok_impl/3, gs_hs_ms_impl/2, grpc_msgs_bytes/2, mq_empty/0, mq_empty_p/1, mq_push_one/2, mq_push_list/2, mq_pop/1, mq_peek/1, mq_to_list/1, mq_pressure_bytes/1, mq_max_queued_msgs/0, grpc_feed_frames/4, grpc_h2_tls_transport/1, grpc_tls_link/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_call_raw_impl/5, grpc_connect_impl/2, grpc_connect_tls_impl/4, grpc_call_stream_impl/6, grpc_call_impl/6, grpc_rekey_impl/2, grpc_close_impl/1, grpc_stream_connect_opts/4, grpc_stream_connect/2, grpc_stream_connect_tls_opts/6, grpc_stream_connect_tls/4, grpc_open_bidi/5, grpc_open_client_stream/5, grpc_client_send/2, grpc_client_close_send/1, grpc_client_recv_timeout/2, grpc_client_recv/1, grpc_client_cancel/1, grpc_client_finish/1, grpc_stream_rekey/2, grpc_stream_close/1, gs_tls_accept_loop/5, gs_tcp_accept_loop/2]).
+-export([grpc_status_name_impl/1, grpc_code_impl/1, gs_decode_frame_impl/1, gs_write_loop_impl/4, tls_opts_ok_impl/3, gs_hs_ms_impl/2, grpc_msgs_bytes/2, mq_empty/0, mq_empty_p/1, mq_push_one/2, mq_push_list/2, mq_pop/1, mq_peek/1, mq_to_list/1, mq_pressure_bytes/1, mq_max_queued_msgs/0, grpc_input_empty/0, grpc_input_pending_p/1, grpc_feed_frames/4, grpc_h2_tls_transport/1, grpc_tls_link/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_call_raw_impl/5, grpc_connect_impl/2, grpc_connect_tls_impl/4, grpc_call_stream_impl/6, grpc_call_impl/6, grpc_rekey_impl/2, grpc_close_impl/1, grpc_stream_connect_opts/4, grpc_stream_connect/2, grpc_stream_connect_tls_opts/6, grpc_stream_connect_tls/4, grpc_open_bidi/5, grpc_open_client_stream/5, grpc_client_send/2, grpc_client_close_send/1, grpc_client_recv_timeout/2, grpc_client_recv/1, grpc_client_cancel/1, grpc_client_finish/1, grpc_stream_rekey/2, grpc_stream_close/1, gs_tls_accept_loop/5, gs_tcp_accept_loop/2]).
 -export_type([gshs/0]).
 
 %% An established TLS 1.3 ALPN h2 link: actor-backed H2 transport, writer control handle,
@@ -18,6 +18,9 @@
 %% Outcome of a streaming or client-streaming call: status code, decoded grpc-message,
 %% received messages in order, initial response headers, and trailers.
 -record(grpcstreamresponse, {status, message, messages, headers, trailers}).
+
+%% Unfinished gRPC message. The prefix is at most four bytes; payload fragments are compacted in batches.
+-record(grpcinput, {prefix, size, buffered, blocks, tail, tail_bytes}).
 
 %% Result of feeding one DATA chunk into an incremental 5-byte gRPC frame decoder.
 -record(grpcfeedres, {buf, msgs, err}).
@@ -252,6 +255,21 @@ grpcstreamresponse_with_headers(Rec, Val) -> Rec#grpcstreamresponse{headers = Va
 grpcstreamresponse_trailers(#grpcstreamresponse{trailers = Val}) -> Val.
 grpcstreamresponse_with_trailers(Rec, Val) -> Rec#grpcstreamresponse{trailers = Val}.
 
+make_grpcinput(Prefix, Size, Buffered, Blocks, Tail, TailBytes) -> #grpcinput{prefix = Prefix, size = Size, buffered = Buffered, blocks = Blocks, tail = Tail, tail_bytes = TailBytes}.
+grpcinput_p(X) -> is_record(X, grpcinput).
+grpcinput_prefix(#grpcinput{prefix = Val}) -> Val.
+grpcinput_with_prefix(Rec, Val) -> Rec#grpcinput{prefix = Val}.
+grpcinput_size(#grpcinput{size = Val}) -> Val.
+grpcinput_with_size(Rec, Val) -> Rec#grpcinput{size = Val}.
+grpcinput_buffered(#grpcinput{buffered = Val}) -> Val.
+grpcinput_with_buffered(Rec, Val) -> Rec#grpcinput{buffered = Val}.
+grpcinput_blocks(#grpcinput{blocks = Val}) -> Val.
+grpcinput_with_blocks(Rec, Val) -> Rec#grpcinput{blocks = Val}.
+grpcinput_tail(#grpcinput{tail = Val}) -> Val.
+grpcinput_with_tail(Rec, Val) -> Rec#grpcinput{tail = Val}.
+grpcinput_tail_bytes(#grpcinput{tail_bytes = Val}) -> Val.
+grpcinput_with_tail_bytes(Rec, Val) -> Rec#grpcinput{tail_bytes = Val}.
+
 make_grpcfeedres(Buf, Msgs, Err) -> #grpcfeedres{buf = Buf, msgs = Msgs, err = Err}.
 grpcfeedres_p(X) -> is_record(X, grpcfeedres).
 grpcfeedres_buf(#grpcfeedres{buf = Val}) -> Val.
@@ -363,56 +381,124 @@ mq_pressure_bytes(Q) ->
 mq_max_queued_msgs() ->
     4096.
 
-%% Extract complete uncompressed gRPC frames from buf starting at off, enforcing max-recv.
+%% Start at a message boundary with no retained bytes.
+% -spec grpc_input_empty() -> grpcinput().
+grpc_input_empty() ->
+    make_grpcinput("", -1, 0, nil, nil, 0).
+
+%% True for an unfinished prefix or payload (including a parsed prefix with no payload yet).
+% -spec grpc_input_pending_p(grpcinput()) -> boolean().
+grpc_input_pending_p(In) ->
+    ((grpcinput_size(In) >= 0) orelse (al_len(grpcinput_prefix(In)) > 0)).
+
+%% Keep small fragments until 4 KiB is available, then compact once. Each stored block is at least
+%% 4 KiB and each unmerged fragment is nonempty, bounding list overhead even on one-byte DATA.
 % local
-% -spec feed_loop(string(), integer(), integer(), integer(), list(string())) -> grpcfeedres().
-feed_loop(Buf, Off, N, MaxRecv, Acc) ->
-    case (al_wrap((N - Off)) < 5) of
-        true ->
-            make_grpcfeedres(
-                case (Off =:= 0) of
-                    true -> Buf;
-                    false -> al_sub(Buf, Off, N)
-                end,
-                lists:reverse(Acc),
-                nil
-            );
+% -spec input_push(grpcinput(), string()) -> grpcinput().
+input_push(In, Piece) ->
+    Tail = grpcinput_tail(In),
+    Blocks = grpcinput_blocks(In),
+    Pending = al_wrap((grpcinput_tail_bytes(In) + al_len(Piece))),
+    Total = al_wrap((grpcinput_buffered(In) + al_len(Piece))),
+    Size = grpcinput_size(In),
+    case (Pending < 4096) of
+        true -> make_grpcinput("", Size, Total, Blocks, al_cons(Piece, Tail), Pending);
         false ->
-            Comp = al_at(Buf, Off),
-            Mlen = acr_grpc_codec:rd_u32(Buf, al_wrap((Off + 1))),
-            case (not (Comp =:= 0)) of
-                true -> make_grpcfeedres("", lists:reverse(Acc), al_cons(13, "compressed message without grpc-encoding"));
-                false -> case (Mlen > MaxRecv) of
-                    true -> make_grpcfeedres("", lists:reverse(Acc), al_cons(8, "message exceeds max receive message size"));
-                    false -> case (al_wrap((N - al_wrap((Off + 5)))) < Mlen) of
-                        true -> make_grpcfeedres(
-                            case (Off =:= 0) of
-                                true -> Buf;
-                                false -> al_sub(Buf, Off, N)
-                            end,
-                            lists:reverse(Acc),
-                            nil
-                        );
-                        false -> End = al_wrap((al_wrap((Off + 5)) + Mlen)),
-                        feed_loop(Buf, End, N, MaxRecv, al_cons(al_sub(Buf, al_wrap((Off + 5)), End), Acc))
-                    end
-                end
-            end
+            Block = case (Tail =:= nil orelse Tail =:= []) of
+                true -> Piece;
+                false -> bytes_concat(lists:reverse(al_cons(Piece, Tail)))
+            end,
+            make_grpcinput("", Size, Total, al_cons(Block, Blocks), nil, 0)
     end.
 
-%% Append chunk to leftover buf, decode every complete frame, and flag truncated trailers on END_STREAM.
-% -spec grpc_feed_frames(string(), string(), integer(), boolean()) -> grpcfeedres().
-grpc_feed_frames(Buf, Chunk, MaxRecv, Es) ->
-    Combined = case (al_len(Buf) =:= 0) of
-        true -> Chunk;
-        false -> case (al_len(Chunk) =:= 0) of
-            true -> Buf;
-            false -> (Buf ++ Chunk)
+%% Flatten an entire payload once. Unfragmented messages need only the final slice.
+% local
+% -spec input_finish(grpcinput(), string()) -> string().
+input_finish(In, Last) ->
+    Blocks = grpcinput_blocks(In),
+    Tail = grpcinput_tail(In),
+    case ((Blocks =:= nil orelse Blocks =:= []) andalso (Tail =:= nil orelse Tail =:= [])) of
+        true -> Last;
+        false -> bytes_concat((lists:reverse(Blocks) ++ lists:reverse(al_cons(Last, Tail))))
+    end.
+
+%% Parse each five-byte prefix once and walk new DATA by offset, retaining only unfinished payload segments.
+% local
+% -spec feed_loop(grpcinput(), string(), integer(), integer(), list(string())) -> grpcfeedres().
+feed_loop(In, Chunk, Off, MaxRecv, Acc) ->
+    Size = grpcinput_size(In),
+    Avail = al_wrap((al_len(Chunk) - Off)),
+    case (Avail =:= 0) of
+        true -> make_grpcfeedres(In, lists:reverse(Acc), nil);
+        false -> case (Size < 0) of
+            true -> Prefix = grpcinput_prefix(In),
+            Need = al_wrap((5 - al_len(Prefix))),
+            case (Avail < Need) of
+                true ->
+                    make_grpcfeedres(
+                        make_grpcinput((Prefix ++ al_sub(Chunk, Off, al_len(Chunk))), -1, 0, nil, nil, 0),
+                        lists:reverse(Acc),
+                        nil
+                    );
+                false ->
+                    End = al_wrap((Off + Need)),
+                    Buf = case (Need =:= 5) of
+                        true -> Chunk;
+                        false -> (Prefix ++ al_sub(Chunk, Off, End))
+                    end,
+                    Start = case (Need =:= 5) of
+                        true -> Off;
+                        false -> 0
+                    end,
+                    Mlen = acr_grpc_codec:rd_u32(Buf, al_wrap((Start + 1))),
+                    case (not (al_at(Buf, Start) =:= 0)) of
+                        true -> make_grpcfeedres(
+                            grpc_input_empty(),
+                            lists:reverse(Acc),
+                            al_cons(13, "compressed message without grpc-encoding")
+                        );
+                        false -> case (Mlen > MaxRecv) of
+                            true -> make_grpcfeedres(
+                                grpc_input_empty(),
+                                lists:reverse(Acc),
+                                al_cons(8, "message exceeds max receive message size")
+                            );
+                            false -> case (Mlen =:= 0) of
+                                true -> feed_loop(grpc_input_empty(), Chunk, End, MaxRecv, al_cons("", Acc));
+                                false -> feed_loop(make_grpcinput("", Mlen, 0, nil, nil, 0), Chunk, End, MaxRecv, Acc)
+                            end
+                        end
+                    end
+            end;
+            false -> Need_1 = al_wrap((Size - grpcinput_buffered(In))),
+            case (Avail < Need_1) of
+                true -> make_grpcfeedres(input_push(In, al_sub(Chunk, Off, al_len(Chunk))), lists:reverse(Acc), nil);
+                false ->
+                    End_1 = al_wrap((Off + Need_1)),
+                    feed_loop(
+                        grpc_input_empty(),
+                        Chunk,
+                        End_1,
+                        MaxRecv,
+                        al_cons(input_finish(In, al_sub(Chunk, Off, End_1)), Acc)
+                    )
+            end
         end
-    end,
-    R = feed_loop(Combined, 0, al_len(Combined), MaxRecv, nil),
-    case (al_null(grpcfeedres_err(R)) andalso al_truthy(Es) andalso (al_len(grpcfeedres_buf(R)) > 0)) of
-        true -> make_grpcfeedres("", grpcfeedres_msgs(R), al_cons(13, "truncated grpc message frame"));
+    end.
+
+%% Decode all complete messages and reject an unfinished prefix or payload on END_STREAM.
+% -spec grpc_feed_frames(grpcinput(), string(), integer(), boolean()) -> grpcfeedres().
+grpc_feed_frames(Buf, Chunk, MaxRecv, Es) ->
+    R = feed_loop(Buf, Chunk, 0, MaxRecv, nil),
+    case (al_null(grpcfeedres_err(R)) andalso
+        al_truthy(Es) andalso
+        al_truthy(grpc_input_pending_p(grpcfeedres_buf(R)))) of
+        true ->
+            make_grpcfeedres(
+                grpc_input_empty(),
+                grpcfeedres_msgs(R),
+                al_cons(13, "truncated grpc message frame")
+            );
         false -> R
     end.
 
@@ -1252,7 +1338,7 @@ gc_on_open(St, Path, Md, TimeoutMs, ReplyTo, Tok) ->
                 0,
                 #{},
                 #{},
-                "",
+                grpc_input_empty(),
                 mq_empty(),
                 nil,
                 0,
@@ -1514,7 +1600,7 @@ gc_finish_headers(St, Sid, Block, Es) ->
                     false ->
                         Pr_1 = gc_parse_resp_hdrs(pairs, 0, #{}),
                         Trl = acr_grpc_codec:md_decode(al_cdr(Pr_1)),
-                        Fr = case (al_len(gcstream_in_buf(S)) > 0) of
+                        Fr = case al_truthy(grpc_input_pending_p(gcstream_in_buf(S))) of
                             true -> al_cons(13, "truncated grpc response frame");
                             false -> nil
                         end,
