@@ -1542,10 +1542,26 @@ function acr_grpc__gsOnFinish(st, sid, status, message, payload, unary, md) {
           : acr_grpc__gsPush(st2, h2.acrH2FrameRstStream(sid, 0n))
       ), sid);
     } else {
-      return acr_grpc__gsDrain(acr_grpc__gsPut(st1, sid, acr_grpc__gsstreamWithFinished(
-        acr_grpc__gsstreamWithTrailers(s1, gc.statusPairs(status1, message1, md)),
-        true
-      )));
+      const in1 = acr_grpc__gsstreamIn(s1);
+      const nbuf = gs.grpcBufSub(acr_grpc__gsconnBufBytes(st1), acr_grpc__gsstreamRecvBytes(s1));
+      const s2 = acr_grpc__gsstreamWithRecvBytes(
+        acr_grpc__gsstreamWithIn(
+          acr_grpc__gsstreamWithFinished(
+            acr_grpc__gsstreamWithTrailers(s1, gc.statusPairs(status1, message1, md)),
+            true
+          ),
+          acr_grpc__makeGsinstate(
+            acr_grpc__gsinstateActive(in1),
+            gs.grpcInputEmpty(),
+            gs.mqEmpty(),
+            null,
+            null
+          )
+        ),
+        0n
+      );
+      acr_grpc__gsAckPull(acr_grpc__gsinstateWaiter(in1), gs.grpcrecverr(1n, "stream closed"));
+      return acr_grpc__gsDrain(acr_grpc__gsPut(acr_grpc__gsconnWithBufBytes(st1, nbuf), sid, s2));
     }
   }
 }
@@ -2372,6 +2388,8 @@ function acr_grpc__gsFinishHeaders(st, sid, block, es, atNs) {
         return acr_grpc__gsReset(st1, sid, 1n);
       } else if ((!(al_equal(gc.gsreqhdrsErr(gc.gsParseHdrs(pairs, true, null, gc.makeGsreqhdrs("", new Map(), new Map()), new Map())), "")))) {
         return acr_grpc__gsReset(st1, sid, 1n);
+      } else if (al_truthy(acr_grpc__gsstreamFinished(s))) {
+        return acr_grpc__gsPut(st1, sid, acr_grpc__gsstreamWithRemoteClosed(s, true));
       } else if (al_truthy(acr_grpc__gsinstateActive(acr_grpc__gsstreamIn(s)))) {
         return acr_grpc__gsOnDataStream(st1, sid, s, "", 0n, true, atNs);
       } else {
@@ -2587,18 +2605,24 @@ function acr_grpc__gsOnData(st, frame, atNs) {
   } else {
     const st0 = acr_grpc__gsCreditConn(acr_grpc__gsconnWithConnRecvWin(st, cwin), n);
     const ss = acr_grpc__gsconnStreams(st0);
-    if (((!ss.has(sid)) && al_truthy(acr_grpc__gsIdleSidP(st0, sid)))) {
+    const s0 = al_map_get_or(ss, sid, null);
+    if (((s0 === null) && al_truthy(acr_grpc__gsIdleSidP(st0, sid)))) {
       return acr_grpc__gsFatal(st0, 1n, "DATA on idle stream");
-    } else if ((!ss.has(sid))) {
+    } else if ((s0 === null)) {
       return st0;
-    } else if (al_truthy(acr_grpc__gsstreamRemoteClosed((ss.get(sid) ?? null)))) {
+    } else if (al_truthy(acr_grpc__gsstreamRemoteClosed(s0))) {
       return acr_grpc__gsReset(st0, sid, 5n);
-    } else if ((al_wrap((acr_grpc__gsstreamRecvWin((ss.get(sid) ?? null)) - n)) < 0n)) {
+    } else if ((al_wrap((acr_grpc__gsstreamRecvWin(s0) - n)) < 0n)) {
       return acr_grpc__gsReset(st0, sid, 3n);
-    } else if (al_truthy(acr_grpc__gsinstateActive(acr_grpc__gsstreamIn((ss.get(sid) ?? null))))) {
-      return acr_grpc__gsOnDataStream(st0, sid, (ss.get(sid) ?? null), gc.stripData(flags, payload), n, es, atNs);
+    } else if (al_truthy(acr_grpc__gsstreamFinished(s0))) {
+      return acr_grpc__gsPut(st0, sid, acr_grpc__gsstreamWithRemoteClosed(
+        acr_grpc__gsstreamWithRecvWin(s0, al_wrap((acr_grpc__gsstreamRecvWin(s0) - n))),
+        es
+      ));
+    } else if (al_truthy(acr_grpc__gsinstateActive(acr_grpc__gsstreamIn(s0)))) {
+      return acr_grpc__gsOnDataStream(st0, sid, s0, gc.stripData(flags, payload), n, es, atNs);
     } else {
-      const s = (ss.get(sid) ?? null);
+      const s = s0;
       const data = gc.stripData(flags, payload);
       const dlen = al_len(data);
       const total = al_wrap((acr_grpc__gsstreamRecvBytes(s) + dlen));
@@ -2919,7 +2943,11 @@ function acr_grpc__gsExpireDue(st, keys, now) {
   } else {
     const sid = head(keys);
     const s = (acr_grpc__gsconnStreams(st).get(sid) ?? null);
-    return acr_grpc__gsExpireDue((al_truthy(acr_grpc__gsExpiredP(s, now)) ? acr_grpc__gsExpire(st, sid, s) : (al_truthy(acr_grpc__gsStalledP(s, now, acr_grpc__gsIdleNs(st))) ? acr_grpc__gsReject(st, sid, null, 1n, "request idle timeout") : st)), tail(keys), now);
+    return acr_grpc__gsExpireDue((al_truthy(acr_grpc__gsExpiredP(s, now)) ? acr_grpc__gsExpire(st, sid, s) : (al_truthy(acr_grpc__gsStalledP(s, now, acr_grpc__gsIdleNs(st))) ? (
+      al_truthy(acr_grpc__gsstreamRespStarted(s))
+        ? acr_grpc__gsReset(st, sid, 8n)
+        : acr_grpc__gsReject(st, sid, null, 1n, "request idle timeout")
+    ) : st)), tail(keys), now);
   }
 }
 

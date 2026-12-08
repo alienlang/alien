@@ -43,7 +43,7 @@ Android hosts (`ext/touch/android/`: `AlienTouchHost`, `AlienViewReconciler`, `A
 
 ## 4. Zero-Server Full-Stack Web Playground (Web · DB · Warehouse · ML)
 
-Launch the live GitHub Pages deployment at **[https://yariv.github.io/alien/playground/](https://yariv.github.io/alien/playground/)** or see [`playground/README.md`](./playground/README.md) to build the static in-browser IDE hosting **Alien-UI + AlienWeb + AlienDB + AlienDW + Alien-ML + AlienAI Mini-GPT** in WebAssembly with zero backend server:
+Launch the live GitHub Pages deployment at **[https://alienlang.github.io/alien/playground/](https://alienlang.github.io/alien/playground/)** or see [`playground/README.md`](./playground/README.md) to build the static in-browser IDE hosting **Alien-UI + AlienWeb + AlienDB + AlienDW + Alien-ML + AlienAI Mini-GPT** in WebAssembly with zero backend server:
 
 ```sh
 ./build/alien-run --lib-dir lib examples/alienpic/playground/build_playground.aln --out-dir dist/alienpic-playground

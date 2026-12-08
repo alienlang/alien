@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 64 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 66 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7743,6 +7743,170 @@ function xavA64RunCtSimdLoop(cases: readonly unknown[], rtA: readonly unknown[],
   }
 }
 
+/** Positive R181b fixtures: valid 32-bit unsigned division `udiv32` accepted under both Tier A and `--strict-unpriv`. */
+// local
+function xavA64R181bPosCases(): readonly unknown[] {
+  return [
+    [
+      "a64-pos-r181b-udiv32",
+      true,
+      xavA64Dump("xfn_r181bp1", [[sym("lbl"), "xfn_r181bp1"], [sym("movz"), 1n, 7n, 0n], [sym("udiv32"), 0n, 0n, 1n], [sym("ret")]])
+    ]
+  ];
+}
+
+/**
+ * Negative R181b fixtures: unreachable dead-block D4a privileged ops rejected under `--strict-unpriv` (single and
+ * multi-function dumps) and `udiv32` operand, reserved-reg, pointer-taint, static-label-taint, and closure-eligibility checks.
+ */
+// local
+function xavA64NegR181bCases(): readonly unknown[] {
+  const sp = "forbidden privileged/system instruction under --strict-unpriv: ";
+  return [
+    [
+      "a64-neg-r181b-dead-hvc",
+      true,
+      xavA64Dump("xfn_r181b01", [[sym("lbl"), "xfn_r181b01"], [sym("movz"), 0n, 7n, 0n], [sym("ret")], [sym("hvc"), 0n]]),
+      ("xfn_r181b01@3: " + sp + "hvc")
+    ],
+    [
+      "a64-neg-r181b-dead-smc",
+      true,
+      xavA64Dump("xfn_r181b02", [[sym("lbl"), "xfn_r181b02"], [sym("movz"), 0n, 7n, 0n], [sym("ret")], [sym("smc"), 0n]]),
+      ("xfn_r181b02@3: " + sp + "smc")
+    ],
+    [
+      "a64-neg-r181b-dead-wfi",
+      true,
+      xavA64Dump("xfn_r181b03", [[sym("lbl"), "xfn_r181b03"], [sym("movz"), 0n, 7n, 0n], [sym("ret")], [sym("wfi")]]),
+      ("xfn_r181b03@3: " + sp + "wfi")
+    ],
+    [
+      "a64-neg-r181b-dead-mrs",
+      true,
+      xavA64Dump("xfn_r181b04", [
+        [sym("lbl"), "xfn_r181b04"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")],
+        [sym("mrs-sysreg"), 0n, 24322n]
+      ]),
+      ("xfn_r181b04@3: " + sp + "mrs-sysreg")
+    ],
+    [
+      "a64-neg-r181b-dead-msr",
+      true,
+      xavA64Dump("xfn_r181b05", [
+        [sym("lbl"), "xfn_r181b05"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")],
+        [sym("msr-sysreg"), 0n, 24345n]
+      ]),
+      ("xfn_r181b05@3: " + sp + "msr-sysreg")
+    ],
+    [
+      "a64-neg-r181b-dead-dc-cvac",
+      true,
+      xavA64Dump("xfn_r181b06", [[sym("lbl"), "xfn_r181b06"], [sym("movz"), 0n, 7n, 0n], [sym("ret")], [sym("dc-cvac"), 0n]]),
+      ("xfn_r181b06@3: " + sp + "dc-cvac")
+    ],
+    [
+      "a64-neg-r181b-dead-dc-civac",
+      true,
+      xavA64Dump("xfn_r181b07", [[sym("lbl"), "xfn_r181b07"], [sym("movz"), 0n, 7n, 0n], [sym("ret")], [sym("dc-civac"), 0n]]),
+      ("xfn_r181b07@3: " + sp + "dc-civac")
+    ],
+    [
+      "a64-neg-r181b-dead-dc-ivac",
+      true,
+      xavA64Dump("xfn_r181b08", [[sym("lbl"), "xfn_r181b08"], [sym("movz"), 0n, 7n, 0n], [sym("ret")], [sym("dc-ivac"), 0n]]),
+      ("xfn_r181b08@3: " + sp + "dc-ivac")
+    ],
+    [
+      "a64-neg-r181b-dead-ic-ivau",
+      true,
+      xavA64Dump("xfn_r181b09", [[sym("lbl"), "xfn_r181b09"], [sym("movz"), 0n, 7n, 0n], [sym("ret")], [sym("ic-ivau"), 0n]]),
+      ("xfn_r181b09@3: " + sp + "ic-ivau")
+    ],
+    [
+      "a64-neg-r181b-dead-multifn-hvc",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_r181b10a",
+            0n,
+            32n,
+            true,
+            [[sym("lbl"), "xfn_r181b10a"], [sym("movz"), 0n, 7n, 0n], [sym("ret")]]
+          ],
+          [
+            "xfn_r181b10b",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_r181b10b"],
+              [sym("movz"), 0n, 7n, 0n],
+              [sym("ret")],
+              [sym("hvc"), 0n],
+              [sym("smc"), 0n],
+              [sym("wfi")]
+            ]
+          ]
+        ]
+      ],
+      ("xfn_r181b10b@3: " + sp + "hvc")
+    ],
+    [
+      "a64-neg-r181b-udiv32-ptr-taint",
+      true,
+      xavA64Dump("xfn_r181b11", [[sym("lbl"), "xfn_r181b11"], [sym("movz"), 1n, 2n, 0n], [sym("udiv32"), 0n, 28n, 1n], [sym("ret")]]),
+      "xfn_r181b11@3: ret returns a frame/stack/TC pointer in x0"
+    ],
+    [
+      "a64-neg-r181b-udiv32-rm-ptr-taint",
+      true,
+      xavA64Dump("xfn_r181b16", [[sym("lbl"), "xfn_r181b16"], [sym("movz"), 1n, 2n, 0n], [sym("udiv32"), 0n, 1n, 28n], [sym("ret")]]),
+      "xfn_r181b16@3: ret returns a frame/stack/TC pointer in x0"
+    ],
+    [
+      "a64-neg-r181b-udiv32-sa-taint",
+      true,
+      xavA64Dump("xfn_r181b12", [
+        [sym("lbl"), "xfn_r181b12"],
+        [sym("adr-lbl"), 2n, "xglb_u32"],
+        [sym("movz"), 1n, 2n, 0n],
+        [sym("udiv32"), 2n, 2n, 1n],
+        [sym("str-x"), 0n, 2n, 0n],
+        [sym("ret")]
+      ]),
+      "xfn_r181b12@4: forbidden store through static code/data label address x2"
+    ],
+    [
+      "a64-neg-r181b-udiv32-forged-clo",
+      true,
+      xavA64W6CloCall("xfn_r181b13", [[sym("movz"), 1n, 2n, 0n], [sym("udiv32"), 0n, 0n, 1n]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-r181b-udiv32-bad-reg",
+      true,
+      xavA64Dump("xfn_r181b14", [[sym("lbl"), "xfn_r181b14"], [sym("udiv32"), 0n, 32n, 1n], [sym("ret")]]),
+      "xfn_r181b14@1: invalid 3-reg operand"
+    ],
+    [
+      "a64-neg-r181b-udiv32-x18",
+      true,
+      xavA64Dump("xfn_r181b15", [[sym("lbl"), "xfn_r181b15"], [sym("udiv32"), 18n, 0n, 1n], [sym("ret")]]),
+      "xfn_r181b15@1: forbidden write to platform register x18"
+    ]
+  ];
+}
+
 /**
  * Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
  * Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
@@ -7810,7 +7974,10 @@ export function xavRunA64Selftest(comp: string, td: string, rtA: readonly unknow
                                                             xavA64NegR159CasesB(),
                                                             append(
                                                               xavA64NegR159bCases(),
-                                                              append(xavA64NegR159bCasesB(), append(xavA64NegR159cCases(), xavA64NegR159cCasesB()))
+                                                              append(
+                                                                xavA64NegR159bCasesB(),
+                                                                append(xavA64NegR159cCases(), append(xavA64NegR159cCasesB(), xavA64NegR181bCases()))
+                                                              )
                                                             )
                                                           )
                                                         )
@@ -7863,7 +8030,10 @@ export function xavRunA64Selftest(comp: string, td: string, rtA: readonly unknow
                       xavA64TcLinkPosCases(),
                       append(
                         xavA64R141cPosCases(),
-                        append(xavA64R159PosCases(), append(xavA64R159bPosCases(), xavA64R159cPosCases()))
+                        append(
+                          xavA64R159PosCases(),
+                          append(xavA64R159bPosCases(), append(xavA64R159cPosCases(), xavA64R181bPosCases()))
+                        )
                       )
                     )
                   )

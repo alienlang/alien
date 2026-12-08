@@ -1361,7 +1361,17 @@ export namespace acr_grpc {
         const st2 = gsTrailersOnly(st1, sid, status1, message1, md);
         return gsDrop((al_truthy(gsstreamRemoteClosed(s1)) ? st2 : gsPush(st2, h2.acrH2FrameRstStream(sid, 0n))), sid);
       } else {
-        return gsDrain(gsPut(st1, sid, gsstreamWithFinished(gsstreamWithTrailers(s1, gc.statusPairs(status1, message1, md)), true)));
+        const in1 = gsstreamIn(s1);
+        const nbuf = gs.grpcBufSub(gsconnBufBytes(st1), gsstreamRecvBytes(s1));
+        const s2 = gsstreamWithRecvBytes(
+          gsstreamWithIn(
+            gsstreamWithFinished(gsstreamWithTrailers(s1, gc.statusPairs(status1, message1, md)), true),
+            makeGsinstate(gsinstateActive(in1), gs.grpcInputEmpty(), gs.mqEmpty(), null, null)
+          ),
+          0n
+        );
+        gsAckPull(gsinstateWaiter(in1), gs.grpcrecverr(1n, "stream closed"));
+        return gsDrain(gsPut(gsconnWithBufBytes(st1, nbuf), sid, s2));
       }
     }
   }
@@ -2159,6 +2169,8 @@ export namespace acr_grpc {
           return gsReset(st1, sid, 1n);
         } else if ((!(al_equal(gc.gsreqhdrsErr(gc.gsParseHdrs(pairs, true, null, gc.makeGsreqhdrs("", new Map(), new Map()), new Map())), "")))) {
           return gsReset(st1, sid, 1n);
+        } else if (al_truthy(gsstreamFinished(s))) {
+          return gsPut(st1, sid, gsstreamWithRemoteClosed(s, true));
         } else if (al_truthy(gsinstateActive(gsstreamIn(s)))) {
           return gsOnDataStream(st1, sid, s, "", 0n, true, atNs);
         } else {
@@ -2355,18 +2367,21 @@ export namespace acr_grpc {
     } else {
       const st0 = gsCreditConn(gsconnWithConnRecvWin(st, cwin), n);
       const ss = gsconnStreams(st0);
-      if (((!ss.has(sid)) && al_truthy(gsIdleSidP(st0, sid)))) {
+      const s0 = al_map_get_or(ss, sid, null);
+      if (((s0 === null) && al_truthy(gsIdleSidP(st0, sid)))) {
         return gsFatal(st0, 1n, "DATA on idle stream");
-      } else if ((!ss.has(sid))) {
+      } else if ((s0 === null)) {
         return st0;
-      } else if (al_truthy(gsstreamRemoteClosed((ss.get(sid) ?? null)))) {
+      } else if (al_truthy(gsstreamRemoteClosed(s0))) {
         return gsReset(st0, sid, 5n);
-      } else if ((al_wrap((gsstreamRecvWin((ss.get(sid) ?? null)) - n)) < 0n)) {
+      } else if ((al_wrap((gsstreamRecvWin(s0) - n)) < 0n)) {
         return gsReset(st0, sid, 3n);
-      } else if (al_truthy(gsinstateActive(gsstreamIn((ss.get(sid) ?? null))))) {
-        return gsOnDataStream(st0, sid, (ss.get(sid) ?? null), gc.stripData(flags, payload), n, es, atNs);
+      } else if (al_truthy(gsstreamFinished(s0))) {
+        return gsPut(st0, sid, gsstreamWithRemoteClosed(gsstreamWithRecvWin(s0, al_wrap((gsstreamRecvWin(s0) - n))), es));
+      } else if (al_truthy(gsinstateActive(gsstreamIn(s0)))) {
+        return gsOnDataStream(st0, sid, s0, gc.stripData(flags, payload), n, es, atNs);
       } else {
-        const s = (ss.get(sid) ?? null);
+        const s = s0;
         const data = gc.stripData(flags, payload);
         const dlen = al_len(data);
         const total = al_wrap((gsstreamRecvBytes(s) + dlen));
@@ -2670,7 +2685,11 @@ export namespace acr_grpc {
     } else {
       const sid = head(keys);
       const s = (gsconnStreams(st).get(sid) ?? null);
-      return gsExpireDue((al_truthy(gsExpiredP(s, now)) ? gsExpire(st, sid, s) : (al_truthy(gsStalledP(s, now, gsIdleNs(st))) ? gsReject(st, sid, null, 1n, "request idle timeout") : st)), tail(keys), now);
+      return gsExpireDue((al_truthy(gsExpiredP(s, now)) ? gsExpire(st, sid, s) : (al_truthy(gsStalledP(s, now, gsIdleNs(st))) ? (
+        al_truthy(gsstreamRespStarted(s))
+          ? gsReset(st, sid, 8n)
+          : gsReject(st, sid, null, 1n, "request idle timeout")
+      ) : st)), tail(keys), now);
     }
   }
 

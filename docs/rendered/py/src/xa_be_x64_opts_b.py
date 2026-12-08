@@ -893,6 +893,7 @@ def xa_be_x64_rcs_can_strip_frame_p(xs, seen_pro):
                 al_num_eq(op, 64) or
                 al_num_eq(op, 65) or
                 al_num_eq(op, 66) or
+                al_num_eq(op, 238) or
                 al_num_eq(op, 67) or
                 al_num_eq(op, 80) or
                 al_num_eq(op, 84) or

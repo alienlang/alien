@@ -3727,7 +3727,7 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
     imp_r = xa_be_wasm_import_types(imports, mc5, None)
     mc6 = tail(imp_r)
     image_pages = al_div(mmap_base, 65536)
-    mplan = xa_be_wasm_mem_plan(image_pages, wasi, mc6)
+    mplan = xa_be_wasm_mem_plan(image_pages, wasi, imports, mc6)
     init_pages = nth(0, mplan)
     max_pages = nth(1, mplan)
     imp_mem = nth(2, mplan)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 64 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 66 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -7859,6 +7859,218 @@ fn xav_a64_run_ct_simd_loop(cases: Vec<Val>, rt_a: Vec<Val>, cnt: i64) -> (bool,
     }
 }
 
+/// Positive R181b fixtures: valid 32-bit unsigned division `udiv32` accepted under both Tier A and `--strict-unpriv`.
+// local
+fn xav_a64_r181b_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-r181b-udiv32",
+            true,
+            xav_a64_dump("xfn_r181bp1", vec![
+                vec![sym("lbl"), "xfn_r181bp1"],
+                vec![sym("movz"), 1, 7, 0],
+                vec![sym("udiv32"), 0, 0, 1],
+                vec![sym("ret")]
+            ])
+        ]
+    ]
+}
+
+/// Negative R181b fixtures: unreachable dead-block D4a privileged ops rejected under `--strict-unpriv` (single and
+/// multi-function dumps) and `udiv32` operand, reserved-reg, pointer-taint, static-label-taint, and closure-eligibility checks.
+// local
+fn xav_a64_neg_r181b_cases() -> Vec<Val> {
+    let sp = "forbidden privileged/system instruction under --strict-unpriv: ";
+    vec![
+        vec![
+            "a64-neg-r181b-dead-hvc",
+            true,
+            xav_a64_dump("xfn_r181b01", vec![
+                vec![sym("lbl"), "xfn_r181b01"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("hvc"), 0]
+            ]),
+            concat("xfn_r181b01@3: ", sp, "hvc")
+        ],
+        vec![
+            "a64-neg-r181b-dead-smc",
+            true,
+            xav_a64_dump("xfn_r181b02", vec![
+                vec![sym("lbl"), "xfn_r181b02"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("smc"), 0]
+            ]),
+            concat("xfn_r181b02@3: ", sp, "smc")
+        ],
+        vec![
+            "a64-neg-r181b-dead-wfi",
+            true,
+            xav_a64_dump("xfn_r181b03", vec![
+                vec![sym("lbl"), "xfn_r181b03"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("wfi")]
+            ]),
+            concat("xfn_r181b03@3: ", sp, "wfi")
+        ],
+        vec![
+            "a64-neg-r181b-dead-mrs",
+            true,
+            xav_a64_dump("xfn_r181b04", vec![
+                vec![sym("lbl"), "xfn_r181b04"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("mrs-sysreg"), 0, 24322]
+            ]),
+            concat("xfn_r181b04@3: ", sp, "mrs-sysreg")
+        ],
+        vec![
+            "a64-neg-r181b-dead-msr",
+            true,
+            xav_a64_dump("xfn_r181b05", vec![
+                vec![sym("lbl"), "xfn_r181b05"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("msr-sysreg"), 0, 24345]
+            ]),
+            concat("xfn_r181b05@3: ", sp, "msr-sysreg")
+        ],
+        vec![
+            "a64-neg-r181b-dead-dc-cvac",
+            true,
+            xav_a64_dump("xfn_r181b06", vec![
+                vec![sym("lbl"), "xfn_r181b06"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("dc-cvac"), 0]
+            ]),
+            concat("xfn_r181b06@3: ", sp, "dc-cvac")
+        ],
+        vec![
+            "a64-neg-r181b-dead-dc-civac",
+            true,
+            xav_a64_dump("xfn_r181b07", vec![
+                vec![sym("lbl"), "xfn_r181b07"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("dc-civac"), 0]
+            ]),
+            concat("xfn_r181b07@3: ", sp, "dc-civac")
+        ],
+        vec![
+            "a64-neg-r181b-dead-dc-ivac",
+            true,
+            xav_a64_dump("xfn_r181b08", vec![
+                vec![sym("lbl"), "xfn_r181b08"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("dc-ivac"), 0]
+            ]),
+            concat("xfn_r181b08@3: ", sp, "dc-ivac")
+        ],
+        vec![
+            "a64-neg-r181b-dead-ic-ivau",
+            true,
+            xav_a64_dump("xfn_r181b09", vec![
+                vec![sym("lbl"), "xfn_r181b09"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("ic-ivau"), 0]
+            ]),
+            concat("xfn_r181b09@3: ", sp, "ic-ivau")
+        ],
+        vec![
+            "a64-neg-r181b-dead-multifn-hvc",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_r181b10a",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_r181b10a"], vec![sym("movz"), 0, 7, 0], vec![sym("ret")]]
+                    ],
+                    vec![
+                        "xfn_r181b10b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_r181b10b"],
+                            vec![sym("movz"), 0, 7, 0],
+                            vec![sym("ret")],
+                            vec![sym("hvc"), 0],
+                            vec![sym("smc"), 0],
+                            vec![sym("wfi")]
+                        ]
+                    ]
+                ]
+            ],
+            concat("xfn_r181b10b@3: ", sp, "hvc")
+        ],
+        vec![
+            "a64-neg-r181b-udiv32-ptr-taint",
+            true,
+            xav_a64_dump("xfn_r181b11", vec![
+                vec![sym("lbl"), "xfn_r181b11"],
+                vec![sym("movz"), 1, 2, 0],
+                vec![sym("udiv32"), 0, 28, 1],
+                vec![sym("ret")]
+            ]),
+            "xfn_r181b11@3: ret returns a frame/stack/TC pointer in x0"
+        ],
+        vec![
+            "a64-neg-r181b-udiv32-rm-ptr-taint",
+            true,
+            xav_a64_dump("xfn_r181b16", vec![
+                vec![sym("lbl"), "xfn_r181b16"],
+                vec![sym("movz"), 1, 2, 0],
+                vec![sym("udiv32"), 0, 1, 28],
+                vec![sym("ret")]
+            ]),
+            "xfn_r181b16@3: ret returns a frame/stack/TC pointer in x0"
+        ],
+        vec![
+            "a64-neg-r181b-udiv32-sa-taint",
+            true,
+            xav_a64_dump("xfn_r181b12", vec![
+                vec![sym("lbl"), "xfn_r181b12"],
+                vec![sym("adr-lbl"), 2, "xglb_u32"],
+                vec![sym("movz"), 1, 2, 0],
+                vec![sym("udiv32"), 2, 2, 1],
+                vec![sym("str-x"), 0, 2, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_r181b12@4: forbidden store through static code/data label address x2"
+        ],
+        vec![
+            "a64-neg-r181b-udiv32-forged-clo",
+            true,
+            xav_a64_w6_clo_call("xfn_r181b13", vec![vec![sym("movz"), 1, 2, 0], vec![sym("udiv32"), 0, 0, 1]]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-r181b-udiv32-bad-reg",
+            true,
+            xav_a64_dump("xfn_r181b14", vec![vec![sym("lbl"), "xfn_r181b14"], vec![sym("udiv32"), 0, 32, 1], vec![sym("ret")]]),
+            "xfn_r181b14@1: invalid 3-reg operand"
+        ],
+        vec![
+            "a64-neg-r181b-udiv32-x18",
+            true,
+            xav_a64_dump("xfn_r181b15", vec![vec![sym("lbl"), "xfn_r181b15"], vec![sym("udiv32"), 18, 0, 1], vec![sym("ret")]]),
+            "xfn_r181b15@1: forbidden write to platform register x18"
+        ]
+    ]
+}
+
 /// Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 /// Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
@@ -7924,7 +8136,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                                                                                         xav_a64_neg_r159_cases_b(),
                                                                                                                         append(
                                                                                                                             xav_a64_neg_r159b_cases(),
-                                                                                                                            append(xav_a64_neg_r159b_cases_b(), append(xav_a64_neg_r159c_cases(), xav_a64_neg_r159c_cases_b()))
+                                                                                                                            append(
+                                                                                                                                xav_a64_neg_r159b_cases_b(),
+                                                                                                                                append(xav_a64_neg_r159c_cases(), append(xav_a64_neg_r159c_cases_b(), xav_a64_neg_r181b_cases()))
+                                                                                                                            )
                                                                                                                         )
                                                                                                                     )
                                                                                                                 )
@@ -7977,7 +8192,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                             xav_a64_tc_link_pos_cases(),
                                             append(
                                                 xav_a64_r141c_pos_cases(),
-                                                append(xav_a64_r159_pos_cases(), append(xav_a64_r159b_pos_cases(), xav_a64_r159c_pos_cases()))
+                                                append(
+                                                    xav_a64_r159_pos_cases(),
+                                                    append(xav_a64_r159b_pos_cases(), append(xav_a64_r159c_pos_cases(), xav_a64_r181b_pos_cases()))
+                                                )
                                             )
                                         )
                                     )

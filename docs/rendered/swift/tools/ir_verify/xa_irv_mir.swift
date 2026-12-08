@@ -581,8 +581,8 @@ func xavAmirCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ lo
     } else {
         let op = ins.0
         let alen = xavListLen(ins)
-        if (!numberp(op) || op < 0 || op > 237 || op == 146 || op == 147 || op == 149 || op == 182) {
-            return fnName + "@" + String(idx) + ": MIR opcode out of range 0..237: " + String(op)
+        if (!numberp(op) || op < 0 || op > 238 || op == 146 || op == 147 || op == 149 || op == 182) {
+            return fnName + "@" + String(idx) + ": MIR opcode out of range 0..238: " + String(op)
         } else {
             switch op {
             case 0, 5, 6, 7, 8, 9, 15, 16, 17, 47, 180:
@@ -843,11 +843,11 @@ func xavAmirCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ lo
                 } else {
                     return fnName + "@" + String(idx) + ": invalid tzcnt-rr operands"
                 }
-            case 207:
+            case 207, 238:
                 if (alen == 2 && xavRegOkP(xavI1(ins)) != nil) {
                     return nil
                 } else {
-                    return fnName + "@" + String(idx) + ": invalid bswap64 operand"
+                    return fnName + "@" + String(idx) + ": invalid unary reg operand in op " + String(op)
                 }
             default:
                 return xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries)
@@ -1695,7 +1695,7 @@ private func xavAmirNhrScanInsts(_ insts: [Any], _ idx: Int64, _ blkStart: Int64
         let ins = insts.0
         let op = ins.0
         let nextBs = ((numberp(op) && (op == 0 || op == 5 || op == 6 || op == 7 || op == 8 || op == 21 || op == 60)) ? idx + 1 : blkStart)
-        if (!numberp(op) || op < 0 || op > 237 || op == 146 || op == 147 || op == 149 || op == 182) {
+        if (!numberp(op) || op < 0 || op > 238 || op == 146 || op == 147 || op == 149 || op == 182) {
             return (nil, 0)
         } else {
             let (rmask, wmask, _xrm, _xwm) = xavAmirRwMasks(ins)

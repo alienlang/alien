@@ -441,6 +441,8 @@ export function xalXao6EntryName(fn: string): unknown {
     return "xa-compile-rt-xao7-a64";
   } else if (al_equal(fn, "xa-compile-rt-xao-air-x64")) {
     return "xa-compile-rt-xao7-air-x64";
+  } else if (al_equal(fn, "xa-compile-rt-acr-xao-air-x64")) {
+    return "xa-compile-rt-acr-xao7-air-x64";
   } else {
     return null;
   }
@@ -842,13 +844,10 @@ function xalBuildTcMode(mode: string): string {
   }
 }
 
-/** Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`). */
+/** Compiler flags after `--` that a user-unit or stdlib job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`, `-O2`, `--acr`/`--acr-coop`). */
 // local
 function xalBuildDdFlags(mode: string): XalStrlist {
-  return append(
-    (al_truthy(xalVerifyIrModeP(mode)) ? ["--verify-ir"] : null),
-    ((stringFind(mode, "+fp-contract=fast", 0n) >= 0n) ? ["--fp-contract=fast"] : null)
-  );
+  return xalBuildDdFlagsExt(mode);
 }
 
 /** Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs. */
@@ -861,7 +860,9 @@ export function xalExecCompileJobXaoNt(job: readonly unknown[], ts: string): unk
     const callFn = al_at(job, 2n);
     const label = al_at(job, 3n);
     const cdir = al_at(job, 4n);
-    return xalCompileOneXaoMode([comp, "--call", callFn], outXao2, label, cdir, label, al_at(job, 7n), ts, (al_truthy(al_vec_get_or(job, 8n, null)) ? ["--verify-ir"] : null));
+    const bmode = al_vec_get_or(job, 8n, null);
+    const dd = (stringp(bmode) ? xalBuildDdFlagsExt(bmode) : (al_truthy(bmode) ? ["--verify-ir"] : null));
+    return xalCompileOneXaoMode([comp, "--call", callFn], outXao2, label, cdir, label, al_at(job, 7n), ts, dd);
   } else {
     const srcPath = al_at(job, 2n);
     const objId = al_at(job, 3n);
@@ -955,6 +956,8 @@ export function xalCleanupJobTmps(job: readonly unknown[], ts: string): unknown 
     sysUnlink(xalPathJoin(cdir, (".tmp_mpre_" + suffix)));
     sysUnlink(xalPathJoin(cdir, (".tmp_xme_" + suffix)));
     return xalCleanupAtomicTmps(out, ("xme" + al_str(idx)), ts);
+  } else if (al_eq(kind, sym("upre"))) {
+    return xalCleanupUpreTmps(job, ts);
   } else if (al_eq(kind, sym("base"))) {
     const label = al_at(job, 3n);
     const cdir = al_at(job, 4n);
@@ -975,13 +978,15 @@ export function xalCleanupJobTmps(job: readonly unknown[], ts: string): unknown 
   }
 }
 
-/** Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try. */
+/** Dispatch a tagged compile job ('iface, 'mexp, 'upre, 'base, or 'user) without !try. */
 /** @caps (!io !fs !exec) */
 export function xalExecCompileJobNt(job: readonly unknown[], ts: string): unknown {
   if (al_eq(al_at(job, 0n), sym("iface"))) {
     return xalExecIfaceJobNt(job, ts);
   } else if (al_eq(al_at(job, 0n), sym("mexp"))) {
     return xalExecMexpJobNt(job, ts);
+  } else if (al_eq(al_at(job, 0n), sym("upre"))) {
+    return xalExecUpreJobNt(job, ts);
   } else {
     return xalExecCompileJobXaoNt(job, ts);
   }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 64 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 66 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -9772,6 +9772,266 @@ func xavA64RunCtSimdLoop(cases []any, rtA []any, cnt int64) (bool, int64, *strin
 	}
 }
 
+// Positive R181b fixtures: valid 32-bit unsigned division `udiv32` accepted under both Tier A and `--strict-unpriv`.
+// local
+func xavA64R181bPosCases() []any {
+	return []any{
+		[]any{
+			"a64-pos-r181b-udiv32",
+			true,
+			xavA64Dump(
+				"xfn_r181bp1",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r181bp1"},
+					[]any{alSym("movz"), 1, 7, 0},
+					[]any{alSym("udiv32"), 0, 0, 1},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+	}
+}
+
+// Negative R181b fixtures: unreachable dead-block D4a privileged ops rejected under `--strict-unpriv` (single and
+// multi-function dumps) and `udiv32` operand, reserved-reg, pointer-taint, static-label-taint, and closure-eligibility checks.
+// local
+func xavA64NegR181bCases() []any {
+	sp := "forbidden privileged/system instruction under --strict-unpriv: "
+	return []any{
+		[]any{
+			"a64-neg-r181b-dead-hvc",
+			true,
+			xavA64Dump(
+				"xfn_r181b01",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r181b01"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("ret")},
+					[]any{alSym("hvc"), 0},
+				},
+			),
+			alCat("xfn_r181b01@3: ", sp, "hvc"),
+		},
+		[]any{
+			"a64-neg-r181b-dead-smc",
+			true,
+			xavA64Dump(
+				"xfn_r181b02",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r181b02"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("ret")},
+					[]any{alSym("smc"), 0},
+				},
+			),
+			alCat("xfn_r181b02@3: ", sp, "smc"),
+		},
+		[]any{
+			"a64-neg-r181b-dead-wfi",
+			true,
+			xavA64Dump(
+				"xfn_r181b03",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r181b03"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("ret")},
+					[]any{alSym("wfi")},
+				},
+			),
+			alCat("xfn_r181b03@3: ", sp, "wfi"),
+		},
+		[]any{
+			"a64-neg-r181b-dead-mrs",
+			true,
+			xavA64Dump(
+				"xfn_r181b04",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r181b04"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("ret")},
+					[]any{alSym("mrs-sysreg"), 0, 24322},
+				},
+			),
+			alCat("xfn_r181b04@3: ", sp, "mrs-sysreg"),
+		},
+		[]any{
+			"a64-neg-r181b-dead-msr",
+			true,
+			xavA64Dump(
+				"xfn_r181b05",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r181b05"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("ret")},
+					[]any{alSym("msr-sysreg"), 0, 24345},
+				},
+			),
+			alCat("xfn_r181b05@3: ", sp, "msr-sysreg"),
+		},
+		[]any{
+			"a64-neg-r181b-dead-dc-cvac",
+			true,
+			xavA64Dump(
+				"xfn_r181b06",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r181b06"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("ret")},
+					[]any{alSym("dc-cvac"), 0},
+				},
+			),
+			alCat("xfn_r181b06@3: ", sp, "dc-cvac"),
+		},
+		[]any{
+			"a64-neg-r181b-dead-dc-civac",
+			true,
+			xavA64Dump(
+				"xfn_r181b07",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r181b07"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("ret")},
+					[]any{alSym("dc-civac"), 0},
+				},
+			),
+			alCat("xfn_r181b07@3: ", sp, "dc-civac"),
+		},
+		[]any{
+			"a64-neg-r181b-dead-dc-ivac",
+			true,
+			xavA64Dump(
+				"xfn_r181b08",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r181b08"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("ret")},
+					[]any{alSym("dc-ivac"), 0},
+				},
+			),
+			alCat("xfn_r181b08@3: ", sp, "dc-ivac"),
+		},
+		[]any{
+			"a64-neg-r181b-dead-ic-ivau",
+			true,
+			xavA64Dump(
+				"xfn_r181b09",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r181b09"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("ret")},
+					[]any{alSym("ic-ivau"), 0},
+				},
+			),
+			alCat("xfn_r181b09@3: ", sp, "ic-ivau"),
+		},
+		[]any{
+			"a64-neg-r181b-dead-multifn-hvc",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_r181b10a",
+						0,
+						32,
+						true,
+						[]any{[]any{alSym("lbl"), "xfn_r181b10a"}, []any{alSym("movz"), 0, 7, 0}, []any{alSym("ret")}},
+					},
+					[]any{
+						"xfn_r181b10b",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_r181b10b"},
+							[]any{alSym("movz"), 0, 7, 0},
+							[]any{alSym("ret")},
+							[]any{alSym("hvc"), 0},
+							[]any{alSym("smc"), 0},
+							[]any{alSym("wfi")},
+						},
+					},
+				},
+			},
+			alCat("xfn_r181b10b@3: ", sp, "hvc"),
+		},
+		[]any{
+			"a64-neg-r181b-udiv32-ptr-taint",
+			true,
+			xavA64Dump(
+				"xfn_r181b11",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r181b11"},
+					[]any{alSym("movz"), 1, 2, 0},
+					[]any{alSym("udiv32"), 0, 28, 1},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_r181b11@3: ret returns a frame/stack/TC pointer in x0",
+		},
+		[]any{
+			"a64-neg-r181b-udiv32-rm-ptr-taint",
+			true,
+			xavA64Dump(
+				"xfn_r181b16",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r181b16"},
+					[]any{alSym("movz"), 1, 2, 0},
+					[]any{alSym("udiv32"), 0, 1, 28},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_r181b16@3: ret returns a frame/stack/TC pointer in x0",
+		},
+		[]any{
+			"a64-neg-r181b-udiv32-sa-taint",
+			true,
+			xavA64Dump(
+				"xfn_r181b12",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r181b12"},
+					[]any{alSym("adr-lbl"), 2, "xglb_u32"},
+					[]any{alSym("movz"), 1, 2, 0},
+					[]any{alSym("udiv32"), 2, 2, 1},
+					[]any{alSym("str-x"), 0, 2, 0},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_r181b12@4: forbidden store through static code/data label address x2",
+		},
+		[]any{
+			"a64-neg-r181b-udiv32-forged-clo",
+			true,
+			xavA64W6CloCall(
+				"xfn_r181b13",
+				[]any{[]any{alSym("movz"), 1, 2, 0}, []any{alSym("udiv32"), 0, 0, 1}},
+			),
+			"unvalidated indirect call blr x16",
+		},
+		[]any{
+			"a64-neg-r181b-udiv32-bad-reg",
+			true,
+			xavA64Dump(
+				"xfn_r181b14",
+				[]any{[]any{alSym("lbl"), "xfn_r181b14"}, []any{alSym("udiv32"), 0, 32, 1}, []any{alSym("ret")}},
+			),
+			"xfn_r181b14@1: invalid 3-reg operand",
+		},
+		[]any{
+			"a64-neg-r181b-udiv32-x18",
+			true,
+			xavA64Dump(
+				"xfn_r181b15",
+				[]any{[]any{alSym("lbl"), "xfn_r181b15"}, []any{alSym("udiv32"), 18, 0, 1}, []any{alSym("ret")}},
+			),
+			"xfn_r181b15@1: forbidden write to platform register x18",
+		},
+	}
+}
+
 // Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 // Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
@@ -9839,7 +10099,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 																															xavA64NegR159CasesB(),
 																															append(
 																																xavA64NegR159bCases(),
-																																append(xavA64NegR159bCasesB(), append(xavA64NegR159cCases(), xavA64NegR159cCasesB())),
+																																append(
+																																	xavA64NegR159bCasesB(),
+																																	append(xavA64NegR159cCases(), append(xavA64NegR159cCasesB(), xavA64NegR181bCases())),
+																																),
 																															),
 																														),
 																													),
@@ -9895,7 +10158,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 												xavA64TcLinkPosCases(),
 												append(
 													xavA64R141cPosCases(),
-													append(xavA64R159PosCases(), append(xavA64R159bPosCases(), xavA64R159cPosCases())),
+													append(
+														xavA64R159PosCases(),
+														append(xavA64R159bPosCases(), append(xavA64R159cPosCases(), xavA64R181bPosCases())),
+													),
 												),
 											),
 										),
