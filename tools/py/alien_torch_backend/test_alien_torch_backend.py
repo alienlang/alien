@@ -826,6 +826,88 @@ def test_v4_smem_transpose_pad_mm_reduce_and_triton_wrap() -> None:
     except ImportError:
         pass
 
+    # 4b. Direct _FastTritonKernelModule regressions: defensive autotuner kwarg merge & non-dense mixed clone
+    from alien_torch_backend.compiler import _FastTritonKernelModule
+
+    class _MockCfg:
+        def __init__(self, kw):
+            self._kw = kw
+        def all_kwargs(self):
+            return dict(self._kw)
+
+    class _MockInner:
+        def __init__(self):
+            self.calls = []
+        def __getitem__(self, g):
+            def _run(*args, **kw):
+                self.calls.append((g, args, kw))
+            return _run
+
+    class _MockAuto:
+        def __init__(self, arg_names=("X", "N")):
+            self.fn = _MockInner()
+            self.arg_names = arg_names
+            self.configs = [_MockCfg({"BLOCK": 128, "num_warps": 4}), _MockCfg({"BLOCK": 256, "num_warps": 8})]
+            self.keys = ["N"]
+            self.cache = {}
+        def __getitem__(self, g):
+            def _run(*args, **kw):
+                bound = {**dict(zip(self.arg_names, args)), **kw}
+                self.cache[(bound["N"], str(bound["X"].dtype))] = self.configs[0]
+                merged = {**kw, **self.configs[0].all_kwargs()}
+                self.fn[g](*args, **merged)
+            return _run
+
+    auto_k = _MockAuto()
+    # Constant arg includes num_warps (overlapping best_cfg.all_kwargs()): call 2 (cache hit) must not raise TypeError.
+    runner_auto = _FastTritonKernelModule(
+        kernel=auto_k,
+        constant_args={"num_warps": 2},
+        grid_fn=lambda meta: (meta["N"] // meta["BLOCK"],),
+        arg_names=("X", "N"),
+        launch_kwargs=("num_warps",),
+        is_functional=False,
+        tensors_to_clone=(),
+        inplace_keys=set(),
+        has_tensor_bases=False,
+    )
+    t_in = torch.zeros(256, device=dev, dtype=torch.bfloat16)
+    runner_auto({"X": t_in, "N": 256})
+    runner_auto({"X": t_in, "N": 256})
+    assert len(auto_k.fn.calls) == 2 and auto_k.fn.calls[1][2]["num_warps"] == 4
+
+    # Mixed inplace + non-dense (gapped / zero-stride expanded) cloned tensor must preserve strides.
+    seen_strides = []
+    class _StrideCheckKernel:
+        def __getitem__(self, g):
+            def _run(*args, **kw):
+                seen_strides.append(tuple(args[1].stride()))
+            return _run
+
+    runner_nc = _FastTritonKernelModule(
+        kernel=_StrideCheckKernel(),
+        constant_args={},
+        grid_fn=(1,),
+        arg_names=("fresh", "nc"),
+        launch_kwargs=(),
+        is_functional=True,
+        tensors_to_clone=("fresh", "nc"),
+        inplace_keys={"fresh"},
+        has_tensor_bases=False,
+    )
+    fresh_t = torch.zeros(4, 8, device=dev, dtype=torch.bfloat16)
+    nc_cases = (
+        torch.randn(4, 16, device=dev, dtype=torch.bfloat16)[:, ::2],  # gapped strides (16, 2)
+        torch.randn(8, device=dev, dtype=torch.bfloat16).expand(4, 8),  # zero-stride expanded (0, 1)
+    )
+    for nc_t in nc_cases:
+        seen_strides.clear()
+        assert not nc_t.is_contiguous()
+        res_nc = runner_nc({"fresh": fresh_t, "nc": nc_t})
+        assert res_nc["fresh"].data_ptr() == fresh_t.data_ptr()
+        assert res_nc["nc"].data_ptr() != nc_t.data_ptr()
+        assert res_nc["nc"].stride() == nc_t.stride() and seen_strides == [tuple(nc_t.stride())]
+
     print("[PASS] test_v4_smem_transpose_pad_mm_reduce_and_triton_wrap")
 
 
