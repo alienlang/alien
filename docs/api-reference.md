@@ -180,19 +180,19 @@ These **12** 1-token defaults are statically specialized when operand types are 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`cons`](../src/xa_air_rt_core.aln#L1223) | `(cons a d)` | `pure` | Construct a pair `(a . d)`. |
-| [`car`](../src/xa_air_rt_core.aln#L1237) | `(car p)` | `pure` | First element of pair (`nil` -> `nil`). |
-| [`cdr`](../src/xa_air_rt_core.aln#L1244) | `(cdr p)` | `pure` | Rest of pair (`nil` -> `nil`). |
+| [`cons`](../src/xa_air_rt_core.aln#L1224) | `(cons a d)` | `pure` | Construct a pair `(a . d)`. |
+| [`car`](../src/xa_air_rt_core.aln#L1238) | `(car p)` | `pure` | First element of pair (`nil` -> `nil`). |
+| [`cdr`](../src/xa_air_rt_core.aln#L1245) | `(cdr p)` | `pure` | Rest of pair (`nil` -> `nil`). |
 | [`caar`](../src/xa_air_rt_w1_sys.aln#L296) | `(caar p)` | `pure` | `(car (car p))`. |
 | [`cadr`](../src/xa_air_rt_w1_sys.aln#L306) | `(cadr p)` | `pure` | `(car (cdr p))`. |
 | [`cdar`](../src/xa_air_rt_w1_sys.aln#L316) | `(cdar p)` | `pure` | `(cdr (car p))`. |
 | [`cddr`](../src/xa_air_rt_w1_sys.aln#L331) | `(cddr p)` | `pure` | `(cdr (cdr p))`. |
-| [`list`](../src/xa_air_rt_core.aln#L1395) | `(list x ...)` | `pure` | Build a proper list from 0 or more elements (variadic; unbounded via `apply`). |
-| [`append`](../src/xa_air_rt_core.aln#L1432) | `(append xs ...)` | `pure` | Concatenate 0 or more lists (variadic; unbounded via `apply`). |
-| [`reverse`](../src/xa_air_rt_core.aln#L1366) | `(reverse xs)` | `pure` | Reverse a proper list (statically proven FBIP [`rt_fbip_reverse`](../src/xa_air_rt_w1_sys.aln#L444) in `-O2`). |
-| [`length`](../src/xa_air_rt_core.aln#L1253) | `(length xs)` | `pure` | Number of elements in a proper list. |
-| [`nth`](../src/xa_air_rt_core.aln#L1288) | `(nth i xs)` | `pure` | 0-based `i`-th element of list `xs` (note argument order: index first). |
-| [`elt`](../src/xa_air_rt_core.aln#L1325) | `(elt xs i)` | `pure` | 0-based `i`-th element of list/sequence `xs` (sequence first). |
+| [`list`](../src/xa_air_rt_core.aln#L1396) | `(list x ...)` | `pure` | Build a proper list from 0 or more elements (variadic; unbounded via `apply`). |
+| [`append`](../src/xa_air_rt_core.aln#L1433) | `(append xs ...)` | `pure` | Concatenate 0 or more lists (variadic; unbounded via `apply`). |
+| [`reverse`](../src/xa_air_rt_core.aln#L1367) | `(reverse xs)` | `pure` | Reverse a proper list (statically proven FBIP [`rt_fbip_reverse`](../src/xa_air_rt_w1_sys.aln#L444) in `-O2`). |
+| [`length`](../src/xa_air_rt_core.aln#L1254) | `(length xs)` | `pure` | Number of elements in a proper list. |
+| [`nth`](../src/xa_air_rt_core.aln#L1289) | `(nth i xs)` | `pure` | 0-based `i`-th element of list `xs` (note argument order: index first). |
+| [`elt`](../src/xa_air_rt_core.aln#L1326) | `(elt xs i)` | `pure` | 0-based `i`-th element of list/sequence `xs` (sequence first). |
 | [`assoc`](../src/xa_air_rt_w1_sys.aln#L381) | `(assoc key alist)` | `pure` | First pair `(k . v)` in `alist` where `(equal k key)`, or `nil`. |
 | [`member`](../src/xa_air_rt_w1_sys.aln#L354) | `(member item xs)` | `pure` | First tail of `xs` whose `car` is `equal` to `item`, or `nil`. |
 
@@ -202,16 +202,16 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`+`](../src/xa_air_rt_core.aln#L1036) | `(+ x ...)` | `pure` | Sum of 0+ integers (0 args -> `0`; unbounded via `apply`); also `f64` for 2+ `f64` args. |
-| [`-`](../src/xa_air_rt_core.aln#L1112) | `(- x y ...)` | `pure` | Unary negation `(- x)` (integers only) or left-associative difference (2+ integers or `f64`). |
-| [`*`](../src/xa_air_rt_core.aln#L1081) | `(* x ...)` | `pure` | Product of 0+ integers (0 args -> `1`; unbounded via `apply`); also `f64` for 2+ `f64` args. |
-| [`/`](../src/xa_air_rt_core.aln#L841) | `(/ a b)` | `pure` | Floored integer division (traps on zero); also binary `f64` division. |
-| [`mod`](../src/xa_air_rt_core.aln#L857) | `(mod a b)` | `pure` | Floored integer remainder (sign matches divisor `b`; traps on zero). |
-| [`<`](../src/xa_air_rt_core.aln#L872) | `(< a b)` | `pure` | Strictly less than (`t`/`nil`); also `f64`. |
-| [`>`](../src/xa_air_rt_core.aln#L880) | `(> a b)` | `pure` | Strictly greater than (`t`/`nil`); also `f64`. |
-| [`<=`](../src/xa_air_rt_core.aln#L888) | `(<= a b)` | `pure` | Less than or equal (integers only; `Expected integer` on `f64`). |
-| [`>=`](../src/xa_air_rt_core.aln#L896) | `(>= a b)` | `pure` | Greater than or equal (integers only; `Expected integer` on `f64`). |
-| [`=`](../src/xa_air_rt_core.aln#L904) | `(= a b)` | `pure` | Numeric equality (`t`/`nil`); also `f64` (`NaN` is never equal). |
+| [`+`](../src/xa_air_rt_core.aln#L1037) | `(+ x ...)` | `pure` | Sum of 0+ integers (0 args -> `0`; unbounded via `apply`); also `f64` for 2+ `f64` args. |
+| [`-`](../src/xa_air_rt_core.aln#L1113) | `(- x y ...)` | `pure` | Unary negation `(- x)` (integers only) or left-associative difference (2+ integers or `f64`). |
+| [`*`](../src/xa_air_rt_core.aln#L1082) | `(* x ...)` | `pure` | Product of 0+ integers (0 args -> `1`; unbounded via `apply`); also `f64` for 2+ `f64` args. |
+| [`/`](../src/xa_air_rt_core.aln#L842) | `(/ a b)` | `pure` | Floored integer division (traps on zero); also binary `f64` division. |
+| [`mod`](../src/xa_air_rt_core.aln#L858) | `(mod a b)` | `pure` | Floored integer remainder (sign matches divisor `b`; traps on zero). |
+| [`<`](../src/xa_air_rt_core.aln#L873) | `(< a b)` | `pure` | Strictly less than (`t`/`nil`); also `f64`. |
+| [`>`](../src/xa_air_rt_core.aln#L881) | `(> a b)` | `pure` | Strictly greater than (`t`/`nil`); also `f64`. |
+| [`<=`](../src/xa_air_rt_core.aln#L889) | `(<= a b)` | `pure` | Less than or equal (integers only; `Expected integer` on `f64`). |
+| [`>=`](../src/xa_air_rt_core.aln#L897) | `(>= a b)` | `pure` | Greater than or equal (integers only; `Expected integer` on `f64`). |
+| [`=`](../src/xa_air_rt_core.aln#L905) | `(= a b)` | `pure` | Numeric equality (`t`/`nil`); also `f64` (`NaN` is never equal). |
 
 ### Strings & Characters
 
@@ -237,17 +237,17 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`null`](../src/xa_air_rt_core.aln#L989) | `(null x)` | `pure` | `t` iff `x` is `nil`; narrows `(? T)` to `nil` in the true branch and `T` in the false branch. |
-| [`not`](../src/xa_air_rt_core.aln#L990) | `(not x)` | `pure` | Logical negation (`t` iff `x` is `nil`); composes with `(null x)` and predicates for flow-sensitive narrowing. |
-| [`pairp`](../src/xa_air_rt_core.aln#L993) | `(pairp x)` | `pure` | `t` iff `x` is a cons pair (narrows `(? T)` / `any`). |
-| [`symbolp`](../src/xa_air_rt_core.aln#L997) | `(symbolp x)` | `pure` | `t` iff `x` is an interned symbol (narrows `(? T)` / `any`). |
-| [`stringp`](../src/xa_air_rt_core.aln#L1001) | `(stringp x)` | `pure` | `t` iff `x` is a string (narrows `(? T)` / `any`). |
-| [`numberp`](../src/xa_air_rt_core.aln#L984) | `(numberp x)` | `pure` | `t` iff `x` is an exact integer (fixnum or BigInt; `nil` for `f64`; narrows `(? i64)` / `(? f64)`). It is also the guard behind the `int` annotation, and narrows a `num`-typed value to the exact-integer case. |
+| [`null`](../src/xa_air_rt_core.aln#L990) | `(null x)` | `pure` | `t` iff `x` is `nil`; narrows `(? T)` to `nil` in the true branch and `T` in the false branch. |
+| [`not`](../src/xa_air_rt_core.aln#L991) | `(not x)` | `pure` | Logical negation (`t` iff `x` is `nil`); composes with `(null x)` and predicates for flow-sensitive narrowing. |
+| [`pairp`](../src/xa_air_rt_core.aln#L994) | `(pairp x)` | `pure` | `t` iff `x` is a cons pair (narrows `(? T)` / `any`). |
+| [`symbolp`](../src/xa_air_rt_core.aln#L998) | `(symbolp x)` | `pure` | `t` iff `x` is an interned symbol (narrows `(? T)` / `any`). |
+| [`stringp`](../src/xa_air_rt_core.aln#L1002) | `(stringp x)` | `pure` | `t` iff `x` is a string (narrows `(? T)` / `any`). |
+| [`numberp`](../src/xa_air_rt_core.aln#L985) | `(numberp x)` | `pure` | `t` iff `x` is an exact integer (fixnum or BigInt; `nil` for `f64`; narrows `(? i64)` / `(? f64)`). It is also the guard behind the `int` annotation, and narrows a `num`-typed value to the exact-integer case. |
 | `integerp` | `(integerp x)` | `pure` | Alias for `numberp`: `t` iff `x` is an exact integer (fixnum or BigInt; narrows `int`/`num` identically to `numberp`). |
 | `fixnump` | `(fixnump x)` | `pure` | `t` iff `x` is an exact integer inside the 61-bit tagged-fixnum range `[-1152921504606846976, 1152921504606846975]`; `nil` for a wider BigInt, for an `f64` and for every non-number. It is the guard behind the `i64` annotation: in the true branch of a `fixnump` test an `int`- or `num`-typed value narrows to `i64`, which is what makes the [`fx` operators](#7-unchecked-61-bit-fixnum--bitwise-operations-16) available on it. The false branch, an unrelated boolean guard and a shadowed `fixnump` narrow nothing. |
-| [`functionp`](../src/xa_air_rt_core.aln#L1005) | `(functionp x)` | `pure` | `t` iff `x` is a closure/function value (narrows `(? T)` / `any`). |
-| [`eq`](../src/xa_air_rt_core.aln#L1016) | `(eq a b)` | `pure` | Value equality for fixnums, symbols, `nil`, `t`; pointer identity (implementation-defined) on heap objects. See [Equality](language-guide.md#equality-eq-vs-equal). |
-| [`equal`](../src/xa_air_rt_core.aln#L1839) | `(equal a b)` | `pure` | Deep structural equality across all types (IEEE-style on `f64` and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`). |
+| [`functionp`](../src/xa_air_rt_core.aln#L1006) | `(functionp x)` | `pure` | `t` iff `x` is a closure/function value (narrows `(? T)` / `any`). |
+| [`eq`](../src/xa_air_rt_core.aln#L1017) | `(eq a b)` | `pure` | Value equality for fixnums, symbols, `nil`, `t`; pointer identity (implementation-defined) on heap objects. See [Equality](language-guide.md#equality-eq-vs-equal). |
+| [`equal`](../src/xa_air_rt_core.aln#L1840) | `(equal a b)` | `pure` | Deep structural equality across all types (IEEE-style on `f64` and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`). |
 
 **Multi-value returns & typed closures (`values`, `bind`/`mv-let`, `lambda`)**: Functions returning multiple values declare `-> (values T1 T2 ...)` (1-arg `(values T)` unifies with `T`), and callers destructure them with `(bind ((a T1) (b T2)) producer body...)` (`!` unique annotations are rejected in `bind` and `lambda`). Closures support `(lambda ((x T1) y) -> RetType body...)` with shadow-proof runtime guards on both compiled targets and in `alien-eval`. See [Language Guide: Data Types](language-guide.md#statically-checked-multiple-values-values--typed-bindmv-let).
 
@@ -269,7 +269,7 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 | [`write-stdout`](../src/xa_air_rt_w1_sys_io.aln#L1147) | `(write-stdout s)` | `!io` | Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure). |
 | [`cli-args`](../src/xa_air_rt_w1_sys_gc_b.aln#L2134) | `(cli-args)` | `!io` | Return program user arguments (after `--` or runtime flags) as a list of strings. |
 | [`error`](../src/xa_air_rt_core_str.aln#L1273) | `(error msg ...)` | `pure` | Abort execution with a `LispError` diagnostic (trappable by `xa-try` or sandbox). The message joins every argument with single spaces (strings verbatim, other values as `format-sexp` prints them), caught or uncaught, on every backend: `(xa-try (lambda () (error "bad" 2)))` returns `#(err "bad 2")`, and an argument-free `(error)` reports `error`. Inside `xa-jit-sandbox` a message with a compound heap argument is reported as `Sandbox runtime error`. |
-| [`xa-try`](../src/xa_comp_mod_tramp.aln#L1489) | `(xa-try thunk)` | `!try` | Invoke 0-arg closure `thunk`, returning `#(ok val)` on success or `#(err msg)` on `LispError`. **Nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`, isolating `catch-return` barriers, `with-arena` frames, and `xa-jit-call` arenas while preserving actor selective-receive stashes (`recv-match`) across unwinds. Independent of `!jit`; **disallowed** inside `xa-jit-sandbox*` (`"xa-try is not available inside a sandbox"`). |
+| [`xa-try`](../src/xa_comp_mod_tramp.aln#L1496) | `(xa-try thunk)` | `!try` | Invoke 0-arg closure `thunk`, returning `#(ok val)` on success or `#(err msg)` on `LispError`. **Nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`, isolating `catch-return` barriers, `with-arena` frames, and `xa-jit-call` arenas while preserving actor selective-receive stashes (`recv-match`) across unwinds. Independent of `!jit`; **disallowed** inside `xa-jit-sandbox*` (`"xa-try is not available inside a sandbox"`). |
 
 ---
 
@@ -287,7 +287,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
 | [`#(...)`](../src/xa_air_lower_expr.aln#L42) | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal whose elements are unevaluated quoted data (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`). |
 | [`vec`](../src/xa_air_rt_core_str.aln#L937) | `(vec x ...)` | `pure` | Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). **Uniqueness**: `(vec ...)` and `(apply vec xs)` (when `vec` is the builtin, not a local or user definition) always allocate a fresh vector, `n = 0` included, so `(let (((v (!vec T)) (apply vec xs))) ...)` binds an affine `!vec` that updates in place. |
 | [`vec-make`](../src/xa_air_rt_w1_data_str.aln#L1278) | `(vec-make n init)` | `pure` | `i64 a -> (vec a)`, or `(vec a N)` for a literal count `N`. Allocates a fresh `n`-slot flat vector with every slot holding `init` (shared, not copied). `0 <= n <= 33554432`; raises `Expected integer` for a non-integer count and `Vector size out of range` past the cap. **Uniqueness**: the result is a fresh `!vec`; a `!T` `init` (a unique variable or a fresh unique value) is rejected at compile time, since every slot would alias one unique handle. |
-| [`vecp`](../src/xa_air_rt_core.aln#L1009) | `(vecp x)` | `pure` | `t` iff `x` is a flat vector (narrows `(? T)` / `any`). |
+| [`vecp`](../src/xa_air_rt_core.aln#L1010) | `(vecp x)` | `pure` | `t` iff `x` is a flat vector (narrows `(? T)` / `any`). |
 | [`vec-len`](../src/xa_air_rt_core_str.aln#L978) | `(vec-len v)` | `pure` | Number of elements in flat vector or tuple `v`. |
 | [`vec-ref`](../src/xa_air_rt_core_str.aln#L1011) | `(vec-ref v i)` | `pure` | Indexed read on flat vector or tuple `v` (accepts negative indices; infers exact slot type `Tk` and checks bounds statically on `(tuple ...)` with constant `i`; statically rejected on `(pvec T)`). |
 | [`vec-set`](../src/xa_air_rt_core_str.aln#L1115) | `(vec-set v i val)` | `pure` | Functional update on flat vector or tuple `v` (in-place FBIP on `(!vec T)`; checks `val` against `Tk` and bounds statically on `(tuple ...)` with constant `i`; statically rejected on `(pvec T)`). |
@@ -695,25 +695,25 @@ Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`fx+`](../src/xa_air_rt_core.aln#L912) | `(fx+ a b)` | `pure` | 61-bit wrapping addition. |
-| [`fx-`](../src/xa_air_rt_core.aln#L915) | `(fx- a)` or `(fx- a b)` | `pure` | 61-bit wrapping unary negation (1 arg) or subtraction (2 args). |
-| [`fx*`](../src/xa_air_rt_core.aln#L918) | `(fx* a b)` | `pure` | 61-bit wrapping multiplication. |
-| [`fx/`](../src/xa_air_rt_core.aln#L921) | `(fx/ a b)` | `pure` | Fixnum division (traps on zero). |
-| [`fxmod`](../src/xa_air_rt_core.aln#L924) | `(fxmod a b)` | `pure` | Fixnum remainder (traps on zero). |
-| [`fx<`](../src/xa_air_rt_core.aln#L927) | `(fx< a b)` | `pure` | Fixnum `<`. |
-| [`fx>`](../src/xa_air_rt_core.aln#L930) | `(fx> a b)` | `pure` | Fixnum `>`. |
-| [`fx<=`](../src/xa_air_rt_core.aln#L933) | `(fx<= a b)` | `pure` | Fixnum `<=`. |
-| [`fx>=`](../src/xa_air_rt_core.aln#L936) | `(fx>= a b)` | `pure` | Fixnum `>=`. |
-| [`fx=`](../src/xa_air_rt_core.aln#L942) | `(fx= a b)` | `pure` | Fixnum `=`. |
-| [`fxand`](../src/xa_air_rt_core.aln#L945) | `(fxand a b)` | `pure` | Bitwise AND. |
-| [`fxor`](../src/xa_air_rt_core.aln#L951) | `(fxor a b)` | `pure` | Bitwise OR. |
-| [`fxxor`](../src/xa_air_rt_core.aln#L957) | `(fxxor a b)` | `pure` | Bitwise XOR. |
-| [`fxshl`](../src/xa_air_rt_core.aln#L963) | `(fxshl a n)` | `pure` | Bitwise left shift by `n` (wraps at 61 bits). |
-| [`fxshr`](../src/xa_air_rt_core.aln#L969) | `(fxshr a n)` | `pure` | Arithmetic right shift by `n`. |
-| [`fxmulhi`](../src/xa_air_rt_core.aln#L978) | `(fxmulhi a b)` | `pure` | High half of the exact product, `floor(a * b / 2^60)` (signed; a negative product rounds toward negative infinity), so `a * b = (fxmulhi a b) * 2^60 + (fxand (fx* a b) (2^60 - 1))`. Only `(fxmulhi -2^60 -2^60)` wraps, to `-2^60`. Lowered to one `imul` (x86-64) or `smulh` (AArch64) plus two ALU ops. |
-| [`i64-popcnt`](../src/xa_air_rt_core.aln#L1180) | `(i64-popcnt x)` | `pure` | 64-bit population count (`0..64`) of the two's-complement bit pattern of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to hardware `popcnt` (x86-64) or `cnt`/`addv` (AArch64). |
-| [`i64-ctz`](../src/xa_air_rt_core.aln#L1188) | `(i64-ctz x)` | `pure` | 64-bit trailing zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to `tzcnt` (when proven nonzero) or branch-free `bsf`+`cmov` (x86-64) and `rbit`+`clz` (AArch64). |
-| [`i64-clz`](../src/xa_air_rt_core.aln#L1196) | `(i64-clz x)` | `pure` | 64-bit leading zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to branch-free `bsr`+`cmov`+`xor 63` (x86-64) and `clz` (AArch64). |
+| [`fx+`](../src/xa_air_rt_core.aln#L913) | `(fx+ a b)` | `pure` | 61-bit wrapping addition. |
+| [`fx-`](../src/xa_air_rt_core.aln#L916) | `(fx- a)` or `(fx- a b)` | `pure` | 61-bit wrapping unary negation (1 arg) or subtraction (2 args). |
+| [`fx*`](../src/xa_air_rt_core.aln#L919) | `(fx* a b)` | `pure` | 61-bit wrapping multiplication. |
+| [`fx/`](../src/xa_air_rt_core.aln#L922) | `(fx/ a b)` | `pure` | Fixnum division (traps on zero). |
+| [`fxmod`](../src/xa_air_rt_core.aln#L925) | `(fxmod a b)` | `pure` | Fixnum remainder (traps on zero). |
+| [`fx<`](../src/xa_air_rt_core.aln#L928) | `(fx< a b)` | `pure` | Fixnum `<`. |
+| [`fx>`](../src/xa_air_rt_core.aln#L931) | `(fx> a b)` | `pure` | Fixnum `>`. |
+| [`fx<=`](../src/xa_air_rt_core.aln#L934) | `(fx<= a b)` | `pure` | Fixnum `<=`. |
+| [`fx>=`](../src/xa_air_rt_core.aln#L937) | `(fx>= a b)` | `pure` | Fixnum `>=`. |
+| [`fx=`](../src/xa_air_rt_core.aln#L943) | `(fx= a b)` | `pure` | Fixnum `=`. |
+| [`fxand`](../src/xa_air_rt_core.aln#L946) | `(fxand a b)` | `pure` | Bitwise AND. |
+| [`fxor`](../src/xa_air_rt_core.aln#L952) | `(fxor a b)` | `pure` | Bitwise OR. |
+| [`fxxor`](../src/xa_air_rt_core.aln#L958) | `(fxxor a b)` | `pure` | Bitwise XOR. |
+| [`fxshl`](../src/xa_air_rt_core.aln#L964) | `(fxshl a n)` | `pure` | Bitwise left shift by `n` (wraps at 61 bits). |
+| [`fxshr`](../src/xa_air_rt_core.aln#L970) | `(fxshr a n)` | `pure` | Arithmetic right shift by `n`. |
+| [`fxmulhi`](../src/xa_air_rt_core.aln#L979) | `(fxmulhi a b)` | `pure` | High half of the exact product, `floor(a * b / 2^60)` (signed; a negative product rounds toward negative infinity), so `a * b = (fxmulhi a b) * 2^60 + (fxand (fx* a b) (2^60 - 1))`. Only `(fxmulhi -2^60 -2^60)` wraps, to `-2^60`. Lowered to one `imul` (x86-64) or `smulh` (AArch64) plus two ALU ops. |
+| [`i64-popcnt`](../src/xa_air_rt_core.aln#L1181) | `(i64-popcnt x)` | `pure` | 64-bit population count (`0..64`) of the two's-complement bit pattern of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to hardware `popcnt` (x86-64) or `cnt`/`addv` (AArch64). |
+| [`i64-ctz`](../src/xa_air_rt_core.aln#L1189) | `(i64-ctz x)` | `pure` | 64-bit trailing zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to `tzcnt` (when proven nonzero) or branch-free `bsf`+`cmov` (x86-64) and `rbit`+`clz` (AArch64). |
+| [`i64-clz`](../src/xa_air_rt_core.aln#L1197) | `(i64-clz x)` | `pure` | 64-bit leading zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to branch-free `bsr`+`cmov`+`xor 63` (x86-64) and `clz` (AArch64). |
 
 ---
 

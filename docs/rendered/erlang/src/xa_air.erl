@@ -2226,8 +2226,8 @@ xa_air_op_info_l(Op) ->
 
 %% Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
 %% double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
-%% `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` quotient and square root (each lane exactly `l.fdiv` /
-%% `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+%% `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
+%% lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
 xa_air_op_info_v(Op) ->
     case (Op =:= "v.load") of
         true -> ["l", "op", 3, 3, 1, 16];

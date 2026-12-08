@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 163 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2191,6 +2191,23 @@ export function xaBeX64BlkMaxStage(insts: unknown, i: unknown, n: unknown, mx: u
   }
 }
 
+/**
+ * True when `l.cpu.has` arguments `args` name `avx2-fma`, which lowers to one load of a cached runtime flag (no CPUID,
+ * so no fixed-register clobbers and no rbx save slot).
+ */
+export function xaBeX64CpuHasFlagP(args: unknown): unknown {
+  return (
+    pairp(args) &&
+    (
+      pairp(head(args)) &&
+      (
+        stringp(xaAirVOpArg1(head(args))) &&
+        al_equal(stringDowncase(xaAirVOpArg1(head(args))), "avx2-fma")
+      )
+    )
+  );
+}
+
 /** Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3]. */
 export function xaBeX64InstMayUseTmpP(ins: unknown): unknown {
   const op = al_str(xaAirInstOp(ins));
@@ -2199,7 +2216,7 @@ export function xaBeX64InstMayUseTmpP(ins: unknown): unknown {
     (
       al_equal(op, "l.rotr32") ||
       (
-        al_equal(op, "l.cpu.has") ||
+        (al_equal(op, "l.cpu.has") && al_bool((!al_truthy(xaBeX64CpuHasFlagP(xaAirInstArgs(ins)))))) ||
         (
           al_equal(op, "l.fence") ||
           (
@@ -4028,7 +4045,7 @@ function xaBeX64MirInstOp(ins: unknown, opstr: unknown, c0: unknown, vmap: unkno
     const flags = (al_truthy(coldAllocP) ? 257n : (al_truthy(allocP) ? 1n : 0n));
     const con = xaBeX64MirLConstraints(opstr, c2);
     const ukind = (con & 7n);
-    const clobbers = (al_truthy(coldAllocP) ? ["rax", "rcx"] : ((al_truthy(allocP) || al_truthy(wbP) || al_truthy(memsetP)) ? allCallerClobs : (((c2 === 99n) && al_equal(opstr, "l.cpu.has")) ? ["rax", "rcx", "rdx"] : (((ukind === 1n) || (con === 16n)) ? ["rax", "rdx"] : (((ukind === 2n) &&
+    const clobbers = (al_truthy(coldAllocP) ? ["rax", "rcx"] : ((al_truthy(allocP) || al_truthy(wbP) || al_truthy(memsetP)) ? allCallerClobs : (((c2 === 99n) && al_equal(opstr, "l.cpu.has") && (!al_truthy(xaBeX64CpuHasFlagP(rawArgs)))) ? ["rax", "rcx", "rdx"] : (((ukind === 1n) || (con === 16n)) ? ["rax", "rdx"] : (((ukind === 2n) &&
       pairp(tail(rawArgs)) &&
       (!(al_eq(xaAirVOpTag(head(tail(rawArgs))), sym("imm-i"))))) ? ["rcx"] : ((ukind === 3n) ? ["rax"] : ((ukind === 4n) ? ["rdi", "rsi", "rdx", "rcx"] : ((ukind === 5n) ? ["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "r9"] : null))))))));
     const uses = (

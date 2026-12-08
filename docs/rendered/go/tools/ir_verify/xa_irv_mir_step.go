@@ -4085,7 +4085,7 @@ func xavAmirVerifyFnsLoop(fents []any, fnEntries XaiStrSet, rtTbls []any, codeLb
 
 // Analysis 0 (shape) fused with the label pre-passes in ONE traversal of the instruction stream `insts` of function
 // `fname` (each pass over the parsed dump is memory-bound, so one walk replaces four): every IR instruction must be a
-// proper list headed by a fixnum opcode in 0..211, checked before any later pass reads an operand, so a malformed dump
+// proper list headed by a fixnum opcode in 0..214, checked before any later pass reads an operand, so a malformed dump
 // (empty instruction, non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of
 // crashing. Each label `(0 lbl)` joins the dump's code labels `code-lbls`, the label owners `owners` (a string or
 // numeric label some function already defines, in its stream or as a metadata jump table, is `dup-err`, the first
@@ -4100,8 +4100,8 @@ func xavAmirPreInsts(insts any, idx int64, fname string, codeLbls XaiStrSet, own
 	} else {
 		ins := alHead(insts)
 		alen := func() any { if pairp(ins) { return xavListLen(ins) }; return -1 }()
-		if (!((alen > 0) && numberp(alHead(ins)) && (alHead(ins) >= 0) && (alHead(ins) <= 211))) {
-			return alValues(alCat(fname, "@", alStr(idx), ": malformed IR instruction (expected a proper list headed by an opcode 0..211): ", alStr(ins)), codeLbls, owners, dupErr, ll)
+		if (!((alen > 0) && numberp(alHead(ins)) && (alHead(ins) >= 0) && (alHead(ins) <= 214))) {
+			return alValues(alCat(fname, "@", alStr(idx), ": malformed IR instruction (expected a proper list headed by an opcode 0..214): ", alStr(ins)), codeLbls, owners, dupErr, ll)
 		} else if ((!(alEq(alHead(ins), 0))) || (alen < 2)) {
 			return xavAmirPreInsts(alTail(insts), alWrap((idx + 1)), fname, codeLbls, owners, dupErr, ll)
 		} else {

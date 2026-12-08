@@ -554,12 +554,24 @@ export function xaBeX64EmitCpuidBit(leaf: unknown, subleaf: unknown, regId: unkn
   return xaBeX64StoreGpr(d0Xloc, 11n, st3);
 }
 
-/** Lower l.cpu.has for named x86-64 ISA features (sse2, sse4.2, popcnt, fma, avx2, bmi1/tzcnt, bmi2, lzcnt). */
+/**
+ * Lower l.cpu.has for named x86-64 ISA features (sse2, sse4.2, popcnt, fma, avx2, bmi1/tzcnt, bmi2, lzcnt) by CPUID,
+ * and `avx2-fma` (the vectorizer's 256-bit arm select) as one load of the cached startup flag `rt_has_avx2_fma` (AVX2 +
+ * FMA + OS-enabled YMM state, see m4b_detect_cpu_features), which clobbers no register beyond the destination.
+ */
 export function xaBeX64EmitCpuHas(d0Xloc: unknown, args: unknown, fr: unknown, st: unknown): unknown {
   const a0 = (pairp(args) ? head(args) : null);
   const raw = (((!(a0 === null)) && stringp(xaAirVOpArg1(a0))) ? stringDowncase(xaAirVOpArg1(a0)) : "");
   const dg = xaBeX64OpGprId(d0Xloc);
-  if (al_equal(raw, "sse2")) {
+  if (al_equal(raw, "avx2-fma")) {
+    if ((dg >= 0n)) {
+      return xaBeX64Emit([16n, dg, "rt_has_avx2_fma"], st);
+    } else {
+      const __th_1 = st;
+      const __th_2 = xaBeX64Emit([16n, 11n, "rt_has_avx2_fma"], __th_1);
+      return xaBeX64StoreGpr(d0Xloc, 11n, __th_2);
+    }
+  } else if (al_equal(raw, "sse2")) {
     return xaBeX64EmitCpuidBit(1n, 0n, 2n, 67108864n, null, d0Xloc, fr, st);
   } else if (al_equal(raw, "sse4.2")) {
     return xaBeX64EmitCpuidBit(1n, 0n, 1n, 1048576n, null, d0Xloc, fr, st);
@@ -2103,6 +2115,12 @@ export function xaBeX64VBinopOpc(opstr: unknown, ety: unknown, tb: unknown): unk
       } else {
         return null;
       }
+    } else if (al_equal(opstr, "v.sub")) {
+      if (al_equal(ety, "f64")) {
+        return 212n;
+      } else {
+        return null;
+      }
     } else if (al_equal(opstr, "v.mul")) {
       if (al_equal(ety, "f64")) {
         return 109n;
@@ -2110,6 +2128,12 @@ export function xaBeX64VBinopOpc(opstr: unknown, ety: unknown, tb: unknown): unk
         return 124n;
       } else if (al_equal(ety, "i32")) {
         return 130n;
+      } else {
+        return null;
+      }
+    } else if (al_equal(opstr, "v.div")) {
+      if (al_equal(ety, "f64")) {
+        return 213n;
       } else {
         return null;
       }
@@ -2263,9 +2287,16 @@ export function xaBeX64VFastBroadcast(srcOp: unknown, d0Xloc: unknown, d0Ty: unk
   } else if (((tb === 32n) && (al_equal(ety, "f64") || al_equal(ety, "f32")))) {
     const sx = xaBeX64VOpXid(srcOp, locMap, vmap, fr);
     const opc = (al_equal(ety, "f64") ? 165n : 166n);
+    const sl = (al_eq(tag, sym("var")) ? xaBeX64VregLoc(xaAirVOpArg1(srcOp), locMap, vmap, fr) : null);
     if ((sx >= 0n)) {
       return xaBeX64Emit([opc, dx, sx], st);
+    } else if ((al_equal(ety, "f64") && pairp(sl) && al_eq(head(sl), sym("mem")))) {
+      return xaBeX64Emit([111n, dx, 5n, tail(sl)], st);
     } else if (al_eq(tag, sym("var"))) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpXmm(srcOp, dx, locMap, vmap, fr, null, __th_1);
+      return xaBeX64Emit([opc, dx, dx], __th_2);
+    } else if ((al_equal(ety, "f64") && al_eq(tag, sym("imm-f")))) {
       const __th_1 = st;
       const __th_2 = xaBeX64LoadOpXmm(srcOp, dx, locMap, vmap, fr, null, __th_1);
       return xaBeX64Emit([opc, dx, dx], __th_2);

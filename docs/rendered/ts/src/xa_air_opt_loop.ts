@@ -3015,8 +3015,8 @@ export function xaAirOptLoopWdispNames(blocks: unknown, b: bigint, nb: bigint, m
 }
 
 /**
- * True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read or
- * the ownership probe), so it can go once nothing uses that result.
+ * True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
+ * ownership probe or a CPU-feature query), so it can go once nothing uses that result.
  */
 export function xaAirOptLoopDeadOpP(ins: unknown): unknown {
   const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
@@ -3028,28 +3028,31 @@ export function xaAirOptLoopDeadOpP(ins: unknown): unknown {
       (
         al_eq(k, sym("tc-load")) ||
         (
-          al_equal(op, "l.eq") ||
+          al_equal(op, "l.cpu.has") ||
           (
-            al_equal(op, "l.ne") ||
+            al_equal(op, "l.eq") ||
             (
-              al_equal(op, "l.lt") ||
+              al_equal(op, "l.ne") ||
               (
-                al_equal(op, "l.le") ||
+                al_equal(op, "l.lt") ||
                 (
-                  al_equal(op, "l.gt") ||
+                  al_equal(op, "l.le") ||
                   (
-                    al_equal(op, "l.ge") ||
+                    al_equal(op, "l.gt") ||
                     (
-                      al_equal(op, "l.ult") ||
+                      al_equal(op, "l.ge") ||
                       (
-                        al_equal(op, "l.ule") ||
+                        al_equal(op, "l.ult") ||
                         (
-                          al_equal(op, "l.ugt") ||
+                          al_equal(op, "l.ule") ||
                           (
-                            al_equal(op, "l.uge") ||
+                            al_equal(op, "l.ugt") ||
                             (
-                              al_equal(op, "call.rt") &&
-                              al_equal(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_w1d_vec_writable")
+                              al_equal(op, "l.uge") ||
+                              (
+                                al_equal(op, "call.rt") &&
+                                al_equal(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_w1d_vec_writable")
+                              )
                             )
                           )
                         )
@@ -4249,7 +4252,14 @@ export function xaAirOptLoopSelftest(): unknown {
           "loop-nested-len-prop-bce"
         ),
         xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_rev", "l.ult") === 1n)), "loop-affine-rev-bce"),
-        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_fsub", "v.sub") === 1n)), "loop-vec-fsub"),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirOptLoopStN(m, "lp_fsub", "v.sub") === 2n)
+              ? xaAirOptLvStDualOk(m, "lp_fsub", 2n, 1n)
+              : null
+          ),
+          "loop-vec-fsub"
+        ),
         xaAirOptLicmStCheck(xaAirOptLoopStAttrNovec(m0, "lp_bce", "no-loop-vec", "v.add"), "loop-novec-red"),
         xaAirOptLicmStCheck(
           xaAirOptLoopStAttrNovec(m0, "lp_fsub", "no-loop-vec", "v.sub"),

@@ -528,7 +528,9 @@ pub fn xa_be_x64_emit_cpuid_bit(leaf: Val, subleaf: Val, reg_id: Val, mask: Val,
     xa_be_x64_store_gpr(d0_xloc, 11, st3)
 }
 
-/// Lower l.cpu.has for named x86-64 ISA features (sse2, sse4.2, popcnt, fma, avx2, bmi1/tzcnt, bmi2, lzcnt).
+/// Lower l.cpu.has for named x86-64 ISA features (sse2, sse4.2, popcnt, fma, avx2, bmi1/tzcnt, bmi2, lzcnt) by CPUID,
+/// and `avx2-fma` (the vectorizer's 256-bit arm select) as one load of the cached startup flag `rt_has_avx2_fma` (AVX2 +
+/// FMA + OS-enabled YMM state, see m4b_detect_cpu_features), which clobbers no register beyond the destination.
 pub fn xa_be_x64_emit_cpu_has(d0_xloc: Val, args: Val, fr: Val, st: Val) -> Val {
     let a0 = (if pairp(args) { head(args) } else { None });
     let raw = if ((!a0.is_none()) && stringp(xa_air_v_op_arg1(a0))) {
@@ -537,7 +539,15 @@ pub fn xa_be_x64_emit_cpu_has(d0_xloc: Val, args: Val, fr: Val, st: Val) -> Val 
         ""
     };
     let dg = xa_be_x64_op_gpr_id(d0_xloc);
-    if (raw == "sse2") {
+    if (raw == "avx2-fma") {
+        if (dg >= 0) {
+            xa_be_x64_emit(vec![16, dg, "rt_has_avx2_fma"], st)
+        } else {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_emit(vec![16, 11, "rt_has_avx2_fma"], __th_1);
+            xa_be_x64_store_gpr(d0_xloc, 11, __th_2)
+        }
+    } else if (raw == "sse2") {
         xa_be_x64_emit_cpuid_bit(1, 0, 2, 67108864, None, d0_xloc, fr, st)
     } else if (raw == "sse4.2") {
         xa_be_x64_emit_cpuid_bit(1, 0, 1, 1048576, None, d0_xloc, fr, st)
@@ -2073,6 +2083,12 @@ pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
             } else {
                 None
             }
+        } else if (opstr == "v.sub") {
+            if (ety == "f64") {
+                212
+            } else {
+                None
+            }
         } else if (opstr == "v.mul") {
             if (ety == "f64") {
                 109
@@ -2080,6 +2096,12 @@ pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
                 124
             } else if (ety == "i32") {
                 130
+            } else {
+                None
+            }
+        } else if (opstr == "v.div") {
+            if (ety == "f64") {
+                213
             } else {
                 None
             }
@@ -2231,9 +2253,20 @@ pub fn xa_be_x64_v_fast_broadcast(src_op: Val, d0_xloc: Val, d0_ty: Val, loc_map
     } else if ((tb == 32) && ((ety == "f64") || (ety == "f32"))) {
         let sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr);
         let opc = (if (ety == "f64") { 165 } else { 166 });
+        let sl = if al_eq(tag, sym("var")) {
+            xa_be_x64_vreg_loc(xa_air_v_op_arg1(src_op), loc_map, vmap, fr)
+        } else {
+            None
+        };
         if (sx >= 0) {
             xa_be_x64_emit(vec![opc, dx, sx], st)
+        } else if ((ety == "f64") && pairp(sl) && al_eq(head(sl), sym("mem"))) {
+            xa_be_x64_emit(vec![111, dx, 5, tail(sl)], st)
         } else if al_eq(tag, sym("var")) {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_load_op_xmm(src_op, dx, loc_map, vmap, fr, None, __th_1);
+            xa_be_x64_emit(vec![opc, dx, dx], __th_2)
+        } else if ((ety == "f64") && al_eq(tag, sym("imm-f"))) {
             let __th_1 = st;
             let __th_2 = xa_be_x64_load_op_xmm(src_op, dx, loc_map, vmap, fr, None, __th_1);
             xa_be_x64_emit(vec![opc, dx, dx], __th_2)

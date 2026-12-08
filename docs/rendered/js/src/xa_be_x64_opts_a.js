@@ -512,6 +512,9 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 206n:
     case 208n:
     case 209n:
+    case 212n:
+    case 213n:
+    case 214n:
     {
       return live;
     }
@@ -618,6 +621,9 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 206n:
       case 208n:
       case 209n:
+      case 212n:
+      case 213n:
+      case 214n:
       {
         return xaBeX64LvBodyUd(rem, u, k, callArityM);
       }
@@ -4467,6 +4473,9 @@ function xaBeX64LeaCse(xs, ref, lm, acc) {
         case 209n:
         case 210n:
         case 211n:
+        case 212n:
+        case 213n:
+        case 214n:
         {
           return true;
         }
@@ -5045,6 +5054,9 @@ function xaBeX64FcsWriteCsMask(ins) {
     case 209n:
     case 210n:
     case 211n:
+    case 212n:
+    case 213n:
+    case 214n:
     {
       return 0n;
     }

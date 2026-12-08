@@ -3543,14 +3543,15 @@ func xaAirOptLoopWdispNames(blocks any, b int64, nb int64, m any) any {
 	}
 }
 
-// True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read or
-// the ownership probe), so it can go once nothing uses that result.
+// True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
+// ownership probe or a CPU-feature query), so it can go once nothing uses that result.
 func xaAirOptLoopDeadOpP(ins any) any {
 	op := xaAirOptLicmOpstr(xaAirInstOp(ins))
 	k := xaAirOptLicmOpClass(op)
 	return (alEq(k, alSym("pure")) ||
 		alEq(k, alSym("load")) ||
 		alEq(k, alSym("tc-load")) ||
+		alEqual(op, "l.cpu.has") ||
 		alEqual(op, "l.eq") ||
 		alEqual(op, "l.ne") ||
 		alEqual(op, "l.lt") ||
@@ -4908,7 +4909,15 @@ func xaAirOptLoopSelftest() any {
 				),
 				xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_nested", "l.ult") == 1), "loop-nested-len-prop-bce"),
 				xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_rev", "l.ult") == 1), "loop-affine-rev-bce"),
-				xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_fsub", "v.sub") == 1), "loop-vec-fsub"),
+				xaAirOptLicmStCheck(
+					alAnd(
+						(xaAirOptLoopStN(m, "lp_fsub", "v.sub") == 2),
+						func() any {
+							return xaAirOptLvStDualOk(m, "lp_fsub", 2, 1)
+						},
+					),
+					"loop-vec-fsub",
+				),
 				xaAirOptLicmStCheck(
 					xaAirOptLoopStAttrNovec(m0, "lp_bce", "no-loop-vec", "v.add"),
 					"loop-novec-red",

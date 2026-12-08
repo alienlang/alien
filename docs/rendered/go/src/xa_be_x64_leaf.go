@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 94 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -56,6 +56,34 @@ func alEqual(a, b any) bool { // structural equality
 }
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -2464,13 +2492,19 @@ func xaBeX64VBinopOpc16(opstr any, ety any) any {
 	}
 }
 
-// Register-resident `v.sqrt` of a `(vec f64 2)`: one `sqrtpd dst, src`, whose destination is write-only, so every
-// register pair (aliased or not) is exact; nil when either side is spilled.
+// Register-resident `v.sqrt` of a `(vec f64 2)` or `(vec f64 4)`: one `sqrtpd dst, src` (16 bytes) or AVX `vsqrtpd
+// ymm_dst, ymm_src` (32 bytes, MIR 214), whose destination is write-only, so every register pair (aliased or not) is
+// exact; nil when either side is spilled.
 func xaBeX64VFastSqrt(srcOp any, d0Xloc any, d0Ty any, locMap any, vmap any, fr any, st any) any {
 	dx := xaBeX64OpXmmId(d0Xloc)
 	sx := xaBeX64VOpXid(srcOp, locMap, vmap, fr)
-	if ((dx >= 0) && (sx >= 0) && (xaBeX64VBytes(d0Ty) == 16)) {
+	tb := xaBeX64VBytes(d0Ty)
+	if ((dx < 0) || (sx < 0)) {
+		return nil
+	} else if (tb == 16) {
 		return xaBeX64Emit([]any{209, dx, sx}, st)
+	} else if ((tb == 32) && alEqual(nth(0, xaBeX64VecInfo(d0Ty)), "f64")) {
+		return xaBeX64Emit([]any{214, dx, sx}, st)
 	} else {
 		return nil
 	}
@@ -2496,47 +2530,236 @@ func xaBeX64EmitVSqrtMem(d0Xloc any, srcOp any, locMap any, vmap any, fr any, da
 	}
 }
 
-// Address `base + off + disp` of a register-resident v.load / v.store (`ext`: nil or the `((imm-i disp))` tail
-// xa-be-x64-vsib-fold-fn appends) as `(list base idx disp sc st)`: an immediate offset folds into disp (idx -1, a
-// base+disp access), a GPR offset is the SIB index (an rsp index trades places with the base), and one spilled base
-// or offset loads into scratch r11 first. nil when neither form applies (the memory-staged lowering takes over).
-func xaBeX64VMemAddr(opBase any, opOff any, ext any, locMap any, vmap any, fr any, st any) any {
-	d0 := xaBeX64VExtDisp(ext)
-	bVar := alEq(xaAirVOpTag(opBase), alSym("var"))
-	bg := xaBeX64SelOpGpr(opBase, locMap, vmap, fr)
-	og := xaBeX64SelOpGpr(opOff, locMap, vmap, fr)
-	oimm := func() any { if alEq(xaAirVOpTag(opOff), alSym("imm-i")) { return (d0 + xaAirVOpArg1(opOff)) }; return nil }()
+// Address form of `base + off + disp` for a register-resident v.load / v.store from the base and offset GPR ids `bg`
+// / `og` (-1 outside the general registers), whether the base is a variable (`b-var`), the offset's operand tag
+// `otag`, the immediate offset with the tail displacement folded in (`oimm`, nil unless `otag` is 'imm-i) and that
+// displacement `d0`: 'imm (GPR base + disp) or 'imm-r11 (spilled base loaded into r11), 'sib or 'sib-swap (GPR base and
+// index, swapped for an rsp index), 'b11 or 'b11-swap (spilled base in r11 beside a GPR index), 'o11 (spilled offset in
+// r11 as the index), or nil when no form applies. The emitter (xa-be-x64-v-mem-addr) and the AVX2 dual-width check
+// (xa-be-x64-wide-unlowered-p) share this decision, so they cannot disagree.
+func xaBeX64VMemForm(bg int64, og int64, bVar any, otag any, oimm any, d0 any) any {
 	if (!(oimm == nil)) {
 		if (!alTruthy(xaBeX64I32Fits(oimm))) {
 			return nil
 		} else if (bg >= 0) {
-			return []any{bg, -1, oimm, 0, st}
+			return alSym("imm")
 		} else if alTruthy(bVar) {
-			return []any{11, -1, oimm, 0, xaBeX64LoadOpGpr(opBase, 11, locMap, vmap, fr, nil, nil, st)}
+			return alSym("imm-r11")
 		} else {
 			return nil
 		}
-	} else if (!(alEq(xaAirVOpTag(opOff), alSym("var")) && alTruthy(xaBeX64I32Fits(d0)))) {
+	} else if (!(alEq(otag, alSym("var")) && alTruthy(xaBeX64I32Fits(d0)))) {
 		return nil
 	} else if ((bg >= 0) && (og >= 0)) {
 		if (!(og == 4)) {
-			return []any{bg, og, d0, 0, st}
+			return alSym("sib")
 		} else if (!(bg == 4)) {
-			return []any{og, bg, d0, 0, st}
+			return alSym("sib-swap")
 		} else {
 			return nil
 		}
 	} else if ((og >= 0) && alTruthy(bVar)) {
-		st1 := xaBeX64LoadOpGpr(opBase, 11, locMap, vmap, fr, nil, nil, st)
 		if (og == 4) {
-			return []any{og, 11, d0, 0, st1}
+			return alSym("b11-swap")
 		} else {
-			return []any{11, og, d0, 0, st1}
+			return alSym("b11")
 		}
 	} else if (bg >= 0) {
-		return []any{bg, 11, d0, 0, xaBeX64LoadOpGpr(opOff, 11, locMap, vmap, fr, nil, nil, st)}
+		return alSym("o11")
 	} else {
 		return nil
+	}
+}
+
+// Address `base + off + disp` of a register-resident v.load / v.store (`ext`: nil or the `((imm-i disp))` tail
+// xa-be-x64-vsib-fold-fn appends) as `(list base idx disp sc st)` in the form xa-be-x64-v-mem-form picks: an immediate
+// offset folds into disp (idx -1, a base+disp access), a GPR offset is the SIB index (an rsp index trades places with
+// the base), and one spilled base or offset loads into scratch r11 first. nil when neither form applies (the
+// memory-staged lowering takes over).
+func xaBeX64VMemAddr(opBase any, opOff any, ext any, locMap any, vmap any, fr any, st any) any {
+	d0 := xaBeX64VExtDisp(ext)
+	bg := xaBeX64SelOpGpr(opBase, locMap, vmap, fr)
+	og := xaBeX64SelOpGpr(opOff, locMap, vmap, fr)
+	oimm := func() any { if alEq(xaAirVOpTag(opOff), alSym("imm-i")) { return (d0 + xaAirVOpArg1(opOff)) }; return nil }()
+	form := xaBeX64VMemForm(bg, og, alEq(xaAirVOpTag(opBase), alSym("var")), xaAirVOpTag(opOff), oimm, d0)
+	if (form == nil) {
+		return nil
+	} else if alEq(form, alSym("imm")) {
+		return []any{bg, -1, oimm, 0, st}
+	} else if alEq(form, alSym("imm-r11")) {
+		return []any{11, -1, oimm, 0, xaBeX64LoadOpGpr(opBase, 11, locMap, vmap, fr, nil, nil, st)}
+	} else if alEq(form, alSym("sib")) {
+		return []any{bg, og, d0, 0, st}
+	} else if alEq(form, alSym("sib-swap")) {
+		return []any{og, bg, d0, 0, st}
+	} else if alEq(form, alSym("b11")) {
+		return []any{11, og, d0, 0, xaBeX64LoadOpGpr(opBase, 11, locMap, vmap, fr, nil, nil, st)}
+	} else if alEq(form, alSym("b11-swap")) {
+		return []any{og, 11, d0, 0, xaBeX64LoadOpGpr(opBase, 11, locMap, vmap, fr, nil, nil, st)}
+	} else {
+		return []any{bg, 11, d0, 0, xaBeX64LoadOpGpr(opOff, 11, locMap, vmap, fr, nil, nil, st)}
+	}
+}
+
+// GPR id of operand `op` under an allocation (`vmap`: AIR name -> vreg id, `loc-map`: vreg id -> location), -1 for a
+// constant or a value outside the general registers: xa-be-x64-sel-op-gpr before the frame exists.
+func xaBeX64RaOpGpr(op any, vmap any, locMap any) any {
+	if alEq(xaAirVOpTag(op), alSym("var")) {
+		vid := xaAirRaVmapGet(vmap, xaAirVOpArg1(op))
+		loc := func() any { if (vid == nil) { return nil }; return alGet(locMap, vid) }()
+		if stringp(loc) {
+			return xaBeX64GprId(loc)
+		} else {
+			return -1
+		}
+	} else {
+		return -1
+	}
+}
+
+// XMM id of operand `op` under an allocation (as xa-be-x64-ra-op-gpr): -1 for a constant or a value placed outside
+// the vector registers, -2 for a variable with no location at all.
+func xaBeX64RaOpXmm(op any, vmap any, locMap any) any {
+	if alEq(xaAirVOpTag(op), alSym("var")) {
+		vid := xaAirRaVmapGet(vmap, xaAirVOpArg1(op))
+		loc := func() any { if (vid == nil) { return nil }; return alGet(locMap, vid) }()
+		if (loc == nil) {
+			return -2
+		} else if stringp(loc) {
+			return xaBeX64XmmId(loc)
+		} else {
+			return -1
+		}
+	} else {
+		return -1
+	}
+}
+
+// True when 256-bit instruction `ins` of AIR-L function data `valtbl` has no register-resident lowering under the
+// allocation (`vmap`, `loc-map`), mirroring the fast path's failure tests (xa-be-x64-emit-v-fast): a vector operand or
+// result outside the vector registers, a v.load / v.store without an address form (xa-be-x64-v-mem-form: both its
+// base and its variable offset outside the general registers, say), a broadcast of neither an `f64` variable nor an
+// `f64` literal, or any other 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit
+// instructions are never reported.
+func xaBeX64WideInstBadP(ins any, valtbl any, vmap any, locMap any) any {
+	opstr := alStr(xaAirInstOp(ins))
+	args := xaAirInstArgs(ins)
+	ds := xaAirInstDsts(ins)
+	d0Ty := func() any { if pairp(ds) { return xaAirVDstType(alHead(ds)) }; return nil }()
+	hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
+	rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
+	if (!((alLen(opstr) > 2) && (alAt(opstr, 0) == 118) && (alAt(opstr, 1) == 46))) {
+		return nil
+	} else if (!(alTruthy(xaBeX64VWideInstP(opstr, args, d0Ty, valtbl)))) {
+		return nil
+	} else if (pairp(ds) &&
+		(xaBeX64RaOpXmm([]any{alSym("var"), xaAirVDstName(alHead(ds))}, vmap, locMap) == -1)) {
+		return true
+	} else if alEqual(opstr, "v.load") {
+		return xaBeX64WideMemBadP(rem, alTail(alTail(rem)), vmap, locMap)
+	} else if alEqual(opstr, "v.store") {
+		return alOr(
+			(!pairp(alTail(alTail(rem)))),
+			func() any {
+				return alOr(
+					(xaBeX64RaOpXmm(nth(2, rem), vmap, locMap) < 0),
+					func() any {
+						return xaBeX64WideMemBadP(rem, alTail(alTail(alTail(rem))), vmap, locMap)
+					},
+				)
+			},
+		)
+	} else if (alEqual(opstr, "v.add") ||
+		alEqual(opstr, "v.sub") ||
+		alEqual(opstr, "v.mul") ||
+		alEqual(opstr, "v.div")) {
+		return ((!pairp(alTail(args))) ||
+			(xaBeX64RaOpXmm(nth(0, args), vmap, locMap) < 0) ||
+			(xaBeX64RaOpXmm(nth(1, args), vmap, locMap) < 0) ||
+			(xaBeX64VBinopOpc(opstr, nth(0, xaBeX64VecInfo(d0Ty)), 32) == nil))
+	} else if alEqual(opstr, "v.sqrt") {
+		return ((!pairp(rem)) || (xaBeX64RaOpXmm(alHead(rem), vmap, locMap) < 0))
+	} else if alEqual(opstr, "v.broadcast") {
+		return (!(pairp(rem) &&
+			alEqual(nth(0, xaBeX64VecInfo(d0Ty)), "f64") &&
+			(alEq(xaAirVOpTag(alHead(rem)), alSym("var")) || alEq(xaAirVOpTag(alHead(rem)), alSym("imm-f")))))
+	} else {
+		return true
+	}
+}
+
+// True when the base and offset `rem` (then tail `ext`) of a 256-bit v.load / v.store have no address form
+// (xa-be-x64-v-mem-form) under the allocation.
+func xaBeX64WideMemBadP(rem any, ext any, vmap any, locMap any) any {
+	if (!(pairp(rem) && pairp(alTail(rem)))) {
+		return true
+	} else {
+		ob := nth(0, rem)
+		oo := nth(1, rem)
+		d0 := xaBeX64VExtDisp(ext)
+		oimm := func() any { if alEq(xaAirVOpTag(oo), alSym("imm-i")) { return (d0 + xaAirVOpArg1(oo)) }; return nil }()
+		return (xaBeX64VMemForm(
+			xaBeX64RaOpGpr(ob, vmap, locMap),
+			xaBeX64RaOpGpr(oo, vmap, locMap),
+			alEq(xaAirVOpTag(ob), alSym("var")),
+			xaAirVOpTag(oo),
+			oimm,
+			d0,
+		) == nil)
+	}
+}
+
+// True when some 256-bit value of AIR-L function `air-fn` (a block parameter included, which moves on edges as a
+// "ymmN" register) is placed outside the vector registers, or some 256-bit instruction has no register-resident
+// lowering (xa-be-x64-wide-inst-bad-p), under the allocation (`vmap`, `loc-map`): a dual-width AVX2 function must then
+// drop its 256-bit arms (xa-be-x64-ra-remat-ipra) instead of failing to compile.
+func xaBeX64WideUnloweredP(airFn any, vmap any, locMap any) any {
+	blocks := xaAirFnBlocks(airFn)
+	valtbl := xaAirFnValtbl(airFn)
+	return alOr(
+		xaBeX64WideSpillLoop(
+			func() any { if (valtbl == nil) { return nil }; return mapKeys(valtbl) }(),
+			valtbl,
+			vmap,
+			locMap,
+		),
+		func() any {
+			return xaBeX64WideUnloweredBlks(blocks, 0, alLen(blocks), valtbl, vmap, locMap)
+		},
+	)
+}
+
+// True when a 256-bit value among the names `ns` has a location outside the vector registers.
+func xaBeX64WideSpillLoop(ns any, valtbl any, vmap any, locMap any) any {
+	if (ns == nil) {
+		return nil
+	} else if (alTruthy(xaBeX64WideTyP(xaAirVValType(alHead(ns), valtbl))) &&
+		(xaBeX64RaOpXmm([]any{alSym("var"), alHead(ns)}, vmap, locMap) == -1)) {
+		return true
+	} else {
+		return xaBeX64WideSpillLoop(alTail(ns), valtbl, vmap, locMap)
+	}
+}
+
+// Scan of xa-be-x64-wide-unlowered-p over blocks b..nb-1.
+func xaBeX64WideUnloweredBlks(blocks any, b int64, nb int64, valtbl any, vmap any, locMap any) any {
+	if (b >= nb) {
+		return nil
+	} else if alTruthy(xaBeX64WideUnloweredInsts(xaAirBlkInsts(alVecRef(blocks, b)), 0, valtbl, vmap, locMap)) {
+		return true
+	} else {
+		return xaBeX64WideUnloweredBlks(blocks, alWrap((b + 1)), nb, valtbl, vmap, locMap)
+	}
+}
+
+// Scan of xa-be-x64-wide-unlowered-p over the instructions i.. of one block.
+func xaBeX64WideUnloweredInsts(insts any, i int64, valtbl any, vmap any, locMap any) any {
+	if (i >= alLen(insts)) {
+		return nil
+	} else if alTruthy(xaBeX64WideInstBadP(alVecRef(insts, i), valtbl, vmap, locMap)) {
+		return true
+	} else {
+		return xaBeX64WideUnloweredInsts(insts, alWrap((i + 1)), valtbl, vmap, locMap)
 	}
 }
 

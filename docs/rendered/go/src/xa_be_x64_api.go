@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 245 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 246 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4158,10 +4158,26 @@ func xaBeX64RaRemat(airFn0 any, fastRaP any, checkP any, target any, nogcFns any
 	return xaBeX64RaRematIpra(airFn0, fastRaP, checkP, target, nogcFns, nil)
 }
 
-// xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
-// function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn), then its vector offsets fold into
-// SIB displacements (xa-be-x64-vsib-fold-fn).
+// xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). A
+// function holding a dual-width AVX2 select (xa-air-opt-lv-avx2-p) whose allocation leaves a 256-bit instruction
+// without a register-resident lowering (the fast allocator, or xa-be-x64-wide-unlowered-p: a spilled vector, or a
+// load / store whose base and offset both spilled) is allocated again with every select sent to its 128-bit arm
+// (xa-air-opt-lv-avx2-strip-fn), so it never fails to compile.
 func xaBeX64RaRematIpra(airFn00 any, fastRaP any, checkP any, target any, nogcFns any, ipraM any) any {
+	dual := xaAirOptLvAvx2P(airFn00)
+	r := func() any { if (alTruthy(dual) && alTruthy(fastRaP)) { return nil }; return xaBeX64RaRematCore(airFn00, fastRaP, checkP, target, nogcFns, ipraM) }()
+	if (alTruthy(dual) &&
+		((r == nil) ||
+			alTruthy(xaBeX64WideUnloweredP(nth(0, r), nth(1, nth(1, r)), xaAirRaResLocMap(nth(2, r)))))) {
+		return xaBeX64RaRematCore(xaAirOptLvAvx2StripFn(airFn00), fastRaP, checkP, target, nogcFns, ipraM)
+	} else {
+		return r
+	}
+}
+
+// xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product tags are legalized for GC-root rule R1
+// first (xa-air-l-r1w-fn), then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
+func xaBeX64RaRematCore(airFn00 any, fastRaP any, checkP any, target any, nogcFns any, ipraM any) any {
 	airFn0 := xaBeX64VsibFoldFn(xaAirLR1wFn(airFn00))
 	airFn := func() any { if alTruthy(fastRaP) { return airFn0 }; return xaAirRaRematPresplit(airFn0, target) }()
 	mir0 := xaBeX64IpraApply(xaBeX64BuildMirNogc(airFn, target, nogcFns), airFn, ipraM)

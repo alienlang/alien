@@ -3567,9 +3567,10 @@ xa_be_a64_post_peep(Ir, CallUseM, SingleRetP) ->
     end.
 
 %% MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
-%% after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+%% after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
+%% vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
 xa_be_a64_ra_remat_nhr_ipra(AirFn00, FastRaP, CheckP, Target, FnLblMap, NhrM, IpraM) ->
-    AirFn0 = xa_air_l_r1w_fn(AirFn00),
+    AirFn0 = xa_air_l_r1w_fn(xa_air_opt_lv_avx2_strip_fn(AirFn00)),
     AirFn = case al_truthy(FastRaP) of
         true -> AirFn0;
         false -> xa_air_ra_remat_presplit(AirFn0, Target)

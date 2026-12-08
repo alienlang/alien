@@ -640,7 +640,9 @@ xa_be_x64_emit_cpuid_bit(Leaf, Subleaf, RegId, Mask, NeedXgetbv, D0Xloc, Fr, St)
     end,
     xa_be_x64_store_gpr(D0Xloc, 11, St3).
 
-%% Lower l.cpu.has for named x86-64 ISA features (sse2, sse4.2, popcnt, fma, avx2, bmi1/tzcnt, bmi2, lzcnt).
+%% Lower l.cpu.has for named x86-64 ISA features (sse2, sse4.2, popcnt, fma, avx2, bmi1/tzcnt, bmi2, lzcnt) by CPUID,
+%% and `avx2-fma` (the vectorizer's 256-bit arm select) as one load of the cached startup flag `rt_has_avx2_fma` (AVX2 +
+%% FMA + OS-enabled YMM state, see m4b_detect_cpu_features), which clobbers no register beyond the destination.
 xa_be_x64_emit_cpu_has(D0Xloc, Args, Fr, St) ->
     A0 = case (is_list(Args) andalso Args =/= []) of
         true -> al_car(Args);
@@ -651,23 +653,32 @@ xa_be_x64_emit_cpu_has(D0Xloc, Args, Fr, St) ->
         false -> ""
     end,
     Dg = xa_be_x64_op_gpr_id(D0Xloc),
-    case (Raw =:= "sse2") of
-        true -> xa_be_x64_emit_cpuid_bit(1, 0, 2, 67108864, nil, D0Xloc, Fr, St);
-        false -> case (Raw =:= "sse4.2") of
-            true -> xa_be_x64_emit_cpuid_bit(1, 0, 1, 1048576, nil, D0Xloc, Fr, St);
-            false -> case (Raw =:= "popcnt") of
-                true -> xa_be_x64_emit_cpuid_bit(1, 0, 1, 8388608, nil, D0Xloc, Fr, St);
-                false -> case (Raw =:= "fma") of
-                    true -> xa_be_x64_emit_cpuid_bit(1, 0, 1, 4096, true, D0Xloc, Fr, St);
-                    false -> case (Raw =:= "avx2") of
-                        true -> xa_be_x64_emit_cpuid_bit(7, 0, 3, 32, true, D0Xloc, Fr, St);
-                        false -> case ((Raw =:= "bmi1") orelse (Raw =:= "tzcnt")) of
-                            true -> xa_be_x64_emit_cpuid_bit(7, 0, 3, 8, nil, D0Xloc, Fr, St);
-                            false -> case (Raw =:= "bmi2") of
-                                true -> xa_be_x64_emit_cpuid_bit(7, 0, 3, 256, nil, D0Xloc, Fr, St);
-                                false -> case (Raw =:= "lzcnt") of
-                                    true -> xa_be_x64_emit_cpuid_bit(2147483649, 0, 1, 32, nil, D0Xloc, Fr, St);
-                                    false -> xa_be_x64_store_const_xloc(D0Xloc, ['imm-i', 0], nil, nil, St)
+    case (Raw =:= "avx2-fma") of
+        true -> case (Dg >= 0) of
+            true -> xa_be_x64_emit([16, Dg, "rt_has_avx2_fma"], St);
+            false ->
+                _Th1 = St,
+                _Th2 = xa_be_x64_emit([16, 11, "rt_has_avx2_fma"], _Th1),
+                xa_be_x64_store_gpr(D0Xloc, 11, _Th2)
+        end;
+        false -> case (Raw =:= "sse2") of
+            true -> xa_be_x64_emit_cpuid_bit(1, 0, 2, 67108864, nil, D0Xloc, Fr, St);
+            false -> case (Raw =:= "sse4.2") of
+                true -> xa_be_x64_emit_cpuid_bit(1, 0, 1, 1048576, nil, D0Xloc, Fr, St);
+                false -> case (Raw =:= "popcnt") of
+                    true -> xa_be_x64_emit_cpuid_bit(1, 0, 1, 8388608, nil, D0Xloc, Fr, St);
+                    false -> case (Raw =:= "fma") of
+                        true -> xa_be_x64_emit_cpuid_bit(1, 0, 1, 4096, true, D0Xloc, Fr, St);
+                        false -> case (Raw =:= "avx2") of
+                            true -> xa_be_x64_emit_cpuid_bit(7, 0, 3, 32, true, D0Xloc, Fr, St);
+                            false -> case ((Raw =:= "bmi1") orelse (Raw =:= "tzcnt")) of
+                                true -> xa_be_x64_emit_cpuid_bit(7, 0, 3, 8, nil, D0Xloc, Fr, St);
+                                false -> case (Raw =:= "bmi2") of
+                                    true -> xa_be_x64_emit_cpuid_bit(7, 0, 3, 256, nil, D0Xloc, Fr, St);
+                                    false -> case (Raw =:= "lzcnt") of
+                                        true -> xa_be_x64_emit_cpuid_bit(2147483649, 0, 1, 32, nil, D0Xloc, Fr, St);
+                                        false -> xa_be_x64_store_const_xloc(D0Xloc, ['imm-i', 0], nil, nil, St)
+                                    end
                                 end
                             end
                         end
@@ -2529,39 +2540,51 @@ xa_be_x64_v_binop_opc(Opstr, Ety, Tb) ->
                     end
                 end
             end;
-            false -> case (Opstr =:= "v.mul") of
+            false -> case (Opstr =:= "v.sub") of
                 true -> case (Ety =:= "f64") of
-                    true -> 109;
-                    false -> case (Ety =:= "f32") of
-                        true -> 124;
-                        false -> case (Ety =:= "i32") of
-                            true -> 130;
-                            false -> nil
-                        end
-                    end
+                    true -> 212;
+                    false -> nil
                 end;
-                false -> case (Opstr =:= "v.cmpeq") of
-                    true -> case (Ety =:= "i8") of
-                        true -> 131;
-                        false -> case (Ety =:= "f64") of
-                            true -> vcmpeqpd;
-                            false -> nil
+                false -> case (Opstr =:= "v.mul") of
+                    true -> case (Ety =:= "f64") of
+                        true -> 109;
+                        false -> case (Ety =:= "f32") of
+                            true -> 124;
+                            false -> case (Ety =:= "i32") of
+                                true -> 130;
+                                false -> nil
+                            end
                         end
                     end;
-                    false -> case (Opstr =:= "v.cmpgt") of
-                        true -> case (Ety =:= "i8") of
-                            true -> vpcmpgtb;
-                            false -> case (Ety =:= "i32") of
-                                true -> vpcmpgtd;
+                    false -> case (Opstr =:= "v.div") of
+                        true -> case (Ety =:= "f64") of
+                            true -> 213;
+                            false -> nil
+                        end;
+                        false -> case (Opstr =:= "v.cmpeq") of
+                            true -> case (Ety =:= "i8") of
+                                true -> 131;
                                 false -> case (Ety =:= "f64") of
-                                    true -> vcmpgtpd;
+                                    true -> vcmpeqpd;
+                                    false -> nil
+                                end
+                            end;
+                            false -> case (Opstr =:= "v.cmpgt") of
+                                true -> case (Ety =:= "i8") of
+                                    true -> vpcmpgtb;
+                                    false -> case (Ety =:= "i32") of
+                                        true -> vpcmpgtd;
+                                        false -> case (Ety =:= "f64") of
+                                            true -> vcmpgtpd;
+                                            false -> nil
+                                        end
+                                    end
+                                end;
+                                false -> case (Opstr =:= "v.or") of
+                                    true -> 174;
                                     false -> nil
                                 end
                             end
-                        end;
-                        false -> case (Opstr =:= "v.or") of
-                            true -> 174;
-                            false -> nil
                         end
                     end
                 end
@@ -2712,13 +2735,25 @@ xa_be_x64_v_fast_broadcast(SrcOp, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
                     true -> 165;
                     false -> 166
                 end,
+                Sl = case (Tag =:= var) of
+                    true -> xa_be_x64_vreg_loc(xa_air_v_op_arg1(SrcOp), LocMap, Vmap, Fr);
+                    false -> nil
+                end,
                 case (Sx >= 0) of
                     true -> xa_be_x64_emit([Opc, Dx, Sx], St);
-                    false -> case (Tag =:= var) of
-                        true -> _Th1 = St,
-                        _Th2 = xa_be_x64_load_op_xmm(SrcOp, Dx, LocMap, Vmap, Fr, nil, _Th1),
-                        xa_be_x64_emit([Opc, Dx, Dx], _Th2);
-                        false -> nil
+                    false -> case ((Ety =:= "f64") andalso (is_list(Sl) andalso Sl =/= []) andalso (al_car(Sl) =:= mem)) of
+                        true -> xa_be_x64_emit([111, Dx, 5, al_cdr(Sl)], St);
+                        false -> case (Tag =:= var) of
+                            true -> _Th1 = St,
+                            _Th2 = xa_be_x64_load_op_xmm(SrcOp, Dx, LocMap, Vmap, Fr, nil, _Th1),
+                            xa_be_x64_emit([Opc, Dx, Dx], _Th2);
+                            false -> case ((Ety =:= "f64") andalso (Tag =:= 'imm-f')) of
+                                true -> _Th1_1 = St,
+                                _Th2_1 = xa_be_x64_load_op_xmm(SrcOp, Dx, LocMap, Vmap, Fr, nil, _Th1_1),
+                                xa_be_x64_emit([Opc, Dx, Dx], _Th2_1);
+                                false -> nil
+                            end
+                        end
                     end
                 end;
                 false -> case ((Tb =:= 32) andalso (Ety =:= "i8")) of
@@ -2726,20 +2761,20 @@ xa_be_x64_v_fast_broadcast(SrcOp, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
                     case (Sg < 0) of
                         true -> nil;
                         false ->
-                            _Th1_1 = St,
-                            _Th2_1 = xa_be_x64_emit([79, Dx, Sg], _Th1_1),
-                            xa_be_x64_emit([133, Dx, Dx], _Th2_1)
+                            _Th1_2 = St,
+                            _Th2_2 = xa_be_x64_emit([79, Dx, Sg], _Th1_2),
+                            xa_be_x64_emit([133, Dx, Dx], _Th2_2)
                     end;
                     false -> case ((Tb =:= 32) andalso (Ety =:= "i32")) of
                         true -> Sg_1 = xa_be_x64_sel_op_gpr(SrcOp, LocMap, Vmap, Fr),
                         case (Sg_1 >= 0) of
-                            true -> _Th1_2 = St,
-                            _Th2_2 = xa_be_x64_emit([79, Dx, Sg_1], _Th1_2),
-                            xa_be_x64_emit([166, Dx, Dx], _Th2_2);
+                            true -> _Th1_3 = St,
+                            _Th2_3 = xa_be_x64_emit([79, Dx, Sg_1], _Th1_3),
+                            xa_be_x64_emit([166, Dx, Dx], _Th2_3);
                             false -> case ((Tag =:= var) orelse (Tag =:= 'imm-i')) of
-                                true -> _Th1_3 = St,
-                                _Th2_3 = xa_be_x64_load_op_gpr(SrcOp, 11, LocMap, Vmap, Fr, nil, nil, _Th1_3),
-                                _Th3 = xa_be_x64_emit([79, Dx, 11], _Th2_3),
+                                true -> _Th1_4 = St,
+                                _Th2_4 = xa_be_x64_load_op_gpr(SrcOp, 11, LocMap, Vmap, Fr, nil, nil, _Th1_4),
+                                _Th3 = xa_be_x64_emit([79, Dx, 11], _Th2_4),
                                 xa_be_x64_emit([166, Dx, Dx], _Th3);
                                 false -> nil
                             end

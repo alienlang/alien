@@ -171,6 +171,7 @@ func xaAirRtCoreData() any {
 		[]any{alSym("data"), "rt_d_profj_ufffd", "string", "\\ufffd"},
 		[]any{alSym("data"), "rt_d_env_profjson", "string", "ALIEN_PROFILE_JSON="},
 		[]any{alSym("data"), "rt_d_env_gcstats", "string", "ALIEN_GC_STATS="},
+		[]any{alSym("data"), "rt_d_env_noavx2", "string", "ALIEN_NO_AVX2="},
 	}
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1746,6 +1746,20 @@ def xa_be_x64_blk_max_stage(insts, i, n, mx):
         need = xa_be_x64_inst_stage_need(xa_air_v_inst_at(insts, i))
         return xa_be_x64_blk_max_stage(insts, al_wrap((i + 1)), n, xa_be_x64_max2(mx, need))
 
+# True when `l.cpu.has` arguments `args` name `avx2-fma`, which lowers to one load of a cached runtime flag (no CPUID,
+# so no fixed-register clobbers and no rbx save slot).
+def xa_be_x64_cpu_has_flag_p(args):
+    return (
+        pairp(args) and
+        (
+            pairp(head(args)) and
+            (
+                stringp(xa_air_v_op_arg1(head(args))) and
+                al_equal(string_downcase(xa_air_v_op_arg1(head(args))), "avx2-fma")
+            )
+        )
+    )
+
 # Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3].
 def xa_be_x64_inst_may_use_tmp_p(ins):
     op = str(xa_air_inst_op(ins))
@@ -1754,7 +1768,10 @@ def xa_be_x64_inst_may_use_tmp_p(ins):
         (
             al_equal(op, "l.rotr32") or
             (
-                al_equal(op, "l.cpu.has") or
+                (
+                    al_equal(op, "l.cpu.has") and
+                    al_bool((not al_truthy(xa_be_x64_cpu_has_flag_p(xa_air_inst_args(ins)))))
+                ) or
                 (
                     al_equal(op, "l.fence") or
                     (
@@ -3342,7 +3359,9 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
         flags = (257 if al_truthy(cold_alloc_p) else (1 if al_truthy(alloc_p) else 0))
         con = xa_be_x64_mir_l_constraints(opstr, c2)
         ukind = (con & 7)
-        clobbers = (["rax", "rcx"] if al_truthy(cold_alloc_p) else (all_caller_clobs if (al_truthy(alloc_p) or al_truthy(wb_p) or al_truthy(memset_p)) else (["rax", "rcx", "rdx"] if (al_num_eq(c2, 99) and al_equal(opstr, "l.cpu.has")) else (["rax", "rdx"] if (al_num_eq(ukind, 1) or al_num_eq(con, 16)) else (["rcx"] if (al_num_eq(ukind, 2) and
+        clobbers = (["rax", "rcx"] if al_truthy(cold_alloc_p) else (all_caller_clobs if (al_truthy(alloc_p) or al_truthy(wb_p) or al_truthy(memset_p)) else (["rax", "rcx", "rdx"] if (al_num_eq(c2, 99) and
+            al_equal(opstr, "l.cpu.has") and
+            (not al_truthy(xa_be_x64_cpu_has_flag_p(raw_args)))) else (["rax", "rdx"] if (al_num_eq(ukind, 1) or al_num_eq(con, 16)) else (["rcx"] if (al_num_eq(ukind, 2) and
             pairp(tail(raw_args)) and
             (not al_eq(xa_air_v_op_tag(head(tail(raw_args))), sym("imm-i")))) else (["rax"] if al_num_eq(ukind, 3) else (["rdi", "rsi", "rdx", "rcx"] if al_num_eq(ukind, 4) else (["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "r9"] if al_num_eq(ukind, 5) else None))))))))
         uses = (
