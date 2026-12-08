@@ -1470,9 +1470,9 @@
       (xae-validate-type-expr (cdr (car abinds)) smap tpset effset t nil)
       (xae-t18b-validate-abind-tys (cdr abinds) smap tpset effset))))
 
-;; Validates a `(pack-dyn spec expr)` expression during `xae-validate-expr-types`.
+;; Validates a `(pack-dyn spec expr)` expression during `xae-validate-expr-types` (a T21A.6 impl-key marker may follow).
 (def xae-t18b-validate-pack-dyn-expr (args smap tpset effset) -> bool
-  (if (not (and (pairp args) (pairp (cdr args)) (null (cddr args))))
+  (if (not (and (pairp args) (pairp (cdr args)) (or (null (cddr args)) (not (equal (xae-t21n-pack-okey args) "")))))
     (xae-raise "Type error: pack-dyn expects (pack-dyn dyn-spec expr)")
     (progn
       (xae-t18b-validate-dyn-type (list (car args)) smap tpset effset)
@@ -1539,34 +1539,41 @@
 (def- xae-t18b-zero-list ((k i64) acc)
   (if (fx<= k 0) acc (xae-t18b-zero-list (fx- k 1) (cons 0 acc))))
 
-;; Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`.
-(def- xae-t18b-build-thunks (slots (tname str) self-val smap genv acc)
+;; Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`;
+;; a non-empty `okey` (the static impl key of a newtype operand, T21A.6) replaces run-time impl resolution, and a slot
+;; whose parameterized-impl method has a specialization in `ospecs` (xae-t21n-pack-slot-fn) calls it instead of the
+;; generic impl method. Such a slot runs no run-time element check: the static pass emits the specialization list only
+;; after checking every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed
+;; binding (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's base type
+;; (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
+(def- xae-t18b-build-thunks (slots (tname str) self-val smap genv (okey str) ospecs acc)
   (if (not (pairp slots))
     (reverse acc)
     (let* ((sl (car slots))
            (otr (at sl 0))
            (mnm (at sl 1))
            (ar (at sl 2))
-           (rkey (xae-trait-resolve-val otr self-val smap)))
+           (rkey (if (equal okey "") (xae-trait-resolve-val otr self-val smap) okey))
+           (sfn (if (or (null rkey) (not (pairp ospecs))) nil (xae-t21n-pack-slot-fn ospecs otr rkey mnm))))
       (if (null rkey)
         (xae-raise (cat "Type error: type " (xae-trait-val-tyname self-val smap)
                         " does not implement trait " otr))
-        (let* ((_pc (xae-trait-par-chk otr rkey self-val smap))
-               (fn (get (xae-genv-bindings genv) (xae-impl-fn-sym otr rkey mnm))))
+        (let* ((_pc (if (null sfn) (xae-trait-par-chk otr rkey self-val smap) t))
+               (callee (if (null sfn) (xae-impl-fn-sym otr rkey mnm) sfn))
+               (fn (get (xae-genv-bindings genv) callee)))
           (if (not (functionp fn))
             (xae-raise (cat "Type error: impl of trait " otr " for type " rkey " defines no method " mnm))
             (let* ((extras (xae-t18b-thunk-arg-syms (fx- ar 1) 1 nil))
                    (params (cons '_d extras))
-                   (body (list (cons (xae-impl-fn-sym otr rkey mnm)
-                                     (cons (list '__xae_b_vec-ref '_d 1) extras))))
+                   (body (list (cons callee (cons (list '__xae_b_vec-ref '_d 1) extras))))
                    (ptypes (cons (cat "dyn:" tname) (xae-t18b-zero-list (fx- ar 1) nil)))
                    (clo (xae-make-clo-t params body nil genv
                           (cat "__xat_dyn_" tname "_" rkey "_" mnm) nil nil nil ptypes nil)))
-              (xae-t18b-build-thunks (cdr slots) tname self-val smap genv (cons clo acc)))))))))
+              (xae-t18b-build-thunks (cdr slots) tname self-val smap genv okey ospecs (cons clo acc)))))))))
 
 ;; Runtime check on concrete impl effects and associated types at `pack-dyn` (catches top-level mismatches pre-call).
-(def- xae-t18b-rt-chk-pack ((tname str) spec eargs abinds self-val smap) -> bool
-  (let* ((rkey (xae-trait-resolve-val tname self-val smap))
+(def- xae-t18b-rt-chk-pack ((tname str) spec eargs abinds self-val smap (okey str)) -> bool
+  (let* ((rkey (if (equal okey "") (xae-trait-resolve-val tname self-val smap) okey))
          (eps (xae-t18b-trait-eps tname smap))
          (vars (xae-t18b-trait-vars tname smap))
          (padded (xae-t18b-pad-effs eargs (xae-proper-list-len-loop eps 0)))
@@ -1600,9 +1607,10 @@
             (xae-t18b-rt-chk-pack-assocs (cdr abinds) amap tname rkey spec-str smap)))
         (xae-t18b-rt-chk-pack-assocs (cdr abinds) amap tname rkey spec-str smap)))))
 
-;; Evaluates `(pack-dyn dyn-spec expr)` into `#(|__struct_ dyn:<trait>| self th1 ... thN)`.
+;; Evaluates `(pack-dyn dyn-spec expr)` into `#(|__struct_ dyn:<trait>| self th1 ... thN)`; the T21A.6 pass may
+;; append an unforgeable impl-key marker for a newtype operand (`xae-t21n-pack-okey`).
 (def xae-t18b-eval-pack-dyn-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
-  (if (not (and (pairp args) (pairp (cdr args)) (null (cddr args))))
+  (if (not (and (pairp args) (pairp (cdr args)) (or (null (cddr args)) (not (equal (xae-t21n-pack-okey args) "")))))
     (xae-raise "Type error: pack-dyn expects (pack-dyn dyn-spec expr)")
     (let* ((smap (xae-genv-structs genv))
            (spec (car args))
@@ -1618,8 +1626,9 @@
         (bind (self-val ng1) (xae-eval-nt-d (cadr args) lenv genv d)
           (let* ((smap1 (xae-genv-structs ng1))
                  (slots (xae-t18b-dyn-slots tname smap1))
-                 (thunks (xae-t18b-build-thunks slots tname self-val smap1 ng1 nil))
-                 (_rc (xae-t18b-rt-chk-pack tname spec eargs abinds self-val smap1))
+                 (okey (xae-t21n-pack-okey args))
+                 (thunks (xae-t18b-build-thunks slots tname self-val smap1 ng1 okey (xae-t21n-pack-ospecs args) nil))
+                 (_rc (xae-t18b-rt-chk-pack tname spec eargs abinds self-val smap1 okey))
                  (tag (sym (cat "__struct_ dyn:" (xae-t18b-dyn-nom tname)))))
             (values (apply vec (cons tag (cons self-val thunks))) ng1)))))))
 
