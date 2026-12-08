@@ -1021,10 +1021,37 @@
     (cdr (cdr (cdr (cdr insts))))
     insts))
 
-;; Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, optional
-;; canonical entry stack/fuel guard, then `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
+;; Skip at most `fuel` frameless prefix instructions (xav-amir-nhr-pre-ok-p) and labels before the entry guard or
+;; frame push: the argument checks and early-exit branches that -O2 shrink-wrapping places before the frame.
+(def- xav-amir-nhr-skip-prefix ((insts list) (fuel i64)) -> list
+  (cond
+    ((not (pairp insts)) insts)
+    ((and (pairp (car insts)) (fx= (car (car insts)) 0)) (xav-amir-nhr-skip-prefix (cdr insts) fuel))
+    ((and (fx> fuel 0) (xav-amir-nhr-pre-ok-p (car insts))) (xav-amir-nhr-skip-prefix (cdr insts) (fx- fuel 1)))
+    (t insts)))
+
+;; True when `ins` may precede a no-heap-regs frame setup: a conditional jump, or a non-stack instruction (no call,
+;; jump, return, push, pop, jump table, string, system or `gs:` op) that touches none of rsp, rbp, r12 and r13. It
+;; runs before the header and the borrow, so a trap there unwinds with the caller's heap registers, and the
+;; path-sensitive step checks still reject any heap-register use outside the frame.
+(def- xav-amir-nhr-pre-ok-p (ins) -> bool
+  (and (pairp ins) (fixnump (car ins))
+       (let ((op (car ins)))
+         (cond
+           ((fx= op 5) t)
+           ((or (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 21)
+                (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 59) (fx= op 60) (fx= op 70) (fx= op 71) (fx= op 75)
+                (fx= op 150))
+            nil)
+           (t (bind (rm wm _xr _xw) (xav-amir-rw-masks ins)
+                (and (fx= (fxand (fxor rm wm) 12336) 0) (not (fx= (fxor rm wm) 0)))))))))
+
+;; Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, an optional
+;; shrink-wrapped frameless prefix (xav-amir-nhr-skip-prefix), optional canonical entry stack/fuel guard, then
+;; `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
 (def- xav-amir-nhr-pro-hdr ((insts list)) -> i64
-  (let ((body (xav-amir-nhr-skip-sb-fuel (xav-amir-nhr-skip-stack-guard (xav-amir-nhr-skip-lbls insts)))))
+  (let ((body (xav-amir-nhr-skip-sb-fuel
+                (xav-amir-nhr-skip-stack-guard (xav-amir-nhr-skip-prefix (xav-amir-nhr-skip-lbls insts) 24)))))
     (if (and (pairp body) (pairp (cdr body)) (pairp (cdr (cdr body))))
       (let ((i0 (car body)) (i1 (car (cdr body))) (i2 (car (cdr (cdr body)))))
         (if (and (pairp i0) (fx= (car i0) 18) (pairp (cdr i0)) (equal (nth 1 i0) 5)

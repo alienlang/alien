@@ -360,12 +360,128 @@
              nil
              (xav-amir-isr-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload))))))))
 
+;; True when `ins` at `i` (not the save at `si`) cannot observe the frame slot `[rbp + off]` that the save parks
+;; register `r` in: it reads no rsp/rbp, or is an exact reload `(2 r 5 off)`, an 8-byte rbp load or store missing the
+;; slot whose stored value is no frame register, a frame setup before the save, an epilogue `mov rsp, rbp` / `pop rbp`,
+;; a push of another register or an immediate, `sub rsp, imm`, or the stack-guard compare. A lea or copy of rsp/rbp,
+;; an rsp-based or other rbp access, any other pop (it may read the frame), `add rsp` and string or system ops fail
+;; closed. So no frame address escapes, and an access through any other register (SIB forms included) misses the frame.
+(def- xav-amir-tsv-ins-ok-p ((ins list) (i i64) (si i64) (off i64) (r i64)) -> bool
+  (let ((op (car ins)))
+    (cond
+      ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 72) (fx= op 73) (fx= op 74)) nil)
+      ((or (equal ins '(1 4 5)) (equal ins '(19 5))) t)
+      ((fx= op 19) nil)
+      ((or (equal ins '(18 5)) (equal ins '(1 5 4))) (fx< i si))
+      ((fx= op 18) (and (fixnump (xav-i1 ins)) (not (fx= (xav-i1 ins) 4)) (not (fx= (xav-i1 ins) 5))))
+      ((fx= op 20) t)
+      ((and (fx= op 12) (equal (xav-i1 ins) 4) (fixnump (xav-i2 ins))) t)
+      ((and (fx= op 22) (equal (xav-i1 ins) 4) (fixnump (xav-i2 ins)) (not (fx= (xav-i2 ins) 4))
+            (not (fx= (xav-i2 ins) 5)))
+       t)
+      ((and (or (fx= op 2) (fx= op 3) (fx= op 142)) (equal (xav-amir-tsv-mop op 2 ins) 5) (fixnump (xav-amir-tsv-mop op 3 ins)))
+       (let ((o (xav-amir-tsv-mop op 3 ins)))
+         (cond
+           ((and (fx= op 2) (equal (xav-i1 ins) r) (fx= o off)) t)
+           ((and (fx< o (fx+ off 8)) (fx< off (fx+ o 8))) nil)
+           ((fx= op 2) (and (fixnump (xav-i1 ins)) (not (fx= (xav-i1 ins) 4)) (not (fx= (xav-i1 ins) 5))))
+           ((fx= op 3) (and (fixnump (xav-i3 ins)) (not (fx= (xav-i3 ins) 4)) (not (fx= (xav-i3 ins) 5))))
+           (t t))))
+      (t (bind (rm wm _xr _xw) (xav-amir-rw-masks ins) (fx= (fxand (fxor rm wm) 48) 0))))))
+
+;; The base (`k = 2`) or offset (`k = 3`) operand of a load `(2 dst base off)` or a store `(3 base off src)` or
+;; `(142 base off imm)`.
+(def- xav-amir-tsv-mop ((op i64) (k i64) (ins list))
+  (cond
+    ((fx= op 2) (if (fx= k 2) (xav-i2 ins) (xav-i3 ins)))
+    ((fx= k 2) (xav-i1 ins))
+    (t (xav-i2 ins))))
+
+;; True when every instruction of `imap[i..n)` but the save at `si` passes xav-amir-tsv-ins-ok-p.
+(def- xav-amir-tsv-slot-ok-p ((imap xai-inst-vec) (i i64) (n i64) (si i64) (off i64) (r i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((or (fx= i si) (xav-amir-tsv-ins-ok-p (at imap i) i si off r)) (xav-amir-tsv-slot-ok-p imap (fx+ i 1) n si off r))
+    (t nil)))
+
+;; Map of every local label key of `imap[i..n)` to its instruction index.
+(def- xav-amir-tsv-lbl-idx ((imap xai-inst-vec) (i i64) (n i64) (m xai-str-int-map)) -> xai-str-int-map
+  (if (fx>= i n)
+    m
+    (let ((ins (at imap i)))
+      (xav-amir-tsv-lbl-idx imap (fx+ i 1) n (if (fx= (car ins) 0) (put m (xav-lbl-key (xav-i1 ins)) i) m)))))
+
+;; True when GPR bit `rb` is dead on every path from `i`: each path fully rewrites it (never cmov, setcc or another
+;; partial write) or ends in `ret`, `ud2`, or a runtime tail transfer whose xav-amir-rt-use-mask omits it, before any
+;; read. A multi-value count store reads rdx/rcx/r8, a runtime call its argument mask and leaves `rb` as it was; a user
+;; call or transfer, an indirect one, a jump table, an unknown label or running out of `fuel` fails closed. Labels
+;; already walked (`seen`) count as covered, which closes loops. Returns `(values dead seen fuel)`.
+(def- xav-amir-tsv-dead-p ((imap xai-inst-vec) (n i64) (lmap xai-str-int-map) (rb i64) (i i64) (seen xai-int-set)
+                           (fuel i64))
+  -> (values bool xai-int-set i64)
+  (if (or (fx>= i n) (fx<= fuel 0))
+    (values nil seen 0)
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((fx= op 0)
+         (if (has seen i) (values t seen fuel) (xav-amir-tsv-dead-p imap n lmap rb (fx+ i 1) (put seen i t) (fx- fuel 1))))
+        ((or (fx= op 21) (fx= op 75)) (values t seen fuel))
+        ((or (fx= op 5) (fx= op 7) (fx= op 9)) (xav-amir-tsv-dead-xfer imap n lmap rb i ins op seen fuel))
+        ((or (fx= op 6) (fx= op 8) (fx= op 59) (fx= op 60)) (values nil seen fuel))
+        (t
+         (bind (rm wm _xr _xw) (xav-amir-rw-masks ins)
+           (let ((rm1 (if (and (or (fx= op 71) (fx= op 150)) (equal (xav-i1 ins) 216)) (fxor rm 262) rm)))
+             (cond
+               ((not (fx= (fxand rm1 rb) 0)) (values nil seen fuel))
+               ((and (not (fx= (fxand wm rb) 0))
+                     (not (or (fx= op 76) (fx= op 140) (fx= op 78) (fx= op 139) (fx= op 53))))
+                (values t seen fuel))
+               (t (xav-amir-tsv-dead-p imap n lmap rb (fx+ i 1) seen (fx- fuel 1)))))))))))
+
+;; xav-amir-tsv-dead-p step for a direct call `(9 tgt)`, jump `(7 tgt)` or conditional jump `(5 cc tgt)` at `i`.
+(def- xav-amir-tsv-dead-xfer ((imap xai-inst-vec) (n i64) (lmap xai-str-int-map) (rb i64) (i i64) (ins list) (op i64)
+                              (seen xai-int-set) (fuel i64))
+  -> (values bool xai-int-set i64)
+  (let* ((tgt (if (fx= op 5) (xav-i2 ins) (xav-i1 ins)))
+         (li (if (and (not (fx= op 9)) (or (stringp tgt) (fixnump tgt))) (get-or lmap (xav-lbl-key tgt) -1) -1)))
+    (cond
+      ((and (fx>= li 0) (fx= op 7)) (xav-amir-tsv-dead-p imap n lmap rb li seen (fx- fuel 1)))
+      ((fx>= li 0)
+       (bind (ok s2 f2) (xav-amir-tsv-dead-p imap n lmap rb li seen (fx- fuel 1))
+         (if ok (xav-amir-tsv-dead-p imap n lmap rb (fx+ i 1) s2 f2) (values nil s2 f2))))
+      ((not (and (stringp tgt) (string-eq-at tgt 0 "rt_"))) (values nil seen fuel))
+      ((not (fx= (fxand (xav-amir-rt-use-mask tgt) rb) 0)) (values nil seen fuel))
+      ((fx= op 7) (values t seen fuel))
+      (t (xav-amir-tsv-dead-p imap n lmap rb (fx+ i 1) seen (fx- fuel 1))))))
+
+;; True when every exact reload `(2 r 5 off)` in `imap[i..n)` leaves `r` dead (xav-amir-tsv-dead-p).
+(def- xav-amir-tsv-reloads-dead-p ((imap xai-inst-vec) (i i64) (n i64) (off i64) (r i64) (lmap xai-str-int-map)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((let ((ins (at imap i)))
+       (and (fx= (car ins) 2) (equal (xav-i1 ins) r) (equal (xav-i2 ins) 5) (equal (xav-i3 ins) off)))
+     (bind (ok _s _f) (xav-amir-tsv-dead-p imap n lmap (xav-bitm r) (fx+ i 1) (map) 16384)
+       (and ok (xav-amir-tsv-reloads-dead-p imap (fx+ i 1) n off r lmap))))
+    (t (xav-amir-tsv-reloads-dead-p imap (fx+ i 1) n off r lmap))))
+
+;; True when the spill `(3 5 off r)` at `si` of caller-saved `r` only parks r for reloads that leave r dead: nothing
+;; else can observe `[rbp + off]` (xav-amir-tsv-slot-ok-p) and r is dead after every reload, so the parked value
+;; reaches no use and the spill reads nothing that matters, in whichever block it sits. The x86-64 RA emits such a
+;; temporary save around a hoisted computation (the `lib/sat_gen.aln` `shuffle` loop preheader parks rcx this way, just
+;; after the stack-guard block), and counting it as a read made a tail caller's dead, clobbered rcx an argument.
+(def- xav-amir-tsv-save-p ((imap xai-inst-vec) (si i64) (off i64) (r i64)) -> bool
+  (let ((n (vec-len imap)))
+    (and (xav-amir-tsv-slot-ok-p imap 0 n si off r)
+         (xav-amir-tsv-reloads-dead-p imap 0 n off r (xav-amir-tsv-lbl-idx imap 0 n (map))))))
+
 ;; Summarize block `[idx, end)` for conservative live-on-entry GPR reads (mask 53199: every GPR but rsp/rbp/r12/r13):
 ;; `(values use-mask def-mask user-callees)` where each user callee is `(tgt . avail)`, `avail` the registers the
 ;; block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, bsf/bsr, partial and
 ;; implicit writes never do), and so do the two pairs that never read their destination: setcc + movzx and bsf/bsr +
-;; cmove (xav-amir-bsx-cmove-p); a frame spill feeding a trap-only leaf successor (`trap-succ`) or a pure ISR prologue
-;; callee-save restored only in epilogue tails is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
+;; cmove (xav-amir-bsx-cmove-p); a frame spill feeding a trap-only leaf successor (`trap-succ`), a pure ISR prologue
+;; callee-save restored only in epilogue tails, or a spill whose reloads all leave the register dead
+;; (xav-amir-tsv-save-p) is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
 ;; rdx/rcx/r8 registers its count returns (all three when the count is not an adjacent constant), since a caller reads
 ;; them as values after the call.
 (def- xav-amir-blk-arg-sum ((imap xai-inst-vec) (idx i64) (end i64) (l2b xai-str-int-map) (is-jtbl bool)
@@ -422,10 +538,12 @@
         (3
          (if (and (equal (xav-i1 ins) 5)
                   (or trap-succ
-                      (and entry-p (fixnump (xav-i2 ins)) (fixnump (xav-i3 ins))
+                      (and (fixnump (xav-i2 ins)) (fixnump (xav-i3 ins))
                            (not (fx= (fxand (xav-bitm (xav-i3 ins)) 4038) 0))
-                           (xav-amir-isr-pro-ok-p imap 0 idx (xav-i2 ins))
-                           (xav-amir-isr-slot-ok-p imap (fx+ idx 1) (vec-len imap) idx (xav-i2 ins) (xav-i3 ins) nil))))
+                           (or (and entry-p (xav-amir-isr-pro-ok-p imap 0 idx (xav-i2 ins))
+                                    (xav-amir-isr-slot-ok-p imap (fx+ idx 1) (vec-len imap) idx (xav-i2 ins) (xav-i3 ins) nil))
+                               (and (not (fx= (fxand (xav-bitm (xav-i3 ins)) avail) 0))
+                                    (xav-amir-tsv-save-p imap idx (xav-i2 ins) (xav-i3 ins)))))))
            (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p used defd callees)
            (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p used defd callees avail)))
         (else (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p used defd callees avail))))))

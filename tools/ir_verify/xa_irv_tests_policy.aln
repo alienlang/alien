@@ -1925,8 +1925,8 @@
             (cat "frame pointer passed in " rn " to " fb)))
         (xav-pol-neg-isr-pop-fp-cases (cdr regs))))))
 
-;; Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), pop laundering of r10 and frame
-;; pointers across all 8 exempt GPRs, and post-save stack adjustments must never bypass liveness checks.
+;; Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), and pop laundering of r10 and frame
+;; pointers across all 8 exempt GPRs must never bypass liveness checks.
 (def- xav-pol-neg-isr-cases () -> list
   (append
     (list
@@ -1963,18 +1963,7 @@
                   (list (list 0 "xfn_isrn3b") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
                         (list 3 5 -16 10) (list 19 1) (list 2 2 1 36)
                         (list 4 0 7) (list 2 10 5 -16) (list 1 4 5) (list 19 5) (list 21)))))
-        "reads r10")
-      ;; Post-save `sub rsp` disqualifies the ISR save/reload exemption.
-      (list "isr-neg-post-save-sub-rsp" t
-        (xav-pol-fns-dump
-          (list (list "xfn_isrn4a" 0 80 t
-                  (list (list 0 "xfn_isrn4a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
-                        (list 1 2 4) (list 9 "xfn_isrn4b") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-                (list "xfn_isrn4b" 0 80 t
-                  (list (list 0 "xfn_isrn4b") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-                        (list 3 5 -16 2) (list 12 4 8) (list 4 0 7) (list 2 2 5 -16)
-                        (list 1 4 5) (list 19 5) (list 21)))))
-        "frame pointer passed in rdx to xfn_isrn4b"))
+        "reads r10"))
     (xav-pol-neg-isr-pop-fp-cases
       '((1 . "rcx") (2 . "rdx") (6 . "rsi") (7 . "rdi") (8 . "r8") (9 . "r9") (10 . "r10") (11 . "r11")))))
 
@@ -2228,6 +2217,147 @@
       (xav-pol-bsx-dump "xfn_bsxn9a" "xfn_bsxn9b" (list (list 1 6 5)) (list (list 78 0 7) (list 76 "e" 0 6)) 0)
       "xfn_bsxn9a@7: frame pointer passed in rsi to xfn_bsxn9b")))
 
+;; Caller passing a dead rcx, clobbered by its call to the TC-reading (so not IPRA-clean) `xfn_tsv_clob`, to callee
+;; `cb`, whose body `insts` runs inside a `push rbp; mov rbp, rsp; push 0; sub rsp, 24` frame after it parks rcx in
+;; [rbp-16]; `xfn_tsv_leaf` reads no argument.
+(def- xav-pol-tsv-pair ((ca str) (cb str) (insts list)) -> list
+  (xav-pol-fns-dump
+    (list (list ca 0 80 t
+            (list (list 0 ca) (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8) (list 4 7 7)
+                  (list 9 "xfn_tsv_clob") (list 4 7 7) (list 4 6 7) (list 4 2 7) (list 9 cb) (list 4 0 7)
+                  (list 1 4 5) (list 19 5) (list 21)))
+          (list cb 0 80 t
+            (append (list (list 0 cb) (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 24) (list 3 5 -16 1))
+                    (append insts (list (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))))
+          (list "xfn_tsv_clob" 0 80 t (list (list 0 "xfn_tsv_clob") (list 70 6 0) (list 4 0 7) (list 21)))
+          (list "xfn_tsv_leaf" 0 80 t (list (list 0 "xfn_tsv_leaf") (list 4 0 7) (list 21))))))
+
+;; Positive temporary-save regressions (xav-amir-tsv-save-p): a spill of a caller-saved register whose every reload
+;; leaves it dead reads no argument, so a caller may pass that register dead, clobbered, or holding a frame pointer.
+(def- xav-pol-pos-tsv-cases () -> list
+  (list
+    ;; rcx parked around a product computed in rcx, reloaded dead before the epilogue.
+    (list "tsv-pos-park-around-temp" t
+      (xav-pol-tsv-pair "xfn_tsvp1a" "xfn_tsvp1b"
+        (list (list 1 1 7) (list 37 1 7) (list 3 5 -24 1) (list 2 1 5 -16))))
+    ;; The R131 `lib/sat_gen.aln` `shuffle` shape: after the stack-guard block, a GC-tagged frame parks rcx around a
+    ;; hoisted product; past the dead reload a loop rewrites rcx before every read and a runtime call follows, and
+    ;; `perm` tail-calls it with rcx clobbered by its own calls.
+    (list "tsv-pos-guarded-loop-preheader" t
+      (xav-pol-fns-dump
+        (list (list "xfn_tsvp2a" 0 80 t
+                (list (list 0 "xfn_tsvp2a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8) (list 4 7 7)
+                      (list 9 "xfn_tsv_clob") (list 4 7 7) (list 4 6 8) (list 4 2 16)
+                      (list 1 4 5) (list 19 5) (list 7 "xfn_tsvp2b")))
+              (list "xfn_tsv_clob" 0 80 t (list (list 0 "xfn_tsv_clob") (list 70 6 0) (list 4 0 7) (list 21)))
+              (list "xfn_tsvp2b" 1 80 nil
+                (list (list 0 "xfn_tsvp2b") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 40) (list 3 5 -16 7)
+                      (list 3 5 -48 1) (list 1 1 6) (list 37 1 6) (list 3 5 -40 1) (list 2 1 5 -48)
+                      (list 4 2 16) (list 7 9201)
+                      (list 0 9200) (list 2 1 5 -40) (list 11 1 8) (list 3 5 -40 1) (list 11 2 -8)
+                      (list 0 9201) (list 10 2 8) (list 5 "g" 9200)
+                      (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons") (list 2 0 5 -16) (list 1 4 5) (list 19 5)
+                      (list 21))))))
+    ;; Formerly isr-neg-post-save-sub-rsp: a later `sub rsp` cannot reach the slot, and the dead reload means the
+    ;; callee never reads the frame pointer its caller passes in rdx.
+    (list "tsv-pos-post-save-sub-rsp" t
+      (xav-pol-fns-dump
+        (list (list "xfn_isrn4a" 0 80 t
+                (list (list 0 "xfn_isrn4a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
+                      (list 1 2 4) (list 9 "xfn_isrn4b") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_isrn4b" 0 80 t
+                (list (list 0 "xfn_isrn4b") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+                      (list 3 5 -16 2) (list 12 4 8) (list 4 0 7) (list 2 2 5 -16)
+                      (list 1 4 5) (list 19 5) (list 21))))))
+    ;; A framed no-heap-regs caller borrowing r12 calls a framed no-heap-regs callee whose prologue follows the
+    ;; sunk stack guard, and whose setcc + movzx of borrowed r12 observes no heap-pointer bit (acr_crdt -O2).
+    (list "nhr-pos-calls-guarded-framed-nhr" nil (xav-pol-nhr-guard-pair "xfn_nhrgp" nil nil))
+    ;; ... and a callee whose -O2 shrink-wrapped prologue tests its arguments and may return before the frame.
+    (list "nhr-pos-calls-shrink-wrapped-nhr" nil (xav-pol-nhr-shrink-pair "xfn_nhrsp" (list (list 22 6 2))))))
+
+;; Framed no-heap-regs caller borrowing r12 across a call to a callee that runs `pre`, then `jge` to a frameless
+;; return, then the sunk stack guard and the frame of xav-pol-nhr-guard-pair's callee.
+(def- xav-pol-nhr-shrink-pair ((nm str) (pre list)) -> list
+  (let ((ca (cat nm "_a")) (cb (cat nm "_b")))
+    (xav-pol-fns-dump
+      (list (list ca 0 80 t
+              (list (list 0 ca) (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24) (list 3 5 -16 12)
+                    (list 4 12 40) (list 4 7 8) (list 4 6 16) (list 9 cb) (list 23 0 12) (list 2 12 5 -16)
+                    (list 1 4 5) (list 19 5) (list 21)))
+            (list cb 0 80 nil
+              (append (cons (list 0 cb) pre)
+                      (list (list 5 "ge" 9400) (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                            (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24) (list 3 5 -16 12)
+                            (list 22 7 6) (list 140 "l" 12) (list 141 12) (list 4 0 7) (list 2 12 5 -16) (list 1 4 5)
+                            (list 19 5) (list 21) (list 0 9400) (list 4 0 7) (list 21))))))))
+
+;; Framed no-heap-regs caller borrowing r12 across a call to a guarded framed no-heap-regs callee that parks r12 in
+;; [rbp-16] (header 0x5A5A5A20) and computes `rdi < rsi` into r12; `pre` goes between the guard and the frame push,
+;; and `nozx` replaces the zero-extension with a full read of r12.
+(def- xav-pol-nhr-guard-pair ((nm str) (pre bool) (nozx bool)) -> list
+  (let ((ca (cat nm "_a")) (cb (cat nm "_b")))
+    (xav-pol-fns-dump
+      (list (list ca 0 80 t
+              (list (list 0 ca) (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24) (list 3 5 -16 12)
+                    (list 4 12 40) (list 4 7 8) (list 4 6 16) (list 9 cb) (list 23 0 12) (list 2 12 5 -16)
+                    (list 1 4 5) (list 19 5) (list 21)))
+            (list cb 0 80 nil
+              (append (list (list 0 cb) (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err"))
+                      (append (if pre (list (list 4 0 7)) nil)
+                              (list (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24) (list 3 5 -16 12)
+                                    (list 22 7 6) (list 140 "l" 12) (if nozx (list 1 0 12) (list 141 12))
+                                    (list 4 0 7) (list 2 12 5 -16) (list 1 4 5) (list 19 5) (list 21)))))))))
+
+;; Negative temporary-save regressions: each lets the parked rcx reach a use or the slot reach another reader, so the
+;; spill reads rcx and the caller's clobbered rcx is rejected; plus guarded no-heap-regs prologue bypasses.
+(def- xav-pol-neg-tsv-cases () -> list
+  (let ((want "call-clobbered register passed in rcx to xfn_tsvn"))
+    (list
+      (list "tsv-neg-reload-read" nil
+        (xav-pol-tsv-pair "xfn_tsvn1a" "xfn_tsvn1b" (list (list 4 1 7) (list 2 1 5 -16) (list 1 0 1)))
+        (cat want "1b"))
+      (list "tsv-neg-slot-other-reg" nil
+        (xav-pol-tsv-pair "xfn_tsvn2a" "xfn_tsvn2b" (list (list 4 1 7) (list 2 1 5 -16) (list 2 0 5 -16)))
+        (cat want "2b"))
+      (list "tsv-neg-slot-lea-escape" nil
+        (xav-pol-tsv-pair "xfn_tsvn3a" "xfn_tsvn3b"
+          (list (list 4 1 7) (list 2 1 5 -16) (list 14 6 5 -16) (list 4 6 7)))
+        (cat want "3b"))
+      (list "tsv-neg-pop-in-body" nil
+        (xav-pol-tsv-pair "xfn_tsvn4a" "xfn_tsvn4b"
+          (list (list 4 1 7) (list 18 2) (list 19 2) (list 2 1 5 -16)))
+        (cat want "4b"))
+      (list "tsv-neg-rsp-based-load" nil
+        (xav-pol-tsv-pair "xfn_tsvn5a" "xfn_tsvn5b"
+          (list (list 4 1 7) (list 3 4 0 7) (list 2 6 4 0) (list 2 1 5 -16)))
+        (cat want "5b"))
+      (list "tsv-neg-mv-count-reads-rcx" nil
+        (xav-pol-tsv-pair "xfn_tsvn6a" "xfn_tsvn6b" (list (list 4 1 7) (list 2 1 5 -16) (list 150 216 3)))
+        (cat want "6b"))
+      (list "tsv-neg-user-call-after-reload" nil
+        (xav-pol-tsv-pair "xfn_tsvn7a" "xfn_tsvn7b"
+          (list (list 4 1 7) (list 2 1 5 -16) (list 9 "xfn_tsv_leaf")))
+        (cat want "7b"))
+      (list "tsv-neg-loop-reads-after-reload" nil
+        (xav-pol-tsv-pair "xfn_tsvn8a" "xfn_tsvn8b"
+          (list (list 4 1 7) (list 2 1 5 -16) (list 4 2 0) (list 7 9301) (list 0 9300) (list 1 0 1) (list 11 2 8)
+                (list 0 9301) (list 10 2 24) (list 5 "l" 9300)))
+        (cat want "8b"))
+      (list "tsv-neg-second-store" nil
+        (xav-pol-tsv-pair "xfn_tsvn9a" "xfn_tsvn9b" (list (list 4 1 7) (list 2 1 5 -16) (list 3 5 -16 2)))
+        (cat want "9b"))
+      (list "nhr-neg-guard-not-before-frame" nil (xav-pol-nhr-guard-pair "xfn_nhrgn1" t nil)
+        "R4 violation: heap-register-clobbering call xfn_nhrgn1_b while r12/r13 borrowed")
+      (list "nhr-neg-setcc-without-zext" nil (xav-pol-nhr-guard-pair "xfn_nhrgn2" nil t)
+        "xfn_nhrgn2_b@11: R4 violation: read of unsaved/uninitialized heap reg r12")
+      ;; A prefix that reads r12 (the caller's borrowed word) or moves rsp is no frameless prologue prefix.
+      (list "nhr-neg-shrink-prefix-reads-r12" nil (xav-pol-nhr-shrink-pair "xfn_nhrsn1" (list (list 22 6 12)))
+        "R4 violation: heap-register-clobbering call xfn_nhrsn1_b while r12/r13 borrowed")
+      (list "nhr-neg-shrink-prefix-moves-rsp" nil
+        (xav-pol-nhr-shrink-pair "xfn_nhrsn2" (list (list 12 4 8) (list 11 4 8) (list 22 6 2)))
+        "R4 violation: heap-register-clobbering call xfn_nhrsn2_b while r12/r13 borrowed"))))
+
 ;; Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 ;; the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 (def xav-run-v1-policy-tests ((rt-a list))
@@ -2241,7 +2371,7 @@
                           (append (xav-pol-pos-s1-cases)
                             (append (xav-pol-pos-jtbl-copy-cases)
                               (append (xav-pol-pos-isr-cases)
-                                (append (xav-pol-pos-fp3-cases) (xav-pol-pos-bsx-cases))))))))))))
+                                (append (append (xav-pol-pos-tsv-cases) (xav-pol-pos-fp3-cases)) (xav-pol-pos-bsx-cases))))))))))))
         (negs (xav-pol-acr-neg (xav-pol-acr-internal)
                 (append (xav-pol-neg-jtbl-cases)
                   (append (xav-pol-neg-call-cases)
@@ -2255,7 +2385,7 @@
                                   (append (xav-pol-neg-s1-ipra-cases)
                                     (append (xav-pol-neg-s1-r2-cases)
                                       (append (xav-pol-neg-isr-cases)
-                                        (append (xav-pol-neg-fp3-cases) (xav-pol-neg-bsx-cases)))))))))))))))))
+                                        (append (append (xav-pol-neg-tsv-cases) (xav-pol-neg-fp3-cases)) (xav-pol-neg-bsx-cases)))))))))))))))))
     (bind (oku erru) (xav-run-rslots-ubnd-unit-tests rt-a)
       (if (null oku)
         (values nil 0 0 erru)
