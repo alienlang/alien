@@ -222,6 +222,8 @@ func xaBeA64RtFixedArity1(_ rtName: Any?) -> Any? {
         return 4
     } else if xaWordRtArity3P(rtName) != nil {
         return 3
+    } else if xaWordRtArity5P(rtName) != nil {
+        return 5
     } else {
         switch Int64(rtName.count) {
         case 6:

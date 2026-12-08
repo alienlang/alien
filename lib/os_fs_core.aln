@@ -25,16 +25,12 @@
   (import os_fs_store)
 
   (def- burn-if-oneshot ((st FsStore) (cap acc/CapRecord)) -> FsStore
-    (if (fx= (fxand (acc/caprecord-flags cap) 1) 1)
-      (os-fs-store-with-caps st (put (fsstore-cap-table st) (acc/caprecord-slot-id cap) (acc/caprecord-with-active cap nil))
-                             (fsstore-next-slot-id st))
-      st))
-
+    (if (fx= (fxand (acc/caprecord-flags cap) 1) 1) (os-fs-store-with-caps st (put (fsstore-cap-table st) (acc/caprecord-slot-id cap) (acc/caprecord-with-active cap nil)) (fsstore-next-slot-id st)) st))
+  (def- keep-caps-on-clean ((orig FsStore) (out FsOutcome)) -> FsOutcome
+    (if (fx= (fsoutcome-kind out) (FS-OUTCOME-ERR-CLEAN)) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (os-fs-store-with-caps (fsoutcome-store out) (fsstore-cap-table orig) (fsstore-next-slot-id orig)) (fsoutcome-val out) (fsoutcome-err out)) out))
   (def- enter-delivery-prov ((st FsStore) (sid i64) (did i64)) -> (res/Result FsStore str)
-    (let* ((rg0 (os-fs-enter-delivery-shared st))
-           (rg1 (if (res/err-p rg0) rg0 (os-fs-enter-space-barrier-id (res/ok-val rg0) sid))))
+    (let* ((rg0 (os-fs-enter-delivery-shared st)) (rg1 (if (res/err-p rg0) rg0 (os-fs-enter-space-barrier-id (res/ok-val rg0) sid))))
       (if (res/err-p rg1) rg1 (os-fs-enter-dom-prov-id (res/ok-val rg1) did))))
-
   (def- leave-delivery-prov ((st FsStore) (sid i64) (did i64)) -> FsStore
     (leave-ds (os-fs-leave-space-barrier-id (os-fs-leave-dom-prov-id st did) sid)))
 
@@ -690,11 +686,11 @@
                                                    (list (make-commitop 1 om (if use-inl 1 0) (if use-inl payload "") 0))
                                                    nil nil))
                            (crec (make-logrecord 2 0 0 space-id (os-fs-encode-commit-payload cp))))
-                      (os-fs-publish-atomic st-b brecs (list crec) (put (fsstore-spaces st-b) space-id sp1)
+                      (keep-caps-on-clean st (os-fs-publish-atomic st-b brecs (list crec) (put (fsstore-spaces st-b) space-id sp1)
                                             blobs1 (fsstore-next-space-id st-b) (fsstore-next-snap-id st-b) oid nil
                                             (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
                                               (os-fs-rebuild-commit-on s1 space-id sp1 brecs (os-fs-store-put-nodes nodes (map))
-                                                (list (make-commitop 1 om (if use-inl 1 0) (if use-inl payload "") 0)) nil oid nil))))))))))))))
+                                                (list (make-commitop 1 om (if use-inl 1 0) (if use-inl payload "") 0)) nil oid nil)))))))))))))))
 
   (def os-fs-read ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64) (space-id i64) (obj-id i64))
       -> (pair FsStore (res/Result str str))
@@ -846,11 +842,11 @@
                                                         (list (make-commitop 1 om1 (if use-inl 1 0) (if use-inl pl-str "") 0))
                                                         nil nil))
                                 (crec (make-logrecord 2 0 0 space-id (os-fs-encode-commit-payload cp)))
-                                (out (os-fs-publish-atomic st-b brecs (list crec) (put (fsstore-spaces st-b) space-id sp1)
+                                (out (keep-caps-on-clean st (os-fs-publish-atomic st-b brecs (list crec) (put (fsstore-spaces st-b) space-id sp1)
                                                            blobs1 (fsstore-next-space-id st-b) (fsstore-next-snap-id st-b) om1 nil
                                                            (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
                                                              (os-fs-rebuild-commit-on s1 space-id sp1 brecs (if has-pl (os-fs-store-put-nodes nodes (map)) (map))
-                                                               (list (make-commitop 1 om1 (if use-inl 1 0) (if use-inl pl-str "") 0)) nil om1 nil)))))
+                                                               (list (make-commitop 1 om1 (if use-inl 1 0) (if use-inl pl-str "") 0)) nil om1 nil))))))
                            (if has-hot
                              (scrub-on-nonclean out (lambda ((hs HotSegment)) -> bool
                                                       (and (fx= (hotsegment-space-id hs) space-id) (fx= (hotsegment-obj-id hs) obj-id))))
@@ -977,12 +973,12 @@
                                           (if (null fe) nil (list fe)) nil))
                   (rec (make-logrecord 2 0 0 space-id (os-fs-encode-commit-payload cp))))
              (scrub-on-nonclean
-               (os-fs-publish-atomic st-s nil (list rec) (put (fsstore-spaces st-s) space-id sp1) (fsstore-blobs st-s)
+               (keep-caps-on-clean st (os-fs-publish-atomic st-s nil (list rec) (put (fsstore-spaces st-s) space-id sp1) (fsstore-blobs st-s)
                                      (fsstore-next-space-id st-s) (fsstore-next-snap-id st-s)
                                      (if (null fe) obj-id (fenceentry-receipt-cid fe)) nil
                                      (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
                                        (os-fs-rebuild-commit-on s1 space-id sp1 nil (map) (list (make-commitop 2 nil 0 "" obj-id))
-                                         (if (null fe) nil (list fe)) (if (null fe) obj-id (fenceentry-receipt-cid fe)) nil)))
+                                         (if (null fe) nil (list fe)) (if (null fe) obj-id (fenceentry-receipt-cid fe)) nil))))
                (lambda ((hs HotSegment)) -> bool
                  (and (fx= (hotsegment-space-id hs) space-id) (fx= (hotsegment-obj-id hs) obj-id)))))))))))
 
@@ -1325,11 +1321,11 @@
                                                        (spacestate-max-snapshots sp) (spacestate-max-ckpt-bytes sp)
                                                        ents1 flrs1 (res/ok-val rlbl) (spacestate-snapshots sp)
                                                        (spacestate-fences sp) (spacestate-sync-peers sp)))
-                                 (out (os-fs-publish-atomic st-burned brecs (list crec) (put (fsstore-spaces st-burned) sid sp1)
+                                 (out (keep-caps-on-clean st (os-fs-publish-atomic st-burned brecs (list crec) (put (fsstore-spaces st-burned) sid sp1)
                                                             blobs1 (fsstore-next-space-id st-burned) (fsstore-next-snap-id st-burned)
                                                             sg1 nil
                                                             (lambda ((s1 FsStore)) -> (res/Result (vec any) str)
-                                                              (os-fs-rebuild-commit-on s1 sid sp1 brecs nblobs1 cops nil sg1 t)))))
+                                                              (os-fs-rebuild-commit-on s1 sid sp1 brecs nblobs1 cops nil sg1 t))))))
                             (if (os-fs-outcome-ok-p out)
                               (make-fsoutcome (FS-OUTCOME-OK)
                                 (os-fs-store-with-hot (fsoutcome-store out) hot1 (fsstore-lru-clock (fsoutcome-store out)))
