@@ -736,6 +736,21 @@ static void test_review_regressions(void) {
         fprintf(stderr, "reg10 wide interp mid=%g ext=%g\n", w_mid, w_ext);
         exit(1);
     }
+
+    /* 11. Spring target + x_new overflow to +Inf settles cleanly to target instead of leaving pos=+Inf. */
+    am_anim_init(&eng);
+    AmSpringConfig slow_osc = {0.01, 0.001, 1.0, 0.01, 0.01};
+    AmAnimHandle h11 = am_anim_spring_start(&eng, 110U, AM_ANIM_PROP_TRANSLATE_X_Q4, AM_ANIM_FMT_Q4,
+                                            1.0e307, 0.0, 1.7e308, slow_osc);
+    if (!am_anim_handle_valid(h11)) { fprintf(stderr, "reg11 start\n"); exit(1); }
+    AmAnimOut o11;
+    uint32_t n11 = am_anim_tick(&eng, 31415926U, &o11, 1U);
+    if (n11 != 1U || o11.settled != 1U || o11.value != am_anim_to_fixed(1.7e308, AM_ANIM_FMT_Q4) ||
+        am_anim_is_active(&eng, h11)) {
+        fprintf(stderr, "reg11 target+x_new overflow n=%u settled=%u val=%d active=%d\n",
+                n11, o11.settled, o11.value, am_anim_is_active(&eng, h11));
+        exit(1);
+    }
 }
 
 int main(void) {
