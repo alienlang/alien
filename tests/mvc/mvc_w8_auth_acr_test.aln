@@ -1000,6 +1000,37 @@
     (chk "Barrier B does not return an epoch for a replacement session" (null (must "Barrier B repairs" (as/st-privilege-barrier s uid 1 ep))))
     (chk "Barrier B cleared the durable dirty generation" (fx= (mf/userrow-dirty (must "repaired user" (as/st-user s uid))) 0))))
 
+;; Deliver a real TOTP confirm with a forced logout injected between Batch A commit and Barrier B.
+(def- superseded-totp-confirm ((e Env) (rt af/AuthRt) (b Br) (uid i64) (code str)) -> http/HttpReply
+    (!io !actors !try !fs-ro !fs)
+  (let* ((h (env-h e)) (repo (app/mvc-app-repo h)))
+    (http/test-local-request h (br-c b) "POST" "/auth/totp/enroll/confirm"
+      (list (cons "Content-Type" "application/json") (cons "Origin" (app/mvc-app-origin h)) (cons "X-CSRF-Token" (br-csrf b)))
+      (cat "{\"code\":\"" code "\"}")
+      (lambda ((_s app/MvcServices) (_id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+        (let ((ba (match (af/auth-totp-enroll-commit rt (early-boot-ctx ctx))
+                    ((res/Ok v) v)
+                    ((res/Err _) (error "FAIL: TOTP Batch A did not commit")))))
+          (must "forced logout" (mdl/repo-bump-user-epoch! repo uid ""))
+          (af/auth-totp-enroll-finish rt (early-boot-ctx ctx) ba))))))
+
+;; A superseded TOTP confirm returns the 10 committed recovery codes with no replacement session, and those codes work.
+(def- test-totp-superseded ((e Env) (rt af/AuthRt)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((uid 89) (l (post e (browser e) "/login" "{\"uid\":\"89\"}"))
+         (tb (post e (car l) "/auth/totp/enroll/begin" "{}"))
+         (secret (must "b32" (wa/base32-decode (jget (bd tb) "secret"))))
+         (out (superseded-totp-confirm e rt (car tb) uid (totp-now e secret)))
+         (body (http/httpreply-body out))
+         (codes (let ((p (json/parse-unique body))) (vec->strs (get (cdr p) "recovery_codes") 0 nil)))
+         (u (must "repaired user" (as/st-user (af/authrt-store rt) uid)))
+         (l2 (post e (browser e) "/login" "{\"uid\":\"89\"}"))
+         (v2 (post e (car l2) "/auth/mfa/verify" (cat "{\"kind\":\"recovery\",\"code\":" (json/quote-str (car codes)) "}"))))
+    (chk (cat "superseded TOTP confirm returns 401 with superseded=true and 10 codes: " body)
+      (and (fx= (http/httpreply-status out) 401) (has-p body "\"ok\":false") (has-p body "\"superseded\":true") (fx= (len codes) 10)))
+    (chk "superseded TOTP confirm issues no Set-Cookie" (null (http/http-header out "set-cookie")))
+    (chk "superseded TOTP confirm leaves TOTP enabled and dirty-gen cleared" (and (mf/userrow-ton u) (fx= (mf/userrow-dirty u) 0)))
+    (chk (cat "returned recovery code verifies in a fresh login: " (bd v2)) (and (fx= (st v2) 200) (has-p (bd v2) "\"rotated\":true")))))
+
 ;; Run every section; 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (let* ((e (boot nil)) (rt (af/auth-rt (env-acfg e) (env-keys e) (env-svc e)))
@@ -1009,6 +1040,7 @@
     (test-passkey-authority e rt 79 'epoch)
     (test-passkey-authority e rt 80 'credential)
     (test-privilege-epoch e rt)
+    (test-totp-superseded e rt)
     (let ((tt (test-totp e (car pk))))
       (test-lockout e)
       (test-logout-races e rt)
