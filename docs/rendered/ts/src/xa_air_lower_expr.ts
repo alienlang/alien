@@ -321,6 +321,7 @@ export function xaAirLEvalCallControl(hd: unknown, hn: unknown, argc: unknown, a
       const bre = xaAirLFreshBlk("els_", tail(brt));
       const elsB = head(bre);
       const st1 = xaAirOptKbSpGuard(tst, env, thnB, tail(bre));
+      const vg = xaVlinSvIfGuard(tst, env, fnSigs, st1);
       return xaAirLEvalCond(
         tst,
         env,
@@ -328,7 +329,7 @@ export function xaAirLEvalCallControl(hd: unknown, hn: unknown, argc: unknown, a
         elsB,
         true,
         true,
-        cons([sym("if-after-test"), thnB, elsB, thn, els, env, inTail, wantMv], kstk),
+        cons([sym("if-after-test"), thnB, elsB, thn, els, env, inTail, wantMv, vg], kstk),
         st1
       );
     }
@@ -969,10 +970,11 @@ export function xaAirLUniqCallBase(hn: unknown, st: unknown): unknown {
  */
 export function xaAirLStInheritUret(st: unknown, stLam: unknown): unknown {
   const ut = xaAirLNthOrNil(xaAirLStFbip(st), 5n);
-  if ((ut === null)) {
+  const km = (al_truthy(xaVlinSvNotcP(st)) ? xaSbPut(" ?notc", true, new Map()) : null);
+  if (((ut === null) && (km === null))) {
     return stLam;
   } else {
-    return xaAirLStSetFbip(stLam, [null, null, null, null, null, ut]);
+    return xaAirLStSetFbip(stLam, [null, null, km, null, null, ut]);
   }
 }
 
@@ -2114,11 +2116,13 @@ function xaAirLContIfAfterTest(vres: unknown, fr: unknown, rem: unknown, st: unk
     const fenv = nth(5n, vres);
     if ((al_truthy(ht) && al_truthy(hf))) {
       const st1 = xaAirLOpenBlkMut(thnB, null, null, st);
-      const ar = xaAirLApplyRefine(thnB, rinfo, tenv, st1);
+      const ar0 = xaAirLApplyRefine(thnB, rinfo, tenv, st1);
+      const ar = xaVlinSvApplyIfGuard(xaAirLNthOrNil(fr, 8n), head(ar0), tail(ar0));
       return xaAirLEval(thn, head(ar), inTail, wantMv, cons([sym("if-after-then"), elsB, els, fenv, rinfo, inTail, wantMv], rem), tail(ar));
     } else if (al_truthy(ht)) {
       const st1 = xaAirLOpenBlkMut(thnB, null, null, st);
-      const ar = xaAirLApplyRefine(thnB, rinfo, tenv, st1);
+      const ar0 = xaAirLApplyRefine(thnB, rinfo, tenv, st1);
+      const ar = xaVlinSvApplyIfGuard(xaAirLNthOrNil(fr, 8n), head(ar0), tail(ar0));
       return xaAirLEval(thn, head(ar), inTail, wantMv, rem, tail(ar));
     } else if (al_truthy(hf)) {
       const st1 = xaAirLOpenBlkMut(elsB, null, null, st);
@@ -3388,7 +3392,11 @@ export function xaAirLS1Specs(names: unknown, ptys: unknown, facts: unknown, acc
 export function xaAirLS1KmCopy(v: unknown, nv: unknown, st: unknown): unknown {
   const km = xaAirLNthOrNil(xaAirLStFbip(st), 2n);
   const hit = ((km === null) ? null : xaSbGetVal(v, km));
-  return xaAirLSaccCopy(v, nv, ((hit === null) ? st : xaAirLStSetFbipAt(st, 2n, xaSbPut(nv, hit, km))));
+  return xaVlinSvCopyVs(
+    v,
+    nv,
+    xaAirLSaccCopy(v, nv, ((hit === null) ? st : xaAirLStSetFbipAt(st, 2n, xaSbPut(nv, hit, km))))
+  );
 }
 
 /**
