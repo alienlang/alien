@@ -251,7 +251,8 @@
   (def- cid-ok-p ((cid str)) -> bool
     (or (fx= (len cid) 0) (fx= (len cid) 32)))
 
-  ;; The per-row role, mask and sink checks of Appendix B.2 for one row.
+  ;; The per-row role, mask and sink checks of Appendix B.2 for one row; the decoder row also holds no surface or
+  ;; frame quota (Section 3.2 permanent confinement, the runtime half of manifest_permanent_confinement).
   (def- row-ok-p ((r UiDomRow) (p UiProfParams)) -> bool
     (let* ((d (uidomrow-dom-id r)) (h (uidomrow-holder r)) (cm (uidomrow-consent-mask r))
            (om (uidomrow-owner-mask r)) (mm (uidomrow-media-mask r))
@@ -281,6 +282,7 @@
            (if (fx= (fxand cm 2) 2) (fx= (fxand cs 1) 1) t) (if (fx= (fxand cm 4) 4) (fx= (fxand ms 1) 1) t)
            (in-p (uidomrow-sub-mode r) 0 1) (if (fx= (uidomrow-sub-mode r) 1) (fx= d 5) t)
            (in-p (uidomrow-max-surfaces r) 0 16) (in-p (uidomrow-max-frame-bytes r) 0 fb-max)
+           (if (fx= h 4) (and (fx= (uidomrow-max-surfaces r) 0) (fx= (uidomrow-max-frame-bytes r) 0)) t)
            (cid-ok-p (uidomrow-icon-cid r)) (cid-ok-p (uidomrow-module-cid r)))))
 
   ;; Rows strictly ascending by dom_id and each row valid.
