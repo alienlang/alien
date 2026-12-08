@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 134 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 135 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -346,27 +346,36 @@ func xclSetArgs(st any, args any) any {
 	}
 }
 
-// Pointwise join (widening when w) of the frame cells of b into map acc over keys ks.
+// Pointwise join (widening when w) of frame cells over keys ks.
+// Enforce lattice: public < absent (unwritten -> secret on read) < 2 (secret-written -> must wipe on ret).
 func xclCjoinKeys(ks any, acc any, a any, b any, w bool) any {
 	if (ks == nil) {
 		return acc
 	} else {
 		c := alHead(ks)
-		x := alMapGetOr(a, c, 1)
-		y := alMapGetOr(b, c, 1)
-		return xclCjoinKeys(
-			alTail(ks),
-			alPut(acc, c, func() any { if alTruthy(w) { return xclWiden(x, y) }; return xclJoin(x, y) }()),
-			a,
-			b,
-			w,
-		)
+		ha := alHas(a, c)
+		hb := alHas(b, c)
+		if (alTruthy(ha) && alTruthy(hb)) {
+			x := alGet(a, c)
+			y := alGet(b, c)
+			return xclCjoinKeys(
+				alTail(ks),
+				alPut(acc, c, func() any { if alTruthy(w) { return xclWiden(x, y) }; return xclJoin(x, y) }()),
+				a,
+				b,
+				w,
+			)
+		} else if ((alTruthy(ha) && (alGet(a, c) == 2)) || (alTruthy(hb) && (alGet(b, c) == 2))) {
+			return xclCjoinKeys(alTail(ks), alPut(acc, c, 2), a, b, w)
+		} else {
+			return xclCjoinKeys(alTail(ks), acc, a, b, w)
+		}
 	}
 }
 
-// Pointwise join of register keys i..84 into the i64-vec acc (the compare slots 81..83 survive only when equal).
+// Pointwise join of register keys i..80 into the i64-vec acc.
 func xclRjoin(acc any, ra any, rb any, i int64, w bool) any {
-	if (i > 84) {
+	if (i > 80) {
 		return acc
 	} else {
 		x := alVecRef(ra, i)
@@ -374,8 +383,6 @@ func xclRjoin(acc any, ra any, rb any, i int64, w bool) any {
 		v := func() any {
 			if (x == y) {
 				return x
-			} else if (i >= 81) {
-				return -1
 			} else if alTruthy(w) {
 				return xclWiden(x, y)
 			} else {
@@ -392,9 +399,18 @@ func xclRjoin(acc any, ra any, rb any, i int64, w bool) any {
 	}
 }
 
-// Join of two states (widening when w).
+// Join of two states (widening when w); the compare tuple (81..83) survives only when all three slots match.
 func xclSjoin(a any, b any, w bool) any {
-	r := xclRjoin(alAt(a, 0), alAt(a, 0), alAt(b, 0), 0, w)
+	ra := alAt(a, 0)
+	rb := alAt(b, 0)
+	r0 := xclRjoin(ra, ra, rb, 0, w)
+	cmpOk := ((alVecRef(ra, 81) == alVecRef(rb, 81)) &&
+		(alVecRef(ra, 82) == alVecRef(rb, 82)) &&
+		(alVecRef(ra, 83) == alVecRef(rb, 83)))
+	r1 := func() any { if alTruthy(cmpOk) { return r0 }; return i64VecSet(i64VecSet(i64VecSet(r0, 81, -1), 82, -1), 83, 0) }()
+	va := alVecRef(ra, 84)
+	vb := alVecRef(rb, 84)
+	r2 := func() any { if (va >= vb) { return r1 }; return i64VecSet(r1, 84, vb) }()
 	cs := xclCjoinKeys(
 		mapKeys(alAt(b, 1)),
 		xclCjoinKeys(mapKeys(alAt(a, 1)), map[any]any{}, alAt(a, 1), alAt(b, 1), w),
@@ -402,7 +418,7 @@ func xclSjoin(a any, b any, w bool) any {
 		alAt(b, 1),
 		w,
 	)
-	return []any{func() any { if (alVecRef(r, 81) == -1) { return i64VecSet(r, 81, -1) }; return r }(), cs}
+	return []any{r2, cs}
 }
 
 // True when register vectors agree on keys i..84.
@@ -416,11 +432,11 @@ func xclReq(ra any, rb any, i int64) bool {
 	}
 }
 
-// True when every cell of map a has the same value in b.
+// True when every cell of map a has the same value in b (-1 sentinel keeps absent distinct from public 1).
 func xclCeq(ks any, a any, b any) bool {
 	if (ks == nil) {
 		return true
-	} else if (alMapGetOr(a, alHead(ks), 1) == alMapGetOr(b, alHead(ks), 1)) {
+	} else if (alMapGetOr(a, alHead(ks), -1) == alMapGetOr(b, alHead(ks), -1)) {
 		return xclCeq(alTail(ks), a, b)
 	} else {
 		return nil
@@ -3039,8 +3055,51 @@ func xclFindSymtab(s string, shoff int64, i int64, n int64) int64 {
 	}
 }
 
+// Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff.
+func xclPtloadOk(s string, phoff int64, phent int64, phnum int64, i int64, va int64, sz int64, foff int64, hits int64) bool {
+	if (i >= phnum) {
+		return (hits == 1)
+	} else {
+		p := alWrap((phoff + alWrap((i * phent))))
+		pt := bytesU32At(s, p)
+		if (!(pt == 1)) {
+			return xclPtloadOk(s, phoff, phent, phnum, alWrap((i + 1)), va, sz, foff, hits)
+		} else {
+			pf := bytesU32At(s, alWrap((p + 4)))
+			po := bytesU64At(s, alWrap((p + 8)))
+			pv := bytesU64At(s, alWrap((p + 16)))
+			pfsz := bytesU64At(s, alWrap((p + 32)))
+			pmsz := bytesU64At(s, alWrap((p + 40)))
+			end := alWrap((va + sz))
+			pve := alWrap((pv + pmsz))
+			pfe := alWrap((po + pfsz))
+			if ((po < 0) ||
+				(pv < 0) ||
+				(pfsz < 0) ||
+				(pmsz < 0) ||
+				(pfsz > pmsz) ||
+				(pve < pv) ||
+				(pfe < po) ||
+				(pfe > alLen(s))) {
+				return nil
+			} else if ((end <= pv) || (va >= pve)) {
+				return xclPtloadOk(s, phoff, phent, phnum, alWrap((i + 1)), va, sz, foff, hits)
+			} else if ((!((pf & 1) == 0)) &&
+				(va >= 0) &&
+				(end >= va) &&
+				(va >= pv) &&
+				(end <= alWrap((pv + pfsz))) &&
+				(alWrap((po + alWrap((va - pv)))) == foff)) {
+				return xclPtloadOk(s, phoff, phent, phnum, alWrap((i + 1)), va, sz, foff, alWrap((hits + 1)))
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
 // Collect executable STT_FUNC symbols: map name -> (vec file-offset address size).
-func xclSyms(s string, shoff int64, shnum int64, so int64, stro int64, i int64, n int64, acc any) any {
+func xclSyms(s string, shoff int64, shnum int64, so int64, stro int64, phoff int64, phent int64, phnum int64, i int64, n int64, acc any) any {
 	if (i >= n) {
 		return acc
 	} else {
@@ -3050,13 +3109,41 @@ func xclSyms(s string, shoff int64, shnum int64, so int64, stro int64, i int64, 
 		sz := bytesU64At(s, alWrap((e + 16)))
 		ok := (((alAt(s, alWrap((e + 4))) & 15) == 2) && (shndx > 0) && (shndx < shnum))
 		sh := func() any { if alTruthy(ok) { return xclShdr(s, shoff, shndx) }; return nil }()
+		foff := func() any { if alTruthy(ok) { return alWrap((alAt(sh, 3) + alWrap((val - alAt(sh, 2))))) }; return 0 }()
 		good := alAnd(
 			ok,
 			func() any {
-				return ((!((alAt(sh, 1) & 4) == 0)) &&
-					(val >= alAt(sh, 2)) &&
-					(alWrap((val + sz)) <= alWrap((alAt(sh, 2) + alAt(sh, 4)))) &&
-					(alWrap((alWrap((alAt(sh, 3) + alWrap((val - alAt(sh, 2))))) + sz)) <= alLen(s)))
+				return alAnd(
+					(!((alAt(sh, 1) & 4) == 0)),
+					func() any {
+						return alAnd(
+							(sz > 0),
+							func() any {
+								return alAnd(
+									(val >= alAt(sh, 2)),
+									func() any {
+										return alAnd(
+											(alWrap((val + sz)) <= alWrap((alAt(sh, 2) + alAt(sh, 4)))),
+											func() any {
+												return alAnd(
+													(alWrap((foff + sz)) <= alLen(s)),
+													func() any {
+														return alOr(
+															(phnum == 0),
+															func() any {
+																return xclPtloadOk(s, phoff, phent, phnum, 0, val, sz, foff, 0)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
 			},
 		)
 		return xclSyms(
@@ -3065,9 +3152,12 @@ func xclSyms(s string, shoff int64, shnum int64, so int64, stro int64, i int64, 
 			shnum,
 			so,
 			stro,
+			phoff,
+			phent,
+			phnum,
 			alWrap((i + 1)),
 			n,
-			func() any { if alTruthy(good) { return alPut(acc, xclCstr(s, alWrap((stro + bytesU32At(s, e)))), []any{alWrap((alAt(sh, 3) + alWrap((val - alAt(sh, 2))))), val, sz}) }; return acc }(),
+			func() any { if alTruthy(good) { return alPut(acc, xclCstr(s, alWrap((stro + bytesU32At(s, e)))), []any{foff, val, sz}) }; return acc }(),
 		)
 	}
 }
@@ -3080,7 +3170,11 @@ func xclElf(s string) any {
 		(!(alAt(s, 5) == 1))) {
 		return "not an ELF64 little-endian file"
 	} else {
+		etype := bytesU16At(s, 16)
 		mach := bytesU16At(s, 18)
+		phoff := bytesU64At(s, 32)
+		phent := bytesU16At(s, 54)
+		phnum := bytesU16At(s, 56)
 		shoff := bytesU64At(s, 40)
 		shnum := bytesU16At(s, 60)
 		arch := func() any {
@@ -3094,6 +3188,12 @@ func xclElf(s string) any {
 		}()
 		if (arch == nil) {
 			return "unsupported ELF machine (expected x86-64 or AArch64)"
+		} else if ((!(etype == 1)) &&
+			((phnum == 0) ||
+				(phent < 56) ||
+				(phoff < 0) ||
+				(alWrap((phnum * phent)) > alWrap((alLen(s) - phoff))))) {
+			return "missing or truncated ELF program headers"
 		} else if (shnum == 0) {
 			return "no section headers and no .symtab (build the binary with -g)"
 		} else if (alWrap((shoff + alWrap((shnum * 64)))) > alLen(s)) {
@@ -3116,6 +3216,9 @@ func xclElf(s string) any {
 							shnum,
 							alAt(sh, 3),
 							alAt(xclShdr(s, shoff, lk), 3),
+							phoff,
+							phent,
+							func() any { if (etype == 1) { return 0 }; return phnum }(),
 							0,
 							alWrap(alDiv(alAt(sh, 4), 24)),
 							map[any]any{},
