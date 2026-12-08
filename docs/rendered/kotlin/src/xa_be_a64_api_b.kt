@@ -2582,7 +2582,7 @@ private fun xaBeA64IpraInsMask(ins: Any?, own: Any?, lblM: Any?): Any? {
                 return -1L
             }
         }
-        "mov-rr", "movz", "movn", "movk", "neg-r", "mvn-r", "add-i", "sub-i", "add-i12", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12", "add-r", "sub-r", "adds-r", "subs-r", "add-ext", "sub-ext", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "mul", "smulh", "umulh", "madd", "msub", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "ror-i32", "ror-i64", "ubfm", "sbfm", "rbit", "clz", "rev", "rev32", "cset", "csel", "csinc", "csinv", "csneg", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "mrs-cntvct", "ldr-x", "ldur-x", "ldr-w", "ldur-w", "ldrsw-x", "ldursw-x", "ldr-h", "ldur-h", "ldrsh-x", "ldursh-x", "ldr-b", "ldur-b", "ldrsb-x", "ldursb-x", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx", "ldar-x", "ldar-w", "ldar-h", "ldar-b", "ldaxr-x", "ldaxr-w", "ldaxr-h", "ldaxr-b", "stlxr-x", "stlxr-w", "stlxr-h", "stlxr-b", "casal-x", "casal-w", "casal-h", "casal-b" -> {
+        "mov-rr", "movz", "movn", "movk", "neg-r", "mvn-r", "add-i", "sub-i", "add-i12", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12", "add-r", "sub-r", "adds-r", "subs-r", "add-ext", "sub-ext", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "mul", "smulh", "umulh", "madd", "msub", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "ror-i32", "ror-i64", "ubfm", "sbfm", "rbit", "clz", "rev", "rev32", "cset", "csel", "csinc", "csinv", "csneg", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "mrs-cntvct", "ldr-x", "ldur-x", "ldr-w", "ldur-w", "ldrsw-x", "ldursw-x", "ldr-h", "ldur-h", "ldrsh-x", "ldursh-x", "ldr-b", "ldur-b", "ldrsb-x", "ldursb-x", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx", "ldar-x", "ldar-w", "ldar-h", "ldar-b", "ldaxr-x", "ldaxr-w", "ldaxr-h", "ldaxr-b", "stlxr-x", "stlxr-w", "stlxr-h", "stlxr-b", "casal-x", "casal-w", "casal-h", "casal-b" -> {
             return xaBeA64IpraRbit(nth(1L, ins))
         }
         "adr-str-x", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w" -> {
@@ -3822,15 +3822,16 @@ fun xaBeA64CompileFnWithTgtIpra(airLFn0: Any?, fnLblMap: Any?, dataMap: Any?, cm
 
 // Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 private fun xaBeA64CompileAirFnSvIpra(airLFn0: Any?, fnLblMap: Any?, dataMap: Any?, cmod: Any?, fastRaP: Any?, checkP: Any?, target: Any?, svM: Any?, nhr: Any?, ipra: Any?): Any? {
+    val airLFn0b = if (fastRaP != null) airLFn0 else xaBeA64HoistLoopConsts(airLFn0)
     val ipraM = if (ipra == null) null else ipra[1]
     val ipraLblM = if (ipra == null) null else ipra[2]
     val rm = xaBeA64RaRematNhrIpra(
-        airLFn0,
+        airLFn0b,
         fastRaP,
         checkP,
         target,
         fnLblMap,
-        xaBeA64NhrResolve(nhr, airLFn0, cmod, fastRaP),
+        xaBeA64NhrResolve(nhr, airLFn0b, cmod, fastRaP),
         ipraM
     )
     val airLFn = nth(0L, rm)

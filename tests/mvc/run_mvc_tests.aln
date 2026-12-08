@@ -474,6 +474,9 @@
                    (mk-acr-job env dir "fuzz_w7_mvc_adversarial_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_w75_range_head_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_w8_foundations_test" "-O2" nil)
+                   (mk-alien-job env "mvc_w8_foundations_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=64)" 'ret42 "42"
+                     (list (cons "ALIEN_ACR_MAX_MBOX" "64"))
+                     (list "--acr" "--strict-types" "-O2" "--file" "tests/mvc/mvc_w8_foundations_test.aln" "--run" "main-mbox"))
                    (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_w8_live_acr_test" "-O2" nil)
                    (mk-alien-job env "examples/mvc/alienmvc_live.aln -O2" 'ret42 "42" nil

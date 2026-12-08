@@ -4523,7 +4523,7 @@ private fun xaBeX64ExtDefMask(ins: Any?): Any? {
         52L -> {
             return 4L
         }
-        63L, 64L, 65L, 66L -> {
+        63L, 64L, 65L, 66L, 238L -> {
             return 5L
         }
         else -> {

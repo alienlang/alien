@@ -2332,32 +2332,37 @@ pub fn xa_air_prep_cmod(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Va
     xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, None)
 }
 
-/// Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
-/// function's intermediate forms are live at a time (no materialized H-opt or H2L module).
-pub fn xa_air_opt_hl_fns_loop(fns: Val, data_kinds: Val, acc: Val) -> Val {
+/// Fused per-function AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over a module's functions.
+pub fn xa_air_opt_hl_fns_loop(fns: Val, data_kinds: Val, kd_ctx: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
     } else {
-        xa_air_opt_hl_fns_loop(tail(fns), data_kinds, cons(
-            xa_air_opt_l_fn(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(head(fns), data_kinds), data_kinds)),
+        xa_air_opt_hl_fns_loop(tail(fns), data_kinds, kd_ctx, cons(
+            xa_air_opt_l_fn(
+                xa_air_opt_kd_apply_one(
+                    xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(head(fns), data_kinds), data_kinds),
+                    kd_ctx
+                )
+            ),
             acc
         ))
     }
 }
 
-/// Parallel worker running fused AIR-H opt -> H-to-L -> AIR-L opt over one contiguous slice of functions.
+/// Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
 pub fn xa_air_opt_hl_par_chunk(task: Val) -> Val {
-    xa_air_opt_hl_fns_loop(head(task), tail(task), None)
+    let sh = tail(task);
+    xa_air_opt_hl_fns_loop(head(task), head(sh), tail(sh), None)
 }
 
-/// Build contiguous order-preserving chunks of functions paired with shared `data-kinds` for `pmap-vec`.
-pub fn xa_air_opt_hl_split_loop(fns: Val, k: Val, nworkers: Val, q: Val, r: Val, data_kinds: Val, acc: Val) -> Val {
+/// Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
+pub fn xa_air_opt_hl_split_loop(fns: Val, k: Val, nworkers: Val, q: Val, r: Val, shared: Val, acc: Val) -> Val {
     if (k >= nworkers) {
         xa_air_list_to_vec(reverse(acc))
     } else {
         let ck = al_wrap((q + (if (k < r) { 1 } else { 0 })));
         let pr = xa_take_drop(fns, ck, None);
-        xa_air_opt_hl_split_loop(tail(pr), al_wrap((k + 1)), nworkers, q, r, data_kinds, cons(cons(head(pr), data_kinds), acc))
+        xa_air_opt_hl_split_loop(tail(pr), al_wrap((k + 1)), nworkers, q, r, shared, cons(cons(head(pr), shared), acc))
     }
 }
 
@@ -2371,19 +2376,20 @@ pub fn xa_air_opt_hl_merge_loop(res_vec: Val, idx: Val, n: Val, acc_rev: Val) ->
 }
 
 /// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
-/// module-wide W13-C certifier runs first, before any split.
-pub fn xa_air_opt_hl_fns(fns0: Val, data_kinds0: Val) -> Val {
+/// module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+pub fn xa_air_opt_hl_fns(fns0: Val, data_kinds0: Val, mod_data: Val) -> Val {
     let wcr = xa_air_wproof_certify_fns(fns0, data_kinds0);
     let fns = head(wcr);
     let data_kinds = tail(wcr);
+    let kd_ctx = xa_air_opt_kd_collect_seeds(fns, mod_data);
     let n = xa_list_len(fns);
     if (n >= 24) {
         let nw = 8;
-        let tasks = xa_air_opt_hl_split_loop(fns, 0, nw, al_wrap(al_div(n, nw)), al_mod(n, nw), data_kinds, None);
+        let tasks = xa_air_opt_hl_split_loop(fns, 0, nw, al_wrap(al_div(n, nw)), al_mod(n, nw), cons(data_kinds, kd_ctx), None);
         let res_vec = pmap_vec(xa_air_opt_hl_par_chunk, tasks);
         xa_air_opt_hl_merge_loop(res_vec, 0, res_vec.len(), None)
     } else {
-        xa_air_opt_hl_fns_loop(fns, data_kinds, None)
+        xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, None)
     }
 }
 
@@ -2405,7 +2411,10 @@ pub fn xa_air_opt_compile_hmod_opts(fast_p: Val, hmod: Val, no_inline_p: Val) ->
         let hmod1 = (if al_truthy(&(no_inline_p)) { hmod } else { xa_air_opt_h_inline_mod(hmod) });
         let data_kinds = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod1), HashMap::new());
         let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod1), "privileged");
-        let lfns = xa_air_l_fix_effects_opts(xa_air_opt_hl_fns(xa_air_mod_funcs(hmod1), data_kinds), priv_p);
+        let lfns = xa_air_l_fix_effects_opts(
+            xa_air_opt_hl_fns(xa_air_mod_funcs(hmod1), data_kinds, xa_air_mod_data(hmod1)),
+            priv_p
+        );
         xa_air_mk_mod(xa_air_mod_name(hmod1), xa_air_mod_data(hmod1), lfns, xa_air_mod_attrs(hmod1))
     }
 }

@@ -2117,8 +2117,14 @@ static int ffi_plan_try_cg_replay(RtState *st, RtCompiledPlan *pl, RtSlot **in_s
     *rc_out = RT_FFI_OK;
     return 1;
 cg_fail:
-    (void)rt_cuda_sync(st);
-    for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(alloc_hs[k]));
+    {
+        bool sync_ok = (rt_cuda_sync(st) == CUDA_SUCCESS) && !st->poisoned;
+        if (sync_ok) {
+            for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(alloc_hs[k]));
+        } else {
+            st->poisoned = true;
+        }
+    }
     rt_plan_cg_destroy(st, pl);
     pl->cg_disabled = true;
     rt_plan_scratch_mark_dirty(pl);
@@ -2228,9 +2234,12 @@ static int32_t ffi_plan_run_resolved_locked(RtState *st, RtCompiledPlan *pl, con
                 pl->cg_bcopy_enable = true;
             }
             if (!pl->cg_patch_enable) {
+                const char *ren = getenv("ALIEN_ML_PLAN_CG_PATCH_RELEASE");
                 pl->cg_patch_enable = true;
-                pl->cg_patch_release = true;
-                if (pl->cg_captured && !pl->cg_patch) rt_plan_cg_destroy(st, pl);
+                pl->cg_patch_release = !(ren != NULL && strcmp(ren, "0") == 0);
+                if (pl->cg_captured && !pl->cg_patch && !rt_plan_cg_destroy(st, pl)) {
+                    return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED destroy prior graph for CG_PATCH failed");
+                }
             }
         }
     }
@@ -2350,11 +2359,21 @@ RT_FFI_API int32_t alien_ml_ffi_plan_run_repeat(RtFfiState *handle, int32_t plan
         uint32_t cur_flags = (step == 0) ? step_flags : (step_flags | RT_FFI_PLAN_REUSE_OUTS);
         rc = ffi_plan_run_one_locked(st, pl, step_ins, n_in, out_handles, max_out, out_n, cur_flags);
         if (rc != RT_FFI_OK) {
+            bool sync_ok = true;
             if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing) {
-                (void)rt_plan_join_async_all(st);
-                (void)rt_cuda_sync(st);
+                sync_ok = rt_plan_join_async_all(st) && (rt_cuda_sync(st) == CUDA_SUCCESS) && !st->poisoned;
+                if (!sync_ok) st->poisoned = true;
             }
-            if (!caller_reuse && owned_n > 0) ffi_plan_free_owned_outs(st, out_handles, owned_n);
+            if (!caller_reuse && owned_n > 0) {
+                if (sync_ok && !st->poisoned) {
+                    ffi_plan_free_owned_outs(st, out_handles, owned_n);
+                } else {
+                    for (int32_t j = 0; j < owned_n; ++j) out_handles[j] = 0;
+                }
+            }
+            if (st->poisoned && rc != RT_FFI_E_POISONED) {
+                rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED sync in plan_run_repeat failed");
+            }
             *out_n = 0;
             return ffi_leave(rc);
         }
@@ -2363,7 +2382,10 @@ RT_FFI_API int32_t alien_ml_ffi_plan_run_repeat(RtFfiState *handle, int32_t plan
     if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing &&
         ((flags & RT_FFI_PLAN_ASYNC) == 0u || !ffi_plan_async_allowed(st))) {
         if (!rt_plan_join_async_all(st) || rt_cuda_sync(st) != CUDA_SUCCESS) {
-            if (!caller_reuse && owned_n > 0) ffi_plan_free_owned_outs(st, out_handles, owned_n);
+            st->poisoned = true;
+            if (!caller_reuse && owned_n > 0) {
+                for (int32_t j = 0; j < owned_n; ++j) out_handles[j] = 0;
+            }
             *out_n = 0;
             return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED final sync in plan_run_repeat failed"));
         }
@@ -2619,6 +2641,18 @@ RT_FFI_API int32_t alien_ml_ffi_plan_sync_io(RtFfiState *handle, int32_t plan_id
     if (rc != RT_FFI_OK) return ffi_leave(rc);
     bool caller_reuse = (flags & RT_FFI_PLAN_REUSE_OUTS) != 0u;
     bool sync_after = (flags & RT_FFI_PLAN_ASYNC) == 0u;
+    bool has_cuda_h2d = false;
+    if (in_host_ptrs != NULL && st->is_cuda) {
+        for (int32_t i = 0; i < n_in; ++i) {
+            if (in_host_ptrs[i] != NULL && in_nbytes[i] > 0 && in_slots[i]->is_cuda) {
+                has_cuda_h2d = true;
+                break;
+            }
+        }
+    }
+    if (has_cuda_h2d && !ffi_join_async_if_pending(st)) {
+        return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async plan join failed before sync_io h2d"));
+    }
     rc = ffi_sync_io_h2d_locked(st, in_slots, in_host_ptrs, in_nbytes, n_in);
     if (rc != RT_FFI_OK) goto sync_err;
     rc = ffi_plan_run_resolved_locked(st, pl, in_handles, in_slots, n_in, out_handles, reuse_slots, max_out, out_n,
@@ -2639,11 +2673,23 @@ RT_FFI_API int32_t alien_ml_ffi_plan_sync_io(RtFfiState *handle, int32_t plan_id
     }
     return ffi_leave(RT_FFI_OK);
 sync_err:
-    if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing) {
-        (void)rt_cuda_sync(st);
-        (void)rt_plan_join_async_all(st);
+    {
+        bool sync_ok = true;
+        if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing) {
+            sync_ok = (rt_cuda_sync(st) == CUDA_SUCCESS) && rt_plan_join_async_all(st) && !st->poisoned;
+            if (!sync_ok) st->poisoned = true;
+        }
+        if (!caller_reuse && *out_n > 0) {
+            if (sync_ok && !st->poisoned) {
+                ffi_plan_free_owned_outs(st, out_handles, *out_n);
+            } else {
+                for (int32_t j = 0; j < *out_n; ++j) out_handles[j] = 0;
+            }
+        }
+        if (st->poisoned && rc != RT_FFI_E_POISONED) {
+            rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED sync in plan_sync_io failed");
+        }
     }
-    if (!caller_reuse && *out_n > 0) ffi_plan_free_owned_outs(st, out_handles, *out_n);
     *out_n = 0;
     return ffi_leave(rc);
 }
@@ -2859,6 +2905,34 @@ static void st_large_plan(void) {
             st_check(alien_ml_ffi_download_f32(st, outs[RT_PLAN_MAX_IO - 1], &y, 1, &got) == RT_FFI_OK &&
                          got == 1 && y == x,
                      "read the final large-plan output");
+            for (int i = 0; i < RT_PLAN_MAX_IO; ++i)
+                st_check(alien_ml_ffi_free(st, outs[i]) == RT_FFI_OK, "free large-plan run output");
+            /* Exercise plan_run_handles and plan_sync_io at full RT_PLAN_MAX_IO (4096) with static scratch. */
+            int64_t *ins_s = calloc(RT_PLAN_MAX_IO, sizeof(*ins_s));
+            int64_t *outs_s = calloc(RT_PLAN_MAX_IO, sizeof(*outs_s));
+            st_check(ins_s && outs_s, "large plan signed handle arrays");
+            if (ins_s && outs_s) {
+                for (int i = 0; i < RT_PLAN_MAX_IO; ++i) ins_s[i] = (int64_t)h;
+                int32_t nh = 0, ns = 0;
+                st_check(alien_ml_ffi_plan_run_handles(st, (int32_t)pid, ins_s, RT_PLAN_MAX_IO,
+                                                       outs_s, RT_PLAN_MAX_IO, &nh, 0u) == RT_FFI_OK &&
+                             nh == RT_PLAN_MAX_IO,
+                         "plan_run_handles at 4096 inputs and 4096 outputs");
+                for (int i = 0; i < nh; ++i)
+                    st_check(alien_ml_ffi_free(st, (uint64_t)outs_s[i]) == RT_FFI_OK, "free handles output");
+                st_check(alien_ml_ffi_plan_sync_io(st, (int32_t)pid, ins_s, NULL, NULL, RT_PLAN_MAX_IO,
+                                                   outs_s, NULL, NULL, NULL, RT_PLAN_MAX_IO, &ns, 0u) == RT_FFI_OK &&
+                             ns == RT_PLAN_MAX_IO,
+                         "plan_sync_io at 4096 inputs and 4096 outputs");
+                y = 0.0f;
+                st_check(alien_ml_ffi_download_f32(st, (uint64_t)outs_s[RT_PLAN_MAX_IO - 1], &y, 1, &got) == RT_FFI_OK &&
+                             got == 1 && y == x,
+                         "read final 4096-IO plan_sync_io output");
+                for (int i = 0; i < ns; ++i)
+                    st_check(alien_ml_ffi_free(st, (uint64_t)outs_s[i]) == RT_FFI_OK, "free sync_io output");
+            }
+            free(outs_s);
+            free(ins_s);
         } else {
             st_check(false, "create the large plan and upload its input tensor");
         }
@@ -4293,6 +4367,99 @@ static void st_cuda_mock(void) {
         bool maybe4 = rt_st != NULL && rt_st->plan_async_maybe;
         ffi_unlock();
         st_check(!pend4 && !maybe4, "CR12-W4 rpc joins pending async plan and clears plan_async_maybe");
+        /* R167: plan_sync_io with CUDA H2D must join a pending async replay before overwriting inputs. */
+        st_check(alien_ml_ffi_plan_sync_io(st, (int32_t)pid, ins, NULL, NULL, 2, outs, optrs, ocaps, onbs, 1,
+                                           &nout, RT_FFI_PLAN_REUSE_OUTS | RT_FFI_PLAN_ASYNC) == RT_FFI_OK &&
+                     nout == 1,
+                 "R167 seed async plan replay before sync_io H2D");
+        const void *in_ptrs_h2d[2] = {va, NULL};
+        uint64_t in_nbs_h2d[2] = {sizeof(va), 0};
+        st_check(alien_ml_ffi_plan_sync_io(st, (int32_t)pid, ins, in_ptrs_h2d, in_nbs_h2d, 2, outs, NULL, NULL, NULL, 1,
+                                           &nout, RT_FFI_PLAN_REUSE_OUTS | RT_FFI_PLAN_ASYNC) == RT_FFI_OK &&
+                     nout == 1,
+                 "R167 plan_sync_io H2D joins prior async replay before overwrite");
+        ffi_lock();
+        bool pend5 = pl != NULL && pl->cg_async_pending;
+        bool maybe5 = rt_st != NULL && rt_st->plan_async_maybe;
+        ffi_unlock();
+        st_check(!pend5 && !maybe5, "R167 plan_sync_io H2D cleared prior async pending state");
+        /* R167: ALIEN_ML_PLAN_CG_PATCH_RELEASE=0 must be honored by ffi_plan_run_resolved_locked. */
+        setenv("ALIEN_ML_PLAN_CG_PATCH_RELEASE", "0", 1);
+        st_check(alien_ml_ffi_plan_run_handles(st, (int32_t)pid, ins, 2, outs, 1, &nout,
+                                               RT_FFI_PLAN_CG_PATCH | RT_FFI_PLAN_REUSE_OUTS) == RT_FFI_OK,
+                 "R167 plan_run_handles CG_PATCH with RELEASE=0");
+        ffi_lock();
+        bool rel_off = pl != NULL && pl->cg_patch_enable && !pl->cg_patch_release;
+        ffi_unlock();
+        unsetenv("ALIEN_ML_PLAN_CG_PATCH_RELEASE");
+        st_check(rel_off, "R167 CG_PATCH honors ALIEN_ML_PLAN_CG_PATCH_RELEASE=0");
+        /* R167: Dynamic smem opt-in, static+dynamic bounds, exact PLAN_CREATE error codes, no side effects. */
+        {
+            static const char MOCK_SMEM_PTX[] =
+                ".version 7.0\n.target sm_80\n.address_size 64\n"
+                ".visible .entry r167_smem_k(.param .u64 p0, .param .s64 n0) { ret; }\n";
+            int32_t kid0 = 0, kid1 = 0;
+            st_check(alien_ml_dlpack_load_ptx(st, "r167_smem_k", 32, 1, 1, 0,
+                                              MOCK_SMEM_PTX, sizeof(MOCK_SMEM_PTX) - 1, &kid0) == RT_FFI_OK &&
+                         kid0 > 0,
+                     "R167 load PTX kernel (0 static smem)");
+            char kcmd[512], kresp[512];
+            uint64_t kn = 0;
+            /* Failed PLAN_CREATE (op 0 smem=131072, op 1 invalid) must not mutate configured_max_dyn_smem. */
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 2;"
+                     "KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:p:0 smem=131072;BAD_OP_SYNTAX",
+                     kid0);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_PARSE") != NULL,
+                     "R167 failed PLAN_CREATE after smem op returns ERR_PARSE");
+            ffi_lock();
+            uint32_t cfg_after_fail = (rt_st && kid0 > 0) ? rt_st->kernels[kid0].configured_max_dyn_smem : 999u;
+            ffi_unlock();
+            st_check(cfg_after_fail == 0u, "R167 failed PLAN_CREATE does not mutate configured_max_dyn_smem");
+            /* PLAN_CREATE with smem > optin (166913) returns exact ERR_BAD_ARG (not ERR_PARSE). */
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;"
+                     "KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:p:0 smem=166913",
+                     kid0);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_BAD_ARG") != NULL,
+                     "R167 PLAN_CREATE smem > optin returns ERR_BAD_ARG");
+            /* Valid opt-in smem=131072 in eager KERNEL_LAUNCH configures and caches attribute. */
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:%" PRIu64 " smem=131072", kid0, ha);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK && strncmp(kresp, "OK ", 3) == 0,
+                     "R167 eager KERNEL_LAUNCH smem=131072 succeeds under mock optin");
+            ffi_lock();
+            uint32_t cfg_ok = (rt_st && kid0 > 0) ? rt_st->kernels[kid0].configured_max_dyn_smem : 0u;
+            ffi_unlock();
+            st_check(cfg_ok == 131072u, "R167 configured_max_dyn_smem cached at 131072");
+            /* Malformed smem tokens rejected with ERR_PARSE without poisoning. */
+            const char *bad_smem[4] = {"smem=", "smem=-1", "smem=+64", "smem=4294967296"};
+            for (int bi = 0; bi < 4; ++bi) {
+                snprintf(kcmd, sizeof(kcmd),
+                         "V1 1 KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:%" PRIu64 " %s", kid0, ha, bad_smem[bi]);
+                st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                             strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_PARSE") != NULL,
+                         "R167 malformed smem token rejected with ERR_PARSE");
+            }
+            /* Static smem (32768) + dynamic smem: 134145 > 166912 rejected, 134144 <= 166912 accepted. */
+            setenv("ALIEN_ML_MOCK_STATIC_SMEM", "32768", 1);
+            st_check(alien_ml_dlpack_load_ptx(st, "r167_smem_k", 32, 1, 1, 32768,
+                                              MOCK_SMEM_PTX, sizeof(MOCK_SMEM_PTX) - 1, &kid1) == RT_FFI_OK &&
+                         kid1 > 0,
+                     "R167 load PTX kernel with 32768 static smem");
+            unsetenv("ALIEN_ML_MOCK_STATIC_SMEM");
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:%" PRIu64 " smem=134145", kid1, ha);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_BAD_ARG") != NULL,
+                     "R167 static+dynamic smem > optin rejected with ERR_BAD_ARG");
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:%" PRIu64 " smem=134144", kid1, ha);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK && strncmp(kresp, "OK ", 3) == 0,
+                     "R167 static+dynamic smem == optin accepted");
+        }
         st_check(alien_ml_ffi_free(st, ha) == RT_FFI_OK && alien_ml_ffi_free(st, hb) == RT_FFI_OK &&
                      alien_ml_ffi_free(st, ho) == RT_FFI_OK,
                  "CR12-W4 mock free inputs/output");

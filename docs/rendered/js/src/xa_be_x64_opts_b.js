@@ -1180,6 +1180,7 @@ function xaBeX64RcsDefMask(ins, lblToBid) {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 68n:
     {
       return 5n;
@@ -1424,6 +1425,7 @@ function xaBeX64RcsSubstIns(ins, remapM) {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 67n:
     case 138n:
     case 207n:
@@ -4386,6 +4388,7 @@ function xaBeX64CrfAnySpbpP(args, op, p) {
             case 64n:
             case 65n:
             case 66n:
+            case 238n:
             case 67n:
             case 137n:
             case 138n:
@@ -4569,6 +4572,7 @@ function xaBeX64CrfArgsCsMask(args, op, p, mask) {
         case 64n:
         case 65n:
         case 66n:
+        case 238n:
         case 67n:
         case 137n:
         case 138n:

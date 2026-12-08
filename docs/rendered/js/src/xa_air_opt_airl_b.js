@@ -4441,7 +4441,7 @@ function xaAirOptLFn(fn0) {
       ? xaAirOptLFnCore(f1)
       : f1
   );
-  return xaAirWproofLCheck(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2))))));
+  return xaAirWproofLCheck(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))))));
 }
 
 /**
@@ -4450,7 +4450,7 @@ function xaAirOptLFn(fn0) {
  * reduction folds the branches they decide.
  */
 function xaAirOptLFnCore(fn0) {
-  const fn = xaAirOptLDomPropFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0))));
+  const fn = xaAirOptLDomPropFn(xaAirOptKdFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0)))));
   const blocks0 = xaAirFnBlocks(fn);
   const valtbl0 = xaAirFnValtbl(fn);
   const blkidx0 = xaAirFnBlkidx(fn);
@@ -4587,7 +4587,8 @@ function xaAirOptLMod(lmod) {
   if ((!(pairp(lmod) && al_eq(head(lmod), sym("air-mod"))))) {
     return xaAirErr("xa-air-opt-l-mod: expected air-mod record");
   } else {
-    const fns1 = xaAirOptLFnsLoop(xaAirModFuncs(lmod), null);
+    const fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod));
+    const fns1 = xaAirOptLFnsLoop(fns0, null);
     const privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged");
     const fns = xaAirLFixEffectsOpts(fns1, privP);
     return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)));

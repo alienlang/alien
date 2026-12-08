@@ -1569,6 +1569,30 @@ function xaAirOptLSrBinopBits(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, n
     const ntag0 = (al_truthy(isT0) ? mapPut(tag0M, d0, true) : tag0M);
     const ndef = mapPut(defM, d0, [sym("shl"), xOp, k]);
     return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, ntag0, ci64M, cb1M, notB1M, ndef, subst, ext1, tmpId, xaAirOptLSrAcc(insts, i, nins, acc, chg, true), true);
+  } else if ((!(xaAirOptLMatchMulK(opstr, a0, a1, ca, cb, defM, tag0M) === null))) {
+    return xaAirOptLSrMulK(
+      insts,
+      i,
+      n,
+      valtbl,
+      blocks,
+      tag0M,
+      ci64M,
+      cb1M,
+      notB1M,
+      defM,
+      subst,
+      ext1,
+      tmpId,
+      acc,
+      chg,
+      d0,
+      dsts,
+      facts,
+      isrc,
+      attrs,
+      xaAirOptLMatchMulK(opstr, a0, a1, ca, cb, defM, tag0M)
+    );
   } else if ((!(xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M) === null))) {
     const br = xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M);
     const bk = head(br);

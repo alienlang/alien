@@ -1715,61 +1715,56 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Lower signed/unsigned division and remainder with explicit zero-divisor trap (rt_div_zero)
 /// and signed INT64_MIN / -1 overflow guard so x86-64 idiv never raises #DE.
-[[nodiscard]] AlVal xa_be_x64_emit_divrem(auto opstr, auto d0_ty, auto dst_xloc, auto op_a, auto op_b, auto loc_map, auto vmap, auto fr, auto data_map, auto st) {
+/// Signed/unsigned div/rem (`l.sdiv`/`l.udiv`/`l.srem`/`l.urem`) with div-by-zero trap (skipped when `(attr nz t)`),
+/// 32-bit `div r32` fast path when `(attr u32 t)` proves operands in `[0, 2^32-1]`, and INT64_MIN/-1 guard
+/// (skipped when numerator is a known non-INT64_MIN immediate).
+[[nodiscard]] AlVal xa_be_x64_emit_divrem(auto opstr, auto d0_ty, auto dst_xloc, auto op_a, auto op_b, auto attrs, auto loc_map, auto vmap, auto fr, auto data_map, auto st) {
   const auto signed_p = (al_equal(opstr, "l.sdiv") || al_equal(opstr, "l.srem"));
   const auto rem_p = (al_equal(opstr, "l.srem") || al_equal(opstr, "l.urem"));
+  const auto nz_p = xa_be_x64_attr_flag_p(attrs, "nz");
   const auto wty = al_str(d0_ty);
-  const auto lz_r = xa_be_x64_new_lbl(".Ldivz_", st);
-  const auto ldivz = al_head(lz_r);
-  const auto st1 = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = al_tail(lz_r);
+  const auto u32_p = al_and(
+    (!al_truthy(signed_p)),
+    [&]() -> AlVal {
+      return al_and(
+        (!al_truthy(rem_p)),
+        [&]() -> AlVal {
+          return al_and(al_equal(wty, "i64"), [&]() -> AlVal { return xa_be_x64_attr_flag_p(attrs, "u32"); });
+        }
+      );
+    }
+  );
+  const auto st0 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = st;
     [[maybe_unused]] const auto _x_th_2 = xa_be_x64_load_op_gpr(op_b, int64_t{11}, loc_map, vmap, fr, nullptr, data_map, _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_be_x64_load_op_gpr(op_a, int64_t{0}, loc_map, vmap, fr, nullptr, data_map, _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = xa_be_x64_wrap_reg_width(int64_t{11}, wty, signed_p, _x_th_3);
-    [[maybe_unused]] const auto _x_th_5 = xa_be_x64_wrap_reg_width(int64_t{0}, wty, signed_p, _x_th_4);
-    [[maybe_unused]] const auto _x_th_6 = xa_be_x64_emit(al_list(int64_t{28}, int64_t{11}, int64_t{11}), _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = xa_be_x64_emit(al_list(int64_t{5}, "e", ldivz), _x_th_6);
-    [[maybe_unused]] const auto _x_th_8 = xa_be_x64_emit_cold(al_list(int64_t{0}, ldivz), _x_th_7);
-    return xa_be_x64_emit_trap_call_cold("rt_div_zero", fr, _x_th_8);
+    return xa_be_x64_wrap_reg_width(int64_t{0}, wty, signed_p, _x_th_4);
+  }();
+  const auto st1 = [&]() -> AlVal {
+    if (al_truthy(nz_p)) {
+      return st0;
+    } else {
+      const auto lz_r = xa_be_x64_new_lbl(".Ldivz_", st0);
+      const auto ldivz = al_head(lz_r);
+      [[maybe_unused]] const auto _x_th_1 = al_tail(lz_r);
+      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{28}, int64_t{11}, int64_t{11}), _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{5}, "e", ldivz), _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = xa_be_x64_emit_cold(al_list(int64_t{0}, ldivz), _x_th_3);
+      return xa_be_x64_emit_trap_call_cold("rt_div_zero", fr, _x_th_4);
+    }
   }();
   if (al_truthy(signed_p)) {
-    const auto l1 = xa_be_x64_new_lbl(".Ldivok_", st1);
-    const auto lok = al_head(l1);
-    const auto l2 = xa_be_x64_new_lbl(".Ldivdn_", al_tail(l1));
-    const auto ldn = al_head(l2);
-    const auto res_r = (al_truthy(rem_p) ? int64_t{2} : int64_t{0});
-    const auto st2 = [&]() -> AlVal {
-      [[maybe_unused]] const auto _x_th_1 = al_tail(l2);
-      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{10}, int64_t{11}, int64_t{-1}), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{5}, "ne", lok), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = xa_be_x64_emit(
-        al_list(int64_t{4}, int64_t{2}, int64_t{-9223372036854775807LL-1}),
-        _x_th_3
-      );
-      [[maybe_unused]] const auto _x_th_5 = xa_be_x64_emit(al_list(int64_t{22}, int64_t{0}, int64_t{2}), _x_th_4);
-      [[maybe_unused]] const auto _x_th_6 = xa_be_x64_emit(al_list(int64_t{5}, "ne", lok), _x_th_5);
-      [[maybe_unused]] const auto _x_th_7 = xa_be_x64_emit(
-        al_list(
-          int64_t{4},
-          res_r,
-          (al_truthy(rem_p) ? int64_t{0} : int64_t{-9223372036854775807LL-1})
-        ),
-        _x_th_6
-      );
-      [[maybe_unused]] const auto _x_th_8 = xa_be_x64_emit(al_list(int64_t{7}, ldn), _x_th_7);
-      [[maybe_unused]] const auto _x_th_9 = xa_be_x64_emit(al_list(int64_t{0}, lok), _x_th_8);
-      [[maybe_unused]] const auto _x_th_10 = xa_be_x64_emit(al_list(int64_t{52}), _x_th_9);
-      [[maybe_unused]] const auto _x_th_11 = xa_be_x64_emit(al_list(int64_t{66}, int64_t{11}), _x_th_10);
-      [[maybe_unused]] const auto _x_th_12 = xa_be_x64_emit(al_list(int64_t{0}, ldn), _x_th_11);
-      return xa_be_x64_wrap_reg_width(res_r, wty, signed_p, _x_th_12);
-    }();
-    return xa_be_x64_store_gpr(dst_xloc, res_r, st2);
+    return xa_be_x64_emit_divrem_signed(rem_p, wty, dst_xloc, op_a, st1);
   } else {
     const auto res_r = (al_truthy(rem_p) ? int64_t{2} : int64_t{0});
     const auto st2 = [&]() -> AlVal {
       [[maybe_unused]] const auto _x_th_1 = st1;
-      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{27}, int64_t{2}, int64_t{2}), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{65}, int64_t{11}), _x_th_2);
+      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{163}, int64_t{2}, int64_t{2}), _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(
+        al_list((al_truthy(u32_p) ? int64_t{238} : int64_t{65}), int64_t{11}),
+        _x_th_2
+      );
       return xa_be_x64_wrap_reg_width(res_r, wty, true, _x_th_3);
     }();
     return xa_be_x64_store_gpr(dst_xloc, res_r, st2);
