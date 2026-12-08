@@ -885,12 +885,12 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 237) ||
+            (op > 238) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
             (op == 182)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..237: ", op.to_string())
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..238: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -1201,11 +1201,11 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid tzcnt-rr operands")
                     }
                 }
-                207 => {
+                207 | 238 => {
                     if ((alen == 2) && al_truthy(&(xav_reg_ok_p(xav_i1(ins))))) {
                         None
                     } else {
-                        concat(fn_name, "@", idx.to_string(), ": invalid bswap64 operand")
+                        concat(fn_name, "@", idx.to_string(), ": invalid unary reg operand in op ", op.to_string())
                     }
                 }
                 _ => {
@@ -2177,7 +2177,7 @@ fn xav_amir_nhr_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val,
         };
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 237) ||
+            (op > 238) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||

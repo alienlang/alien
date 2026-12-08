@@ -2166,13 +2166,13 @@
 ;; fails the operand pre-check (xav-a64-verify-fn rejects it then); `tgts` the labels its transfers and `adr-lbl`s name
 ;; and `scl` the static closure records its `adr-lbl`s name (xav-a64-addr-tgts), and the whole CFG is reused by
 ;; xav-a64-verify-fn instead of indexing the function twice.
-(def- xav-a64-x9-cfg (fe) -> list
+(def- xav-a64-x9-cfg (fe (strict-p bool)) -> list
   (if (not (and (pairp fe) (fx>= (xav-list-len fe) 5) (stringp (nth 0 fe)) (pairp (nth 4 fe))))
     nil
     (let* ((insts (nth 4 fe))
            (imap (apply vec insts))
            (n (vec-len imap)))
-      (if (not (equal (xav-a64-precheck-loop imap 0 n nil (nth 0 fe)) ""))
+      (if (not (equal (xav-a64-precheck-loop imap 0 n nil (nth 0 fe) strict-p) ""))
         nil
         (let* ((ix (xav-a64-index-loop insts 0 0 0 nil nil (map) (map)))
                (bmap (apply vec (nth 0 ix)))
@@ -2229,21 +2229,21 @@
 ;; walked while it is still cache-hot: (values cfgs env added), `cfgs` the `(name . cfg)` pairs (xav-a64-x9-cfg) of the
 ;; dump functions `fents`, `env` the function entries with every function found to read x9 on entry marked
 ;; (xav-a64-env-fn-p, as in xav-a64-env-round), and `added` the functions this round marked.
-(def xav-a64-env-cfgs (fents (env xai-str-set)) -> (values list xai-str-set xai-str-set)
-  (xav-a64-env-cfgs-loop (if (pairp fents) fents nil) nil env (map)))
+(def xav-a64-env-cfgs (fents (env xai-str-set) (strict-p bool)) -> (values list xai-str-set xai-str-set)
+  (xav-a64-env-cfgs-loop (if (pairp fents) fents nil) nil env (map) strict-p))
 
 ;; Loop of xav-a64-env-cfgs over the remaining entries `fents`.
-(def- xav-a64-env-cfgs-loop ((fents list) (cfgs list) (env xai-str-set) (added xai-str-set))
+(def- xav-a64-env-cfgs-loop ((fents list) (cfgs list) (env xai-str-set) (added xai-str-set) (strict-p bool))
   -> (values list xai-str-set xai-str-set)
   (if (not (pairp fents))
     (values cfgs env added)
     (let* ((fe (car fents))
            (nm (if (pairp fe) (car fe) nil))
-           (cfg (xav-a64-x9-cfg fe)))
+           (cfg (xav-a64-x9-cfg fe strict-p)))
       (if (and (pairp cfg) (stringp nm) (not (xav-a64-env-fn-p nm env))
                (xav-a64-x9-live-in-p cfg env (map) (fx+ (nth 2 cfg) 2)))
-        (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) (put env (cat "\n" nm) t) (put added nm t))
-        (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) env added)))))
+        (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) (put env (cat "\n" nm) t) (put added nm t) strict-p)
+        (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) env added strict-p)))))
 
 ;; Environment readers of an AArch64 dump with no verified producer (xav-env-ungrounded over the liveness CFGs `cfgs`,
 ;; whose targets are the labels each function transfers to or takes the address of; `env` the x9 readers of

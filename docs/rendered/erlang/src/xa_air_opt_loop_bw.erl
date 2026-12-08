@@ -4497,7 +4497,12 @@ xa_air_opt_kd_step_inst(Ins, Valtbl, St) ->
                 (Opstr =:= "l.gt") orelse
                 (Opstr =:= "l.ge") orelse
                 (Opstr =:= "l.eq") orelse
-                (Opstr =:= "l.ne"))) of
+                (Opstr =:= "l.ne")) andalso
+            al_truthy(begin
+                T0 = al_str(xa_air_v_op_type(al_nth(0, Args), Valtbl)),
+                T1 = al_str(xa_air_v_op_type(al_nth(1, Args), Valtbl)),
+                (((T0 =:= "i64") orelse (T0 =:= "val")) andalso ((T1 =:= "i64") orelse (T1 =:= "val")))
+            end)) of
             true -> A0 = al_nth(0, Args),
             A1 = al_nth(1, Args),
             Ra = xa_air_opt_kd_opnd(A0, LocRng),
@@ -5698,8 +5703,11 @@ xa_air_opt_lh_count_insts(Insts, I, N, CntM, Ks) ->
         false ->
             Ins = al_at(Insts, I),
             Op = al_str(xa_air_inst_op(Ins)),
+            Dsts = xa_air_inst_dsts(Ins),
             Args = xa_air_inst_args(Ins),
             case (al_truthy(xa_air_opt_lh_op_ok_p(Op)) andalso
+                (is_list(Dsts) andalso Dsts =/= []) andalso
+                (al_str(xa_air_v_dst_type(al_car(Dsts))) =:= "i64") andalso
                 (is_list(Args) andalso Args =/= []) andalso
                 al_pairp(al_cdr(Args)) andalso
                 (not ((Op =:= "l.add") andalso (al_nth(1, Args) =:= ['imm-i', 0]))) andalso
@@ -5788,10 +5796,13 @@ xa_air_opt_lh_rw_insts(Insts, I, N, Km, Acc, Chg) ->
         false ->
             Ins = al_at(Insts, I),
             Op = al_str(xa_air_inst_op(Ins)),
+            Dsts = xa_air_inst_dsts(Ins),
             Args = xa_air_inst_args(Ins),
             Hit = case al_truthy(xa_air_opt_lh_op_ok_p(Op)) of
                 true ->
-                    ((is_list(Args) andalso Args =/= []) andalso
+                    ((is_list(Dsts) andalso Dsts =/= []) andalso
+                        (al_str(xa_air_v_dst_type(al_car(Dsts))) =:= "i64") andalso
+                        (is_list(Args) andalso Args =/= []) andalso
                         al_pairp(al_cdr(Args)) andalso
                         (not ((Op =:= "l.add") andalso (al_nth(1, Args) =:= ['imm-i', 0]))) andalso
                         (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') andalso

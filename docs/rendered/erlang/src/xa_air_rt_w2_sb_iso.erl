@@ -763,8 +763,40 @@ xa_air_rt_w2s_guard_part_05() ->
                                 'if',
                                 ['!=', [call, "rt_w2s_large_old_p", sz], 0],
                                 [
-                                    'let',
-                                    [[sbm, i64, ['tc-load', sandbox]]],
+                                    'let*',
+                                    [
+                                        [sbm, i64, ['tc-load', sandbox]],
+                                        [ac, i64, [load, i64, ['i64->ptr', ['+', tc, 122992]], 0]],
+                                        [nsz0, i64, ['tc-load', 'nursery-size']]
+                                    ],
+                                    [
+                                        'if',
+                                        [
+                                            'and',
+                                            ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
+                                            ['!=', ac, 0],
+                                            ['u<', nsz0, ac],
+                                            ['u<=', sz, 131072],
+                                            ['u<=', [shl, sz, 1], ac],
+                                            ['==', [load, i64, ['i64->ptr', ['+', tc, 122904]], 0], 0],
+                                            ['or', ['==', sbm, 0], ['==', sbm, 3]]
+                                        ],
+                                        [
+                                            progn,
+                                            [store, i64, ['i64->ptr', ['+', tc, 123000]], 0, sz],
+                                            ['call-void', "rt_gc_entry"],
+                                            [store, i64, ['i64->ptr', ['+', tc, 123000]], 0, 0],
+                                            [
+                                                'let*',
+                                                [[cg, i64, ['hp-get']], [lg, i64, ['hl-get']], [ng, i64, ['+', cg, sz]]],
+                                                [
+                                                    'if',
+                                                    ['and', ['u>=', ng, cg], ['u<=', ng, lg], ['u<=', sz, [shr, ['tc-load', 'nursery-size'], 1]]],
+                                                    [progn, ['hp-set', ng], [ret, cg]]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
                                     ['if', ['==', sbm, 2], [store, i64, ['i64->ptr', tc], 408, ['hp-get']]],
                                     [
                                         'let',

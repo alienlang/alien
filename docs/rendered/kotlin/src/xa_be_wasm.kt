@@ -5281,7 +5281,7 @@ fun xaBeWasmCompileMod(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, data
     val impR = xaBeWasmImportTypes(imports, mc5, null)
     val mc6 = impR.second
     val imagePages = mmapBase / 65536L
-    val mplan = xaBeWasmMemPlan(imagePages, wasi, mc6)
+    val mplan = xaBeWasmMemPlan(imagePages, wasi, imports, mc6)
     val initPages = nth(0L, mplan)
     val maxPages = nth(1L, mplan)
     val impMem = nth(2L, mplan)

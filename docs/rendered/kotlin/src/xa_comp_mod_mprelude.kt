@@ -3573,16 +3573,16 @@ fun xaW13StBeChecks(bad: Any?): Any? {
             pairp(xaBeX64ChkOneInst(listOf(223L, 0L, 1L, 3L, 4L), 0L, null)) &&
             pairp(xaBeX64ChkOneInst(Pair(225L, Pair(0L, 1L)), 0L, null)) &&
             pairp(xaBeX64ChkOneInst(listOf(226L, 0L, 1L, 1L), 0L, null)) &&
-            pairp(xaBeX64ChkOneInst(listOf(227L, 0L, 1L), 0L, null))) {
+            pairp(xaBeX64ChkOneInst(listOf(999L, 0L, 1L), 0L, null))) {
             b2
         } else {
             Pair("mir-shapes", b2)
         }
     }
     val b4 = run {
-        if (xaW13StRaisesP({ xaInstSize(listOf(227L, 0L, 1L), 0L) }, "Unknown x86-64 MIR opcode: 227") != null &&
+        if (xaW13StRaisesP({ xaInstSize(listOf(999L, 0L, 1L), 0L) }, "Unknown x86-64 MIR opcode: 999") != null &&
             xaW13StRaisesP(
-                { xaEncInstRaw(listOf(227L, 0L, 1L, 0L), 0L, emptyMap(), null) },
+                { xaEncInstRaw(listOf(999L, 0L, 1L, 0L), 0L, emptyMap(), null) },
                 "Unknown x86-64 MIR opcode"
             ) != null &&
             xaW13StRaisesP(
@@ -3593,7 +3593,7 @@ fun xaW13StBeChecks(bad: Any?): Any? {
                 { xaEncInstRaw(listOf(-1L, 0L), 0L, emptyMap(), null) },
                 "Unknown x86-64 MIR opcode"
             ) != null &&
-            xaW13StRaisesP({ xaGasInst(listOf(227L, 0L, 1L, 2L)) }, "Unknown x86-64 MIR opcode") != null &&
+            xaW13StRaisesP({ xaGasInst(listOf(999L, 0L, 1L, 2L)) }, "Unknown x86-64 MIR opcode") != null &&
             xaInstSize(listOf(66L, 1L), 0L) == 3L &&
             xaEncChunksLen(xaEncInstRaw(listOf(66L, 1L), 0L, emptyMap(), null), 0L) == 3L &&
             xaGasInst(listOf(37L, 1L, 2L)) == "  imul rcx, rdx\n") {

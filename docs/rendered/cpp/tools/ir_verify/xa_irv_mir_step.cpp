@@ -5588,7 +5588,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Analysis 0 (shape) fused with the label pre-passes in ONE traversal of the instruction stream `insts` of function
 /// `fname` (each pass over the parsed dump is memory-bound, so one walk replaces four): every IR instruction must be a
-/// proper list headed by a fixnum opcode in 0..237, checked before any later pass reads an operand, so a malformed dump
+/// proper list headed by a fixnum opcode in 0..238, checked before any later pass reads an operand, so a malformed dump
 /// (empty instruction, non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of
 /// crashing. Each label `(0 lbl)` joins the dump's code labels `code-lbls`, the label owners `owners` (a string or
 /// numeric label some function already defines, in its stream or as a metadata jump table, is `dup-err`, the first
@@ -5606,8 +5606,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
     if (!((alen > int64_t{0}) &&
       al_is_int(al_head(ins)) &&
       (al_head(ins) >= int64_t{0}) &&
-      (al_head(ins) <= int64_t{237}))) {
-      return std::make_tuple(al_cat(fname, "@", al_str(idx), ": malformed IR instruction (expected a proper list headed by an opcode 0..237): ", al_str(ins)), code_lbls, owners, dup_err, ll);
+      (al_head(ins) <= int64_t{238}))) {
+      return std::make_tuple(al_cat(fname, "@", al_str(idx), ": malformed IR instruction (expected a proper list headed by an opcode 0..238): ", al_str(ins)), code_lbls, owners, dup_err, ll);
     } else if ((!(al_eq(al_head(ins), int64_t{0}))) || (alen < int64_t{2})) {
       return xav_amir_pre_insts(
         al_tail(insts),

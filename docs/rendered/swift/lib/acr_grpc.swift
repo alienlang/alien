@@ -1153,13 +1153,11 @@ enum AcrGrpc {
                 let st2 = gsTrailersOnly(st1, sid, status1, message1, md)
                 return gsDrop((s1.remoteClosed != nil ? st2 : gsPush(st2, H2.acrH2FrameRstStream(sid, 0))), sid)
             } else {
-                return gsDrain(
-                    gsPut(
-                        st1,
-                        sid,
-                        gsstreamWithFinished(gsstreamWithTrailers(s1, Gc.statusPairs(status1, message1, md)), true)
-                    )
-                )
+                let in1 = s1.`in`
+                let nbuf = Gs.grpcBufSub(st1.bufBytes, s1.recvBytes)
+                let s2 = gsstreamWithRecvBytes(gsstreamWithIn(gsstreamWithFinished(gsstreamWithTrailers(s1, Gc.statusPairs(status1, message1, md)), true), GsInState(active: in1.active, buf: Gs.grpcInputEmpty(), msgs: Gs.mqEmpty(), err: nil, waiter: nil)), 0)
+                gsAckPull(in1.waiter, Gs.grpcrecverr(1, "stream closed"))
+                return gsDrain(gsPut(gsconnWithBufBytes(st1, nbuf), sid, s2))
             }
         }
     }
@@ -1928,18 +1926,21 @@ enum AcrGrpc {
         } else {
             let st0 = gsCreditConn(gsconnWithConnRecvWin(st, cwin), n)
             let ss = st0.streams
-            if (!(ss.index(forKey: sid) != nil) && gsIdleSidP(st0, sid)) {
+            let s0 = ss[sid, default: nil]
+            if (s0 == nil && gsIdleSidP(st0, sid)) {
                 return gsFatal(st0, 1, "DATA on idle stream")
-            } else if !(ss.index(forKey: sid) != nil) {
+            } else if s0 == nil {
                 return st0
-            } else if ss[sid].remoteClosed != nil {
+            } else if s0.remoteClosed != nil {
                 return gsReset(st0, sid, 5)
-            } else if (ss[sid].recvWin - n) < 0 {
+            } else if (s0.recvWin - n) < 0 {
                 return gsReset(st0, sid, 3)
-            } else if ss[sid].`in`.active != nil {
-                return gsOnDataStream(st0, sid, ss[sid], Gc.stripData(flags, payload), n, es, atNs)
+            } else if s0.finished != nil {
+                return gsPut(st0, sid, gsstreamWithRemoteClosed(gsstreamWithRecvWin(s0, s0.recvWin - n), es))
+            } else if s0.`in`.active != nil {
+                return gsOnDataStream(st0, sid, s0, Gc.stripData(flags, payload), n, es, atNs)
             } else {
-                let s = ss[sid]
+                let s = s0
                 let data = Gc.stripData(flags, payload)
                 let dlen = Int64(data.count)
                 let total = s.recvBytes + dlen
@@ -2224,7 +2225,11 @@ enum AcrGrpc {
                     if gsExpiredP(s, now) {
                         return gsExpire(st, sid, s)
                     } else if gsStalledP(s, now, gsIdleNs(st)) {
-                        return gsReject(st, sid, nil, 1, "request idle timeout")
+                        if s.respStarted != nil {
+                            return gsReset(st, sid, 8)
+                        } else {
+                            return gsReject(st, sid, nil, 1, "request idle timeout")
+                        }
                     } else {
                         return st
                     }
