@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 76 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 77 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -478,7 +478,50 @@ def xav_amir_step_regs_err(ins: list[Any], prev_ins, st: XaiAmirSt, l2b: XaiStrI
 # in its own save instruction (framed `[rbp-k]` store or compact `push`) or after it has been both saved and
 # written (`dirty == 1`), blocking dead-block push/pop and unsaved/pre-init `r12`/`r13` observation.
 # local
-def xav_amir_nhr_read_err(ins: list[Any], st: XaiAmirSt, fn_name: str, idx: int, meta_ngc, rt_tbls: list[Any], rmask: int, is_uncounted_cs_save: bool) -> str:
+def xav_amir_nhr_read_ok_p(ins: list[Any], prev_ins, op: int, r: int, framed: bool, rbp_saved: bool, meta_ngc: int, flags: int, fpm: XaiFpMap, soffs, is_uncounted_cs_save: bool) -> bool:
+    return al_or(
+        (al_bool(al_num_eq(xav_i3(ins), r)) if al_truthy(is_uncounted_cs_save) else None),
+        lambda: al_or(
+            (
+                (
+                    xav_amir_compact_push_cs_p(r, framed, rbp_saved, meta_ngc, flags, fpm, soffs, True)
+                    if al_num_eq(xav_i1(ins), r)
+                    else None
+                )
+                if al_num_eq(op, 18)
+                else None
+            ),
+            lambda: al_or(
+                (
+                    (xav_amir_nhr_saved_p(fpm, r) if al_num_eq(xav_i2(ins), r) else None)
+                    if al_num_eq(op, 140)
+                    else None
+                ),
+                lambda: al_or(
+                    (
+                        (xav_amir_nhr_saved_p(fpm, r) if al_num_eq(xav_i1(ins), r) else None)
+                        if al_truthy(xav_amir_setcc_zext_p(ins, prev_ins))
+                        else None
+                    ),
+                    lambda: (
+                        (
+                            al_bool((not al_truthy(xav_amir_nhr_reg_partial_p(fpm, r))))
+                            if al_truthy(xav_amir_nhr_reg_dirty_p(fpm, r))
+                            else None
+                        )
+                        if al_truthy(xav_amir_nhr_saved_p(fpm, r))
+                        else None
+                    )
+                )
+            )
+        )
+    )
+
+# Path-sensitive read guard for `r12`/`r13` inside `mir-nhr` functions: reading `r12` or `r13` is allowed ONLY
+# in its own save instruction, a saved `setcc` (`op 140`, writes bits 0..7 from flags) or its immediately following
+# same-block `movzx-rb` (`op 141`), or after it has been both saved and fully 64-bit written (`dirty == 1, partial == 0`).
+# local
+def xav_amir_nhr_read_err(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str, idx: int, meta_ngc, rt_tbls: list[Any], rmask: int, is_uncounted_cs_save: bool) -> str:
     if al_num_eq((rmask & 12288), 0):
         return ""
     else:
@@ -494,27 +537,11 @@ def xav_amir_nhr_read_err(ins: list[Any], st: XaiAmirSt, fn_name: str, idx: int,
             soffs = al_at(st, 7)
             bad12 = (
                 al_bool((not al_num_eq((rmask & 4096), 0))) and
-                (
-                    al_bool((not (al_truthy(is_uncounted_cs_save) and al_num_eq(xav_i3(ins), 12)))) and
-                    (
-                        al_bool((not (al_num_eq(op, 18) and
-                            al_num_eq(xav_i1(ins), 12) and
-                            al_truthy(xav_amir_compact_push_cs_p(12, framed, rbp_saved, meta_ngc, flags, fpm, soffs, True))))) and
-                        al_bool((not (al_truthy(xav_amir_nhr_saved_p(fpm, 12)) and al_truthy(xav_amir_nhr_reg_dirty_p(fpm, 12)))))
-                    )
-                )
+                al_bool((not al_truthy(xav_amir_nhr_read_ok_p(ins, prev_ins, op, 12, framed, rbp_saved, meta_ngc, flags, fpm, soffs, is_uncounted_cs_save))))
             )
             bad13 = (
                 al_bool((not al_num_eq((rmask & 8192), 0))) and
-                (
-                    al_bool((not (al_truthy(is_uncounted_cs_save) and al_num_eq(xav_i3(ins), 13)))) and
-                    (
-                        al_bool((not (al_num_eq(op, 18) and
-                            al_num_eq(xav_i1(ins), 13) and
-                            al_truthy(xav_amir_compact_push_cs_p(13, framed, rbp_saved, meta_ngc, flags, fpm, soffs, True))))) and
-                        al_bool((not (al_truthy(xav_amir_nhr_saved_p(fpm, 13)) and al_truthy(xav_amir_nhr_reg_dirty_p(fpm, 13)))))
-                    )
-                )
+                al_bool((not al_truthy(xav_amir_nhr_read_ok_p(ins, prev_ins, op, 13, framed, rbp_saved, meta_ngc, flags, fpm, soffs, is_uncounted_cs_save))))
             )
             if al_truthy(bad12):
                 return (fn_name + "@" + str(idx) + ": R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function")
@@ -558,7 +585,7 @@ def xav_amir_step_regs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
         else xav_amir_step_regs_err(ins, prev_ins, st, l2b, mkind, base, disp, width, be)
     )
     nhr_rerr = (
-        xav_amir_nhr_read_err(ins, st, fn_name, idx, meta_ngc, rt_tbls, rmask, is_uncounted_cs_save)
+        xav_amir_nhr_read_err(ins, prev_ins, st, fn_name, idx, meta_ngc, rt_tbls, rmask, is_uncounted_cs_save)
         if al_equal(rerr, "")
         else ""
     )
@@ -687,13 +714,20 @@ def xav_amir_nhr_step_cs(nhr_cs0: int, op: int, ins: list[Any], is_uncounted_cs_
         if al_num_eq(rm_dst, 13)
         else None
     )
-    c2 = ((c1 & (5 ^ -1)) if al_truthy(r12_pop) else ((c1 & (4 ^ -1)) if al_truthy(r12_rm) else ((c1 | 4) if (al_truthy(w12) and (not al_num_eq((c1 & 1), 0))) else c1)))
+    c2 = ((c1 & (21 ^ -1)) if al_truthy(r12_pop) else ((c1 & (20 ^ -1)) if al_truthy(r12_rm) else ((
+        (c1 | 20)
+        if (al_num_eq(op, 140) and (al_num_eq((c1 & 4), 0) or (not al_num_eq((c1 & 16), 0))))
+        else ((c1 | 4) & (16 ^ -1))
+    ) if (al_truthy(w12) and (not al_num_eq((c1 & 1), 0))) else c1)))
     if al_truthy(r13_pop):
-        return (c2 & (10 ^ -1))
+        return (c2 & (42 ^ -1))
     elif al_truthy(r13_rm):
-        return (c2 & (8 ^ -1))
+        return (c2 & (40 ^ -1))
     elif (al_truthy(w13) and (not al_num_eq((c2 & 2), 0))):
-        return (c2 | 8)
+        if (al_num_eq(op, 140) and (al_num_eq((c2 & 8), 0) or (not al_num_eq((c2 & 32), 0)))):
+            return (c2 | 40)
+        else:
+            return ((c2 | 8) & (32 ^ -1))
     else:
         return c2
 

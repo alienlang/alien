@@ -2162,7 +2162,7 @@ xa_gtyp_unify_uv_t2(T1, T2, Rem, Subst, N) ->
                 Rem,
                 xa_avl_put(
                     xa_gtyp_uv_key(al_nth(1, T2)),
-                    xa_gtrec_bind_widen(xa_sym_widen_elem(xa_gtyp_strip_vec_tp(T1)), Subst),
+                    xa_gtrec_bind_widen(xa_sym_widen_deep(xa_gtyp_strip_vec_tp(T1)), Subst),
                     Subst
                 ),
                 N

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 155 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2138,6 +2138,17 @@ export function xavAmirNhrRegDirtyP(fpm: XaiFpMap, r: bigint): boolean {
   );
 }
 
+/**
+ * True when `r` (`12` or `13`) only received a partial 8-bit `setcc` write before full initialization (bits 8..63
+ * may still hold the caller's raw nursery heap pointer; cleared by full 64-bit write, `(141 r)` zext, or restore).
+ */
+export function xavAmirNhrRegPartialP(fpm: XaiFpMap, r: bigint): boolean {
+  return (
+    al_bool((al_len(fpm) > 0n)) &&
+    al_bool((!((al_map_get_or(fpm, 39n, 0n) & ((r === 12n) ? 16n : 32n)) === 0n)))
+  );
+}
+
 /** True when `fpm` declares an `r12` or `r13` no-heap-regs save slot (`fpm` key 38) that has not yet been saved. */
 export function xavAmirNhrUnsavedDeclP(fpm: XaiFpMap): boolean {
   return (
@@ -2405,15 +2416,122 @@ export function xavAmirJtblMetaLocalP(jtbls: unknown, tlbl: unknown, l2b: unknow
  * frame are rejected by `xav-amir-st-merge` and `xav-amir-step-push-pop`. Returns `0` when absent or non-canonical.
  */
 // local
+function xavAmirIns2P(ins: unknown, op: bigint, a1: unknown): boolean {
+  return (
+    pairp(ins) &&
+    (
+      al_bool((head(ins) === op)) &&
+      (pairp(tail(ins)) && (al_equal(nth(1n, ins), a1) && al_bool((tail(tail(ins)) === null))))
+    )
+  );
+}
+
+/** Exact 3-element instruction predicate `(op a1 a2)` for canonical prologue guard matching. */
+// local
+function xavAmirIns3P(ins: unknown, op: bigint, a1: unknown, a2: unknown): boolean {
+  return (
+    pairp(ins) &&
+    (
+      al_bool((head(ins) === op)) &&
+      (
+        pairp(tail(ins)) &&
+        (
+          pairp(tail(tail(ins))) &&
+          (
+            al_equal(nth(1n, ins), a1) &&
+            (al_equal(nth(2n, ins), a2) && al_bool((tail(tail(tail(ins))) === null)))
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Drop leading `(0 lbl)` entry labels before inspecting the canonical entry guard and frame header. */
+// local
+function xavAmirNhrSkipLbls(insts: readonly unknown[]): readonly unknown[] {
+  if ((pairp(insts) && pairp(head(insts)) && (head(head(insts)) === 0n))) {
+    return xavAmirNhrSkipLbls(tail(insts));
+  } else {
+    return insts;
+  }
+}
+
+/** Skip at most one canonical `xa-be-x64-emit-stack-guard` sequence (fast <=4 KiB, large i32, or huge) at entry. */
+// local
+function xavAmirNhrSkipStackGuard(insts: readonly unknown[]): readonly unknown[] {
+  const n = xavListLen(insts);
+  if (((n >= 3n) &&
+    al_truthy(xavAmirIns3P(nth(0n, insts), 70n, 11n, 504n)) &&
+    al_truthy(xavAmirIns3P(nth(1n, insts), 22n, 4n, 11n)) &&
+    al_truthy(xavAmirIns3P(nth(2n, insts), 5n, "be", "rt_sb_stack_err")))) {
+    return tail(tail(tail(insts)));
+  } else if (((n >= 8n) &&
+    al_truthy(xavAmirIns3P(nth(0n, insts), 70n, 11n, 504n)) &&
+    al_truthy(xavAmirIns3P(nth(1n, insts), 28n, 11n, 11n)) &&
+    pairp(nth(2n, insts)) &&
+    (head(nth(2n, insts)) === 5n) &&
+    pairp(tail(nth(2n, insts))) &&
+    pairp(tail(tail(nth(2n, insts)))) &&
+    al_equal(nth(1n, nth(2n, insts)), "e") &&
+    stringp(nth(2n, nth(2n, insts))) &&
+    (tail(tail(tail(nth(2n, insts)))) === null) &&
+    pairp(nth(3n, insts)) &&
+    (head(nth(3n, insts)) === 11n) &&
+    pairp(tail(nth(3n, insts))) &&
+    pairp(tail(tail(nth(3n, insts)))) &&
+    al_equal(nth(1n, nth(3n, insts)), 11n) &&
+    al_truthy(fixnump(nth(2n, nth(3n, insts)))) &&
+    (nth(2n, nth(3n, insts)) > 4096n) &&
+    (tail(tail(tail(nth(3n, insts)))) === null) &&
+    al_truthy(xavAmirIns3P(nth(4n, insts), 5n, "b", "rt_sb_stack_err")) &&
+    al_truthy(xavAmirIns3P(nth(5n, insts), 22n, 4n, 11n)) &&
+    al_truthy(xavAmirIns3P(nth(6n, insts), 5n, "be", "rt_sb_stack_err")) &&
+    al_truthy(xavAmirIns2P(nth(7n, insts), 0n, nth(2n, nth(2n, insts)))))) {
+    return tail(tail(tail(tail(tail(tail(tail(tail(insts))))))));
+  } else if (((n >= 5n) &&
+    al_truthy(xavAmirIns3P(nth(0n, insts), 70n, 11n, 504n)) &&
+    al_truthy(xavAmirIns3P(nth(1n, insts), 28n, 11n, 11n)) &&
+    pairp(nth(2n, insts)) &&
+    (head(nth(2n, insts)) === 5n) &&
+    pairp(tail(nth(2n, insts))) &&
+    pairp(tail(tail(nth(2n, insts)))) &&
+    al_equal(nth(1n, nth(2n, insts)), "e") &&
+    stringp(nth(2n, nth(2n, insts))) &&
+    (tail(tail(tail(nth(2n, insts)))) === null) &&
+    al_truthy(xavAmirIns2P(nth(3n, insts), 7n, "rt_sb_stack_err")) &&
+    al_truthy(xavAmirIns2P(nth(4n, insts), 0n, nth(2n, nth(2n, insts)))))) {
+    return tail(tail(tail(tail(tail(insts)))));
+  } else {
+    return insts;
+  }
+}
+
+/** Skip at most one canonical `xa-be-x64-emit-sb-fuel` entry fuel tick sequence before `push rbp`. */
+// local
+function xavAmirNhrSkipSbFuel(insts: readonly unknown[]): readonly unknown[] {
+  if (((xavListLen(insts) >= 4n) &&
+    al_truthy(xavAmirIns3P(nth(0n, insts), 70n, 11n, 328n)) &&
+    al_truthy(xavAmirIns3P(nth(1n, insts), 12n, 11n, 1n)) &&
+    al_truthy(xavAmirIns3P(nth(2n, insts), 71n, 328n, 11n)) &&
+    al_truthy(xavAmirIns3P(nth(3n, insts), 5n, "l", "rt_sandbox_fuel_err")))) {
+    return tail(tail(tail(tail(insts))));
+  } else {
+    return insts;
+  }
+}
+
+/**
+ * Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, optional
+ * canonical entry stack/fuel guard, then `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
+ */
+// local
 function xavAmirNhrProHdr(insts: readonly unknown[]): bigint {
-  if ((!pairp(insts))) {
-    return 0n;
-  } else if ((pairp(head(insts)) && (head(head(insts)) === 0n))) {
-    return xavAmirNhrProHdr(tail(insts));
-  } else if ((pairp(tail(insts)) && pairp(tail(tail(insts))))) {
-    const i0 = head(insts);
-    const i1 = head(tail(insts));
-    const i2 = head(tail(tail(insts)));
+  const body = xavAmirNhrSkipSbFuel(xavAmirNhrSkipStackGuard(xavAmirNhrSkipLbls(insts)));
+  if ((pairp(body) && pairp(tail(body)) && pairp(tail(tail(body))))) {
+    const i0 = head(body);
+    const i1 = head(tail(body));
+    const i2 = head(tail(tail(body)));
     if ((pairp(i0) &&
       (head(i0) === 18n) &&
       pairp(tail(i0)) &&
