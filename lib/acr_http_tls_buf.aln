@@ -33,7 +33,7 @@
         ((not (stringp (cdr rd))) nil)
         ((fx= (len (cdr rd)) 0)
          (if (fx<= rem-empty 0)
-           nil
+           (let ((_ (tls/acr-tls-close (car rd)))) nil)
            (tls-read-chunk-loop (car rd) deadline-ns (fx- rem-empty 1))))
         (t (cons (car rd) (cdr rd))))))
 

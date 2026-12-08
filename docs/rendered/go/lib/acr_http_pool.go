@@ -1881,10 +1881,11 @@ func mergeSymMap(dst map[AlSym]string, src map[AlSym]string, ks []AlSym) map[AlS
 }
 
 // Merge caller TLS options with optional validated PSK ticket and ALPN override.
+// Single-use 'ephemeral-seed is stripped so pooled connections and retries always use fresh OS CSPRNG entropy.
 // local
 // !caps: !io
 func buildTlsOpts(base map[AlSym]string, override *map[AlSym]string, ticket string, alpn string) map[AlSym]string {
-	m0 := func() any { if (override == nil) { return base }; return mergeSymMap(base, override, mapKeys(override)) }()
+	m0 := alDel(func() any { if (override == nil) { return base }; return mergeSymMap(base, override, mapKeys(override)) }(), alSym("ephemeral-seed"))
 	m1 := func() any { if (alLen(alpn) > 0) { return alPut(m0, alSym("alpn"), alpn) }; return m0 }()
 	tkt := freshTicketOrEmpty(ticket)
 	if (alLen(tkt) > 0) {
@@ -2860,22 +2861,29 @@ func poolDispatch(pool HttpPool, scheme string, origin string, host string, auth
 // Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
 // !caps: (!io !fs-ro !actors !try)
 func httpPoolRequestOpts(pool HttpPool, scheme string, host string, port int64, method string, path string, headers map[string]string, body string, timeoutMs int64, tlsOverride *map[AlSym]string) *HttpPoolResp {
-	topts := buildTlsOpts(httppooloptsTlsOpts(httppoolOpts(pool)), tlsOverride, "", "")
-	return poolDispatch(
-		pool,
-		scheme,
-		originKeyFor(scheme, host, port, topts),
-		host,
-		"",
-		port,
-		method,
-		path,
-		headers,
-		body,
-		timeoutMs,
-		topts,
-		16777216,
-	)
+	base := httppooloptsTlsOpts(httppoolOpts(pool))
+	hasSeed := (alHas(base, alSym("ephemeral-seed")) ||
+		((!(tlsOverride == nil)) && alHas(tlsOverride, alSym("ephemeral-seed"))))
+	if (alTruthy(hasSeed) && (alEqual(scheme, "https") || alEqual(scheme, "h2"))) {
+		return nil
+	} else {
+		topts := buildTlsOpts(base, tlsOverride, "", "")
+		return poolDispatch(
+			pool,
+			scheme,
+			originKeyFor(scheme, host, port, topts),
+			host,
+			"",
+			port,
+			method,
+			path,
+			headers,
+			body,
+			timeoutMs,
+			topts,
+			16777216,
+		)
+	}
 }
 
 // Build a pinned dial target with no extra response cap (see HttpPoolDial for field semantics).
@@ -2912,6 +2920,9 @@ func httpPoolDialError(pool HttpPool, scheme string, d HttpPoolDial, port int64)
 		return "ERR_POOL_LIMIT"
 	} else if (alEqual(scheme, "http") || alEqual(scheme, "h2c")) {
 		return ""
+	} else if (alHas(httppooloptsTlsOpts(httppoolOpts(pool)), alSym("ephemeral-seed")) ||
+		alHas(httppooldialTlsOpts(d), alSym("ephemeral-seed"))) {
+		return "ERR_POOL_TLS_SEED"
 	} else if ((alAt(httppooldialAuthority(d), 0) == 91) ||
 		(!(alEqual(alMapGetOr(to_2, alSym("sni"), ah), ah)))) {
 		return "ERR_POOL_SNI"

@@ -113,6 +113,7 @@ func tlsReadChunkLoop(conn tls.Tlsconnection, deadlineNs int64, remEmpty int64) 
 			return nil
 		} else if (alLen(alTail(rd)) == 0) {
 			if (remEmpty <= 0) {
+				_ = tls.acrTlsClose(alHead(rd))
 				return nil
 			} else {
 				return tlsReadChunkLoop(alHead(rd), deadlineNs, alWrap((remEmpty - 1)))

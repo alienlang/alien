@@ -172,6 +172,25 @@
   (def- tls-opts-from-pin ((pinned-tls-pub str)) -> (map sym str)
     (if (fx= (len pinned-tls-pub) 32) (map 'pin pinned-tls-pub) (map)))
 
+  ;; True when tls-opts carries mTLS client identity material that must never cross origins on redirect.
+  (def- tls-opts-has-client-cred? ((opts (map sym str))) -> bool
+    (or (fx> (len (get-or opts 'client-cert-pem "")) 0)
+        (fx> (len (get-or opts 'client-key-pem "")) 0)
+        (fx> (len (get-or opts 'client-cert-der "")) 0)
+        (fx> (len (get-or opts 'client-key "")) 0)))
+
+  ;; Strip single-use 'ephemeral-seed and 'session-ticket before any redirect hop.
+  (def- tls-opts-for-redirect ((opts (map sym str))) -> (map sym str)
+    (del (del opts 'ephemeral-seed) 'session-ticket))
+
+  ;; Scope HTTPS HTTP-cache entries by the active TLS trust policy so cache hits/304 cannot cross pins or CA bundles.
+  (def- tls-cache-accept ((sid i64) (acc str) (opts (map sym str))) -> str
+    (if (not (= sid (vs/SCHEME-HTTPS)))
+      acc
+      (let ((tag (sha256 (cat (get-or opts 'pin "") "\0" (get-or opts 'ca-pem "") "\0"
+                              (get-or opts 'client-cert-pem "") "\0" (get-or opts 'client-cert-der "")))))
+        (cat acc "|tls:" tag))))
+
   ;; Perform one IP-pinned HTTP/HTTPS fetch hop, recursively following validated redirects (<= 5 hops).
   ;; Uses ACR Wave 13E `hc/https-fetch-dial-impl` (dial-ip + explicit SNI + pin/ca-pem trust) on HTTPS.
   (def- fetch-hop-loop-tls ((su u/SafeUrl) (hdr-pairs (list (pair str str))) (hops i64)
@@ -223,9 +242,11 @@
                               (res/Err "ERR_CAP_SSE_REDIRECT: SSE redirect denied by origin/capability policy"))
                              ((and (not same?) has-pin?)
                               (res/Err "ERR_TLS_PIN: cross-origin redirect or scheme downgrade refused under single-origin TLS pin"))
+                             ((and (not same?) (tls-opts-has-client-cred? tls-opts))
+                              (res/Err "ERR_TLS_MTLS: cross-origin redirect refused under mTLS client credentials"))
                              ((and (= sid (vs/SCHEME-HTTPS)) (not (= (u/safeurl-scheme-id next-su) (vs/SCHEME-HTTPS))) has-pin?)
                               (res/Err "ERR_TLS_PIN: HTTPS->HTTP downgrade refused under TLS pin"))
-                             (t (fetch-hop-loop-tls next-su hdrs1 (+ hops 1) upol lims tls-opts timeout-ms
+                             (t (fetch-hop-loop-tls next-su hdrs1 (+ hops 1) upol lims (tls-opts-for-redirect tls-opts) timeout-ms
                                   check-sse? cap-mask tab-orig allow-origs))))))))
                    (let* ((enc (get-or nhdrs "content-encoding" ""))
                           (ct (get-or nhdrs "content-type" "application/octet-stream"))
@@ -261,17 +282,22 @@
     (match (u/sec-url-parse raw-url upol)
       ((res/Err e) (res/Err e))
       ((res/Ok su)
-       (if (= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG))
-         (res/Err "ERR_SCHEME: data: URLs forbidden for top-level navigation")
-         (let* ((acc (live-accept-header))
-                (canon (u/safeurl-canonical su))
-                (hit (nc/http-cache-lookup cache top-origin canon acc now-ms)))
-           (if (not (null hit))
-             (let ((resp (make-livefetchresp canon (u/safeurl-origin su) (nc/cacheentry-status hit)
-                           (nc/cacheentry-content-type hit) (nc/cacheentry-body hit)
-                           (sha256 (nc/cacheentry-body hit)) 0 "cache" (map))))
-               (res/Ok (make-cachedfetchoutcome resp cache jar t)))
-             (let* ((cond-h (nc/http-cache-conditional-headers cache top-origin canon acc))
+       (cond
+         ((= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG))
+          (res/Err "ERR_SCHEME: data: URLs forbidden for top-level navigation"))
+         ((and (= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS)) (not (fx= (len pinned-tls-pub) 32)))
+          (res/Err "ERR_TLS_PIN: HTTPS live fetch requires 32-byte 'pin or 'ca-pem (insecure-skip-verify forbidden)"))
+         (t
+          (let* ((acc (live-accept-header))
+                 (cache-acc (tls-cache-accept (u/safeurl-scheme-id su) acc (tls-opts-from-pin pinned-tls-pub)))
+                 (canon (u/safeurl-canonical su))
+                 (hit (nc/http-cache-lookup cache top-origin canon cache-acc now-ms)))
+            (if (not (null hit))
+              (let ((resp (make-livefetchresp canon (u/safeurl-origin su) (nc/cacheentry-status hit)
+                            (nc/cacheentry-content-type hit) (nc/cacheentry-body hit)
+                            (sha256 (nc/cacheentry-body hit)) 0 "cache" (map))))
+                (res/Ok (make-cachedfetchoutcome resp cache jar t)))
+              (let* ((cond-h (nc/http-cache-conditional-headers cache top-origin canon cache-acc))
                     (ck (nc/cookie-jar-build-header-at jar top-origin su now-ms))
                     (base-h (list (cons "accept" acc)
                                   (cons "accept-encoding" "gzip, deflate")
@@ -299,23 +325,23 @@
                          (vary (get-or nh "vary" ""))
                          (vary-bad (nc/http-cache-vary-uncacheable? vary)))
                     (if (= st 304)
-                      (let ((stale (nc/http-cache-lookup-stale cache top-origin canon acc)))
+                      (let ((stale (nc/http-cache-lookup-stale cache top-origin canon cache-acc)))
                         (if (null stale)
                           (res/Ok (make-cachedfetchoutcome resp cache jar1 nil))
                           (let* ((et1 (if (> (len et) 0) et (nc/cacheentry-etag stale)))
                                  (body1 (nc/cacheentry-body stale))
                                  (ct1 (nc/cacheentry-content-type stale))
                                  (cache1 (if vary-bad cache
-                                           (nc/http-cache-put cache top-origin canon acc 200 ct1 et1 cc body1 now-ms)))
+                                           (nc/http-cache-put cache top-origin canon cache-acc 200 ct1 et1 cc body1 now-ms)))
                                  (resp200 (make-livefetchresp canon (livefetchresp-final-origin resp) 200 ct1
                                             body1 (sha256 body1) (livefetchresp-hops resp)
                                             (livefetchresp-pinned-ip resp) nh)))
                             (res/Ok (make-cachedfetchoutcome resp200 cache1 jar1 t)))))
                       (let ((cache1 (if (and (= st 200) (not vary-bad))
-                                      (nc/http-cache-put cache top-origin (livefetchresp-final-url resp) acc
+                                      (nc/http-cache-put cache top-origin (livefetchresp-final-url resp) cache-acc
                                         200 (livefetchresp-content-type resp) et cc (livefetchresp-body resp) now-ms)
                                       cache)))
-                        (res/Ok (make-cachedfetchoutcome resp cache1 jar1 nil))))))))))))))
+                        (res/Ok (make-cachedfetchoutcome resp cache1 jar1 nil)))))))))))))))
 
   ;; Convenience HTTP cached fetch wrapper (passes empty TLS pin).
   (def net-live-fetch-cached ((raw-url str) (top-origin u/Origin) (cache nc/HttpCache) (jar nc/CookieJar)
@@ -740,8 +766,9 @@
            ((cors/CorsNeedPreflight _ _) (res/Err "ERR_CORS_PREFLIGHT_REQUIRED: preflight required before fetch"))
            ((cors/CorsAllow)
             (let* ((acc (live-accept-header))
+                   (cache-acc (tls-cache-accept (u/safeurl-scheme-id su) acc tls-opts))
                    (canon (u/safeurl-canonical su))
-                   (cond-ps (nc/http-cache-conditional-headers cache req-origin canon acc))
+                   (cond-ps (nc/http-cache-conditional-headers cache req-origin canon cache-acc))
                    (eh0 (pairs-to-hdr-map cond-ps (map)))
                    (eh1 (if (u/origin-same? req-origin targ) eh0 (put eh0 "origin" (u/origin-to-str req-origin)))))
               (match (net-live-fetch-pooled-tls sp req-origin raw-url proto eh1 tls-opts upol limits timeout-ms)
@@ -760,7 +787,7 @@
                          (let* ((et (get-or nh "etag" ""))
                                 (cc (get-or nh "cache-control" ""))
                                 (vary-bad (nc/http-cache-vary-uncacheable? (get-or nh "vary" "")))
-                                (stale (if (= st 304) (nc/http-cache-lookup-stale cache req-origin canon acc) nil)))
+                                (stale (if (= st 304) (nc/http-cache-lookup-stale cache req-origin canon cache-acc) nil)))
                            (if (and (= st 304) (null stale))
                              (verified-pool-err sp sp1 "ERR_CACHE_304: server returned 304 Not Modified without cached entry")
                              (let* ((eff-resp (if (and (= st 304) (not (null stale)))
@@ -777,7 +804,7 @@
                                  ((res/Ok _)
                                   (let* ((no-store? (nc/http-cache-has-no-store? cc))
                                          (cache1 (if (and (= (livefetchresp-status eff-resp) 200) (not vary-bad) (not no-store?))
-                                                   (nc/http-cache-put cache req-origin canon acc 200
+                                                   (nc/http-cache-put cache req-origin canon cache-acc 200
                                                      (livefetchresp-content-type eff-resp)
                                                      (if (fx> (len et) 0) et (if (null stale) "" (nc/cacheentry-etag stale)))
                                                      cc eff-body now-ms)

@@ -325,12 +325,15 @@
 
   ;; The raw 32-byte boot salt is never published. The cookie key ID uses only its first 16 bytes.
   (def- ephemeral-key ((master str) (salt str)) -> (res/Result BootKey str)
-    (let ((id (cat "ephem-" (crypto/hex-encode (sub salt 0 16)))))
-      (match (crypto/hkdf-sha256 salt master (cat "alienmvc-v1-cookie-aead|" id) 32)
-        ((res/Err e) (res/Err e))
-        ((res/Ok aead) (res/result-map (sess/session-derive-keys master id id)
-          (lambda ((keys sess/SessionKeys)) -> BootKey
-            (make-bootkey id 0 aead (sess/sessionkeys-csrf-hmac-key keys))))))))
+    (if (fx< (len master) 32)
+      (res/Err "session: master secret shorter than 32 bytes")
+      (let ((id (cat "ephem-" (crypto/hex-encode (sub salt 0 16)))))
+        (match (crypto/hkdf-sha256 salt master (cat "alienmvc-v1-cookie-aead|" id) 32)
+          ((res/Err e) (res/Err e))
+          ((res/Ok aead)
+           (match (crypto/hkdf-sha256 salt master (cat "alienmvc-v1-csrf-hmac|" id) 32)
+             ((res/Err e) (res/Err e))
+             ((res/Ok csrf) (res/Ok (make-bootkey id 0 aead csrf)))))))))
 
   ;; Keep the WAL descriptor stable across a migration callback trap so startup can still close it.
   (def- prepare-db ((d mig/DiskDb) (migrations (list mig/MigrationDef)) (now i64))

@@ -1467,14 +1467,15 @@ merge_sym_map(Dst, Src, Ks) ->
     end.
 
 %% Merge caller TLS options with optional validated PSK ticket and ALPN override.
+%% Single-use 'ephemeral-seed is stripped so pooled connections and retries always use fresh OS CSPRNG entropy.
 % local
 % !caps: !io
 % -spec build_tls_opts(#{atom() => string()}, #{atom() => string()} | nil, string(), string()) -> #{atom() => string()}.
 build_tls_opts(Base, Override, Ticket, Alpn) ->
-    M0 = case (Override =:= nil orelse Override =:= []) of
-        true -> Base;
-        false -> merge_sym_map(Base, Override, maps:keys(Override))
-    end,
+    M0 = maps:remove('ephemeral-seed', case (Override =:= nil orelse Override =:= []) of
+    true -> Base;
+    false -> merge_sym_map(Base, Override, maps:keys(Override))
+end),
     M1 = case (al_len(Alpn) > 0) of
         true -> al_put(M0, alpn, Alpn);
         false -> M0
@@ -2275,22 +2276,30 @@ pool_dispatch(Pool, Scheme, Origin, Host, Auth, Port, Method, Path, Headers, Bod
 % !caps: (!io !fs-ro !actors !try)
 % -spec http_pool_request_opts(httppool(), string(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), #{atom() => string()} | nil) -> httppoolresp() | nil.
 http_pool_request_opts(Pool, Scheme, Host, Port, Method, Path, Headers, Body, TimeoutMs, TlsOverride) ->
-    Topts = build_tls_opts(httppoolopts_tls_opts(httppool_opts(Pool)), TlsOverride, "", ""),
-    pool_dispatch(
-        Pool,
-        Scheme,
-        origin_key_for(Scheme, Host, Port, Topts),
-        Host,
-        "",
-        Port,
-        Method,
-        Path,
-        Headers,
-        Body,
-        TimeoutMs,
-        Topts,
-        16777216
-    ).
+    Base = httppoolopts_tls_opts(httppool_opts(Pool)),
+    HasSeed = (maps:is_key('ephemeral-seed', Base) orelse
+        ((not (TlsOverride =:= nil orelse TlsOverride =:= [])) andalso
+            maps:is_key('ephemeral-seed', TlsOverride))),
+    case (al_truthy(HasSeed) andalso ((Scheme =:= "https") orelse (Scheme =:= "h2"))) of
+        true -> nil;
+        false ->
+            Topts = build_tls_opts(Base, TlsOverride, "", ""),
+            pool_dispatch(
+                Pool,
+                Scheme,
+                origin_key_for(Scheme, Host, Port, Topts),
+                Host,
+                "",
+                Port,
+                Method,
+                Path,
+                Headers,
+                Body,
+                TimeoutMs,
+                Topts,
+                16777216
+            )
+    end.
 
 %% Build a pinned dial target with no extra response cap (see HttpPoolDial for field semantics).
 % -spec http_pool_dial(string(), string(), string(), #{atom() => string()}) -> httppooldial().
@@ -2327,14 +2336,18 @@ http_pool_dial_error(Pool, Scheme, D, Port) ->
                             true -> "ERR_POOL_LIMIT";
                             false -> case ((Scheme =:= "http") orelse (Scheme =:= "h2c")) of
                                 true -> "";
-                                false -> case ((al_at(httppooldial_authority(D), 0) =:= 91) orelse (not (al_map_get_or(To, sni, Ah) =:= Ah))) of
-                                    true -> "ERR_POOL_SNI";
-                                    false -> case (not (al_map_get_or(To, 'insecure-skip-verify', "false") =:= "false")) of
-                                        true -> "ERR_POOL_TLS_INSECURE";
-                                        false -> case (not ((al_len(Pin) =:= 32) orelse
-                                            ((Pin =:= "") andalso (al_len(al_map_get_or(To, 'ca-pem', "")) > 0)))) of
-                                            true -> "ERR_POOL_TLS_TRUST";
-                                            false -> ""
+                                false -> case (maps:is_key('ephemeral-seed', httppoolopts_tls_opts(httppool_opts(Pool))) orelse
+                                    maps:is_key('ephemeral-seed', httppooldial_tls_opts(D))) of
+                                    true -> "ERR_POOL_TLS_SEED";
+                                    false -> case ((al_at(httppooldial_authority(D), 0) =:= 91) orelse (not (al_map_get_or(To, sni, Ah) =:= Ah))) of
+                                        true -> "ERR_POOL_SNI";
+                                        false -> case (not (al_map_get_or(To, 'insecure-skip-verify', "false") =:= "false")) of
+                                            true -> "ERR_POOL_TLS_INSECURE";
+                                            false -> case (not ((al_len(Pin) =:= 32) orelse
+                                                ((Pin =:= "") andalso (al_len(al_map_get_or(To, 'ca-pem', "")) > 0)))) of
+                                                true -> "ERR_POOL_TLS_TRUST";
+                                                false -> ""
+                                            end
                                         end
                                     end
                                 end
