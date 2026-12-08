@@ -28,12 +28,16 @@
 
 #include "rt_ffi_api.h"
 
+static void ffi_shampoo_cleanup_session(RtState *st, uint64_t sid, bool cuda_abandoned);
+static void ffi_shampoo_fork_reset(void);
+
 _Static_assert(RT_FFI_F32 == DT_F32 && RT_FFI_F64 == DT_F64 && RT_FFI_I32 == DT_I32 && RT_FFI_U32 == DT_U32 &&
                    RT_FFI_I64 == DT_I64 && RT_FFI_U64 == DT_U64 && RT_FFI_BOOL == DT_BOOL &&
                    RT_FFI_F16 == DT_F16 && RT_FFI_BF16 == DT_BF16 && RT_FFI_U8 == DT_U8,
                "RT_FFI dtype codes must match RtDtype");
 _Static_assert(sizeof(RtDLTensor) == 48 && sizeof(RtDLManagedTensor) == 64, "legacy DLPack layout");
 _Static_assert(sizeof(RtFfiTensorView) == 64, "RtFfiTensorView fits the 64-byte out-parameter cell");
+_Static_assert(RT_FFI_MULTI_MAX == RT_PLAN_MAX_IO, "FFI batch and plan handle limits must agree");
 
 /* Request/response scratch for the typed helpers: PLAN_RUN carries at most 2 * RT_PLAN_MAX_IO handles. */
 #define RT_FFI_SCRATCH_BYTES ((size_t)(2 * RT_PLAN_MAX_IO + 16) * 24u)
@@ -51,6 +55,7 @@ typedef struct {
     size_t line_cap;
     char *req;
     char *resp;
+    struct FfiDwStream *dw;
 } FfiCtxSlot;
 
 /* Serializes entry points into the runtime registries and per-context dispatcher. */
@@ -202,15 +207,23 @@ static void ffi_unlock(void) {
     pthread_mutex_unlock(&g_ffi_mu);
 }
 
+static void ffi_dw_atfork_prepare(void);
+static void ffi_dw_atfork_parent(void);
+static void ffi_dw_atfork_child(void);
+
 /* pthread_atfork prepare: holds g_ffi_mu across fork() when no call is in flight, so the child's copy is
  * consistent; never blocks (see above), and is a no-op for the runtime's own compiler fork. */
 static void ffi_atfork_prepare(void) {
     g_ffi_fork_held = !g_ffi_in_call && pthread_mutex_trylock(&g_ffi_mu) == 0;
+    if (g_ffi_fork_held) ffi_dw_atfork_prepare();
 }
 
 /* pthread_atfork parent: releases what prepare took. */
 static void ffi_atfork_parent(void) {
-    if (g_ffi_fork_held) pthread_mutex_unlock(&g_ffi_mu);
+    if (g_ffi_fork_held) {
+        ffi_dw_atfork_parent();
+        pthread_mutex_unlock(&g_ffi_mu);
+    }
     g_ffi_fork_held = false;
 }
 
@@ -220,6 +233,7 @@ static void ffi_atfork_child(void) {
     static const pthread_mutex_t fresh = PTHREAD_MUTEX_INITIALIZER;
     if (g_ffi_in_call) return;
     if (g_ffi_fork_held) {
+        ffi_dw_atfork_child();
         g_ffi_fork_held = false;
         pthread_mutex_unlock(&g_ffi_mu);
     } else {
@@ -265,6 +279,7 @@ static void ffi_atfork_child(void) {
     g_ffi_pinned = NULL;
     g_ffi_pinned_len = 0;
     g_ffi_pinned_cap = 0;
+    ffi_shampoo_fork_reset();
 }
 
 /* Registers the fork handlers once per process (glibc drops them again if the library is unloaded). */
@@ -585,6 +600,8 @@ static int32_t ffi_check_poison(RtState *st) {
     return RT_FFI_OK;
 }
 
+#include "rt_ffi_dw.h"
+
 RT_FFI_API uint32_t alien_ml_ffi_abi_version(void) {
     return RT_FFI_ABI_VERSION;
 }
@@ -877,6 +894,7 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     if (rc != RT_FFI_OK) return rc;
     FfiCtxSlot *slot = g_ffi_active_slot;
     (void)rt_cgraph_abort_capture(st); /* a departed client cannot finish its capture, as in main() */
+    ffi_dw_destroy_session_locked(st, slot);
     if (st->is_cuda && st->dlpack_stream_active) {
         if (st->cu.loaded && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.stream);
         st->cu.stream = st->dlpack_saved_stream;
@@ -897,6 +915,7 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
         (void)rt_cuda_sync(st);
     }
     ffi_pinned_cleanup_session(st, slot->session_id);
+    ffi_shampoo_cleanup_session(st, slot->session_id, g_ffi_bind_failed || st->poisoned);
     bool was_singleton = slot->is_singleton;
     bool is_last = (g_ffi_live_count <= 1);
     rt_cleanup_all_ex(st, -1, -1, is_last);
@@ -1806,7 +1825,8 @@ RT_FFI_API int32_t alien_ml_ffi_upload_multi_into(RtFfiState *handle, int32_t co
     rc = ffi_check_poison(st);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
     if (count == 0) return ffi_leave(RT_FFI_OK);
-    RtSlot *slots[RT_FFI_MULTI_MAX];
+    /* Calls through this entry point are serialized by g_ffi_mu. */
+    static RtSlot *slots[RT_FFI_MULTI_MAX];
     bool any_cuda = false;
     for (int32_t i = 0; i < count; ++i) {
         rc = ffi_write_validate_locked(st, handles[i], ptrs[i], nbytes[i], &slots[i]);
@@ -1840,7 +1860,8 @@ RT_FFI_API int32_t alien_ml_ffi_download_multi(RtFfiState *handle, int32_t count
         for (int32_t i = 0; i < count; ++i) out_nbytes[i] = 0;
     }
     if (count == 0) return ffi_leave(RT_FFI_OK);
-    RtSlot *slots[RT_FFI_MULTI_MAX];
+    /* Calls through this entry point are serialized by g_ffi_mu. */
+    static RtSlot *slots[RT_FFI_MULTI_MAX];
     bool any_cuda = false;
     for (int32_t i = 0; i < count; ++i) {
         RtSlot *s = rt_lookup_handle(st, handles[i]);
@@ -2124,7 +2145,7 @@ static int32_t ffi_plan_run_cold_locked(RtState *st, RtCompiledPlan *pl, const i
     const char *payload = NULL;
     int32_t rc = ffi_dispatch_internal(st, req, &payload);
     if (rc != RT_FFI_OK) return rc;
-    uint64_t tmp_hs[RT_PLAN_MAX_IO];
+    static uint64_t tmp_hs[RT_PLAN_MAX_IO];
     int32_t nout = 0;
     rc = ffi_parse_handles(payload, tmp_hs, max_out, &nout);
     if (rc != RT_FFI_OK) return rc;
@@ -2227,7 +2248,7 @@ static int32_t ffi_plan_run_resolved_locked(RtState *st, RtCompiledPlan *pl, con
 /* Executes one step of compiled plan pl under g_ffi_mu. */
 static int32_t ffi_plan_run_one_locked(RtState *st, RtCompiledPlan *pl, const int64_t *in_handles, int32_t n_in,
                                        int64_t *out_handles, int32_t max_out, int32_t *out_n, uint32_t flags) {
-    RtSlot *in_slots[RT_PLAN_MAX_IO];
+    static RtSlot *in_slots[RT_PLAN_MAX_IO];
     for (int32_t i = 0; i < n_in; ++i) {
         if (in_handles[i] <= 0 || !(in_slots[i] = rt_lookup_handle(st, (uint64_t)in_handles[i]))) {
             return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE invalid PLAN_RUN input handle at index %d", (int)i);
@@ -2236,7 +2257,7 @@ static int32_t ffi_plan_run_one_locked(RtState *st, RtCompiledPlan *pl, const in
     if (!ffi_plan_check_mmap_handles(st, pl, in_handles, n_in)) {
         return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s", RT_MMAP_OP_ERR);
     }
-    RtSlot *reuse_slots[RT_PLAN_MAX_IO];
+    static RtSlot *reuse_slots[RT_PLAN_MAX_IO];
     if ((flags & RT_FFI_PLAN_REUSE_OUTS) != 0u) {
         int32_t vrc = ffi_plan_validate_reuse_outs(st, pl->n_outputs, out_handles, reuse_slots);
         if (vrc != RT_FFI_OK) return vrc;
@@ -2525,7 +2546,7 @@ static int32_t ffi_sync_io_d2h_locked(RtState *st, const int64_t *out_handles, R
                                       void *const *out_host_ptrs, const uint64_t *out_caps, uint64_t *out_nbytes,
                                       int32_t n_out, bool *queued_async_out) {
     if (queued_async_out) *queued_async_out = false;
-    RtSlot *slots_buf[RT_PLAN_MAX_IO];
+    static RtSlot *slots_buf[RT_PLAN_MAX_IO];
     RtSlot *const *slots = reuse_slots;
     if (!slots) {
         for (int32_t j = 0; j < n_out; ++j) {
@@ -2591,8 +2612,8 @@ RT_FFI_API int32_t alien_ml_ffi_plan_sync_io(RtFfiState *handle, int32_t plan_id
         return ffi_leave(ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE plan has %d outputs, max_out is %d",
                                   pl->n_outputs, (int)max_out));
     }
-    RtSlot *in_slots[RT_PLAN_MAX_IO];
-    RtSlot *reuse_slots[RT_PLAN_MAX_IO];
+    static RtSlot *in_slots[RT_PLAN_MAX_IO];
+    static RtSlot *reuse_slots[RT_PLAN_MAX_IO];
     rc = ffi_plan_sync_io_prevalidate_locked(st, pl, in_handles, in_host_ptrs, in_nbytes, n_in, out_handles,
                                              out_host_ptrs, out_caps, flags, in_slots, reuse_slots);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
@@ -2639,6 +2660,7 @@ __attribute__((destructor)) static void ffi_library_fini(void) {
 }
 
 #include "alien_ml_dlpack.c"
+#include "rt_ffi_shampoo.h"
 
 #ifdef ALIEN_ML_RT_FFI_SELFTEST
 #if defined(__linux__)
@@ -2845,6 +2867,50 @@ static void st_large_plan(void) {
     free(outs);
     free(ins);
     free(line);
+}
+
+/* Exercises maximum-size upload, in-place update and download under the strict FFI count checks. */
+static void st_large_batch(void) {
+    enum { N = RT_FFI_MULTI_MAX };
+    struct {
+        int32_t dtypes[N];
+        const void *sources[N];
+        void *dests[N];
+        int64_t numels[N];
+        uint64_t handles[N], caps[N], copied[N];
+        uint8_t values[N];
+    } *b = calloc(1, sizeof(*b));
+    RtFfiState *st = alien_ml_ffi_create("cpu", 1);
+    st_check(st && b, "large batch test setup");
+    if (st && b) {
+        const uint8_t original = 17, updated = 231;
+        for (int i = 0; i < N; ++i) {
+            b->dtypes[i] = RT_FFI_U8;
+            b->sources[i] = &original;
+            b->dests[i] = &b->values[i];
+            b->numels[i] = 1;
+            b->caps[i] = 1;
+        }
+        st_check(alien_ml_ffi_upload_multi(st, N + 1, b->dtypes, b->sources, b->numels, b->handles) == RT_FFI_E_INVAL,
+                 "upload rejects one past the max batch count");
+        st_check(alien_ml_ffi_upload_multi(st, N, b->dtypes, b->sources, b->numels, b->handles) == RT_FFI_OK,
+                 "upload 4096 tensor handles");
+        st_check(alien_ml_ffi_upload_multi_into(st, N + 1, b->handles, b->sources, b->caps) == RT_FFI_E_INVAL,
+                 "update rejects one past the max batch count");
+        b->sources[N - 1] = &updated;
+        st_check(alien_ml_ffi_upload_multi_into(st, N, b->handles, b->sources, b->caps) == RT_FFI_OK,
+                 "update 4096 tensor handles");
+        st_check(alien_ml_ffi_download_multi(st, N + 1, b->handles, b->dests, b->caps, b->copied) == RT_FFI_E_INVAL,
+                 "download rejects one past the max batch count");
+        st_check(alien_ml_ffi_download_multi(st, N, b->handles, b->dests, b->caps, b->copied) == RT_FFI_OK,
+                 "download 4096 tensor handles");
+        bool exact = true;
+        for (int i = 0; i < N; ++i)
+            exact = exact && b->copied[i] == 1 && b->values[i] == (i == N - 1 ? updated : original);
+        st_check(exact, "all batch payloads and sizes match, including the last handle");
+    }
+    if (st) st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "large batch teardown");
+    free(b);
 }
 
 /* Exercises one full session: protocol, typed helpers, error paths, and leak accounting. */
@@ -4294,6 +4360,8 @@ int main(int argc, char **argv) {
              "unknown backend");
     for (int round = 0; round < 3; ++round) st_session(round);
     st_large_plan();
+    st_large_batch();
+    st_check(rt_ffi_shampoo_selftest() == 0, "optimizer FFI selftest");
     const int64_t sizes[2] = {1024, 2 * 1024 * 1024}; /* a pooled 4 KiB class and an 8 MiB direct allocation */
     for (int si = 0; si < 2; ++si) {
         for (int mode = 0; mode < ST_DL_NMODES; ++mode) st_dlpack_mode(mode, sizes[si]);
