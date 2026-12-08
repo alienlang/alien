@@ -1132,6 +1132,8 @@ typedef struct {
     uint64_t cuda_syncs;
     uint64_t cublas_calls;
     uint64_t lt_tune_scratch_allocs;
+    uint8_t lt_no_stall_cache_state;      /* 0 = uncached, 1 = off, 2 = on */
+    unsigned int lt_tune_min_hits_cached; /* 0 = uncached, >= 1 = cached ALIEN_ML_LT_TUNE_MIN_HITS */
     double last_batch_ms;
     RtPool pool;
     RtSlot slots[RT_MAX_SLOTS];

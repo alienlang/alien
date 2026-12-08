@@ -5139,7 +5139,7 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
         char ec[64] = {0}, eb[256] = {0};
         uint64_t t0 = rt_sym_now_ns();
         lt->sym.lt_cache_misses++;
-        const RtSlot *heur_only = rt_sym_gemm_no_stall_cache() ? out : NULL;
+        const RtSlot *heur_only = rt_lt_should_tune_now(st, false) ? NULL : out;
         bool prepared = rt_lt_entry_prepare_ex(st, bufs, oldest, key, a, b, heur_only, (RtSlot *)bias, NULL, 0,
                                                ec, eb, sizeof(eb));
         rt_sym_gemm_note_stall(&lt->sym, t0);
@@ -5152,6 +5152,9 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
             return 0;
         }
         hit = oldest;
+        if (!hit->tune_done) hit->hot_calls = 1;
+    } else if (!rt_lt_maybe_tune_hot(st, bufs, hit, false, a, b, (RtSlot *)bias, NULL, errcode, errbuf, errsz)) {
+        return -1;
     }
     hit->used = ++lt->clock;
     cublasStatus_t status = rt_lt_bind_aux(lt, hit->op, (RtSlot *)bias, NULL);
