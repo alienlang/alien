@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -867,9 +867,12 @@ fn xav_amir_rt_ffi_allow_p(lbl: String) -> bool {
 }
 
 /// Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
+/// Explicitly excludes `rt_err_i64_msg`, an internal returning helper matched by `rt_err_*` in `xav-trap-label-p`.
 // local
 fn xav_amir_rt_callable_fast_p(lbl: String) -> bool {
-    if al_truthy(&(string_eq_at(lbl, 0, "rt_b_"))) {
+    if (lbl == "rt_err_i64_msg") {
+        None
+    } else if al_truthy(&(string_eq_at(lbl, 0, "rt_b_"))) {
         true
     } else if al_truthy(&(xav_trap_label_p(lbl))) {
         true
@@ -1391,14 +1394,18 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_f32_vec_len") ||
                 (nm == "rt_b_f32_vec_sum") ||
                 (nm == "rt_b_f64_to_bits") ||
-                (nm == "rt_b_f64_vec_scale_u")) {
+                (nm == "rt_b_f64_vec_scale_u") ||
+                (nm == "rt_b_f16_bits_to_f32") ||
+                (nm == "rt_b_f32_to_f16_bits")) {
                 1
             } else if ((nm == "rt_b_f64_vec_axpy") ||
                 (nm == "rt_b_f64_vec_set") ||
                 (nm == "rt_b_f32_vec_set") ||
                 (nm == "rt_b_f64_beam_sort") ||
                 (nm == "rt_b_f64_vec_dot_sel") ||
-                (nm == "rt_b_f64_vec_mul_add1")) {
+                (nm == "rt_b_f64_vec_mul_add1") ||
+                (nm == "rt_b_f64_fma") ||
+                (nm == "rt_b_f32_fma")) {
                 3
             } else if al_truthy(&(xav_str_starts_with_p(nm, "rt_b_fd_"))) {
                 xav_amir_rt_arity_fd(nm)
@@ -2129,11 +2136,7 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_fma_soft_f32") ||
         (tgt == "rt_fmsub_soft_f64") ||
         (tgt == "rt_fmsub_soft_f32") ||
-        (tgt == "rt_fma_soft_v2f64") ||
-        (tgt == "rt_fma_soft_v4f32") ||
-        (tgt == "rt_f32_to_f16") ||
-        (tgt == "rt_f16_widen_v") ||
-        (tgt == "rt_f16_narrow_v")) {
+        (tgt == "rt_f32_to_f16")) {
         0
     } else if ((tgt == "rt_alloc") ||
         (tgt == "rt_alloc_slow") ||
@@ -2151,6 +2154,9 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_val_to_raw_i64") ||
         (tgt == "rt_neg") ||
         (tgt == "rt_f16_to_f32") ||
+        (tgt == "rt_fma_soft_v2f64") ||
+        (tgt == "rt_fma_soft_v4f32") ||
+        (tgt == "rt_f16_narrow_v") ||
         (tgt == "rt_fbip_reverse") ||
         (tgt == "rt_sb_longjmp") ||
         (tgt == "rt_aead_hw_probe") ||
@@ -2174,6 +2180,7 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_rem_slot") ||
         (tgt == "rt_f64_both") ||
         (tgt == "rt_arena_unwind_to_depth") ||
+        (tgt == "rt_f16_widen_v") ||
         (tgt == "rt_cstr_to_num") ||
         (tgt == "rt_vref_f64s") ||
         (tgt == "rt_vref_i64s") ||
@@ -2229,10 +2236,121 @@ fn xav_amir_user_callee_mask(tgt: Val, rt_tbls: Vec<Val>) -> i64 {
     }
 }
 
+/// Required stack-scratch byte span in `rdi` for the raw-pointer vector software helpers (48 for FMA, 32 for f16
+/// narrow, 16 for f16 widen), or 0 for every other routine.
+pub fn xav_amir_vec_scratch_size(tgt: Val) -> i64 {
+    if (!stringp(tgt)) {
+        0
+    } else if ((tgt == "rt_fma_soft_v2f64") || (tgt == "rt_fma_soft_v4f32")) {
+        48
+    } else if (tgt == "rt_f16_narrow_v") {
+        32
+    } else if (tgt == "rt_f16_widen_v") {
+        16
+    } else {
+        0
+    }
+}
+
+/// True when every 8-byte aligned frame slot covering `[slot, hi)` is already tagged raw (`t` or `'adr`) in `rslots`,
+/// preventing an in-place float/f16 read or write from touching uninitialized/tagged/`'fx`/`'nfx`/`'clob` slots.
+// local
+fn xav_amir_vec_out_raw_ok_p(rslots: XaiRslotsMap, slot: i64, hi: i64) -> bool {
+    if (slot >= hi) {
+        true
+    } else if al_truthy(&({
+        let v = xav_rs_get(rslots, slot);
+        (al_eq(v, true) || al_eq(v, sym("adr")))
+    })) {
+        xav_amir_vec_out_raw_ok_p(rslots, al_wrap((slot + 8)), hi)
+    } else {
+        None
+    }
+}
+
+/// True when some 8-byte aligned frame slot covering `[slot, hi)` is an R2-03 `'adr` address spill in `rslots`
+/// (`all` nil), or when every such slot is one (`all` t).
+// local
+fn xav_amir_vec_adr_p(rslots: XaiRslotsMap, slot: i64, hi: i64, all: bool) -> bool {
+    if (slot >= hi) {
+        all
+    } else if al_eq(al_eq(xav_rs_get(rslots, slot), sym("adr")), (!al_truthy(&(all)))) {
+        (!al_truthy(&(all)))
+    } else {
+        xav_amir_vec_adr_p(rslots, al_wrap((slot + 8)), hi, all)
+    }
+}
+
+/// Verify the raw-pointer stack-scratch buffer in `rdi` (and `rsi` provenance for `rt_f16_widen_v`) before calling
+/// `rt_fma_soft_v2f64`, `rt_fma_soft_v4f32`, `rt_f16_narrow_v`, or `rt_f16_widen_v`: `rdi` must be a proven
+/// known-offset frame pointer with `[buf, buf+sz)` inside the allocated stack, disjoint from the protected frame
+/// header, saved callee-saved slots, GC-root slots, and `'clob` spills. The helper reads all `sz` bytes and writes the
+/// first 16 in place, like an XMM load and store, so every footprint word must already be raw in `rslots` (`t` or
+/// `'adr`: never uninitialized, tagged or fixnum), and an `'adr` word anywhere in it needs `'adr` output words (R2-03).
+pub fn xav_amir_vec_scratch_err(st: XaiAmirSt, sz: i64, tgt: String, fn_name: String, idx: i64) -> String {
+    let rsp = al_at(st, 0);
+    let nslots = al_at(st, 1);
+    let flags = al_at(st, 2);
+    let rslots = al_at(st, 6);
+    let soffs = al_at(st, 7);
+    let fpm = al_at(st, 10);
+    let cd = al_at(st, 13);
+    let dm = xav_cd_dead(cd);
+    let framed = xav_flag_pm(flags, 1);
+    let has_pushi = xav_flag_pm(flags, 2);
+    let rbp_saved = xav_flag_pm(flags, 4);
+    let nhi = (if (xav_hi(flags) > nslots) { xav_hi(flags) } else { nslots });
+    let gc_hi = al_wrap((-8 * al_wrap((nhi + 1))));
+    let be = xav_fp_base_ea(7, rsp, framed, fpm);
+    let e7 = xav_amir_check_arg_reg(7, fpm, dm, tgt, 7, -1, -1, fn_name, idx);
+    let e6 = if (tgt == "rt_f16_widen_v") {
+        xav_amir_check_arg_reg(6, fpm, dm, tgt, -1, -1, -1, fn_name, idx)
+    } else {
+        ""
+    };
+    if (!(e7 == "")) {
+        e7
+    } else if (!(e6 == "")) {
+        e6
+    } else if (!numberp(be)) {
+        concat(fn_name, "@", idx.to_string(), ": vector scratch buffer in rdi is not a known-offset frame pointer for ", tgt)
+    } else if (be < rsp) {
+        concat(fn_name, "@", idx.to_string(), ": vector scratch buffer in rdi below allocated stack rsp for ", tgt)
+    } else if (!al_truthy(&(framed))) {
+        let end_ea = al_wrap((be + sz));
+        if (end_ea > (if al_truthy(&(rbp_saved)) { -8 } else { 0 })) {
+            concat(fn_name, "@", idx.to_string(), ": unframed vector scratch buffer overlaps saved rbp/caller frame for ", tgt)
+        } else if ((!soffs.is_none()) && al_truthy(&(xav_amir_soffs_overlap_p(soffs, be, end_ea)))) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch buffer overlaps saved callee-saved register slot for ", tgt)
+        } else {
+            ""
+        }
+    } else {
+        let rbp_off = al_wrap((be + 8));
+        let rbp_end = al_wrap((rbp_off + sz));
+        if (rbp_end > -8) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch buffer [rbp", rbp_off.to_string(), "..", rbp_end.to_string(), ") overlaps protected frame header for ", tgt)
+        } else if al_truthy(&(xav_amir_soffs_overlap_p(soffs, rbp_off, rbp_end))) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch buffer [rbp", rbp_off.to_string(), "..", rbp_end.to_string(), ") overlaps saved callee-saved register slot for ", tgt)
+        } else if (al_truthy(&(has_pushi)) && (nhi > 0) && (rbp_off < -8) && (rbp_end > gc_hi)) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch buffer [rbp", rbp_off.to_string(), "..", rbp_end.to_string(), ") overlaps GC-root slots for ", tgt)
+        } else if ((!((cd & 1048576) == 0)) && al_truthy(&(xav_amir_clob_range_p(rslots, rbp_off, sz)))) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch buffer [rbp", rbp_off.to_string(), "..", rbp_end.to_string(), ") overlaps call-clobbered spill slot for ", tgt)
+        } else if (!(al_truthy(&(xav_amir_vec_out_raw_ok_p(rslots, (rbp_off & -8), rbp_end))))) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch footprint [rbp", rbp_off.to_string(), "..", rbp_end.to_string(), ") is not pre-initialized raw scratch for ", tgt)
+        } else if (al_truthy(&(xav_amir_vec_adr_p(rslots, (rbp_off & -8), rbp_end, None))) &&
+            (!(al_truthy(&(xav_amir_vec_adr_p(rslots, (rbp_off & -8), al_wrap((rbp_off + 16)), true)))))) {
+            concat(fn_name, "@", idx.to_string(), ": vector scratch reads an address spill into unmarked raw output for ", tgt)
+        } else {
+            ""
+        }
+    }
+}
+
 /// Intra-procedural argument provenance check for direct `rt_*` calls/jumps, direct user calls/tail-jumps (against the
 /// callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
 /// frame-pointer and call-clobbered-dead rules (with audited exceptions for `rt_alloc_clo`, `rt_tail_guard`,
-/// `rt_call_clo` and variadic staged arrays, rt_b_error included: a trap label is exempt only after those).
+/// `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers; a trap label is exempt only after those).
 pub fn xav_amir_call_prov_err(op: i64, tgt: Val, st: XaiAmirSt, rt_tbls: Vec<Val>, fn_name: String, idx: i64) -> String {
     let fpm = al_at(st, 10);
     let dm = xav_cd_dead(al_at(st, 13));
@@ -2278,6 +2396,8 @@ pub fn xav_amir_call_prov_err(op: i64, tgt: Val, st: XaiAmirSt, rt_tbls: Vec<Val
         } else {
             xav_amir_check_sysv_n(2, fpm, dm, tgt, (if al_truthy(&(xav_amir_staged_cnt_pos_p(st, 7))) { 6 } else { -1 }), -1, -1, fn_name, idx)
         }
+    } else if (xav_amir_vec_scratch_size(tgt) > 0) {
+        xav_amir_vec_scratch_err(st, xav_amir_vec_scratch_size(tgt), tgt, fn_name, idx)
     } else if al_truthy(&(xav_trap_label_p(tgt))) {
         ""
     } else if al_truthy(&(clean)) {
@@ -3232,7 +3352,7 @@ pub fn xav_amir_cfi_call(ins: Vec<Val>, st: XaiAmirSt) -> Val {
     let a = al_at(st, 14);
     let tgt = (if (head(ins) == 9) { xav_i1(ins) } else { None });
     let tgc = (tgt == "rt_tail_guard_chk");
-    let res = ((if al_truthy(&(tgc)) { 0 } else { 1 }) | if (al_truthy(&(xav_mv_user_call_p(tgt))) &&
+    let res = ((if (al_truthy(&(tgc)) || (xav_amir_vec_scratch_size(tgt) > 0)) { 0 } else { 1 }) | if (al_truthy(&(xav_mv_user_call_p(tgt))) &&
             (!(tgt == "rt_b_funcall")) &&
             (!(stringp(tgt) && al_truthy(&(xav_str_ends_with_p(tgt, "$f64")))))) {
         262
@@ -3280,7 +3400,20 @@ pub fn xav_amir_cfi_words(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, sw: i64, 
     let op = head(ins);
     if ((op == 9) || (op == 59)) {
         let (a, b) = xav_amir_cfi_call(ins, st);
-        (a, b, xav_cfm_call_drop_g(al_at(st, 16), xav_flag_pm(al_at(st, 2), 1), al_at(st, 1)), 0)
+        let m0 = xav_cfm_call_drop_g(al_at(st, 16), xav_flag_pm(al_at(st, 2), 1), al_at(st, 1));
+        let m1 = if ((op == 9) && stringp(xav_i1(ins)) && (xav_amir_vec_scratch_size(xav_i1(ins)) > 0)) {
+            {
+                let be = xav_fp_base_ea(7, al_at(st, 0), xav_flag_pm(al_at(st, 2), 1), al_at(st, 10));
+                if numberp(be) {
+                    xav_cfm_store(m0, be, 16, -1)
+                } else {
+                    sym("all")
+                }
+            }
+        } else {
+            m0
+        };
+        (a, b, m1, 0)
     } else {
         let wmask = ((sw >> 16) & 65535);
         let (a, b) = if ((wmask == 0) && (!al_truthy(&(xav_amir_cfi_regs_op_p(op))))) {
@@ -3419,7 +3552,8 @@ fn xav_amir_cfi_argv0_err(st: XaiAmirSt, tgt: String) -> String {
 
 /// CFI sink kind of a direct transfer target `tgt`, one length dispatch instead of a chain of string compares: 1
 /// rt_tail_guard, 2 rt_call_clo / rt_call_clo_vec, 3 rt_alloc_clo, 4 rt_b_funcall / rt_b_apply, 5 a runtime routine
-/// calling the closure in rdi, 6 one calling the closures in rdi and rsi (xav-amir-rt-clo-arg-mask), 0 anything else.
+/// calling the closure in rdi, 6 one calling the closures in rdi and rsi (xav-amir-rt-clo-arg-mask), 7 rt_f16_widen_v
+/// (needs half selector + cfm taint), 8 rt_f16_narrow_v / rt_fma_soft_v* (needs cfm taint), 0 anything else.
 pub fn xav_amir_cfi_rt_kind(tgt: Val) -> i64 {
     if (!(stringp(tgt) && al_truthy(&(string_eq_at(tgt, 0, "rt_"))))) {
         0
@@ -3482,11 +3616,27 @@ pub fn xav_amir_cfi_rt_kind(tgt: Val) -> i64 {
                     0
                 }
             }
+            14 => {
+                if (tgt == "rt_f16_widen_v") {
+                    7
+                } else {
+                    0
+                }
+            }
             15 => {
                 if (tgt == "rt_call_clo_vec") {
                     2
                 } else if (tgt == "rt_acr_pmap_vec") {
                     5
+                } else if (tgt == "rt_f16_narrow_v") {
+                    8
+                } else {
+                    0
+                }
+            }
+            17 => {
+                if ((tgt == "rt_fma_soft_v2f64") || (tgt == "rt_fma_soft_v4f32")) {
+                    8
                 } else {
                     0
                 }
@@ -3545,7 +3695,7 @@ pub fn xav_amir_cfi_sink_err(ins: Vec<Val>, st: XaiAmirSt, jtbl_last: bool) -> S
         let tgt = (if ((op == 5) || (op == 6)) { xav_i2(ins) } else { xav_i1(ins) });
         let k = xav_amir_cfi_rt_kind(tgt);
         match k {
-            0 => {
+            0 | 7 | 8 => {
                 ""
             }
             1 => {
@@ -3908,12 +4058,51 @@ fn xav_amir_lrip_src(imap: XaiInstVec, i: i64, r: i64, rem: i64) -> Val {
     }
 }
 
+/// Immediate last stored into GPR `r` before `imap[i]` within the same straight-line block, following plain `mov` and
+/// `lea r, [s+0]` copies up to `rem` instructions back, or nil when a label, call, other write, or the limit comes first.
+// local
+fn xav_amir_const_copy_src(imap: XaiInstVec, i: i64, r: i64, rem: i64) -> Val {
+    if ((i < 0) || (rem < 0)) {
+        None
+    } else {
+        let ins = al_at(imap, i);
+        let op = head(ins);
+        if ((op == 0) || (op == 9) || (op == 59)) {
+            None
+        } else if ((xav_gpr_write_superset(ins) & xav_bit(r)) == 0) {
+            xav_amir_const_copy_src(imap, al_wrap((i - 1)), r, al_wrap((rem - 1)))
+        } else if ((op == 4) && (xav_i1(ins) == r) && al_truthy(&(fixnump(xav_i2(ins))))) {
+            xav_i2(ins)
+        } else if (((op == 24) || (op == 27) || (op == 163)) && (xav_i1(ins) == r) && (xav_i2(ins) == r)) {
+            0
+        } else if ((op == 1) && (xav_i1(ins) == r) && al_truthy(&(fixnump(xav_i2(ins))))) {
+            xav_amir_const_copy_src(imap, al_wrap((i - 1)), xav_i2(ins), al_wrap((rem - 1)))
+        } else if ((op == 14) && (xav_i1(ins) == r) && al_truthy(&(fixnump(xav_i2(ins)))) && (xav_i3(ins) == 0)) {
+            xav_amir_const_copy_src(imap, al_wrap((i - 1)), xav_i2(ins), al_wrap((rem - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when `rt_f16_widen_v`'s `half` selector in `rsi` (reg 6) is proven in `{0, 1}` via a same-block constant/copy
+/// or an active unsigned upper bound `<= 2`, bounding `[buf + (half << 3) .. +8)` inside the 16-byte scratch buffer.
+// local
+fn xav_amir_half_ok_p(st: XaiAmirSt, imap: XaiInstVec, idx: i64) -> bool {
+    let h = xav_amir_const_copy_src(imap, al_wrap((idx - 1)), 6, 64);
+    al_or(
+        (if al_truthy(&(fixnump(h))) { ((h == 0) || (h == 1)) } else { None }),
+        || ((!((al_at(st, 12) & 64) == 0)) && ((al_at(st, 11)).get(6) <= 2))
+    )
+}
+
 /// Closure-environment check of transfer `ins` at `idx` of function `fn-name` in state `st`: a user function that reads
 /// r10 on entry (xav-amir-env-reader-p) takes its captured values from the closure in r10, which holds them only when it
 /// is the closure the body was allocated for, the one whose code word an indirect closure transfer jumps through
 /// (xav-amir-cfi-tgt-err). Any other entry is refused: a direct call or jump naming the reader, and an indirect
 /// transfer through an exact entry address (E, resolved to its same-block lea-rip by xav-amir-lrip-src, unresolved
 /// while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
+/// Also verifies that `rt_f16_widen_v`'s `half` selector in `rsi` is proven in `{0, 1}`.
 pub fn xav_amir_cfi_env_err(ins: Vec<Val>, st: XaiAmirSt, imap: XaiInstVec, rt_tbls: Vec<Val>, idx: i64, fn_name: String) -> String {
     let op = head(ins);
     let tgt = (if ((op == 7) || (op == 8) || (op == 9)) { xav_i1(ins) } else { (if ((op == 5) || (op == 6)) { xav_i2(ins) } else { None }) });
@@ -3929,7 +4118,13 @@ pub fn xav_amir_cfi_env_err(ins: Vec<Val>, st: XaiAmirSt, imap: XaiInstVec, rt_t
             l
         }
     } } else { None }) });
-    if (!(al_eq(lbl, sym("unknown")) ||
+    if (tgt == "rt_f16_widen_v") {
+        if al_truthy(&(xav_amir_half_ok_p(st, imap, idx))) {
+            ""
+        } else {
+            "rt_f16_widen_v half selector in rsi is not proven in {0, 1}"
+        }
+    } else if (!(al_eq(lbl, sym("unknown")) ||
         (stringp(lbl) && al_truthy(&(xav_amir_env_reader_p(lbl, rt_tbls)))))) {
         ""
     } else if ((lbl == fn_name) && al_truthy(&(xav_cfe_en_p(al_at(st, 17))))) {

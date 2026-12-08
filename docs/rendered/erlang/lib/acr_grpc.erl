@@ -51,7 +51,7 @@
 %% Running gRPC server handle.
 -record(grpcserver, {lfd, port, mgr}).
 
-%% Incremental client-stream/bidi input buffer, O(1) FIFO message queue, and pull waiter state for one stream.
+%% Incremental segmented input, O(1) FIFO message queue, and pull waiter state for one stream.
 -record(gsinstate, {active, buf, msgs, err, waiter}).
 
 %% Per-stream server state: path, headers and body chunks, receive and send window accounting, queued
@@ -2159,7 +2159,7 @@ gs_open_stream(St, Sid, Pairs, Es, AtNs) ->
                                     nil,
                                     gs_deadline(St, Hs, AtNs),
                                     AtNs,
-                                    make_gsinstate(StreamIn, "", acr_grpc_stream:mq_empty(), nil, nil)
+                                    make_gsinstate(StreamIn, acr_grpc_stream:grpc_input_empty(), acr_grpc_stream:mq_empty(), nil, nil)
                                 ),
                                 St1 = gs_put(St, Sid, S),
                                 case al_truthy(gs_expired_p(S, acr_net:acr_monotonic_ns())) of

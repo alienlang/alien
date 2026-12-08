@@ -786,7 +786,9 @@ def xav_a64_target_policy_err(tgt, fn_entries: XaiStrSet, strict_p: bool, fn_nam
     elif al_truthy(xav_a64_data_lbl_p(tgt)):
         return (fn_name + "@" + str(idx) + ": forbidden transfer to data/closure label: " + tgt)
     elif al_truthy(xav_str_starts_with_p(tgt, "rt_")):
-        if (not al_truthy(xav_amir_rt_callable_p(tgt))):
+        if (xav_amir_vec_scratch_size(tgt) > 0):
+            return (fn_name + "@" + str(idx) + ": x86-64-only scratch helper on AArch64: " + tgt)
+        elif (not al_truthy(xav_amir_rt_callable_p(tgt))):
             return (fn_name + "@" + str(idx) + ": non-user-callable runtime routine: " + tgt)
         elif (al_truthy(strict_p) and (not al_truthy(xav_amir_rt_strict_unpriv_p(tgt)))):
             return (fn_name + "@" + str(idx) + ": forbidden effectful runtime routine under --strict-unpriv: " + tgt)
@@ -821,7 +823,7 @@ def xav_a64_adr_policy_err(lbl, fn_entries: XaiStrSet, local_lbls: XaiStrSet, st
     elif (al_truthy(xav_str_starts_with_p(lbl, "rt_")) and
         (not al_truthy(xav_str_starts_with_p(lbl, "rt_clo_"))) and
         (not al_truthy(xav_str_starts_with_p(lbl, "rt_acr_clo_"))) and
-        (not al_truthy(xav_amir_rt_callable_p(lbl)))):
+        ((not al_truthy(xav_amir_rt_callable_p(lbl))) or (xav_amir_vec_scratch_size(lbl) > 0))):
         return (fn_name + "@" + str(idx) + ": forbidden adr-lbl of runtime data or internal label: " + lbl)
     elif (al_truthy(strict_p) and (not al_truthy(xav_amir_clo_strict_unpriv_p(lbl)))):
         return (fn_name + "@" + str(idx) + ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: " + lbl)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 126 fns, 4 structs | 35 effectful]
+// [Alien pure view (go) | 128 fns, 4 structs | 37 effectful]
 package acr_http_parse
 
 // Alien semantics helpers used below
@@ -182,7 +182,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_http_parse
 
-// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-until-eof-dl
+// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
 
 // import acr_net as net
 
@@ -1860,47 +1860,17 @@ func dlLeftMs(dlNs int64) int64 {
 	}
 }
 
-// One read of at most want bytes before dl-ns: each wait is min(remaining, 1000) ms and re-checks the deadline, so a
-// trickling peer cannot extend the call. #('ok src bytes) with "" at EOF, #('timeout ..) or #('err ..): a failed
-// read that returned before its wait slice w was used up (minus a slack of min(20, ceil(w / 2)) ms) is an early failure
-// at any w, and only a slice that ran out with time still left is retried.
+// Plain socket reads may resume after a one-second slice, but early failures are terminal.
 // local
 // !caps: !io
-func dlRead(s DlSrc, want int64, dl int64) []any {
+func dlReadFd(s DlSrc, fd int64, want int64, dl int64) []any {
 	left := dlLeftMs(dl)
 	w := func() any { if (left > 1000) { return 1000 }; return left }()
 	slack := func() any { if (w < 40) { return alWrap(alDiv(alWrap((w + 1)), 2)) }; return 20 }()
 	t0 := net.acrMonotonicNs()
-	var r *struct{ Head DlSrc; Tail string } = func() any {
-		if (left <= 0) {
-			return nil
-		} else {
-			__xar_m := s
-			if __xar_v, ok := __xar_m.(DlFd); ok {
-				fd := __xar_v.Fd
-				_ = fd
-				c := net.acrTcpReadOpt(fd, want, w)
-				if (c == nil) {
-					return nil
-				} else {
-					return alCons(s, c)
-				}
-			}
-			if __xar_v, ok := __xar_m.(DlTls); ok {
-				c := __xar_v.Conn
-				_ = c
-				rd := tlsReadChunk(c, w)
-				if (rd == nil) {
-					return nil
-				} else {
-					return alCons(DlTls{Conn: alHead(rd)}, alTail(rd))
-				}
-			}
-			return nil
-		}
-	}()
+	r := func() any { if (left <= 0) { return nil }; return net.acrTcpReadOpt(fd, want, w) }()
 	if (!(r == nil)) {
-		return []any{alSym("ok"), alHead(r), alTail(r)}
+		return []any{alSym("ok"), s, r}
 	} else if (left <= 0) {
 		return []any{alSym("timeout"), s, ""}
 	} else if (alWrap((net.acrMonotonicNs() - t0)) < alWrap((alWrap((w - slack)) * 1000000))) {
@@ -1908,8 +1878,27 @@ func dlRead(s DlSrc, want int64, dl int64) []any {
 	} else if (dlLeftMs(dl) <= 0) {
 		return []any{alSym("timeout"), s, ""}
 	} else {
-		return dlRead(s, want, dl)
+		return dlReadFd(s, fd, want, dl)
 	}
+}
+
+// A TLS read claims its state and closes on failure, so it gets the full remaining deadline exactly once.
+// local
+// !caps: !io
+func dlRead(s DlSrc, want int64, dl int64) []any {
+	__xar_m := s
+	if __xar_v, ok := __xar_m.(DlFd); ok {
+		fd := __xar_v.Fd
+		_ = fd
+		return dlReadFd(s, fd, want, dl)
+	}
+	if __xar_v, ok := __xar_m.(DlTls); ok {
+		c := __xar_v.Conn
+		_ = c
+		r := tlsReadChunkDl(c, dl)
+		return []any{alAt(r, 0), DlTls{Conn: alAt(r, 1)}, alAt(r, 2)}
+	}
+	panic("non-exhaustive")
 }
 
 // DlRes for a failed dl-read: 'timeout, or err-tag for any other failure.
@@ -2066,6 +2055,12 @@ func trailersDl(s DlSrc, buf string, dl int64, n int64) DlRes {
 	}
 }
 
+// Discard up to 64 well-formed HTTP/1.1 trailers, requiring a final empty line before reporting success.
+// !caps: !io
+func readChunkedTrailersDl(s DlSrc, buf string, dl int64) DlRes {
+	return trailersDl(s, buf, dl, 64)
+}
+
 // Deadline-bounded chunked body loop with packed chunk-count and cumulative extension-byte bounds.
 // local
 // !caps: !io
@@ -2083,7 +2078,7 @@ func readChunkedDlBounded(s DlSrc, buf string, maxBody int64, dl int64, total in
 		} else if (elen > extLeft) {
 			return makeDlres(alSym("bad"), "chunk extensions too large", "", s1)
 		} else if (sz == 0) {
-			tr := trailersDl(s1, dlresRest(lr), dl, 64)
+			tr := readChunkedTrailersDl(s1, dlresRest(lr), dl)
 			if alEq(dlresTag(tr), alSym("ok")) {
 				return makeDlres(alSym("ok"), dlJoin(parts), dlresRest(tr), dlresSrc(tr))
 			} else {

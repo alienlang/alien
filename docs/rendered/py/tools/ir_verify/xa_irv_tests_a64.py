@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 63 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 64 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7205,6 +7205,47 @@ def xav_a64_run_real_dumps(comp: str, td: str, rt_a: list[Any], rt_b: list[Any],
                             )
                             return (True, tot_f, tot_i, logs, None)
 
+# AArch64 negative cases refusing the x86-64-only raw-pointer vector scratch helpers (direct `bl` and `adr-lbl`).
+# local
+def xav_a64_neg_vscr_cases() -> list[Any]:
+    return [
+        [
+            "a64-neg-vscr-fma-v2f64",
+            True,
+            xav_a64_w6_framed("xfn_a64vscr1", [[sym("add-i"), 0, 29, 0], [sym("bl"), "rt_fma_soft_v2f64"], [sym("movz"), 0, 7, 0]]),
+            "x86-64-only scratch helper on AArch64: rt_fma_soft_v2f64"
+        ],
+        [
+            "a64-neg-vscr-fma-v4f32",
+            True,
+            xav_a64_w6_framed("xfn_a64vscr2", [[sym("add-i"), 0, 29, 0], [sym("bl"), "rt_fma_soft_v4f32"], [sym("movz"), 0, 7, 0]]),
+            "x86-64-only scratch helper on AArch64: rt_fma_soft_v4f32"
+        ],
+        [
+            "a64-neg-vscr-f16-narrow",
+            True,
+            xav_a64_w6_framed("xfn_a64vscr3", [[sym("mov-rr"), 0, 28], [sym("bl"), "rt_f16_narrow_v"], [sym("movz"), 0, 7, 0]]),
+            "x86-64-only scratch helper on AArch64: rt_f16_narrow_v"
+        ],
+        [
+            "a64-neg-vscr-f16-widen",
+            True,
+            xav_a64_w6_framed("xfn_a64vscr4", [
+                [sym("add-i"), 0, 29, 0],
+                [sym("movz"), 1, 999, 0],
+                [sym("bl"), "rt_f16_widen_v"],
+                [sym("movz"), 0, 7, 0]
+            ]),
+            "x86-64-only scratch helper on AArch64: rt_f16_widen_v"
+        ],
+        [
+            "a64-neg-vscr-adr-lbl",
+            True,
+            xav_a64_w6_framed("xfn_a64vscr5", [[sym("adr-lbl"), 10, "rt_fma_soft_v2f64"], [sym("movz"), 0, 7, 0]]),
+            "forbidden adr-lbl of runtime data or internal label: rt_fma_soft_v2f64"
+        ]
+    ]
+
 # Synthetic AArch64 CT-verifier SIMD taint cases: secret in vn (pos 3) or vm (pos 4) must taint public vd (pos 2)
 # through v-smin/v-smax/v-sub/v-and and trip the cbz sink, and v-fsub must reject a secret operand as an FP sink.
 # local
@@ -7427,7 +7468,7 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                                                                                 xav_a64_isr_x9_neg_cases(),
                                                                                                 append(
                                                                                                     xav_a64_neg_frame_link_cases(),
-                                                                                                    append(xav_a64_neg_tc_link_cases(), xav_a64_neg_r141c_cases())
+                                                                                                    append(xav_a64_neg_tc_link_cases(), append(xav_a64_neg_r141c_cases(), xav_a64_neg_vscr_cases()))
                                                                                                 )
                                                                                             )
                                                                                         )

@@ -601,12 +601,15 @@ class AcrHttpClient__HttpReadEx:
     src: Dlsrc
 
 # HttpReadEx of a failed -dl read: 'too-large becomes big, a clean EOF or read failure before any byte of the first
-# head becomes 'closed / 'reset, and every other failure 'timeout, 'reset or 'protocol.
+# head becomes 'closed / 'reset0. EOF or transport failure after any response bytes is 'reset.
 # local
 def acr_http_client__ex_fail(r: Dlres, first: bool, big: str) -> AcrHttpClient__HttpReadEx:
     tg = dlres_tag(r)
     return acr_http_client__make_httpreadex(
-        (sym("timeout") if al_eq(tg, sym("timeout")) else (big if al_eq(tg, sym("too-large")) else (sym("closed") if (al_truthy(first) and al_eq(tg, sym("eof"))) else (sym("reset0") if (al_truthy(first) and al_eq(tg, sym("err"))) else (sym("reset") if (al_eq(tg, sym("err")) or al_eq(tg, sym("err-partial"))) else sym("protocol")))))),
+        (sym("timeout") if al_eq(tg, sym("timeout")) else (big if al_eq(tg, sym("too-large")) else (sym("closed") if (al_truthy(first) and al_eq(tg, sym("eof"))) else (sym("reset0") if (al_truthy(first) and al_eq(tg, sym("err"))) else (sym("reset") if (al_eq(tg, sym("err")) or
+            al_eq(tg, sym("err-partial")) or
+            al_eq(tg, sym("eof")) or
+            al_eq(tg, sym("eof-partial"))) else sym("protocol")))))),
         dlres_data(r),
         None,
         "",
@@ -712,7 +715,11 @@ def acr_http_client__resp_ex_body(s: Dlsrc, rest: str, method: str, dl: int, max
                     (
                         (
                             (
-                                http_should_keep_alive_p(ver, hm)
+                                (
+                                    http_should_keep_alive_p(ver, hm)
+                                    if al_truthy((lambda __xar_m: (al_bool(al_num_eq(al_len(tls.acr_tls_read_ahead(c)), 0)) if False else True))(dlres_src(br)))
+                                    else None
+                                )
                                 if (not (al_truthy(has_te) and al_equal(ver, "HTTP/1.0")))
                                 else None
                             )
