@@ -19,7 +19,7 @@
     job-lease-error job-deadline-ms job-backoff-ms move-job-to-dlq find-actionable-job claim-next-loop check-job-fence del-rows-loop
     find-col-idx-pub find-idx-for-col-pub find-ord-fk-idx-pub txn-alloc-seq-pub txn-seq-floor-pub stage-pinned-put blob-gen-current-pub
     check-one-precond-pub stage-put-row-pub stage-fast-put-pub
-    resolve-uniques-pub snap-verify-fk-index-pub snap-check-session-auth-pub
+    resolve-uniques-pub snap-verify-fk-index-pub verify-fk-checks-pub unique-idx-names-pub snap-check-session-auth-pub
     txn-insert-job-pub txn-bump-stream-watermark-pub txn-revoke-sid-pub txn-bump-user-epoch-pub
     txn-set-user-role-pub txn-assert-not-expired-pub txn-prune-revoked-sids-pub txn-finish-job-pub txn-job-renew-lease-pub
     txn-job-fail-or-retry-pub txn-cron-tick-pub txn-next-blob-gen-pub txn-publish-blob-pub
@@ -1266,4 +1266,16 @@
                  (lambda ((_ bool)) -> (res/Result (tuple st/DbTxn (map i64 i64) i64) dbt/DbErr)
                    (res/result-map (st/db-txn-put tx tid r1)
                      (lambda ((tx1 st/DbTxn)) -> (tuple st/DbTxn (map i64 i64) i64)
-                       (vec tx1 (put seqs sid pk) pk)))))))))))))
+                       (vec tx1 (put seqs sid pk) pk))))))))))))
+
+  ;; Verify every (child-tid . fk-col) pair has an ordered index on snap, failing closed on the first missing one.
+  (def verify-fk-checks-pub ((snap st/DbSnap) (checks (list (pair i64 str)))) -> (res/Result bool core/RepoErr)
+    (if (null checks)
+      (res/Ok t)
+      (match (snap-verify-fk-index-pub snap (car (car checks)) (cdr (car checks)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (verify-fk-checks-pub snap (cdr checks))))))
+
+  ;; Extract unique index names from a table's resolved unique-specs list (nil when empty).
+  (def unique-idx-names-pub ((us (list (pair i64 str))) (acc (list str))) -> (list str)
+    (if (null us) (reverse acc) (unique-idx-names-pub (cdr us) (cons (cdr (car us)) acc)))))
