@@ -1030,9 +1030,10 @@
     "uring-probe" "vec" "vec-len" "vec-make" "vec-ref" "vec-set" "vecp" "write-file"
     "write-stdout" "xa-jit-call" "xa-jit-sandbox" "xa-jit-sandbox-isolated" "xa-jit-sandbox-stats" "xa-try"
     "xa-write-elf-raw"
-    ;; Later xa-air-rt-bclo-table closures (typed byte views, column and beam kernels, io_uring, Wave-T21 vec-*);
-    ;; tests/multi_target/irv_regress_test.aln checks that this list keeps mirroring the table.
+    ;; Later xa-air-rt-bclo-table closures (typed byte views, column and beam kernels, io_uring, Wave-T21 vec-*, the
+    ;; Wave-13 float builtins); tests/multi_target/irv_regress_test.aln checks that this list keeps mirroring the table.
     "bytes-crc32c" "bytes-from-tvec" "bytes-to-f32-vec" "bytes-to-f64-vec" "bytes-to-i32-vec" "bytes-to-i64-vec"
+    "f16-bits->f32" "f32->f16-bits" "f32-fma" "f64-fma"
     "f32-beam-search" "f32-beam-step" "f32-vec-dot-at" "f32-vec-dot-batch" "f32-vec-dot-rows" "f32-vec-rng-select"
     "f64-beam-merge" "f64-beam-pop" "f64-beam-reset" "f64-beam-sort" "f64-vec-dot-sel" "f64-vec-filter-sel"
     "f64-vec-mask-dot" "f64-vec-mask-filter" "f64-vec-mul-add1" "f64-vec-scatter-add" "f64-vec-scatter-add2"

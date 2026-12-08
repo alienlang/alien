@@ -2000,9 +2000,10 @@
   (let ((bits (list 'call "rt_fmx_soft_core" a b c frac neg mode)))
     (list 'ret (list from-bits (if (eq ty 'f32) (list 'trunc 'i32 bits) bits)))))
 
-;; Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place.
+;; Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place and returning
+;; `buf`, which the x86-64 caller reloads the result through (it keeps no frame address live across the call).
 (def- xa-air-rt-w1n-fmx-vector (name helper ty lanes width)
-  (list 'routine name '((buf i64)) '-> '() '(attrs noguard)
+  (list 'routine name '((buf i64)) '-> '(i64) '(attrs noguard)
     (list 'let '((i i64 0))
       (list 'while (list '< 'i lanes)
         (list 'let (list (list 'off 'i64 (list '* 'i width)))
@@ -2010,7 +2011,7 @@
             (list 'call helper (list 'load ty '(i64->ptr buf) 'off)
               (list 'load ty '(i64->ptr buf) '(+ off 16)) (list 'load ty '(i64->ptr buf) '(+ off 32))))
           '(set! i (+ i 1)))))
-    '(ret)))
+    '(ret buf)))
 
 ;; Collect the scalar and vector ABI adapters and the shared integer FMA routines.
 (def- xa-air-rt-w1n-fmx-routines ()
@@ -2070,8 +2071,8 @@
       (attrs noguard)
       (tailcall "rt_f16_narrow_bits" (zext i64 (f32->bits x))))
 
-    ;; Expand in place. The low half must run backward; the high half must run forward to preserve unread lanes.
-    (routine "rt_f16_widen_v" ((buf i64) (half i64)) -> ()
+    ;; Expand in place and return `buf`. The low half must run backward; the high half forward, keeping unread lanes.
+    (routine "rt_f16_widen_v" ((buf i64) (half i64)) -> (i64)
       (attrs noguard)
       (let ((n i64 0))
         (while (< n 4)
@@ -2081,10 +2082,10 @@
                  (f i64 (call "rt_f16_widen_bits" h)))
             (store i32 (i64->ptr buf) (shl i 2) (trunc i32 f))
             (set! n (+ n 1)))))
-      (ret))
+      (ret buf))
 
-    ;; Pack eight single words into the first sixteen bytes, front to back for the same aliasing reason.
-    (routine "rt_f16_narrow_v" ((buf i64)) -> ()
+    ;; Pack eight single words into the first sixteen bytes, front to back for the same aliasing reason; return `buf`.
+    (routine "rt_f16_narrow_v" ((buf i64)) -> (i64)
       (attrs noguard)
       (let ((i i64 0))
         (while (< i 8)
@@ -2092,7 +2093,7 @@
                  (h i64 (call "rt_f16_narrow_bits" f)))
             (store i16 (i64->ptr buf) (shl i 1) (trunc i16 h))
             (set! i (+ i 1)))))
-      (ret))))
+      (ret buf))))
 
 ;; Provide boxed entry points for callers that cannot inline the raw numeric operations.
 (def- xa-air-rt-w1n-fpx-builtins ()
