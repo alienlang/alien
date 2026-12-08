@@ -3618,10 +3618,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
         let ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(ivinfo), mfn, target);
         let sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"));
         let clob_map = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(ivinfo), xa_air_ra_ivinfo_soft(ivinfo));
-        let allow_gc_p = (
-            (!mfn[4].is_none()) ||
-            ((!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) || (!xa_air_ra_ivinfo_csps(ivinfo).is_none()))
-        );
+        let allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, None, xa_air_ra_ivinfo_safepoints(ivinfo));
         let allow_raw_root_p = ((!al_truthy(&(allow_gc_p))) && (!al_truthy(&(xa_air_ra_mfn_may_stage_p(mfn)))));
         let st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true, None, sorted_ivs), xa_air_ra_lx_init_st(target, None));
         let homes = xa_air_ra_lx_spill_homes(st, allow_gc_p);
@@ -3639,13 +3636,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
             let ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(ivinfo), mfn, target);
             let sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"));
             let clob_map = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(ivinfo), xa_air_ra_ivinfo_soft(ivinfo));
-            let allow_gc_p = (
-                (!mfn[4].is_none()) ||
-                (
-                    (!mfn[5].is_none()) ||
-                    ((!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) || (!xa_air_ra_ivinfo_csps(ivinfo).is_none()))
-                )
-            );
+            let allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, true, xa_air_ra_ivinfo_safepoints(ivinfo));
             let allow_raw_root_p = ((!al_truthy(&(allow_gc_p))) && (!al_truthy(&(xa_air_ra_mfn_may_stage_p(mfn)))));
             let st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_loop_cx(
                 xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true, xa_air_ra_lx_raw_pressure(sorted_ivs, target, allow_raw_root_p, order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo)), sorted_ivs),

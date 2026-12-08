@@ -3781,13 +3781,7 @@ export function xaAirRaAllocateOpts(mfn: unknown, target: unknown, needMovesP: u
     const ivs = xaAirRaPreferEntryParams(xaAirRaIvinfoIvs(ivinfo), mfn, target);
     const sortedIvs = xaAirRaSort(ivs, sym("iv-start"));
     const clobMap = xaAirRaClobMapWithSoft(xaAirRaIvinfoClobMap(ivinfo), xaAirRaIvinfoSoft(ivinfo));
-    const allowGcP = (
-      al_bool((!(al_vec_ref(mfn, 4n) === null))) ||
-      (
-        al_bool((!(xaAirRaIvinfoSafepoints(ivinfo) === null))) ||
-        al_bool((!(xaAirRaIvinfoCsps(ivinfo) === null)))
-      )
-    );
+    const allowGcP = xaAirRaAllowGcSpillP(mfn, null, xaAirRaIvinfoSafepoints(ivinfo));
     const allowRawRootP = (al_bool((!al_truthy(allowGcP))) && al_bool((!al_truthy(xaAirRaMfnMayStageP(mfn)))));
     const st = xaAirRaLsLoop(sortedIvs, xaAirRaLxContext(target, clobMap, allowGcP, allowRawRootP, true, null, sortedIvs), xaAirRaLxInitSt(target, null));
     const homes = xaAirRaLxSpillHomes(st, allowGcP);
@@ -3805,16 +3799,7 @@ export function xaAirRaAllocateOpts(mfn: unknown, target: unknown, needMovesP: u
       const ivs = xaAirRaPreferEntryParams(xaAirRaIvinfoIvs(ivinfo), mfn, target);
       const sortedIvs = xaAirRaSort(ivs, sym("iv-start"));
       const clobMap = xaAirRaClobMapWithSoft(xaAirRaIvinfoClobMap(ivinfo), xaAirRaIvinfoSoft(ivinfo));
-      const allowGcP = (
-        al_bool((!(al_vec_ref(mfn, 4n) === null))) ||
-        (
-          al_bool((!(al_vec_ref(mfn, 5n) === null))) ||
-          (
-            al_bool((!(xaAirRaIvinfoSafepoints(ivinfo) === null))) ||
-            al_bool((!(xaAirRaIvinfoCsps(ivinfo) === null)))
-          )
-        )
-      );
+      const allowGcP = xaAirRaAllowGcSpillP(mfn, true, xaAirRaIvinfoSafepoints(ivinfo));
       const allowRawRootP = (al_bool((!al_truthy(allowGcP))) && al_bool((!al_truthy(xaAirRaMfnMayStageP(mfn)))));
       const st = xaAirRaLsLoop(sortedIvs, xaAirRaLxLoopCx(
         xaAirRaLxContext(target, clobMap, allowGcP, allowRawRootP, true, xaAirRaLxRawPressure(sortedIvs, target, allowRawRootP, order, al_vec_ref(mfn, 3n), xaAirRaIvinfoBlkSpans(ivinfo)), sortedIvs),

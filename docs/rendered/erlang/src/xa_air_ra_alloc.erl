@@ -4194,9 +4194,7 @@ xa_air_ra_allocate_opts(Mfn, Target, NeedMovesP) ->
             Ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(Ivinfo), Mfn, Target),
             SortedIvs = xa_air_ra_sort(Ivs, 'iv-start'),
             ClobMap = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(Ivinfo), xa_air_ra_ivinfo_soft(Ivinfo)),
-            AllowGcP = ((not al_null(al_at(Mfn, 4))) orelse
-                (not al_null(xa_air_ra_ivinfo_safepoints(Ivinfo))) orelse
-                (not al_null(xa_air_ra_ivinfo_csps(Ivinfo)))),
+            AllowGcP = xa_air_ra_allow_gc_spill_p(Mfn, nil, xa_air_ra_ivinfo_safepoints(Ivinfo)),
             AllowRawRootP = ((not al_truthy(AllowGcP)) andalso (not al_truthy(xa_air_ra_mfn_may_stage_p(Mfn)))),
             St = xa_air_ra_ls_loop(
                 SortedIvs,
@@ -4235,10 +4233,7 @@ xa_air_ra_allocate_opts(Mfn, Target, NeedMovesP) ->
                     Ivs_1 = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(Ivinfo_1), Mfn, Target),
                     SortedIvs_1 = xa_air_ra_sort(Ivs_1, 'iv-start'),
                     ClobMap_1 = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(Ivinfo_1), xa_air_ra_ivinfo_soft(Ivinfo_1)),
-                    AllowGcP_1 = ((not al_null(al_at(Mfn, 4))) orelse
-                        (not al_null(al_at(Mfn, 5))) orelse
-                        (not al_null(xa_air_ra_ivinfo_safepoints(Ivinfo_1))) orelse
-                        (not al_null(xa_air_ra_ivinfo_csps(Ivinfo_1)))),
+                    AllowGcP_1 = xa_air_ra_allow_gc_spill_p(Mfn, true, xa_air_ra_ivinfo_safepoints(Ivinfo_1)),
                     AllowRawRootP_1 = ((not al_truthy(AllowGcP_1)) andalso (not al_truthy(xa_air_ra_mfn_may_stage_p(Mfn)))),
                     St_1 = xa_air_ra_ls_loop(
                         SortedIvs_1,

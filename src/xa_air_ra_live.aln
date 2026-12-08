@@ -1738,6 +1738,15 @@
         acc
         (cons (fx+ blk-start (fx* 2 (fx+ i 1))) acc)))))
 
+;; Whether `val` spills may take GC slots: only when the frame is counted anyway, exactly the frame finalizer's test
+;; minus its own GC-slot term. Cold safepoints are left out: a GC-capable one already sets the MIR has-safepoint flag,
+;; and a nogc one keeps the frame uncounted, so a GC-slot spill there would force a counted frame on an `r12`/`r13`
+;; unlocked no-heap-regs function.
+(def xa-air-ra-allow-gc-spill-p (mfn catch-p sps)
+  (or (not (null (vec-ref mfn 4)))
+      (and catch-p (not (null (vec-ref mfn 5))))
+      (not (null sps))))
+
 ;; Prepends the partner events of one edge-copy list (`(dst . src)` to `ein`, `(src . dst)` to `eout`; self-copies
 ;; skipped).
 (def xa-air-ra-ec-partner-pairs (pairs ein eout)

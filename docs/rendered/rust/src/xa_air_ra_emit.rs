@@ -327,7 +327,7 @@ pub fn xa_air_ra_allocate_fast_opts(mfn: Val, target: Val, need_moves_p: Val) ->
     let blk_spans = nth(13, scan);
     let clob_map = xa_air_ra_build_clob_map(target, sp_list, call_list, clob_list);
     let csps = xa_air_ra_csp_positions(order, blks, blk_spans, None);
-    let allow_gc_p = ((!mfn[4].is_none()) || ((!mfn[5].is_none()) || ((!sp_list.is_none()) || (!csps.is_none()))));
+    let allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, true, sp_list);
     let ares = xa_air_ra_fast_assign_safe(vregs, 0, vregs.len(), target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, HashMap::new(), 0, 0, HashMap::new(), None, HashMap::new());
     let ivs = nth(4, ares);
     let ivinfo = vec![

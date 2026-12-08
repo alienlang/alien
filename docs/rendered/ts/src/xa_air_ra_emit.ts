@@ -348,13 +348,7 @@ export function xaAirRaAllocateFastOpts(mfn: unknown, target: unknown, needMoves
   const blkSpans = nth(13n, scan);
   const clobMap = xaAirRaBuildClobMap(target, spList, callList, clobList);
   const csps = xaAirRaCspPositions(order, blks, blkSpans, null);
-  const allowGcP = (
-    al_bool((!(al_vec_ref(mfn, 4n) === null))) ||
-    (
-      al_bool((!(al_vec_ref(mfn, 5n) === null))) ||
-      (al_bool((!(spList === null))) || al_bool((!(csps === null))))
-    )
-  );
+  const allowGcP = xaAirRaAllowGcSpillP(mfn, true, spList);
   const ares = xaAirRaFastAssignSafe(vregs, 0n, al_len(vregs), target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, new Map(), 0n, 0n, new Map(), null, new Map());
   const ivs = nth(4n, ares);
   const ivinfo = [
