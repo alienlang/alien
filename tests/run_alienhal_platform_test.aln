@@ -16,8 +16,13 @@
 ;;;      structurally invalid blobs).
 
 (import result :as res)
+(import os_hal_types :as ht)
+(import os_hal_core :as hc)
 (import os_hal_fdt :as fdt)
 (import os_hal_acpi :as acpi)
+(import os_hal_pci :as pci)
+(import os_hal_iommu :as iom)
+(import os_hal_sim_plat :as simp)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Binary builder, hex, SHA-256 & assertion helpers
@@ -1360,10 +1365,444 @@
          "r2-O-L2: DMAR SATC scopes, include-all scopes/order, dup DRHD base, size align & RMRR overlap")))
 
 ;; ---------------------------------------------------------------------------
-;; 10. Entrypoint
+;; 10. PCIe ECAM, BARs, Capabilities, MSI-X Root 3/4, Lockdown, Isolation Groups & Resets
 ;; ---------------------------------------------------------------------------
 
-;; Run all ahal-5 firmware-table parser tests and exit non-zero on any failure.
+;; Helper: check if list of IommuOp has variant k1 strictly before variant k2.
+(def- iop-before-p ((ops (list iom/IommuOp)) (k1 i64) (k2 i64) (seen1 bool)) -> bool
+  (if (null ops)
+    nil
+    (let ((k (iom/iommu-op-kind (car ops))))
+      (cond
+        ((and (fx= k k2) seen1) t)
+        ((and (fx= k k2) (not seen1)) nil)
+        ((fx= k k1) (iop-before-p (cdr ops) k1 k2 t))
+        (t (iop-before-p (cdr ops) k1 k2 seen1))))))
+
+;; Helper: check if list of HalAct contains an action of kind k.
+(def- has-halact-p ((acts (list hc/HalAct)) (k i64)) -> bool
+  (cond
+    ((null acts) nil)
+    ((fx= (hc/halact-kind (car acts)) k) t)
+    (t (has-halact-p (cdr acts) k))))
+
+;; Helper: build a minimal PciFunc for topology tests.
+(def- mk-pfunc ((bus i64) (dev i64) (fn i64) (hdr i64) (parent i64) (acs-cap i64) (acs-ctrl i64)
+                (p2p bool) (phant i64) (spi i64) (iommu i64) (sec i64) (sub i64)) -> pci/PciFunc
+  (let* ((caps (pci/make-pcicaps 64 t (if (fx> acs-cap 0) 256 0) acs-cap acs-ctrl 0 nil 0
+                                 (pci/make-pcimsixinfo nil 0 0 0 0 0) 0 0 0)))
+    (pci/make-pcifunc 0 bus dev fn 32902 4096 65792 hdr nil 7 sec sub parent p2p phant spi iommu nil (vec) caps)))
+
+;; Verify ECAM MCFG vs DT origin normalization, BAR sizing/restore, overlap/RAM/aperture/< 2^52 and pci-reg-table.
+(def- test-pci-ecam-and-bars ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((aps (list (pci/make-pcirange 3758096384 268435456)))
+         (mcfg-w (pci/pci-ecam-normalize (pci/PCI-ORIGIN-MCFG) 0 3758096384 2 5 aps))
+         (dt-w (pci/pci-ecam-normalize (pci/PCI-ORIGIN-DT) 0 3758096384 2 5 aps))
+         (bad-ap (pci/pci-ecam-normalize (pci/PCI-ORIGIN-MCFG) 0 268435456 0 1 aps))
+         (bad-52 (pci/pci-ecam-normalize (pci/PCI-ORIGIN-DT) 0 4503599627370496 0 1 aps))
+         (mcfg-a (match mcfg-w ((res/Ok w) (pci/pci-ecam-addr w 2 1 0 16)) ((res/Err _) (res/Err "x"))))
+         (dt-a (match dt-w ((res/Ok w) (pci/pci-ecam-addr w 2 1 0 16)) ((res/Err _) (res/Err "x"))))
+         (dt-oob (match dt-w ((res/Ok w) (pci/pci-ecam-addr w 1 0 0 0)) ((res/Err _) (res/Err "x"))))
+         (s1 (chk st (and (res/ok-p mcfg-w) (res/ok-p dt-w) (res/err-p bad-ap) (res/err-p bad-52)
+                          (match mcfg-a ((res/Ok a) (fx= a (fx+ 3758096384 (fx+ (fxshl 2 20) (fx+ (fxshl 1 15) 16))))) (_ nil))
+                          (match dt-a ((res/Ok a) (fx= a (fx+ 3758096384 (fx+ (fxshl 1 15) 16)))) (_ nil))
+                          (res/err-p dt-oob)
+                          (fx>= (length (pci/pci-reg-table)) 14))
+                  "pci: ECAM MCFG vs DT origin normalization, bounds & register table"))
+         ;; BAR sizing BusOps and decode
+         (sops (pci/pci-bar-size-ops 0 4096 0 7 4026531844 0 t))
+         (b32 (pci/pci-decode-bar 0 4026531840 0 4294950912 0))
+         (b64 (pci/pci-decode-bar 0 4026531844 1 4294901760 4294967295))
+         (bio (pci/pci-decode-bar 2 49153 0 4294967281 0))
+         (b-hi (pci/pci-decode-bar 0 4 1048576 4294963200 4294967295))
+         (s2 (chk s1 (and (match sops ((res/Ok ops) (and (ht/bus-ops-valid-p ops) (fx>= (length ops) 10))) (_ nil))
+                          (match b32 ((res/Ok b) (and (fx= (pci/pcibar-base b) 4026531840) (fx= (pci/pcibar-size b) 16384))) (_ nil))
+                          (match b64 ((res/Ok b) (and (pci/pcibar-is-64 b) (fx= (pci/pcibar-size b) 65536))) (_ nil))
+                          (match bio ((res/Ok b) (and (pci/pcibar-is-io b) (fx= (pci/pcibar-size b) 16))) (_ nil))
+                          (res/err-p b-hi))
+                  "pci: BAR sizing BusOps & 32-bit/64-bit/IO decode + >= 2^52 rejection"))
+         ;; BAR validation against host-bridge windows, RAM, kernel apertures and overlap
+         (hw (list (pci/make-pcirange 4026531840 16777216)))
+         (ram (list (pci/make-pcirange 0 2147483648)))
+         (kern (list (pci/make-pcirange 4027580416 65536)))
+         (bar-ok (pci/make-pcibar 0 4026531840 16384 nil nil nil))
+         (bar-ok2 (pci/make-pcibar 2 4026548224 16384 nil nil nil))
+         (bar-ov (pci/make-pcibar 2 4026540032 16384 nil nil nil))
+         (bar-ram (pci/make-pcibar 0 1048576 4096 nil nil nil))
+         (bar-kern (pci/make-pcibar 0 4027580416 4096 nil nil nil))
+         (bar-out (pci/make-pcibar 0 3221225472 4096 nil nil nil)))
+    (chk s2 (and (res/ok-p (pci/pci-validate-bars (vec bar-ok bar-ok2) hw ram kern))
+                 (res/err-p (pci/pci-validate-bars (vec bar-ok bar-ov) hw ram kern))
+                 (res/err-p (pci/pci-validate-bars (vec bar-ram) hw ram kern))
+                 (res/err-p (pci/pci-validate-bars (vec bar-kern) hw ram kern))
+                 (res/err-p (pci/pci-validate-bars (vec bar-out) hw ram kern)))
+         "pci: BAR validation (host windows, RAM, kernel apertures & overlap)")))
+
+;; Verify standard & extended capability walking (cycles, OOB), MSI-X page hull exclusion via Root 3 & Root 4.
+(def- test-pci-caps-and-msix-root3 ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((c0 (simp/sim-pci-make-cfg 32902 4096 65792 0 nil 7 (vec 4026531840 0 0 0 0 0)))
+         ;; PCIe cap at 0x40 (next 0x60) with FLR bit 28 set in DEVCAP (offset +4)
+         (pcie-body (strbuf-to-str (pu32le (pu16le (strbuf-new 10) 0) (pci/PCI-PCIE-DEVCAP-FLR))))
+         (c1 (simp/sim-pci-add-cap c0 64 (pci/PCI-CAP-PCIE) 96 (cat pcie-body (strbuf-to-str (pzeros (strbuf-new 4) 4)))))
+         ;; MSI-X cap at 0x60 (next 0): 4 vectors (mctl=3), table BIR 0 off 0x2000, PBA BIR 0 off 0x3000
+         (msix-body (strbuf-to-str (pu32le (pu32le (pu16le (strbuf-new 10) 3) 8192) 12288)))
+         (c2 (simp/sim-pci-add-cap c1 96 (pci/PCI-CAP-MSIX) 0 msix-body))
+         ;; Extended caps: ACS at 0x100 (next 0x120), ATS at 0x120 (next 0x140), PRI at 0x140 (next 0x160), PASID at 0x160
+         (acs-body (strbuf-to-str (pu16le (pu16le (strbuf-new 4) 29) 29)))
+         (c3 (simp/sim-pci-add-ecap c2 256 (pci/PCI-ECAP-ACS) 1 288 acs-body))
+         (c4 (simp/sim-pci-add-ecap c3 288 (pci/PCI-ECAP-ATS) 1 320 (strbuf-to-str (pzeros (strbuf-new 4) 4))))
+         (c5 (simp/sim-pci-add-ecap c4 320 (pci/PCI-ECAP-PRI) 1 352 (strbuf-to-str (pzeros (strbuf-new 4) 4))))
+         (c6 (simp/sim-pci-add-ecap c5 352 (pci/PCI-ECAP-PASID) 1 0 (strbuf-to-str (pzeros (strbuf-new 4) 4))))
+         ;; Cycle in standard caps (0x40 -> 0x40) and extended caps (0x100 -> 0x100) and OOB pointer
+         (c-std-cyc (simp/sim-pci-add-cap c0 64 (pci/PCI-CAP-MSI) 64 (strbuf-to-str (pu16le (strbuf-new 2) 256))))
+         (c-ext-cyc (simp/sim-pci-add-ecap c0 256 (pci/PCI-ECAP-ACS) 1 256 acs-body))
+         (c-oob (simp/sim-pci-set-u8 (simp/sim-pci-set-u16 c0 6 16) 52 16))
+         (c-absent (simp/sim-pci-set-u16 c0 0 65535))
+         (walk-ok (pci/pci-walk-caps c6))
+         (s1 (chk st (and (match walk-ok
+                            ((res/Ok cp)
+                             (and (fx= (pci/pcicaps-pcie-off cp) 64) (pci/pcicaps-flr-cap cp)
+                                  (fx= (pci/pcicaps-msix-off cp) 96) (pci/pcimsixinfo-present (pci/pcicaps-msix cp))
+                                  (fx= (pci/pcicaps-acs-off cp) 256) (fx= (pci/pcicaps-ats-off cp) 288)
+                                  (fx= (pci/pcicaps-pri-off cp) 320) (fx= (pci/pcicaps-pasid-off cp) 352)))
+                            (_ nil))
+                          (res/err-p (pci/pci-walk-caps c-std-cyc))
+                          (res/err-p (pci/pci-walk-caps c-ext-cyc))
+                          (res/err-p (pci/pci-walk-caps c-oob))
+                          (res/err-p (pci/pci-walk-caps c-absent)))
+                  "pci: standard/extended cap walk, cycle, OOB & absent vendor"))
+         ;; MSI-X hull exclusion via Root 3 and IRQ check via Root 4
+         (bars (vec (pci/make-pcibar 0 4026531840 32768 nil nil nil)))
+         (msix (match walk-ok ((res/Ok cp) (pci/pcicaps-msix cp)) (_ (pci/make-pcimsixinfo nil 0 0 0 0 0))))
+         (hull (pci/pci-msix-validate-and-hull msix bars 0))
+         (mmio-ok (pci/pci-mmio-map-check 1 1 1 1 40 40 1 1 1 1 1 1 10 0 0 0 3 3 0 32768 0 8192 msix bars 0))
+         (mmio-hit (pci/pci-mmio-map-check 1 1 1 1 40 40 1 1 1 1 1 1 10 0 0 0 3 3 0 32768 8192 4096 msix bars 0))
+         (irq-ok (pci/pci-irq-check 1 1 1 1 40 40 1 1 1 1 1 1 10 0 0 2 8 20 0 4 1 1 1))
+         (irq-no-cfi (pci/pci-irq-check 1 1 1 1 40 40 1 1 1 1 1 1 10 0 0 2 8 20 0 4 1 1 0)))
+    (chk s1 (and (match hull ((res/Ok p) (and (fx= (car p) 8192) (fx= (cdr p) 16384))) (_ nil))
+                 (match mmio-ok ((res/Ok b) b) (_ nil))
+                 (match mmio-hit ((res/Ok b) (not b)) (_ nil))
+                 irq-ok (not irq-no-cfi))
+         "pci: MSI-X page hull exclusion via Root 3 & IRQ remapping via Root 4")))
+
+;; Verify early enumeration lockdown, ACS isolation groups (all 4 bits, untrusted endpoint ACS, multi-fn,
+;; PCIe-to-PCI RID alias, phantom, Arm64 shared SPI, uncovered refusal) and grant-split detection.
+(def- test-pci-lockdown-and-isogroups ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((c-ext (pci/make-pcicaps 64 t 0 0 0 0 nil 0 (pci/make-pcimsixinfo nil 0 0 0 0 0) 288 320 352))
+         (f-norm (pci/make-pcifunc 0 1 0 0 32902 1 65792 0 nil 7 0 0 0 nil 0 0 1 nil (vec) c-ext))
+         (f-usb (pci/make-pcifunc 0 1 1 0 32902 2 65792 0 nil 7 0 0 0 nil 0 0 1 t (vec) c-ext))
+         (f-uncov (pci/make-pcifunc 0 1 2 0 32902 3 65792 0 nil 7 0 0 0 nil 0 0 0 nil (vec) c-ext))
+         (l-norm (pci/pci-lockdown-ops f-norm 0 4096))
+         (l-usb (pci/pci-lockdown-ops f-usb 0 8192))
+         (l-uncov (pci/pci-lockdown-ops f-uncov 0 12288))
+         (s1 (chk st (and (match l-norm ((res/Ok ops) (and (ht/bus-ops-valid-p ops) (fx= (length ops) 9))) (_ nil))
+                          (match l-usb ((res/Ok ops) (and (ht/bus-ops-valid-p ops) (fx= (length ops) 7))) (_ nil))
+                          (res/err-p l-uncov))
+                  "pci: early lockdown clears BME (except RMRR USB), disables ATS/PRI/PASID & refuses uncovered"))
+         ;; Topology:
+         ;;   br-iso (0:1.0, full ACS=29) -> ep-a (1:0.0), ep-b (1:1.0) [separate groups!]
+         ;;   br-no-uf (0:2.0, ACS ctrl missing UF=13) -> ep-c (2:0.0), ep-d (2:1.0) [merged!]
+         ;;   mf0 (1:2.0, endpoint ACS=29 untrusted!) & mf1 (1:2.1) [merged!]
+         ;;   br-p2p (0:3.0, PCIe-to-PCI bridge) -> ep-p (3:0.0) [merged with bridge!]
+         ;;   ep-spi1 (1:3.0, spi=45) & ep-spi2 (1:4.0, spi=45) [merged by shared SPI!]
+         (b-iso (pci/pci-bdf-pack 0 0 1 0))
+         (b-nouf (pci/pci-bdf-pack 0 0 2 0))
+         (b-p2p (pci/pci-bdf-pack 0 0 3 0))
+         (funcs (vec (mk-pfunc 0 1 0 1 0 29 29 nil 0 0 1 1 1)
+                     (mk-pfunc 1 0 0 0 b-iso 0 0 nil 0 0 1 0 0)
+                     (mk-pfunc 1 1 0 0 b-iso 0 0 nil 0 0 1 0 0)
+                     (mk-pfunc 0 2 0 1 0 29 13 nil 0 0 1 2 2)
+                     (mk-pfunc 2 0 0 0 b-nouf 0 0 nil 0 0 1 0 0)
+                     (mk-pfunc 2 1 0 0 b-nouf 0 0 nil 0 0 1 0 0)
+                     (mk-pfunc 1 2 0 0 b-iso 29 29 nil 0 0 1 0 0)
+                     (mk-pfunc 1 2 1 0 b-iso 29 29 nil 0 0 1 0 0)
+                     (mk-pfunc 0 3 0 1 0 29 29 t 0 0 1 3 3)
+                     (mk-pfunc 3 0 0 0 b-p2p 0 0 nil 0 0 1 0 0)
+                     (mk-pfunc 1 3 0 0 b-iso 0 0 nil 0 45 1 0 0)
+                     (mk-pfunc 1 4 0 0 b-iso 0 0 nil 0 45 1 0 0)))
+         (gr-res (pci/pci-build-isolation-groups funcs))
+         (uncov-res (pci/pci-build-isolation-groups (vec f-uncov))))
+    (chk s1 (and (res/err-p uncov-res)
+                 (match gr-res
+                   ((res/Ok gs)
+                    (let* ((m (pci/pciisogroups-func-to-group gs))
+                           (ga (get m (pci/pci-bdf-pack 0 1 0 0)))
+                           (gb (get m (pci/pci-bdf-pack 0 1 1 0)))
+                           (gc (get m (pci/pci-bdf-pack 0 2 0 0)))
+                           (gd (get m (pci/pci-bdf-pack 0 2 1 0)))
+                           (gm0 (get m (pci/pci-bdf-pack 0 1 2 0)))
+                           (gm1 (get m (pci/pci-bdf-pack 0 1 2 1)))
+                           (gp0 (get m b-p2p))
+                           (gp1 (get m (pci/pci-bdf-pack 0 3 0 0)))
+                           (gs1 (get m (pci/pci-bdf-pack 0 1 3 0)))
+                           (gs2 (get m (pci/pci-bdf-pack 0 1 4 0)))
+                           (g-ok (pci/pci-check-grants-no-split gs
+                                   (list (cons 40 (pci/pci-bdf-pack 0 1 0 0))
+                                         (cons 41 (pci/pci-bdf-pack 0 1 1 0)))))
+                           (g-split (pci/pci-check-grants-no-split gs
+                                      (list (cons 40 (pci/pci-bdf-pack 0 1 2 0))
+                                            (cons 41 (pci/pci-bdf-pack 0 1 2 1))))))
+                      (and (not (fx= ga gb)) (fx= gc gd) (fx= gm0 gm1) (fx= gp0 gp1) (fx= gs1 gs2)
+                           (res/ok-p g-ok) (res/err-p g-split))))
+                   (_ nil)))
+         "pci: ACS isolation groups, untrusted endpoint ACS, RID alias, shared SPI & grant-split refusal")))
+
+;; Verify FLR/SBR reset domains, transducers, SimPciFabric moving-BAR fault injection & CAUSE-BAR-MOVED quarantine.
+(def- test-pci-resets-and-moving-bar ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((b-br (pci/pci-bdf-pack 0 0 1 0))
+         (b-ep (pci/pci-bdf-pack 0 1 0 0))
+         (funcs (vec (mk-pfunc 0 1 0 1 0 29 29 nil 0 0 1 1 1)
+                     (mk-pfunc 1 0 0 0 b-br 0 0 nil 0 0 1 0 0)))
+         (gs (res/ok-val (pci/pci-build-isolation-groups funcs)))
+         (g-ep (get (pci/pciisogroups-func-to-group gs) b-ep))
+         (r0 (hc/hal-reg-empty 1 100 1 1 1))
+         (r1 (hc/halres-reg (hc/hal-add-device r0 10 1 g-ep)))
+         (r2 (hc/halres-reg (hc/hal-attach r1 g-ep 40 1)))
+         (flr-dom (res/ok-val (pci/pci-reset-domain funcs b-ep (pci/PCI-RESET-FLR))))
+         (sbr-dom (res/ok-val (pci/pci-reset-domain funcs b-br (pci/PCI-RESET-SBR))))
+         ;; Running group is NOT allowed to reset; quarantined group IS allowed
+         (not-fenced (not (pci/pci-reset-allowed-p r2 gs flr-dom)))
+         (r3 (hc/halres-reg (hc/hal-enter-quarantine r2 g-ep 1 (hc/CAUSE-DEVICE-FATAL))))
+         (is-fenced (pci/pci-reset-allowed-p r3 gs flr-dom))
+         ;; Drive FLR transducer through TP=1 poll -> TP=0 FLR+100ms -> restore -> Done
+         (f0 (pci/pci-flr-begin 0 4096 64 7 5))
+         (fs1 (pci/pci-flr-step f0 (ht/EvStart)))
+         (fs2 (pci/pci-flr-step (ht/drvstep-state fs1) (ht/EvRead 20 32 0)))
+         (fs3 (pci/pci-flr-step (ht/drvstep-state fs2) (ht/EvRead 20 0 0)))
+         (fs4 (pci/pci-flr-step (ht/drvstep-state fs3) (ht/EvComplete 0 0)))
+         (fs5 (pci/pci-flr-step (ht/drvstep-state fs4) (ht/EvRead 22 7 0)))
+         ;; Simulate moving BAR0 across FLR in SimPciFabric -> post-reset revalidation quarantines with CAUSE-BAR-MOVED
+         (cfg (simp/sim-pci-make-cfg 32902 4096 65792 0 nil 7 (vec 4026531840 0 0 0 0 0)))
+         (dev0 (simp/make-simpcidev 0 1 0 0 cfg (vec 4294950912 0 0 0 0 0) (vec 4026531840 0 0 0 0 0)
+                                    (vec 0 0 0 0 0 0) 64 t 1 t 4026597376 nil nil 0 0 0))
+         (fab0 (simp/sim-pci-add-dev (simp/sim-pci-fabric-empty) dev0))
+         (k-ep (simp/sim-pci-key 0 1 0 0))
+         (fab1 (simp/sim-pci-write fab0 k-ep 72 2 (pci/PCI-PCIE-DEVCTL-FLR)))
+         (new-bar0-val (simp/sim-pci-read fab1 k-ep 16 4))
+         (hw (list (pci/make-pcirange 4026531840 16777216)))
+         (old-bs (vec (pci/make-pcibar 0 4026531840 16384 nil nil nil)))
+         (new-bs (vec (pci/make-pcibar 0 new-bar0-val 16384 nil nil nil)))
+         (q-res (pci/pci-post-reset-revalidate-bars r2 g-ep 9 old-bs new-bs hw nil nil)))
+    (chk st (and (fx= (length flr-dom) 1) (fx= (length sbr-dom) 1) not-fenced is-fenced
+                 (ht/drvstep-done fs5) (fx= (ht/dev-outcome-tag (ht/drvstep-out fs5)) 0)
+                 (fx= new-bar0-val 4026597376)
+                 (hc/halres-ok q-res)
+                 (fx= (hc/halgroup-state (hc/hal-group (hc/halres-reg q-res) g-ep)) (hc/GS-QUARANTINING))
+                 (fx= (hc/halgroup-cause (hc/hal-group (hc/halres-reg q-res) g-ep)) (hc/CAUSE-BAR-MOVED)))
+         "pci: FLR/SBR reset domains, transducer & moving-BAR quarantine (CAUSE-BAR-MOVED)")))
+
+;; ---------------------------------------------------------------------------
+;; 11. Intel VT-d & Arm SMMUv3 Bring-Up, Takeover, Rogue DMA, Bounce Path & Timeout
+;; ---------------------------------------------------------------------------
+
+;; Verify VT-d attach gating, cold bring-up, inherited TES+IRES+QIES takeover, RMRR validation/removal,
+;; DMA_CTRL_PLATFORM_OPT_IN_FLAG-only refusal, non-USB RMRR attach refusal and fault quarantine.
+(def- test-iommu-vtd-bringup-and-takeover ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((caps-ok (iom/make-iommucaps (iom/IOMMU-VTD) t 48 48 t t t t t t nil nil 0 nil t))
+         (caps-no-coh (iom/make-iommucaps (iom/IOMMU-VTD) t 48 48 nil t t t t t nil nil 0 nil t))
+         (caps-narrow (iom/make-iommucaps (iom/IOMMU-VTD) t 39 39 t t t t t t nil nil 0 nil t))
+         (fw (list (iom/make-iommurange 2046820352 131072)))
+         (ram (list (iom/make-iommurange 0 2046820352)))
+         (rmrr-usb (iom/make-iommurmrr 0 2046820352 2046885887 (list 160) t))
+         (rmrr-other (iom/make-iommurmrr 0 2046885888 2046951423 (list 168) nil))
+         (rmrr-in-ram (iom/make-iommurmrr 0 1048576 1052671 (list 160) t))
+         (cold-ok (iom/iommu-vtd-cold-bringup 1 caps-ok (list rmrr-usb rmrr-other) fw ram 4096 8192 12288))
+         (cold-ram (iom/iommu-vtd-cold-bringup 1 caps-ok (list rmrr-in-ram) fw ram 4096 8192 12288))
+         (s1 (chk st (and (res/err-p (iom/iommu-attach-gate caps-no-coh))
+                          (res/err-p (iom/iommu-attach-gate caps-narrow))
+                          (res/err-p cold-ram)
+                          (match cold-ok
+                            ((res/Ok pl)
+                             (let ((ops (iom/iommuplan-ops pl)))
+                               (and (ht/bus-ops-valid-p (iom/iommuplan-bus-ops pl))
+                                    (iop-before-p ops 4 5 nil)
+                                    (iop-before-p ops 5 9 nil)
+                                    (iop-before-p ops 9 10 nil)
+                                    (iop-before-p ops 10 11 nil))))
+                            (_ nil)))
+                  "iommu: VT-d attach gating, RMRR RAM refusal & cold bring-up ordering"))
+         ;; Inherited TES+IRES+QIES takeover vs opt-in-only refusal
+         (gsts-all (fxor (iom/VTD-GCMD-TE) (fxor (iom/VTD-GCMD-IRE) (iom/VTD-GCMD-QIE))))
+         (inh-ok (iom/make-vtdinherited gsts-all nil t t 3))
+         (inh-optin (iom/make-vtdinherited gsts-all t t nil 0))
+         (inh-badtbl (iom/make-vtdinherited gsts-all nil nil nil 0))
+         (tk-ok (iom/iommu-vtd-inherited-takeover 1 caps-ok inh-ok (list rmrr-usb) fw ram 4096 8192 12288))
+         (tk-optin (iom/iommu-vtd-inherited-takeover 1 caps-ok inh-optin (list rmrr-usb) fw ram 4096 8192 12288))
+         (tk-badtbl (iom/iommu-vtd-inherited-takeover 1 caps-ok inh-badtbl (list rmrr-usb) fw ram 4096 8192 12288))
+         (s2 (chk s1 (and (res/err-p tk-optin) (res/err-p tk-badtbl)
+                          (match tk-ok
+                            ((res/Ok pl)
+                             (let ((ops (iom/iommuplan-ops pl)))
+                               (and (ht/bus-ops-valid-p (iom/iommuplan-bus-ops pl))
+                                    (iop-before-p ops 2 3 nil)
+                                    (iop-before-p ops 3 4 nil)
+                                    (iop-before-p ops 6 11 nil)
+                                    (iop-before-p ops 11 12 nil))))
+                            (_ nil)))
+                  "iommu: VT-d inherited TES+IRES+QIES takeover, IQ drain, reclaimable release & opt-in refusal"))
+         ;; Non-USB RMRR attach refused until RMRR removed; USB RMRR removal + fault quarantine
+         (u0 (iom/iommuplan-unit (res/ok-val cold-ok)))
+         (att-refused (iom/iommu-attach-group u0 2 (list 168)))
+         (rem-other (iom/iommu-vtd-remove-rmrr u0 168))
+         (u1 (iom/iommuplan-unit (res/ok-val rem-other)))
+         (att-ok (iom/iommu-attach-group u1 2 (list 168)))
+         (u2 (iom/iommuplan-unit (res/ok-val att-ok)))
+         (r0 (hc/hal-reg-empty 1 100 1 1 1))
+         (r1 (hc/halres-reg (hc/hal-add-device r0 20 1 2)))
+         (r2 (hc/halres-reg (hc/hal-attach r1 2 40 1)))
+         (fq (iom/iommu-handle-fault u2 r2 168 5))
+         (df (iom/iommu-vtd-decode-fault 16777216 (fxor 2147483648 (fxor (fxshl 6 16) 168)))))
+    (chk s2 (and (res/err-p att-refused) (res/ok-p rem-other) (res/ok-p att-ok)
+                 (hc/halres-ok fq)
+                 (fx= (hc/halgroup-state (hc/hal-group (hc/halres-reg fq) 2)) (hc/GS-QUARANTINING))
+                 (fx= (hc/halgroup-cause (hc/hal-group (hc/halres-reg fq) 2)) (hc/CAUSE-IOMMU-FAULT))
+                 (fx= (at df 0) 1) (fx= (at df 2) 6) (fx= (at df 3) 168) (fx= (at df 4) 16777216))
+         "iommu: VT-d RMRR attach refusal/removal & fault decode/quarantine")))
+
+;; Verify Arm SMMUv3 cold & inherited GBPA.ABORT takeover, linear vs 2-level stream table, Stage-2 & GERROR.
+(def- test-iommu-smmu-bringup-and-s2 ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((caps-lin (iom/make-iommucaps (iom/IOMMU-SMMUV3) t 48 48 t nil nil nil nil nil t t 10 t t))
+         (caps-2lv (iom/make-iommucaps (iom/IOMMU-SMMUV3) t 48 48 t nil nil nil nil nil t nil 16 t t))
+         (pl-lin (iom/iommu-smmu-bringup 2 caps-lin t 4096 8192 12288 1 2))
+         (pl-2lv (iom/iommu-smmu-bringup 3 caps-2lv nil 4096 8192 12288 1 2))
+         ;; Drive SimSmmu through inherited SMMUEN=1 -> GBPA.ABORT -> SMMUEN=0 (aborts traffic!) -> enable
+         (sm0 (simp/sim-smmu-inherited 10 t))
+         (sm1 (simp/sim-smmu-write-gbpa sm0 (fxor (iom/SMMU-GBPA-ABORT) (iom/SMMU-GBPA-UPDATE))))
+         (sm2 (simp/sim-smmu-write-cr0 sm1 0))
+         (pr-abort (simp/sim-smmu-dma-probe sm2 5 65536 t))
+         (sm3 (simp/sim-smmu-program-queues (car pr-abort) 1 2 8192 12288))
+         (sm4 (simp/sim-smmu-write-cr0 sm3 (fxor (iom/SMMU-CR0-CMDQEN) (iom/SMMU-CR0-EVENTQEN))))
+         (sm5 (simp/sim-smmu-program-strtab sm4 4096 10))
+         (sm6 (simp/sim-smmu-cmd (simp/sim-smmu-cmd sm5 (iom/SMMU-CMD-CFGI-ALL) 0 0 0)
+                                 (iom/SMMU-CMD-TLBI-NSNH-ALL) 0 0 0))
+         (sy (simp/sim-smmu-sync sm6))
+         (sm7 (simp/sim-smmu-write-cr0 (car sy) (fxor (iom/SMMU-CR0-SMMUEN) (fxor (iom/SMMU-CR0-CMDQEN) (iom/SMMU-CR0-EVENTQEN)))))
+         ;; GERROR fail-closed quarantine
+         (u-sm (iom/iommuplan-unit (res/ok-val (iom/iommu-attach-group (iom/iommuplan-unit (res/ok-val pl-lin)) 3 (list 5)))))
+         (r0 (hc/hal-reg-empty 1 100 1 1 1))
+         (r1 (hc/halres-reg (hc/hal-add-device r0 30 1 3)))
+         (r2 (hc/halres-reg (hc/hal-attach r1 3 41 1)))
+         (sm-err (simp/sim-smmu-inject-gerror sm7 1))
+         (gq (iom/iommu-smmu-handle-gerror u-sm r2 (simp/simsmmu-gerror sm-err) (simp/simsmmu-gerrorn sm-err) 7))
+         (ev (iom/iommu-smmu-decode-event 16 5 131072)))
+    (chk st (and (not (iom/iommu-smmu-stream-2level-p 10)) (iom/iommu-smmu-stream-2level-p 11)
+                 (match pl-lin
+                   ((res/Ok pl)
+                    (let ((ops (iom/iommuplan-ops pl)))
+                      (and (ht/bus-ops-valid-p (iom/iommuplan-bus-ops pl))
+                           (not (iom/iommuunit-stream-2level (iom/iommuplan-unit pl)))
+                           (iop-before-p ops 15 16 nil)
+                           (iop-before-p ops 16 19 nil)
+                           (iop-before-p ops 19 20 nil)
+                           (iop-before-p ops 23 24 nil))))
+                   (_ nil))
+                 (match pl-2lv ((res/Ok pl) (iom/iommuunit-stream-2level (iom/iommuplan-unit pl))) (_ nil))
+                 (fx= (cdr pr-abort) -1) (cdr sy) (fx= (simp/simsmmu-cr0ack sm7) 13)
+                 (hc/halres-ok gq)
+                 (fx= (hc/halgroup-state (hc/hal-group (hc/halres-reg gq) 3)) (hc/GS-QUARANTINING))
+                 (fx= (at ev 0) 16) (fx= (at ev 1) 5) (fx= (at ev 2) 131072))
+         "iommu: Arm SMMUv3 GBPA.ABORT takeover, linear vs 2-level strtab, sync & GERROR quarantine")))
+
+;; Verify rogue device ignoring BME + post-invalidation delayed write never hits freed frame, bounce-path
+;; refusal of dev_dma_lend when DRD/DWD missing, and invalidation timeout keeping frames pinned in HalReg.
+(def- test-iommu-rogue-bounce-and-timeout ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* (;; 1. Rogue device ignoring BME + delayed write on VT-d with CAP.DRD && CAP.DWD
+         (cfg (simp/sim-pci-make-cfg 32902 4096 65792 0 nil 7 (vec 4026531840 0 0 0 0 0)))
+         (rdev (simp/make-simpcidev 0 1 0 0 cfg (vec 4294950912 0 0 0 0 0) (vec 4026531840 0 0 0 0 0)
+                                    (vec 0 0 0 0 0 0) 64 t 0 nil 0 t t 0 0 0))
+         (fab0 (simp/sim-pci-add-dev (simp/sim-pci-fabric-empty) rdev))
+         (k-r (simp/sim-pci-key 0 1 0 0))
+         (fab1 (simp/sim-pci-write fab0 k-r 4 2 3))
+         (rogue-still-dmas (simp/sim-pci-can-dma-p fab1 k-r))
+         (v0 (simp/sim-vtd-gcmd (simp/sim-vtd-cold t t) (fxor (iom/VTD-GCMD-TE) (iom/VTD-GCMD-QIE))))
+         (v1 (simp/sim-vtd-map-page (simp/sim-vtd-set-context v0 256 1) 1 65536 1048576 4096 3))
+         ;; Rogue device queues write BEFORE unmap/invalidation
+         (v2 (simp/sim-vtd-queue-inflight-dma v1 256 65536 t))
+         (v3 (simp/sim-vtd-unmap-page v2 1 65536 4096))
+         ;; Qualified invalidation with DRD+DWD drains the in-flight write before frame is freed
+         (v4 (simp/sim-vtd-qi-inv v3 (iom/VTD-QI-IOTLB-INV) (iom/VTD-INV-DOMAIN) 1 t t))
+         (vw (simp/sim-vtd-qi-wait v4))
+         (v5 (simp/sim-vtd-mark-frame-freed (car vw) 1048576 4096))
+         (del-safe (simp/sim-vtd-deliver-inflight v5))
+         ;; Negative control: without DRD+DWD drain, freeing frame lets delayed write hit reused frame!
+         (vn0 (simp/sim-vtd-gcmd (simp/sim-vtd-cold nil nil) (fxor (iom/VTD-GCMD-TE) (iom/VTD-GCMD-QIE))))
+         (vn1 (simp/sim-vtd-map-page (simp/sim-vtd-set-context vn0 256 1) 1 65536 1048576 4096 3))
+         (vn2 (simp/sim-vtd-mark-frame-freed (simp/sim-vtd-qi-inv (simp/sim-vtd-unmap-page
+                (simp/sim-vtd-queue-inflight-dma vn1 256 65536 t) 1 65536 4096) 2 2 1 nil nil) 1048576 4096))
+         (del-unsafe (simp/sim-vtd-deliver-inflight vn2))
+         (s1 (chk st (and rogue-still-dmas (cdr vw) (cdr del-safe) (not (cdr del-unsafe)))
+                  "iommu: rogue device ignoring BME + DRD/DWD drain prevents stale write to reused frame"))
+         ;; 2. Bounce-path refusal of dev_dma_lend (frame-kind=2) and repeated unmap when DRD/DWD missing
+         (caps-bounce (iom/make-iommucaps (iom/IOMMU-VTD) t 48 48 t t t t nil nil nil nil 0 nil t))
+         (ub0 (iom/iommuplan-unit (res/ok-val (iom/iommu-vtd-cold-bringup 1 caps-bounce nil nil nil 4096 8192 12288))))
+         (ub1 (iom/iommuplan-unit (res/ok-val (iom/iommu-attach-group ub0 1 (list 256)))))
+         (lend-ref (iom/iommu-map ub1 1 1 1 1 40 40 1 1 1 1 1 1 10 0 0 3 7 12 65536 131072 1 65536 1048576 4096 3 2 1 40 0 63 0))
+         (priv-ok (iom/iommu-map ub1 1 1 1 1 40 40 1 1 1 1 1 1 10 0 0 3 7 12 65536 131072 1 65536 1048576 4096 3 0 40 40 0 63 0))
+         (unmap-ref (iom/iommu-unmap (iom/iommuplan-unit (res/ok-val priv-ok)) 1 65536 4096))
+         ;; 3. Invalidation timeout -> frames stay pinned (ACT-LOST, halreg-lost non-empty, never ACT-RELEASE-FRAMES)
+         (caps-qual (iom/make-iommucaps (iom/IOMMU-VTD) t 48 48 t t t t t t nil nil 0 nil t))
+         (uq (iom/iommuplan-unit (res/ok-val (iom/iommu-vtd-cold-bringup 1 caps-qual nil nil nil 4096 8192 12288))))
+         (r0 (hc/hal-reg-empty 1 100 1 1 1))
+         (r1 (hc/halres-reg (hc/hal-add-device r0 10 1 1)))
+         (r2 (hc/halres-reg (hc/hal-attach r1 1 40 1)))
+         (slot (hc/make-devcaprecord 100 3 0 0 0 1 40 1 10 1 1 1 7 12 0 0 0 0 65536 131072 0 t))
+         (r3 (hc/halres-reg (hc/hal-add-slot r2 slot)))
+         (ireq (hc/make-installreq 2 100 1 40 1 40 1 65536 4096 3 0 0 0 0 40 40 0 63 0 0))
+         (r4 (hc/halres-reg (hc/hal-install r3 ireq)))
+         (r5 (hc/halres-reg (hc/hal-install-finish r4 1 nil 100 0)))
+         (rev (hc/hal-revoke-slot r5 100))
+         (r6 (hc/halres-reg rev))
+         (tk (hc/halretire-ticket (car (hc/halreg-retiring r6))))
+         (vt-to (simp/sim-vtd-qi-wait (simp/simvtd-with-timeout-inject v4 t)))
+         (to-res (iom/iommu-inv-complete uq r6 1 tk (not (cdr vt-to))))
+         (ok-res (iom/iommu-inv-complete uq r6 1 tk nil)))
+    (chk s1 (and (iom/iommuunit-bounce-mode ub1) (res/err-p lend-ref) (res/ok-p priv-ok) (res/err-p unmap-ref)
+                 (not (cdr vt-to))
+                 (has-halact-p (hc/halres-acts to-res) (hc/ACT-LOST))
+                 (not (has-halact-p (hc/halres-acts to-res) (hc/ACT-RELEASE-FRAMES)))
+                 (not (null (hc/halreg-lost (hc/halres-reg to-res))))
+                 (has-halact-p (hc/halres-acts ok-res) (hc/ACT-RELEASE-FRAMES)))
+         "iommu: bounce-path refusal & invalidation timeout keeps frames pinned in HalReg")))
+
+;; Deterministic fuzz loop across PCI + VT-d + SMMUv3 + HalReg (120 iterations).
+(def- fuzz-pci-iommu-loop ((i i64) (seed i64) (st (pair i64 i64))) -> (pair i64 i64) !io
+  (if (fx>= i 120)
+    st
+    (let* ((s1 (lcg seed)) (s2 (lcg s1)) (s3 (lcg s2))
+           (acsc (fxand s1 31))
+           (iso-b (fx= (fxand acsc 29) 29))
+           (b-br (pci/pci-bdf-pack 0 0 1 0))
+           (fs (vec (mk-pfunc 0 1 0 1 0 29 acsc nil 0 0 1 1 1)
+                    (mk-pfunc 1 0 0 0 b-br 0 0 nil 0 0 1 0 0)
+                    (mk-pfunc 1 1 0 0 b-br 0 0 nil 0 0 1 0 0)))
+           (gr (res/ok-val (pci/pci-build-isolation-groups fs)))
+           (m (pci/pciisogroups-func-to-group gr))
+           (g1 (get m (pci/pci-bdf-pack 0 1 0 0)))
+           (g2 (get m (pci/pci-bdf-pack 0 1 1 0)))
+           (acs-inv (if iso-b (not (fx= g1 g2)) (fx= g1 g2)))
+           (sid (fx+ (fxand s2 15) 1))
+           (two-inv (equal (iom/iommu-smmu-stream-2level-p sid) (fx> sid 10)))
+           (drd (fx= (fxand s3 1) 1))
+           (dwd (fx= (fxand s3 2) 2))
+           (caps (iom/make-iommucaps (iom/IOMMU-VTD) t 48 48 t t t t drd dwd nil nil 0 nil t))
+           (u (iom/iommuplan-unit (res/ok-val (iom/iommu-vtd-cold-bringup 1 caps nil nil nil 4096 8192 12288))))
+           (u1 (iom/iommuplan-unit (res/ok-val (iom/iommu-attach-group u 1 (list 256)))))
+           (lend-r (iom/iommu-map u1 1 1 1 1 40 40 1 1 1 1 1 1 10 0 0 3 7 12 65536 131072 1 65536 1048576 4096 3 2 1 40 0 63 0))
+           (bounce-inv (equal (res/ok-p lend-r) (and drd dwd))))
+      (fuzz-pci-iommu-loop (fx+ i 1) s3
+        (if (and acs-inv two-inv bounce-inv)
+          (cons (fx+ (car st) 1) (cdr st))
+          (chk st nil (cat "fuzz-pci-iommu iter " (str i))))))))
+
+;; Run deterministic fuzz across PCI isolation groups, SMMUv3 stream-table sizing & VT-d bounce-path gating.
+(def- test-pci-iommu-fuzz ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (fuzz-pci-iommu-loop 0 987654321 st))
+
+;; ---------------------------------------------------------------------------
+;; 12. Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Run all ahal-5 firmware-table, PCIe and IOMMU tests and exit non-zero on any failure.
 (def xa-cli-main () -> i64 !io
   (let* ((s0 (cons 0 0))
          (s1 (test-fdt-c3 s0))
@@ -1378,7 +1817,15 @@
          (s10 (test-acpi-regressions s9))
          (s11 (test-acpi-r2-regressions s10))
          (s12 (test-fuzz s11))
-         (passed (car s12))
-         (failed (cdr s12)))
-    (print (cat "[ahal-5-fw-parsers] passed=" (str passed) " failed=" (str failed)))
+         (s13 (test-pci-ecam-and-bars s12))
+         (s14 (test-pci-caps-and-msix-root3 s13))
+         (s15 (test-pci-lockdown-and-isogroups s14))
+         (s16 (test-pci-resets-and-moving-bar s15))
+         (s17 (test-iommu-vtd-bringup-and-takeover s16))
+         (s18 (test-iommu-smmu-bringup-and-s2 s17))
+         (s19 (test-iommu-rogue-bounce-and-timeout s18))
+         (s20 (test-pci-iommu-fuzz s19))
+         (passed (car s20))
+         (failed (cdr s20)))
+    (print (cat "[ahal-5-platform] passed=" (str passed) " failed=" (str failed)))
     (if (fx= failed 0) 0 1)))

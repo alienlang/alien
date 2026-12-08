@@ -1,0 +1,853 @@
+;;; lib/os_hal_iommu.aln -- Pure Intel VT-d and Arm SMMUv3 control-plane transducers and validators
+;;;
+;;; Pure control-plane bring-up, takeover, mapping, invalidation, fault-handling and bounce-path gating
+;;; for Intel VT-d and Arm SMMUv3 (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 7.1, 7.3, 7.7 and 13.1):
+;;;   1. Attach gating: 4 KiB granule, >= 48-bit input/output widths intersected with 52-bit policy
+;;;      aperture, coherent walks/queues (ECAP.C / IDR0.COHACC), complete coverage, acknowledged enables.
+;;;   2. Intel VT-d cold bring-up, inherited TES/IRES/QIES takeover (draining and re-pointing inherited IQ,
+;;;      global invalidations before trusting inherited tables, live SRTP/SIRTP switches, PMEN disable,
+;;;      deferred release of inherited tables in reclaimable RAM, CFI blocked), RMRR validation and
+;;;      post-USB-handoff removal, and non-USB RMRR attach refusal.
+;;;   3. Arm SMMUv3 cold and inherited bring-up (GBPA.ABORT handshake, SMMUEN=0, CR1/CR2, CMDQ/EVENTQ,
+;;;      linear vs 2-level stream table with all-abort STEs, CFGI_ALL + TLBI_NSNH_ALL [+ TLBI_EL2_ALL] +
+;;;      CMD_SYNC, then SMMUEN=1) and Stage-2 runtime programming.
+;;;   4. Qualified reuse barrier vs bounce-path mode (refusing dev_dma_lend and repeated unmaps without
+;;;      CAP.DRD && CAP.DWD or qualified CMD_SYNC) and direct os_dev_access Root 5 + os_hal_core
+;;;      integration (hal-iommu-barrier-done, hal-enter-quarantine).
+;;; Pure (--caps none); imports result, os_dev_access, os_hal_core and os_hal_types only.
+
+(module os_hal_iommu
+  (export
+    ;; Constants
+    IOMMU-VTD IOMMU-SMMUV3 IOMMU-POLICY-MAX-ADDR IOMMU-PAGE-SIZE
+    IOMMU-X86-MSI-LO IOMMU-X86-MSI-HI
+    VTD-REG-VER VTD-REG-CAP VTD-REG-ECAP VTD-REG-GCMD VTD-REG-GSTS VTD-REG-RTADDR
+    VTD-REG-CCMD VTD-REG-FSTS VTD-REG-FECTL VTD-REG-PMEN VTD-REG-IQH VTD-REG-IQT
+    VTD-REG-IQA VTD-REG-IRTA
+    VTD-GCMD-CFI VTD-GCMD-SIRTP VTD-GCMD-IRE VTD-GCMD-QIE VTD-GCMD-SRTP VTD-GCMD-TE
+    VTD-PMEN-EPM VTD-PMEN-PRS
+    VTD-QI-CC-INV VTD-QI-IOTLB-INV VTD-QI-IEC-INV VTD-QI-WAIT
+    VTD-INV-GLOBAL VTD-INV-DOMAIN VTD-INV-PAGE
+    SMMU-REG-IDR0 SMMU-REG-IDR1 SMMU-REG-IDR5 SMMU-REG-CR0 SMMU-REG-CR0ACK
+    SMMU-REG-CR1 SMMU-REG-CR2 SMMU-REG-GBPA SMMU-REG-GERROR SMMU-REG-GERRORN
+    SMMU-REG-STRTAB-BASE SMMU-REG-STRTAB-BASE-CFG SMMU-REG-CMDQ-BASE SMMU-REG-CMDQ-PROD
+    SMMU-REG-CMDQ-CONS SMMU-REG-EVENTQ-BASE SMMU-REG-EVENTQ-PROD SMMU-REG-EVENTQ-CONS
+    SMMU-CR0-SMMUEN SMMU-CR0-EVENTQEN SMMU-CR0-CMDQEN SMMU-GBPA-ABORT SMMU-GBPA-UPDATE
+    SMMU-CMD-CFGI-STE SMMU-CMD-CFGI-ALL SMMU-CMD-TLBI-EL2-ALL SMMU-CMD-TLBI-NSNH-ALL
+    SMMU-CMD-TLBI-S12-VMALL SMMU-CMD-TLBI-S2-IPA SMMU-CMD-SYNC
+    ;; Types
+    IommuRange make-iommurange iommurange-p iommurange-base iommurange-size
+    IommuRmrr make-iommurmrr iommurmrr-p iommurmrr-seg iommurmrr-base iommurmrr-limit
+    iommurmrr-rids iommurmrr-is-usb
+    IommuCaps make-iommucaps iommucaps-p iommucaps-kind iommucaps-granule-4k iommucaps-addr-bits
+    iommucaps-out-addr-bits iommucaps-coherent iommucaps-sagaw-4level iommucaps-qi-cap
+    iommucaps-ir-cap iommucaps-drd iommucaps-dwd iommucaps-s2p iommucaps-el2-tlbi
+    iommucaps-sidsize iommucaps-sync-qualified iommucaps-coverage-ok
+    IommuMapEntry make-iommumapentry iommumapentry-p iommumapentry-group-id iommumapentry-iova
+    iommumapentry-phys iommumapentry-len iommumapentry-perm iommumapentry-is-loan
+    IommuUnit make-iommuunit iommuunit-p iommuunit-unit-id iommuunit-kind iommuunit-caps
+    iommuunit-effective-max-addr iommuunit-bounce-mode iommuunit-enabled iommuunit-ir-enabled
+    iommuunit-cfi-blocked iommuunit-qi-enabled iommuunit-pmen-disabled iommuunit-stream-2level
+    iommuunit-rmrrs iommuunit-group-domains iommuunit-rid-to-group iommuunit-mappings
+    iommuunit-next-dom-id iommuunit-inv-seq
+    VtdInherited make-vtdinherited vtdinherited-p vtdinherited-gsts vtdinherited-dmar-opt-in-only
+    vtdinherited-tables-block-non-rmrr vtdinherited-tables-in-reclaimable-ram vtdinherited-iq-pending
+    IommuOp IopBuildBlockingTables IopDrainIq IopDisableQi IopEnableQi IopSetSirtp IopSetSrtp
+    IopQiInv IopQiWait IopEnableIr IopEnableTe IopDisablePmen IopReleaseInheritedTables
+    IopRemoveRmrr IopSetContext IopSmmuGbpaAbort IopSmmuDisable IopSmmuProgramCr
+    IopSmmuProgramQueues IopSmmuEnableQueues IopSmmuProgramStrtab IopSmmuSetSte
+    IopSmmuCmd IopSmmuSync IopSmmuEnable iommu-op-kind
+    IommuPlan make-iommuplan iommuplan-p iommuplan-unit iommuplan-ops iommuplan-bus-ops
+    ;; Attach gating & RMRRs
+    iommu-effective-max-addr iommu-attach-gate iommu-qualified-barrier-p
+    iommu-validate-rmrrs iommu-can-attach-requester-p
+    ;; VT-d & SMMUv3 bring-up / takeover / RMRR removal
+    iommu-vtd-cold-bringup iommu-vtd-inherited-takeover iommu-vtd-remove-rmrr
+    iommu-smmu-stream-2level-p iommu-smmu-bringup
+    ;; Runtime mapping, unmapping, teardown, faults & os_hal_core integration
+    iommu-attach-group iommu-map iommu-unmap iommu-abort-group
+    iommu-inv-complete iommu-handle-fault iommu-vtd-decode-fault iommu-smmu-decode-event
+    iommu-smmu-handle-gerror)
+
+  (import result :as res)
+  (import os_dev_access :as acc)
+  (import os_hal_core :as hc)
+  (import os_hal_types :as ht)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Core Types (Sections 7.1, 7.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; IOMMU architecture kind: Intel VT-d.
+  (def IOMMU-VTD () -> i64 1)
+  ;; IOMMU architecture kind: Arm SMMUv3.
+  (def IOMMU-SMMUV3 () -> i64 2)
+  ;; Policy maximum physical/IOVA address (2^52 - 1).
+  (def IOMMU-POLICY-MAX-ADDR () -> i64 4503599627370495)
+  ;; Required 4 KiB translation granule.
+  (def IOMMU-PAGE-SIZE () -> i64 4096)
+  ;; Start of x86 interrupt window (excluded from DMA windows per V3).
+  (def IOMMU-X86-MSI-LO () -> i64 4276092928)
+  ;; Exclusive end of x86 interrupt window (0xFEF00000).
+  (def IOMMU-X86-MSI-HI () -> i64 4277141504)
+
+  ;; Intel VT-d register offsets.
+  (def VTD-REG-VER () -> i64 0)
+  ;; VT-d Capability Register offset.
+  (def VTD-REG-CAP () -> i64 8)
+  ;; VT-d Extended Capability Register offset.
+  (def VTD-REG-ECAP () -> i64 16)
+  ;; VT-d Global Command Register offset.
+  (def VTD-REG-GCMD () -> i64 24)
+  ;; VT-d Global Status Register offset.
+  (def VTD-REG-GSTS () -> i64 28)
+  ;; VT-d Root Table Address Register offset.
+  (def VTD-REG-RTADDR () -> i64 32)
+  ;; VT-d Context Command Register offset.
+  (def VTD-REG-CCMD () -> i64 40)
+  ;; VT-d Fault Status Register offset.
+  (def VTD-REG-FSTS () -> i64 52)
+  ;; VT-d Fault Event Control Register offset.
+  (def VTD-REG-FECTL () -> i64 56)
+  ;; VT-d Protected Memory Enable Register offset.
+  (def VTD-REG-PMEN () -> i64 100)
+  ;; VT-d Invalidation Queue Head Register offset.
+  (def VTD-REG-IQH () -> i64 128)
+  ;; VT-d Invalidation Queue Tail Register offset.
+  (def VTD-REG-IQT () -> i64 136)
+  ;; VT-d Invalidation Queue Address Register offset.
+  (def VTD-REG-IQA () -> i64 144)
+  ;; VT-d Interrupt Remapping Table Address Register offset.
+  (def VTD-REG-IRTA () -> i64 184)
+
+  ;; VT-d GCMD/GSTS bit: Compatibility Format Interrupt (0 = blocked).
+  (def VTD-GCMD-CFI () -> i64 8388608)
+  ;; VT-d GCMD/GSTS bit: Set Interrupt Remap Table Pointer.
+  (def VTD-GCMD-SIRTP () -> i64 16777216)
+  ;; VT-d GCMD/GSTS bit: Interrupt Remapping Enable.
+  (def VTD-GCMD-IRE () -> i64 33554432)
+  ;; VT-d GCMD/GSTS bit: Queued Invalidation Enable.
+  (def VTD-GCMD-QIE () -> i64 67108864)
+  ;; VT-d GCMD/GSTS bit: Set Root Table Pointer.
+  (def VTD-GCMD-SRTP () -> i64 1073741824)
+  ;; VT-d GCMD/GSTS bit: Translation Enable.
+  (def VTD-GCMD-TE () -> i64 2147483648)
+  ;; VT-d PMEN bit: Enable Protected Memory.
+  (def VTD-PMEN-EPM () -> i64 2147483648)
+  ;; VT-d PMEN bit: Protected Region Status.
+  (def VTD-PMEN-PRS () -> i64 1)
+
+  ;; VT-d QI descriptor: Context-Cache Invalidate.
+  (def VTD-QI-CC-INV () -> i64 1)
+  ;; VT-d QI descriptor: IOTLB Invalidate.
+  (def VTD-QI-IOTLB-INV () -> i64 2)
+  ;; VT-d QI descriptor: Interrupt Entry Cache Invalidate.
+  (def VTD-QI-IEC-INV () -> i64 4)
+  ;; VT-d QI descriptor: Invalidation Wait.
+  (def VTD-QI-WAIT () -> i64 5)
+  ;; VT-d invalidation granularity: Global.
+  (def VTD-INV-GLOBAL () -> i64 1)
+  ;; VT-d invalidation granularity: Domain-selective.
+  (def VTD-INV-DOMAIN () -> i64 2)
+  ;; VT-d invalidation granularity: Page-selective.
+  (def VTD-INV-PAGE () -> i64 3)
+
+  ;; Arm SMMUv3 register offsets.
+  (def SMMU-REG-IDR0 () -> i64 0)
+  ;; SMMUv3 IDR1 register offset.
+  (def SMMU-REG-IDR1 () -> i64 4)
+  ;; SMMUv3 IDR5 register offset.
+  (def SMMU-REG-IDR5 () -> i64 20)
+  ;; SMMUv3 CR0 register offset.
+  (def SMMU-REG-CR0 () -> i64 32)
+  ;; SMMUv3 CR0ACK register offset.
+  (def SMMU-REG-CR0ACK () -> i64 36)
+  ;; SMMUv3 CR1 register offset.
+  (def SMMU-REG-CR1 () -> i64 40)
+  ;; SMMUv3 CR2 register offset.
+  (def SMMU-REG-CR2 () -> i64 44)
+  ;; SMMUv3 GBPA register offset.
+  (def SMMU-REG-GBPA () -> i64 68)
+  ;; SMMUv3 GERROR register offset.
+  (def SMMU-REG-GERROR () -> i64 96)
+  ;; SMMUv3 GERRORN register offset.
+  (def SMMU-REG-GERRORN () -> i64 100)
+  ;; SMMUv3 STRTAB_BASE register offset.
+  (def SMMU-REG-STRTAB-BASE () -> i64 128)
+  ;; SMMUv3 STRTAB_BASE_CFG register offset.
+  (def SMMU-REG-STRTAB-BASE-CFG () -> i64 136)
+  ;; SMMUv3 CMDQ_BASE register offset.
+  (def SMMU-REG-CMDQ-BASE () -> i64 144)
+  ;; SMMUv3 CMDQ_PROD register offset.
+  (def SMMU-REG-CMDQ-PROD () -> i64 152)
+  ;; SMMUv3 CMDQ_CONS register offset.
+  (def SMMU-REG-CMDQ-CONS () -> i64 156)
+  ;; SMMUv3 EVENTQ_BASE register offset.
+  (def SMMU-REG-EVENTQ-BASE () -> i64 160)
+  ;; SMMUv3 EVENTQ_PROD register offset.
+  (def SMMU-REG-EVENTQ-PROD () -> i64 168)
+  ;; SMMUv3 EVENTQ_CONS register offset.
+  (def SMMU-REG-EVENTQ-CONS () -> i64 172)
+
+  ;; SMMUv3 CR0 bit: SMMUEN.
+  (def SMMU-CR0-SMMUEN () -> i64 1)
+  ;; SMMUv3 CR0 bit: EVENTQEN.
+  (def SMMU-CR0-EVENTQEN () -> i64 4)
+  ;; SMMUv3 CR0 bit: CMDQEN.
+  (def SMMU-CR0-CMDQEN () -> i64 8)
+  ;; SMMUv3 GBPA bit: ABORT (bit 20).
+  (def SMMU-GBPA-ABORT () -> i64 1048576)
+  ;; SMMUv3 GBPA bit: UPDATE (bit 31).
+  (def SMMU-GBPA-UPDATE () -> i64 2147483648)
+
+  ;; SMMUv3 command opcode: CMD_CFGI_STE.
+  (def SMMU-CMD-CFGI-STE () -> i64 3)
+  ;; SMMUv3 command opcode: CMD_CFGI_ALL.
+  (def SMMU-CMD-CFGI-ALL () -> i64 4)
+  ;; SMMUv3 command opcode: CMD_TLBI_EL2_ALL.
+  (def SMMU-CMD-TLBI-EL2-ALL () -> i64 32)
+  ;; SMMUv3 command opcode: CMD_TLBI_NSNH_ALL.
+  (def SMMU-CMD-TLBI-NSNH-ALL () -> i64 48)
+  ;; SMMUv3 command opcode: CMD_TLBI_S12_VMALL.
+  (def SMMU-CMD-TLBI-S12-VMALL () -> i64 40)
+  ;; SMMUv3 command opcode: CMD_TLBI_S2_IPA.
+  (def SMMU-CMD-TLBI-S2-IPA () -> i64 42)
+  ;; SMMUv3 command opcode: CMD_SYNC.
+  (def SMMU-CMD-SYNC () -> i64 70)
+
+  ;; Half-open physical address range [base, base + size).
+  (struct IommuRange (base i64) (size i64))
+
+  ;; DMAR Reserved Memory Region Reporting (RMRR) descriptor.
+  (struct IommuRmrr (seg i64) (base i64) (limit i64) (rids (list i64)) (is-usb bool))
+
+  ;; Hardware capability summary used by attach gating (Section 7.3).
+  (struct IommuCaps
+    (kind i64) (granule-4k bool) (addr-bits i64) (out-addr-bits i64) (coherent bool)
+    (sagaw-4level bool) (qi-cap bool) (ir-cap bool) (drd bool) (dwd bool)
+    (s2p bool) (el2-tlbi bool) (sidsize i64) (sync-qualified bool) (coverage-ok bool))
+
+  ;; One active IOVA -> physical mapping installed in a group's IOMMU domain.
+  (struct IommuMapEntry
+    (group-id i64) (iova i64) (phys i64) (len i64) (perm i64) (is-loan bool))
+
+  ;; Pure control-plane state of one IOMMU unit.
+  (struct IommuUnit
+    (unit-id i64) (kind i64) (caps IommuCaps) (effective-max-addr i64) (bounce-mode bool)
+    (enabled bool) (ir-enabled bool) (cfi-blocked bool) (qi-enabled bool) (pmen-disabled bool)
+    (stream-2level bool) (rmrrs (list IommuRmrr)) (group-domains (map i64 i64))
+    (rid-to-group (map i64 i64)) (mappings (map i64 (list IommuMapEntry)))
+    (next-dom-id i64) (inv-seq i64))
+
+  ;; Inherited VT-d firmware state observed at kernel entry (Sections 7.1, 13.1).
+  (struct VtdInherited
+    (gsts i64) (dmar-opt-in-only bool) (tables-block-non-rmrr bool)
+    (tables-in-reclaimable-ram bool) (iq-pending i64))
+
+  ;; Logical IOMMU control-plane operations emitted in strict protocol order.
+  (data IommuOp
+    (IopBuildBlockingTables (unit-id i64) (rmrr-count i64))
+    (IopDrainIq (unit-id i64))
+    (IopDisableQi (unit-id i64))
+    (IopEnableQi (unit-id i64) (iqa-base i64))
+    (IopSetSirtp (unit-id i64) (irta-base i64))
+    (IopSetSrtp (unit-id i64) (rt-base i64))
+    (IopQiInv (unit-id i64) (inv-kind i64) (gran i64) (dom-id i64) (addr i64) (drd bool) (dwd bool))
+    (IopQiWait (unit-id i64) (ticket i64))
+    (IopEnableIr (unit-id i64) (cfi-blocked bool))
+    (IopEnableTe (unit-id i64))
+    (IopDisablePmen (unit-id i64))
+    (IopReleaseInheritedTables (unit-id i64))
+    (IopRemoveRmrr (unit-id i64) (rid i64))
+    (IopSetContext (unit-id i64) (rid i64) (dom-id i64))
+    (IopSmmuGbpaAbort (unit-id i64))
+    (IopSmmuDisable (unit-id i64))
+    (IopSmmuProgramCr (unit-id i64) (cr1 i64) (cr2 i64))
+    (IopSmmuProgramQueues (unit-id i64) (cmdq-base i64) (eventq-base i64))
+    (IopSmmuEnableQueues (unit-id i64))
+    (IopSmmuProgramStrtab (unit-id i64) (base i64) (two-level bool))
+    (IopSmmuSetSte (unit-id i64) (sid i64) (vmid i64))
+    (IopSmmuCmd (unit-id i64) (opcode i64) (sid i64) (vmid i64) (ipa i64))
+    (IopSmmuSync (unit-id i64) (ticket i64))
+    (IopSmmuEnable (unit-id i64)))
+
+  ;; Numeric variant index of IommuOp (for deterministic order checks).
+  (def iommu-op-kind ((op IommuOp)) -> i64
+    (match op
+      ((IopBuildBlockingTables _ _) 1) ((IopDrainIq _) 2) ((IopDisableQi _) 3)
+      ((IopEnableQi _ _) 4) ((IopSetSirtp _ _) 5) ((IopSetSrtp _ _) 6)
+      ((IopQiInv _ _ _ _ _ _ _) 7) ((IopQiWait _ _) 8) ((IopEnableIr _ _) 9)
+      ((IopEnableTe _) 10) ((IopDisablePmen _) 11) ((IopReleaseInheritedTables _) 12)
+      ((IopRemoveRmrr _ _) 13) ((IopSetContext _ _ _) 14) ((IopSmmuGbpaAbort _) 15)
+      ((IopSmmuDisable _) 16) ((IopSmmuProgramCr _ _ _) 17) ((IopSmmuProgramQueues _ _ _) 18)
+      ((IopSmmuEnableQueues _) 19) ((IopSmmuProgramStrtab _ _ _) 20) ((IopSmmuSetSte _ _ _) 21)
+      ((IopSmmuCmd _ _ _ _ _) 22) ((IopSmmuSync _ _) 23) ((IopSmmuEnable _) 24)))
+
+  ;; Result of a pure IOMMU control-plane transition: updated unit state, logical ops and MMIO BusOps.
+  (struct IommuPlan (unit IommuUnit) (ops (list IommuOp)) (bus-ops (list ht/BusOp)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Attach Gating, Aperture Intersection & RMRR Validation (Sections 7.1, 7.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x is in [lo, hi].
+  (def- inr ((x i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= x lo) (fx<= x hi)))
+
+  ;; True iff [a, a + la) and [b, b + lb) overlap.
+  (def- overlap-p ((a i64) (la i64) (b i64) (lb i64)) -> bool
+    (and (fx> la 0) (fx> lb 0) (fx< a (fx+ b lb)) (fx< b (fx+ a la))))
+
+  ;; True iff [base, base + size) fits wholly inside some range in rs.
+  (def- in-any-range-p ((base i64) (size i64) (rs (list IommuRange))) -> bool
+    (if (null rs)
+      nil
+      (let* ((r (car rs)) (rb (iommurange-base r)) (rsz (iommurange-size r)))
+        (if (and (fx>= rsz 0) (fx>= base rb) (fx<= size rsz) (fx<= (fx- base rb) (fx- rsz size)))
+          t
+          (in-any-range-p base size (cdr rs))))))
+
+  ;; True iff [base, base + size) is disjoint from every range in rs.
+  (def- disjoint-all-p ((base i64) (size i64) (rs (list IommuRange))) -> bool
+    (if (null rs)
+      t
+      (let ((r (car rs)))
+        (if (overlap-p base size (iommurange-base r) (iommurange-size r))
+          nil
+          (disjoint-all-p base size (cdr rs))))))
+
+  ;; Intersect unit input/output address widths with the 52-bit policy aperture.
+  (def iommu-effective-max-addr ((in-bits i64) (out-bits i64)) -> i64
+    (let* ((b1 (if (fx<= in-bits out-bits) in-bits out-bits))
+           (b (if (fx<= b1 52) b1 52)))
+      (if (fx< b 12) 0 (fx- (fxshl 1 b) 1))))
+
+  ;; True iff the unit has a qualified invalidation drain barrier (CAP.DRD && CAP.DWD on VT-d, or
+  ;; qualified CMD_SYNC on SMMUv3); otherwise it runs in bounce-path mode.
+  (def iommu-qualified-barrier-p ((caps IommuCaps)) -> bool
+    (if (fx= (iommucaps-kind caps) (IOMMU-VTD))
+      (and (iommucaps-drd caps) (iommucaps-dwd caps))
+      (iommucaps-sync-qualified caps)))
+
+  ;; Enforce Section 7.3 attach gating; returns the effective maximum address on success.
+  (def iommu-attach-gate ((caps IommuCaps)) -> (res/Result i64 str)
+    (let ((k (iommucaps-kind caps)))
+      (cond
+        ((not (or (fx= k (IOMMU-VTD)) (fx= k (IOMMU-SMMUV3)))) (res/Err "ERR_ARG"))
+        ((not (iommucaps-granule-4k caps)) (res/Err "ERR_NOSYS"))
+        ((or (fx< (iommucaps-addr-bits caps) 48) (fx< (iommucaps-out-addr-bits caps) 48)) (res/Err "ERR_NOSYS"))
+        ((not (iommucaps-coherent caps)) (res/Err "ERR_NOSYS"))
+        ((not (iommucaps-coverage-ok caps)) (res/Err "ERR_RIGHTS"))
+        ((and (fx= k (IOMMU-VTD))
+              (not (and (iommucaps-sagaw-4level caps) (iommucaps-qi-cap caps) (iommucaps-ir-cap caps))))
+         (res/Err "ERR_NOSYS"))
+        ((and (fx= k (IOMMU-SMMUV3))
+              (not (and (iommucaps-s2p caps) (inr (iommucaps-sidsize caps) 1 32))))
+         (res/Err "ERR_NOSYS"))
+        (t (res/Ok (iommu-effective-max-addr (iommucaps-addr-bits caps) (iommucaps-out-addr-bits caps)))))))
+
+  ;; Validate all RMRR regions lie strictly inside fw-reserved memory, outside ram-ranges, page-aligned,
+  ;; within max-addr and pairwise disjoint (Section 7.1).
+  (def iommu-validate-rmrrs ((rmrrs (list IommuRmrr)) (fw-reserved (list IommuRange))
+                             (ram-ranges (list IommuRange)) (max-addr i64)) -> (res/Result bool str)
+    (validate-rmrr-loop rmrrs nil fw-reserved ram-ranges max-addr))
+
+  ;; Loop validating RMRR entries and checking pairwise disjointness.
+  (def- validate-rmrr-loop ((rs (list IommuRmrr)) (seen (list IommuRange))
+                            (fw (list IommuRange)) (ram (list IommuRange)) (max-addr i64))
+      -> (res/Result bool str)
+    (if (null rs)
+      (res/Ok t)
+      (let* ((r (car rs)) (b (iommurmrr-base r)) (lim (iommurmrr-limit r)))
+        (cond
+          ((or (fx< b 0) (fx< lim b) (fx> lim max-addr) (null (iommurmrr-rids r))) (res/Err "ERR_CORRUPT"))
+          ((or (not (fx= (fxand b 4095) 0)) (not (fx= (fxand (fx+ lim 1) 4095) 0))) (res/Err "ERR_CORRUPT"))
+          (t
+           (let ((sz (fx+ (fx- lim b) 1)))
+             (cond
+               ((not (in-any-range-p b sz fw)) (res/Err "ERR_RIGHTS"))
+               ((not (disjoint-all-p b sz ram)) (res/Err "ERR_RIGHTS"))
+               ((not (disjoint-all-p b sz seen)) (res/Err "ERR_CORRUPT"))
+               (t (validate-rmrr-loop (cdr rs) (cons (make-iommurange b sz) seen) fw ram max-addr)))))))))
+
+  ;; True iff rid is NOT covered by any active RMRR in unit (Section 13.1 A M16: every RMRR identity map
+  ;; must be removed before its requester is attached to a driver domain).
+  (def iommu-can-attach-requester-p ((u IommuUnit) (rid i64)) -> bool
+    (not (rmrr-covers-rid-p (iommuunit-rmrrs u) rid)))
+
+  ;; True iff any RMRR in rs lists rid.
+  (def- rmrr-covers-rid-p ((rs (list IommuRmrr)) (rid i64)) -> bool
+    (cond
+      ((null rs) nil)
+      ((member rid (iommurmrr-rids (car rs))) t)
+      (t (rmrr-covers-rid-p (cdr rs) rid))))
+
+  ;; Split a 52-bit physical address into (lo32 . hi32).
+  (def- split64 ((addr i64)) -> (pair i64 i64)
+    (cons (fxand addr 4294967295) (fxand (fxshr addr 32) 4294967295)))
+
+  ;; True iff addr is page-aligned and within [4096, max-addr].
+  (def- table-addr-ok-p ((addr i64) (max-addr i64)) -> bool
+    (and (fx>= addr 4096) (fx<= addr max-addr) (fx= (fxand addr 4095) 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Intel VT-d Bring-Up, Inherited Takeover & RMRR Removal (Sections 7.1, 7.3, 13.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit VT-d GCMD write + GSTS readback + WaitEvent POLL.
+  (def- vtd-gcmd-ops ((val i64) (rd-id i64)) -> (list ht/BusOp)
+    (list (ht/MmioWr 0 (VTD-REG-GCMD) 4 (fxand val 4294967295) 0)
+          (ht/MmioRd 0 (VTD-REG-GSTS) 4 rd-id)
+          (ht/WaitEvent (ht/WAIT-POLL) 100000)))
+
+  ;; Emit VT-d 64-bit register write (RTADDR / IQA / IRTA).
+  (def- vtd-wr64-op ((off i64) (addr i64)) -> ht/BusOp
+    (let ((p (split64 addr)))
+      (ht/MmioWr 0 off 8 (car p) (cdr p))))
+
+  ;; Intel VT-d cold bring-up (Section 7.1 step 2): validate RMRRs, build blocking root/context tables,
+  ;; enable QI, program SIRTP + global IEC inv + wait -> enable IRE with CFI=0 -> program SRTP + global
+  ;; context-cache & IOTLB inv + wait -> enable TE -> disable PMEN.
+  (def iommu-vtd-cold-bringup ((unit-id i64) (caps IommuCaps) (rmrrs (list IommuRmrr))
+                               (fw-reserved (list IommuRange)) (ram-ranges (list IommuRange))
+                               (rt-base i64) (iqa-base i64) (irta-base i64)) -> (res/Result IommuPlan str)
+    (if (not (and (fx>= unit-id 1) (fx= (iommucaps-kind caps) (IOMMU-VTD))))
+      (res/Err "ERR_ARG")
+      (match (iommu-attach-gate caps)
+        ((res/Err e) (res/Err e))
+        ((res/Ok max-addr)
+         (if (not (and (table-addr-ok-p rt-base max-addr) (table-addr-ok-p iqa-base max-addr)
+                       (table-addr-ok-p irta-base max-addr)))
+           (res/Err "ERR_ARG")
+           (match (iommu-validate-rmrrs rmrrs fw-reserved ram-ranges max-addr)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (let* ((drd (iommucaps-drd caps))
+                     (dwd (iommucaps-dwd caps))
+                     (bounce (not (and drd dwd)))
+                     (u (make-iommuunit unit-id (IOMMU-VTD) caps max-addr bounce t t t t t nil
+                                        rmrrs (map) (map) (map) 1 2))
+                     (ops (list (IopBuildBlockingTables unit-id (length rmrrs))
+                                (IopEnableQi unit-id iqa-base)
+                                (IopSetSirtp unit-id irta-base)
+                                (IopQiInv unit-id (VTD-QI-IEC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
+                                (IopQiWait unit-id 1)
+                                (IopEnableIr unit-id t)
+                                (IopSetSrtp unit-id rt-base)
+                                (IopQiInv unit-id (VTD-QI-CC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
+                                (IopQiInv unit-id (VTD-QI-IOTLB-INV) (VTD-INV-GLOBAL) 0 0 drd dwd)
+                                (IopQiWait unit-id 2)
+                                (IopEnableTe unit-id)
+                                (IopDisablePmen unit-id)))
+                     (bops (append (list (vtd-wr64-op (VTD-REG-IQA) iqa-base))
+                                   (vtd-gcmd-ops (VTD-GCMD-QIE) 100)
+                                   (list (vtd-wr64-op (VTD-REG-IRTA) irta-base))
+                                   (vtd-gcmd-ops (fxor (VTD-GCMD-QIE) (VTD-GCMD-SIRTP)) 101)
+                                   (vtd-gcmd-ops (fxor (VTD-GCMD-QIE) (VTD-GCMD-IRE)) 102)
+                                   (list (vtd-wr64-op (VTD-REG-RTADDR) rt-base))
+                                   (vtd-gcmd-ops (fxor (VTD-GCMD-QIE) (fxor (VTD-GCMD-IRE) (VTD-GCMD-SRTP))) 103)
+                                   (vtd-gcmd-ops (fxor (VTD-GCMD-QIE) (fxor (VTD-GCMD-IRE) (VTD-GCMD-TE))) 104)
+                                   (list (ht/MmioWr 0 (VTD-REG-PMEN) 4 0 0)
+                                         (ht/MmioRd 0 (VTD-REG-PMEN) 4 105)
+                                         (ht/WaitEvent (ht/WAIT-POLL) 100000)))))
+                (res/Ok (make-iommuplan u ops bops))))))))))
+
+  ;; Intel VT-d inherited takeover (Sections 7.1, 13.1): requires GSTS.TES=1 and verified blocking inherited
+  ;; tables (refuses DMA_CTRL_PLATFORM_OPT_IN_FLAG alone); drains/disables/re-points inherited QI if active;
+  ;; issues global CC+IOTLB invalidations first; live-switches SRTP with TE=1, invalidates, disables PMEN,
+  ;; only then releases inherited tables; live-switches SIRTP with IRE=1 (or enables IRE) with CFI=0.
+  (def iommu-vtd-inherited-takeover ((unit-id i64) (caps IommuCaps) (inh VtdInherited)
+                                     (rmrrs (list IommuRmrr)) (fw-reserved (list IommuRange))
+                                     (ram-ranges (list IommuRange)) (rt-base i64) (iqa-base i64)
+                                     (irta-base i64)) -> (res/Result IommuPlan str)
+    (let* ((gsts (vtdinherited-gsts inh))
+           (tes-on (fx= (fxand gsts (VTD-GCMD-TE)) (VTD-GCMD-TE)))
+           (ires-on (fx= (fxand gsts (VTD-GCMD-IRE)) (VTD-GCMD-IRE)))
+           (qies-on (fx= (fxand gsts (VTD-GCMD-QIE)) (VTD-GCMD-QIE))))
+      (cond
+        ((not (and (fx>= unit-id 1) (fx= (iommucaps-kind caps) (IOMMU-VTD)))) (res/Err "ERR_ARG"))
+        ((not tes-on) (res/Err "ERR_STATE"))
+        ((vtdinherited-dmar-opt-in-only inh) (res/Err "ERR_RIGHTS"))
+        ((not (vtdinherited-tables-block-non-rmrr inh)) (res/Err "ERR_RIGHTS"))
+        (t
+         (match (iommu-attach-gate caps)
+           ((res/Err e) (res/Err e))
+           ((res/Ok max-addr)
+            (if (not (and (table-addr-ok-p rt-base max-addr) (table-addr-ok-p iqa-base max-addr)
+                          (table-addr-ok-p irta-base max-addr)))
+              (res/Err "ERR_ARG")
+              (match (iommu-validate-rmrrs rmrrs fw-reserved ram-ranges max-addr)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _)
+                 (build-vtd-takeover-plan unit-id caps inh rmrrs max-addr rt-base iqa-base irta-base
+                                          ires-on qies-on))))))))))
+
+  ;; Assemble the ordered VT-d inherited takeover plan once all preconditions pass.
+  (def- build-vtd-takeover-plan ((unit-id i64) (caps IommuCaps) (inh VtdInherited)
+                                 (rmrrs (list IommuRmrr)) (max-addr i64) (rt-base i64)
+                                 (iqa-base i64) (irta-base i64) (ires-on bool) (qies-on bool))
+      -> (res/Result IommuPlan str)
+    (let* ((drd (iommucaps-drd caps))
+           (dwd (iommucaps-dwd caps))
+           (bounce (not (and drd dwd)))
+           (u (make-iommuunit unit-id (IOMMU-VTD) caps max-addr bounce t t t t t nil
+                              rmrrs (map) (map) (map) 1 3))
+           (qi-ops (if qies-on
+                     (list (IopDrainIq unit-id) (IopDisableQi unit-id) (IopEnableQi unit-id iqa-base))
+                     (list (IopEnableQi unit-id iqa-base))))
+           (pre-inv (list (IopQiInv unit-id (VTD-QI-CC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
+                          (IopQiInv unit-id (VTD-QI-IOTLB-INV) (VTD-INV-GLOBAL) 0 0 drd dwd)
+                          (IopQiWait unit-id 1)))
+           (switch-ops (list (IopBuildBlockingTables unit-id (length rmrrs))
+                             (IopSetSrtp unit-id rt-base)
+                             (IopQiInv unit-id (VTD-QI-CC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
+                             (IopQiInv unit-id (VTD-QI-IOTLB-INV) (VTD-INV-GLOBAL) 0 0 drd dwd)
+                             (IopQiWait unit-id 2)
+                             (IopDisablePmen unit-id)))
+           (rel-ops (if (vtdinherited-tables-in-reclaimable-ram inh)
+                      (list (IopReleaseInheritedTables unit-id))
+                      nil))
+           (ir-ops (if ires-on
+                     (list (IopSetSirtp unit-id irta-base)
+                           (IopEnableIr unit-id t)
+                           (IopQiInv unit-id (VTD-QI-IEC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
+                           (IopQiWait unit-id 3))
+                     (list (IopSetSirtp unit-id irta-base)
+                           (IopQiInv unit-id (VTD-QI-IEC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
+                           (IopQiWait unit-id 3)
+                           (IopEnableIr unit-id t))))
+           (keep-te-ir (fxor (VTD-GCMD-TE) (if ires-on (VTD-GCMD-IRE) 0)))
+           (bops (append (if qies-on (vtd-gcmd-ops keep-te-ir 110) nil)
+                         (list (vtd-wr64-op (VTD-REG-IQA) iqa-base))
+                         (vtd-gcmd-ops (fxor keep-te-ir (VTD-GCMD-QIE)) 111)
+                         (list (vtd-wr64-op (VTD-REG-RTADDR) rt-base))
+                         (vtd-gcmd-ops (fxor keep-te-ir (fxor (VTD-GCMD-QIE) (VTD-GCMD-SRTP))) 112)
+                         (list (ht/MmioWr 0 (VTD-REG-PMEN) 4 0 0)
+                               (ht/MmioRd 0 (VTD-REG-PMEN) 4 113)
+                               (ht/WaitEvent (ht/WAIT-POLL) 100000))
+                         (list (vtd-wr64-op (VTD-REG-IRTA) irta-base))
+                         (vtd-gcmd-ops (fxor (VTD-GCMD-TE) (fxor (VTD-GCMD-QIE) (fxor (VTD-GCMD-IRE) (VTD-GCMD-SIRTP)))) 114)
+                         (vtd-gcmd-ops (fxor (VTD-GCMD-TE) (fxor (VTD-GCMD-QIE) (VTD-GCMD-IRE))) 115))))
+      (res/Ok (make-iommuplan u (append qi-ops pre-inv switch-ops rel-ops ir-ops) bops))))
+
+  ;; Remove rid from list of RIDs.
+  (def- drop-rid ((rs (list i64)) (rid i64)) -> (list i64)
+    (cond
+      ((null rs) nil)
+      ((fx= (car rs) rid) (drop-rid (cdr rs) rid))
+      (t (cons (car rs) (drop-rid (cdr rs) rid)))))
+
+  ;; Remove rid from every RMRR entry, dropping entries that become empty.
+  (def- strip-rmrr-rid ((rs (list IommuRmrr)) (rid i64)) -> (list IommuRmrr)
+    (if (null rs)
+      nil
+      (let* ((r (car rs)) (nr (drop-rid (iommurmrr-rids r) rid)))
+        (if (null nr)
+          (strip-rmrr-rid (cdr rs) rid)
+          (cons (iommurmrr-with-rids r nr) (strip-rmrr-rid (cdr rs) rid))))))
+
+  ;; Post-USB-handoff (or general) RMRR removal: removes rid's RMRR identity entry and emits context-cache
+  ;; + IOTLB invalidation + wait descriptor (Section 7.1 step 4).
+  (def iommu-vtd-remove-rmrr ((u IommuUnit) (rid i64)) -> (res/Result IommuPlan str)
+    (cond
+      ((not (fx= (iommuunit-kind u) (IOMMU-VTD))) (res/Err "ERR_KIND"))
+      ((not (rmrr-covers-rid-p (iommuunit-rmrrs u) rid)) (res/Err "ERR_ARG"))
+      (t
+       (let* ((tk (fx+ (iommuunit-inv-seq u) 1))
+              (caps (iommuunit-caps u))
+              (u2 (iommuunit-with-inv-seq (iommuunit-with-rmrrs u (strip-rmrr-rid (iommuunit-rmrrs u) rid)) tk))
+              (uid (iommuunit-unit-id u))
+              (ops (list (IopRemoveRmrr uid rid)
+                         (IopQiInv uid (VTD-QI-CC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
+                         (IopQiInv uid (VTD-QI-IOTLB-INV) (VTD-INV-GLOBAL) 0 0 (iommucaps-drd caps) (iommucaps-dwd caps))
+                         (IopQiWait uid tk))))
+         (res/Ok (make-iommuplan u2 ops (list (ht/Fence (ht/FENCE-FULL)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Arm SMMUv3 Cold & Inherited Bring-Up (Sections 7.1, 7.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff SMMUv3 needs a 2-level stream table (linear iff 2^sidsize * 64 <= 65536, i.e. sidsize <= 10).
+  (def iommu-smmu-stream-2level-p ((sidsize i64)) -> bool
+    (fx> sidsize 10))
+
+  ;; Emit SMMUv3 64-bit register write.
+  (def- smmu-wr64-op ((off i64) (addr i64)) -> ht/BusOp
+    (let ((p (split64 addr)))
+      (ht/MmioWr 0 off 8 (car p) (cdr p))))
+
+  ;; Emit SMMUv3 CR0 write + CR0ACK readback + WaitEvent POLL.
+  (def- smmu-cr0-ops ((val i64) (rd-id i64)) -> (list ht/BusOp)
+    (list (ht/MmioWr 0 (SMMU-REG-CR0) 4 val 0)
+          (ht/MmioRd 0 (SMMU-REG-CR0ACK) 4 rd-id)
+          (ht/WaitEvent (ht/WAIT-POLL) 100000)))
+
+  ;; Arm SMMUv3 exact bring-up sequence (Sections 7.1 & 7.3): GBPA.ABORT via UPDATE handshake -> disable
+  ;; SMMUEN (wait CR0ACK) -> program CR1/CR2 -> CMDQ/EVENTQ bases + zero PROD/CONS -> enable CMDQEN/EVENTQEN
+  ;; (wait CR0ACK) -> linear or 2-level all-abort stream table -> CFGI_ALL + TLBI_NSNH_ALL [+ TLBI_EL2_ALL]
+  ;; + CMD_SYNC -> enable SMMUEN (wait CR0ACK).
+  (def iommu-smmu-bringup ((unit-id i64) (caps IommuCaps) (inherited-enabled bool)
+                           (strtab-base i64) (cmdq-base i64) (eventq-base i64)
+                           (cr1 i64) (cr2 i64)) -> (res/Result IommuPlan str)
+    (if (not (and (fx>= unit-id 1) (fx= (iommucaps-kind caps) (IOMMU-SMMUV3))))
+      (res/Err "ERR_ARG")
+      (match (iommu-attach-gate caps)
+        ((res/Err e) (res/Err e))
+        ((res/Ok max-addr)
+         (if (not (and (table-addr-ok-p strtab-base max-addr) (table-addr-ok-p cmdq-base max-addr)
+                       (table-addr-ok-p eventq-base max-addr) (inr cr1 0 4294967295) (inr cr2 0 4294967295)))
+           (res/Err "ERR_ARG")
+           (let* ((two-lvl (iommu-smmu-stream-2level-p (iommucaps-sidsize caps)))
+                  (bounce (not (iommucaps-sync-qualified caps)))
+                  (u (make-iommuunit unit-id (IOMMU-SMMUV3) caps max-addr bounce t nil nil nil t two-lvl
+                                     nil (map) (map) (map) 1 1))
+                  (strtab-cfg (fxor (if two-lvl 33554432 0) (fxand (iommucaps-sidsize caps) 63)))
+                  (el2-op (if (iommucaps-el2-tlbi caps)
+                            (list (IopSmmuCmd unit-id (SMMU-CMD-TLBI-EL2-ALL) 0 0 0))
+                            nil))
+                  (ops (append (list (IopSmmuGbpaAbort unit-id)
+                                     (IopSmmuDisable unit-id)
+                                     (IopSmmuProgramCr unit-id cr1 cr2)
+                                     (IopSmmuProgramQueues unit-id cmdq-base eventq-base)
+                                     (IopSmmuEnableQueues unit-id)
+                                     (IopSmmuProgramStrtab unit-id strtab-base two-lvl)
+                                     (IopSmmuCmd unit-id (SMMU-CMD-CFGI-ALL) 0 0 0)
+                                     (IopSmmuCmd unit-id (SMMU-CMD-TLBI-NSNH-ALL) 0 0 0))
+                               el2-op
+                               (list (IopSmmuSync unit-id 1)
+                                     (IopSmmuEnable unit-id))))
+                  (qen (fxor (SMMU-CR0-CMDQEN) (SMMU-CR0-EVENTQEN)))
+                  (bops (append
+                          (list (ht/MmioWr 0 (SMMU-REG-GBPA) 4 (fxor (SMMU-GBPA-ABORT) (SMMU-GBPA-UPDATE)) 0)
+                                (ht/MmioRd 0 (SMMU-REG-GBPA) 4 200)
+                                (ht/WaitEvent (ht/WAIT-POLL) 100000))
+                          (smmu-cr0-ops 0 201)
+                          (list (ht/MmioWr 0 (SMMU-REG-CR1) 4 cr1 0)
+                                (ht/MmioWr 0 (SMMU-REG-CR2) 4 cr2 0)
+                                (smmu-wr64-op (SMMU-REG-CMDQ-BASE) cmdq-base)
+                                (ht/MmioWr 0 (SMMU-REG-CMDQ-PROD) 4 0 0)
+                                (ht/MmioWr 0 (SMMU-REG-CMDQ-CONS) 4 0 0)
+                                (smmu-wr64-op (SMMU-REG-EVENTQ-BASE) eventq-base)
+                                (ht/MmioWr 0 (SMMU-REG-EVENTQ-PROD) 4 0 0)
+                                (ht/MmioWr 0 (SMMU-REG-EVENTQ-CONS) 4 0 0))
+                          (smmu-cr0-ops qen 202)
+                          (list (smmu-wr64-op (SMMU-REG-STRTAB-BASE) strtab-base)
+                                (ht/MmioWr 0 (SMMU-REG-STRTAB-BASE-CFG) 4 strtab-cfg 0))
+                          (smmu-cr0-ops (fxor qen (SMMU-CR0-SMMUEN)) 203))))
+             (res/Ok (make-iommuplan u ops bops))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Runtime Group Attach, Root-5 Mapping, Unmapping, Teardown & Faults
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff every RID in rids has no active RMRR and is not already bound to another group.
+  (def- rids-attachable-p ((u IommuUnit) (rids (list i64))) -> bool
+    (cond
+      ((null rids) t)
+      ((not (iommu-can-attach-requester-p u (car rids))) nil)
+      ((has (iommuunit-rid-to-group u) (car rids)) nil)
+      (t (rids-attachable-p u (cdr rids)))))
+
+  ;; Bind all rids to group-id in rid-to-group map.
+  (def- bind-rids ((m (map i64 i64)) (rids (list i64)) (group-id i64)) -> (map i64 i64)
+    (if (null rids) m (bind-rids (put m (car rids) group-id) (cdr rids) group-id)))
+
+  ;; Emit context/STE programming ops for all rids of group-id.
+  (def- attach-rid-ops ((u IommuUnit) (rids (list i64)) (dom-id i64)) -> (list IommuOp)
+    (if (null rids)
+      nil
+      (let ((uid (iommuunit-unit-id u)) (r (car rids)))
+        (cons (if (fx= (iommuunit-kind u) (IOMMU-VTD))
+                (IopSetContext uid r dom-id)
+                (IopSmmuSetSte uid r dom-id))
+              (attach-rid-ops u (cdr rids) dom-id)))))
+
+  ;; Emit CFGI_STE ops for SMMUv3 on all rids.
+  (def- smmu-cfgi-ops ((uid i64) (rids (list i64))) -> (list IommuOp)
+    (if (null rids)
+      nil
+      (cons (IopSmmuCmd uid (SMMU-CMD-CFGI-STE) (car rids) 0 0) (smmu-cfgi-ops uid (cdr rids)))))
+
+  ;; Attach isolation group group-id with requester IDs rids to its own fresh domain ID / VMID;
+  ;; refuses if unit is not enabled, group already attached, or any RID still has an active RMRR.
+  (def iommu-attach-group ((u IommuUnit) (group-id i64) (rids (list i64))) -> (res/Result IommuPlan str)
+    (cond
+      ((not (iommuunit-enabled u)) (res/Err "ERR_STATE"))
+      ((or (fx<= group-id 0) (null rids)) (res/Err "ERR_ARG"))
+      ((has (iommuunit-group-domains u) group-id) (res/Err "ERR_STATE"))
+      ((not (rids-attachable-p u rids)) (res/Err "ERR_RIGHTS"))
+      (t
+       (let* ((dom-id (iommuunit-next-dom-id u))
+              (tk (fx+ (iommuunit-inv-seq u) 1))
+              (uid (iommuunit-unit-id u))
+              (caps (iommuunit-caps u))
+              (u2 (iommuunit-with-inv-seq
+                    (iommuunit-with-next-dom-id
+                      (iommuunit-with-rid-to-group
+                        (iommuunit-with-group-domains u (put (iommuunit-group-domains u) group-id dom-id))
+                        (bind-rids (iommuunit-rid-to-group u) rids group-id))
+                      (fx+ dom-id 1))
+                    tk))
+              (setup (attach-rid-ops u rids dom-id))
+              (inv (if (fx= (iommuunit-kind u) (IOMMU-VTD))
+                     (list (IopQiInv uid (VTD-QI-CC-INV) (VTD-INV-DOMAIN) dom-id 0 nil nil)
+                           (IopQiInv uid (VTD-QI-IOTLB-INV) (VTD-INV-DOMAIN) dom-id 0
+                                     (iommucaps-drd caps) (iommucaps-dwd caps))
+                           (IopQiWait uid tk))
+                     (append (smmu-cfgi-ops uid rids) (list (IopSmmuSync uid tk))))))
+         (res/Ok (make-iommuplan u2 (append setup inv) (list (ht/Fence (ht/FENCE-FULL)))))))))
+
+  ;; True iff [iova, iova + len) overlaps any existing mapping in es.
+  (def- map-overlap-p ((es (list IommuMapEntry)) (iova i64) (len i64)) -> bool
+    (cond
+      ((null es) nil)
+      ((overlap-p (iommumapentry-iova (car es)) (iommumapentry-len (car es)) iova len) t)
+      (t (map-overlap-p (cdr es) iova len))))
+
+  ;; Install one DMA mapping after validating Root 5 (os-dev-dma-map-allowed-core), bounce-mode loan refusal,
+  ;; effective address-width bounds, x86 MSI-window exclusion and IOVA non-overlap.
+  (def iommu-map ((u IommuUnit) (cap-active i64) (anc-alive i64) (cap-boot i64) (live-boot i64)
+                  (cap-owner i64) (caller-dom i64) (cap-gen i64) (caller-gen i64)
+                  (cap-dev-ep i64) (live-dev-ep i64) (cap-slot-ep i64) (live-slot-ep i64)
+                  (now-ms i64) (lease-exp i64) (dev-quarantined i64)
+                  (cap-kind i64) (cap-ops i64) (cap-flags i64) (iova-lo i64) (iova-hi i64)
+                  (group-id i64) (iova i64) (phys i64) (len i64) (perm i64)
+                  (frame-kind i64) (frame-owner i64) (frame-holder i64)
+                  (owner-hwm i64) (owner-sinks i64) (owner-frozen i64)) -> (res/Result IommuPlan str)
+    (let ((iom-ok (if (iommuunit-enabled u) 1 0))
+          (max-a (iommuunit-effective-max-addr u))
+          (cur (get-or (iommuunit-mappings u) group-id nil)))
+      (cond
+        ((not (iommuunit-enabled u)) (res/Err "ERR_STATE"))
+        ((not (has (iommuunit-group-domains u) group-id)) (res/Err "ERR_ARG"))
+        ((and (fx= frame-kind 2) (iommuunit-bounce-mode u)) (res/Err "ERR_STATE"))
+        ((not (acc/os-dev-dma-map-allowed-core cap-active anc-alive cap-boot live-boot
+                                               cap-owner caller-dom cap-gen caller-gen
+                                               cap-dev-ep live-dev-ep cap-slot-ep live-slot-ep
+                                               now-ms lease-exp dev-quarantined
+                                               cap-kind cap-ops cap-flags iova-lo iova-hi
+                                               iova len perm frame-kind frame-owner frame-holder
+                                               owner-hwm owner-sinks owner-frozen iom-ok))
+         (res/Err "ERR_RIGHTS"))
+        ((or (fx< phys 0) (not (fx= (fxand phys 4095) 0))
+             (fx> len (fx- (fx+ max-a 1) iova)) (fx> len (fx- (fx+ max-a 1) phys)))
+         (res/Err "ERR_ARG"))
+        ((and (fx= (iommuunit-kind u) (IOMMU-VTD))
+              (overlap-p iova len (IOMMU-X86-MSI-LO) (fx- (IOMMU-X86-MSI-HI) (IOMMU-X86-MSI-LO))))
+         (res/Err "ERR_RIGHTS"))
+        ((map-overlap-p cur iova len) (res/Err "ERR_ARG"))
+        (t
+         (let* ((entry (make-iommumapentry group-id iova phys len perm (fx= frame-kind 2)))
+                (u2 (iommuunit-with-mappings u (put (iommuunit-mappings u) group-id (cons entry cur)))))
+           (res/Ok (make-iommuplan u2 nil (list (ht/Fence (ht/FENCE-WRITE))))))))))
+
+  ;; Remove exact mapping (iova, len) from es, returning (removed-p . rest).
+  (def- drop-mapping ((es (list IommuMapEntry)) (iova i64) (len i64)) -> (pair bool (list IommuMapEntry))
+    (if (null es)
+      (cons nil nil)
+      (let ((e (car es)))
+        (if (and (fx= (iommumapentry-iova e) iova) (fx= (iommumapentry-len e) len))
+          (cons t (cdr es))
+          (let ((r (drop-mapping (cdr es) iova len)))
+            (cons (car r) (cons e (cdr r))))))))
+
+  ;; Unmap one IOVA range and emit ordered invalidation + completion barrier; refused in bounce-path mode
+  ;; (Section 7.3: repeated unmaps require a qualified invalidation barrier).
+  (def iommu-unmap ((u IommuUnit) (group-id i64) (iova i64) (len i64)) -> (res/Result IommuPlan str)
+    (cond
+      ((not (iommuunit-enabled u)) (res/Err "ERR_STATE"))
+      ((iommuunit-bounce-mode u) (res/Err "ERR_STATE"))
+      ((not (has (iommuunit-group-domains u) group-id)) (res/Err "ERR_ARG"))
+      (t
+       (let* ((cur (get-or (iommuunit-mappings u) group-id nil))
+              (dr (drop-mapping cur iova len)))
+         (if (not (car dr))
+           (res/Err "ERR_ARG")
+           (let* ((dom-id (get (iommuunit-group-domains u) group-id))
+                  (tk (fx+ (iommuunit-inv-seq u) 1))
+                  (uid (iommuunit-unit-id u))
+                  (caps (iommuunit-caps u))
+                  (u2 (iommuunit-with-inv-seq
+                        (iommuunit-with-mappings u (put (iommuunit-mappings u) group-id (cdr dr)))
+                        tk))
+                  (ops (if (fx= (iommuunit-kind u) (IOMMU-VTD))
+                         (list (IopQiInv uid (VTD-QI-IOTLB-INV) (VTD-INV-DOMAIN) dom-id iova
+                                         (iommucaps-drd caps) (iommucaps-dwd caps))
+                               (IopQiWait uid tk))
+                         (list (IopSmmuCmd uid (SMMU-CMD-TLBI-S2-IPA) 0 dom-id iova)
+                               (IopSmmuSync uid tk)))))
+             (res/Ok (make-iommuplan u2 ops (list (ht/Fence (ht/FENCE-FULL)))))))))))
+
+  ;; Collect all RIDs bound to group-id from rid-to-group map.
+  (def- group-rids ((m (map i64 i64)) (ks (list i64)) (group-id i64) (acc (list i64))) -> (list i64)
+    (if (null ks)
+      (reverse acc)
+      (group-rids m (cdr ks) group-id
+                  (if (fx= (get m (car ks)) group-id) (cons (car ks) acc) acc))))
+
+  ;; Abort a group's context/stream-table entries and emit full teardown invalidation order (Section 7.7).
+  (def iommu-abort-group ((u IommuUnit) (group-id i64)) -> (res/Result IommuPlan str)
+    (if (not (has (iommuunit-group-domains u) group-id))
+      (res/Err "ERR_ARG")
+      (let* ((dom-id (get (iommuunit-group-domains u) group-id))
+             (rids (group-rids (iommuunit-rid-to-group u) (map-keys (iommuunit-rid-to-group u)) group-id nil))
+             (tk (fx+ (iommuunit-inv-seq u) 1))
+             (uid (iommuunit-unit-id u))
+             (caps (iommuunit-caps u))
+             (u2 (iommuunit-with-inv-seq
+                   (iommuunit-with-mappings u (put (iommuunit-mappings u) group-id nil))
+                   tk))
+             (abort-ops (attach-rid-ops u rids 0))
+             (inv-ops (if (fx= (iommuunit-kind u) (IOMMU-VTD))
+                        (list (IopQiInv uid (VTD-QI-CC-INV) (VTD-INV-DOMAIN) dom-id 0 nil nil)
+                              (IopQiInv uid (VTD-QI-IOTLB-INV) (VTD-INV-DOMAIN) dom-id 0
+                                        (iommucaps-drd caps) (iommucaps-dwd caps))
+                              (IopQiWait uid tk))
+                        (append (smmu-cfgi-ops uid rids)
+                                (list (IopSmmuCmd uid (SMMU-CMD-TLBI-S12-VMALL) 0 dom-id 0)
+                                      (IopSmmuSync uid tk))))))
+        (res/Ok (make-iommuplan u2 (append abort-ops inv-ops) (list (ht/Fence (ht/FENCE-FULL))))))))
+
+  ;; Report invalidation barrier completion to os_hal_core (hal-iommu-barrier-done): a timeout or
+  ;; bounce-path unit passes qualified = nil so frames stay pinned forever (fail closed).
+  (def iommu-inv-complete ((u IommuUnit) (reg hc/HalReg) (group-id i64) (hal-ticket i64) (timed-out bool))
+      -> hc/HalRes
+    (let ((qual (and (not timed-out) (not (iommuunit-bounce-mode u)))))
+      (hc/hal-iommu-barrier-done reg group-id hal-ticket qual)))
+
+  ;; Quarantine the isolation group owning fault-rid on an IOMMU translation fault (Section 7.3).
+  (def iommu-handle-fault ((u IommuUnit) (reg hc/HalReg) (fault-rid i64) (detector i64)) -> hc/HalRes
+    (if (not (has (iommuunit-rid-to-group u) fault-rid))
+      (hc/make-halres reg nil "ERR_DEV_FAULT" nil)
+      (hc/hal-enter-quarantine reg (get (iommuunit-rid-to-group u) fault-rid) detector (hc/CAUSE-IOMMU-FAULT))))
+
+  ;; Decode Intel VT-d Fault Recording Register halves into (vec fault-bit rw-bit reason sid page-addr);
+  ;; packed frcd-hi layout: bit 31 F, bit 30 T (0=write, 1=read), bits 23:16 8-bit FR, bits 15:0 SID.
+  (def iommu-vtd-decode-fault ((frcd-lo i64) (frcd-hi i64)) -> (vec i64)
+    (let* ((fbit (fxand (fxshr frcd-hi 31) 1))
+           (rw (fxand (fxshr frcd-hi 30) 1))
+           (reason (fxand (fxshr frcd-hi 16) 255))
+           (sid (fxand frcd-hi 65535))
+           (addr (fx- frcd-lo (fxand frcd-lo 4095))))
+      (vec fbit rw reason sid addr)))
+
+  ;; Decode Arm SMMUv3 Event Queue words into (vec event-code sid page-ipa).
+  (def iommu-smmu-decode-event ((ev-w0 i64) (ev-w1 i64) (ev-w2 i64)) -> (vec i64)
+    (let* ((code (fxand ev-w0 255))
+           (sid (fxand ev-w1 4294967295))
+           (ipa (fx- ev-w2 (fxand ev-w2 4095))))
+      (vec code sid ipa)))
+
+  ;; Handle SMMUv3 GERROR mismatch (gerror XOR gerrorn != 0): fails closed by quarantining all attached groups.
+  (def iommu-smmu-handle-gerror ((u IommuUnit) (reg hc/HalReg) (gerror i64) (gerrorn i64) (detector i64))
+      -> hc/HalRes
+    (if (fx= (fxxor gerror gerrorn) 0)
+      (hc/make-halres reg t "" nil)
+      (quarantine-groups-loop reg (map-keys (iommuunit-group-domains u)) detector nil)))
+
+  ;; Quarantine each group in gs on a fatal unit-wide SMMUv3 GERROR.
+  (def- quarantine-groups-loop ((reg hc/HalReg) (gs (list i64)) (detector i64) (acts (list hc/HalAct))) -> hc/HalRes
+    (if (null gs)
+      (hc/make-halres reg t "" acts)
+      (let ((r (hc/hal-enter-quarantine reg (car gs) detector (hc/CAUSE-IOMMU-FAULT))))
+        (quarantine-groups-loop (hc/halres-reg r) (cdr gs) detector (append acts (hc/halres-acts r)))))))
