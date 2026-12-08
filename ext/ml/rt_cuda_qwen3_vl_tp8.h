@@ -20,7 +20,7 @@
  * come from the tensor shapes, which are checked against D, e0 + E <= E_all and i0 + I <= I_full.
  *
  * RT_Q3VL_PTX is generated from the CUDA C reference source below (nvcc 12.8 -std=c++17 -arch=sm_80 -ptx -O3,
- * ".version" pinned to 7.0; tools/scripts/verify_ptx_repro.py reproduces it; 0 stack, 0 spills on sm_80 / sm_90).
+ * ".version" pinned to 7.0; tools/scripts/verify-ptx-repro.aln reproduces it; 0 stack, 0 spills on sm_80 / sm_90).
  * ------------------------------------------------------------------------- */
 
 #if 0

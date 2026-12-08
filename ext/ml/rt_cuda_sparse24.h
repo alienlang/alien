@@ -25,7 +25,7 @@
  *       (operand A = w_comp [N, K/2], operand B = x [M, K], f32 accumulation, bf16/fp16 output).
  *
  * RT_SP24_PTX is generated from the CUDA C++17 device source below and verified by
- * `make ptx-check` (`tools/scripts/verify_ptx_repro.py` and `tools/scripts/audit_all_ptx_sass.py`).
+ * `make ptx-check` (`tools/scripts/verify-ptx-repro.aln` and `tools/scripts/audit-all-ptx-sass.aln`).
  * ------------------------------------------------------------------------- */
 
 #ifdef RT_CUDA_SP24_DEVICE

@@ -17,7 +17,7 @@
  *   RL_PACK_QKV q k v qkv B qd kv
  *
  * RT_CUDA_RL_PTX is generated from the CUDA C device source below via
- * tools/scripts/verify_ptx_repro.py --write rt_cuda_rl.
+ * tools/scripts/verify-ptx-repro.aln --write rt_cuda_rl.
  * ------------------------------------------------------------------------- */
 
 #ifdef RT_CUDA_RL_DEVICE

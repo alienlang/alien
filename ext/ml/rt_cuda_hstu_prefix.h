@@ -43,7 +43,7 @@
  * HSTUP_PREPARE has run.
  *
  * RT_HSTUP_PTX is generated from the CUDA C++17 reference source kept in the
- * `#if 0` block below via `tools/scripts/verify_ptx_repro.py --write rt_cuda_hstu_prefix`
+ * `#if 0` block below via `tools/scripts/verify-ptx-repro.aln --write rt_cuda_hstu_prefix`
  * (nvcc 12.8 -std=c++17 -arch=sm_80 -ptx -O3, ".version" pinned to 7.0;
  * ptxas -arch=sm_80 / sm_90 -v: 0 stack, 0 spills for every entry).
  * ------------------------------------------------------------------------- */

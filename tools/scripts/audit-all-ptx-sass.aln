@@ -1,0 +1,1301 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/audit-all-ptx-sass.aln -- PTX/SASS register, spill, occupancy, and hazard auditor for Alien-ML
+;;;
+;;; Discovers every built-in PTX module across ext/ml/ (both static C arrays and
+;;; dynamically generated paged-attention / quantized KV decode variants), assembles
+;;; each with ptxas -arch=sm_80 -v and -arch=sm_90 -v (or higher declared .target),
+;;; computes theoretical A100 (SM 8.0) occupancy, scans PTX bodies for static
+;;; hazards, and optionally emits JSON and Markdown reports.
+
+(import str :as s)
+(import sjson :as j)
+(import cli :as cli)
+(import sh :as sh)
+(import ptx_common :as pc)
+
+;; ===========================================================================
+;; Character & Token Helpers
+;; ===========================================================================
+
+;; Returns t iff byte b is ASCII whitespace (space, HTAB, LF, VT, FF, CR).
+(def- ws-p ((b i64)) -> bool
+  (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+;; Returns t iff byte b is horizontal ASCII whitespace (space or tab).
+(def- hws-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9)))
+
+;; Returns t iff byte b is an ASCII decimal digit '0'..'9'.
+(def- digit-p ((b i64)) -> bool
+  (and (fx>= b 48) (fx<= b 57)))
+
+;; Returns t iff byte b is an ASCII word character (A-Z, a-z, 0-9, '_').
+(def- word-p ((b i64)) -> bool
+  (or (digit-p b)
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 95)))
+
+;; Returns t iff byte b is valid inside a PTX entry symbol name.
+(def- entry-char-p ((b i64)) -> bool
+  (or (word-p b) (fx= b 36) (fx= b 46)))
+
+;; Returns t iff byte b is valid inside a PTX register identifier (`%...`).
+(def- reg-char-p ((b i64)) -> bool
+  (word-p b))
+
+;; Advances past ASCII whitespace in text[i..n).
+(def- skip-ws ((text str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-p (byte text i))) (skip-ws text (fx+ i 1) n) i))
+
+;; Advances past horizontal whitespace in text[i..n).
+(def- skip-hws ((text str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (hws-p (byte text i))) (skip-hws text (fx+ i 1) n) i))
+
+;; Advances past decimal digits in text[i..n).
+(def- skip-digits ((text str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (digit-p (byte text i))) (skip-digits text (fx+ i 1) n) i))
+
+;; Advances past PTX entry symbol characters in text[i..n).
+(def- skip-entry-name ((text str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (entry-char-p (byte text i))) (skip-entry-name text (fx+ i 1) n) i))
+
+;; Advances past PTX register name characters in text[i..n).
+(def- skip-reg-name ((text str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (reg-char-p (byte text i))) (skip-reg-name text (fx+ i 1) n) i))
+
+;; Parses a non-negative decimal integer slice from text[a..b), returning 0 if empty.
+(def- parse-dec-slice ((text str) (a i64) (b i64) (acc i64)) -> i64
+  (if (fx>= a b)
+    acc
+    (parse-dec-slice text (fx+ a 1) b (fx+ (fx* acc 10) (fx- (byte text a) 48)))))
+
+;; Finds needle in text starting at pos with ASCII word boundaries on both sides, or -1.
+(def- find-whole-word ((text str) (needle str) (pos i64)) -> i64
+  (let ((idx (string-find text needle pos))
+        (n (len text))
+        (m (len needle)))
+    (if (fx< idx 0)
+      -1
+      (let ((ok-l (or (fx= idx 0) (not (word-p (byte text (fx- idx 1))))))
+            (ok-r (or (fx>= (fx+ idx m) n) (not (word-p (byte text (fx+ idx m)))))))
+        (if (and ok-l ok-r)
+          idx
+          (find-whole-word text needle (fx+ idx 1)))))))
+
+;; Returns the minimum of two i64 values.
+(def- min2 ((a i64) (b i64)) -> i64
+  (if (fx< a b) a b))
+
+;; Copies list elements into a fresh unique vector using in-place FBIP updates.
+(def- fill-vec-loop ((v (!vec any)) (xs (list any)) (i i64)) -> (vec any)
+  (if (null xs)
+    v
+    (fill-vec-loop (vec-set v i (car xs)) (cdr xs) (fx+ i 1))))
+
+;; Converts a list into a flat vector of the same length and element order.
+(def- list->vec ((xs (list any))) -> (vec any)
+  (fill-vec-loop (vec-make (length xs) nil) xs 0))
+
+;; ===========================================================================
+;; Tool Discovery
+;; ===========================================================================
+
+;; Returns t iff path is an existing executable regular file.
+(def- exe-file-p ((p (? str))) -> bool !fs-ro
+  (and (stringp p) (fx> (len p) 0) (sh/file-p p) (sh/exec-p p)))
+
+;; Probes candidate ptxas paths in priority order and returns the first executable file, or nil.
+(def- probe-ptxas-list ((cands (list (? str)))) -> (? str) !fs-ro
+  (cond
+    ((null cands) nil)
+    ((exe-file-p (car cands)) (car cands))
+    (t (probe-ptxas-list (cdr cands)))))
+
+;; Locates ptxas from explicit --ptxas, $PTXAS, PATH, or standard CUDA prefixes; explicit errors fail closed.
+(def- find-ptxas ((explicit (? str))) -> (pair sym (? str)) (!fs-ro !exec)
+  (if (not (null explicit))
+    (if (exe-file-p explicit)
+      (cons 'ok explicit)
+      (cons 'err (cat "--ptxas '" explicit "' is not an executable file")))
+    (let* ((env-p (sh/getenv "PTXAS"))
+           (path-p (sh/which "ptxas"))
+           (cands (list env-p path-p
+                        "/usr/local/cuda-12.8/bin/ptxas"
+                        "/usr/local/cuda/bin/ptxas"
+                        "/usr/local/cuda-13.0/bin/ptxas")))
+      (cons 'ok (probe-ptxas-list cands)))))
+
+;; ===========================================================================
+;; Decode Variant Generator & Module Discovery
+;; ===========================================================================
+
+;; Returns the C11 source of dump_pa.c used to emit paged-attention and quantized KV decode PTX variants.
+(def- decode-gen-c-source () -> str
+  (string-join
+    (list
+      "#define RT_PA_GEN_ONLY 1"
+      "#define RT_KVQ_GEN_ONLY 1"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <stdint.h>"
+      "#include <stdbool.h>"
+      "#include <string.h>"
+      "#ifdef HAVE_RT_PA"
+      "#include \"rt_cuda_paged_attn.h\""
+      "#endif"
+      "#ifdef HAVE_RT_KVQ"
+      "#include \"rt_cuda_kv_quant.h\""
+      "#endif"
+      "int main(int argc, char **argv) {"
+      "    if (argc < 2) return 1;"
+      "    const char *outdir = argv[1];"
+      "    int Ds[2] = {64, 128};"
+      "    int GCs[4] = {1, 2, 4, 8};"
+      "#ifdef HAVE_RT_PA"
+      "    for (int bf16 = 0; bf16 <= 1; ++bf16) {"
+      "        for (int di = 0; di < 2; ++di) {"
+      "            for (int gi = 0; gi < 4; ++gi) {"
+      "                int D = Ds[di], GC = GCs[gi];"
+      "                if (!bf16 && D == 128 && GC == 8) continue;"
+      "                RtPaBuf buf = { NULL, 0, 0, false };"
+      "                bool ok = (bf16 && GC == 8) ? rt_pa_gen_decode_mma_ptx(&buf, D, true)"
+      "                                            : rt_pa_gen_decode_ptx(&buf, bf16, D, GC, true);"
+      "                if (!ok) {"
+      "                    fprintf(stderr, \"gen failed bf16=%d D=%d GC=%d\\n\", bf16, D, GC);"
+      "                    return 2;"
+      "                }"
+      "                char kname[96];"
+      "                rt_pa_kernel_name(kname, sizeof(kname), bf16, D, GC);"
+      "                char fpath[512];"
+      "                snprintf(fpath, sizeof(fpath), \"%s/%s.ptx\", outdir, kname);"
+      "                FILE *f = fopen(fpath, \"wb\");"
+      "                if (!f) return 3;"
+      "                fwrite(buf.p, 1, buf.n, f);"
+      "                fclose(f);"
+      "                printf(\"rt_cuda_paged_attn.h %s\\n\", kname);"
+      "                free(buf.p);"
+      "            }"
+      "        }"
+      "    }"
+      "#endif"
+      "#ifdef HAVE_RT_KVQ"
+      "    int seen[RT_KVQ_NVAR] = {0};"
+      "    for (int fp8 = 0; fp8 < 2; ++fp8)"
+      "        for (int bf16 = 0; bf16 < 2; ++bf16)"
+      "            for (int sc_f16 = 0; sc_f16 < 2; ++sc_f16)"
+      "                for (int di = 0; di < 2; ++di)"
+      "                    for (int gi = 0; gi < 4; ++gi) {"
+      "                        int D = Ds[di], GC = GCs[gi];"
+      "                        if (!bf16 && D == 128 && GC == 8) continue;"
+      "                        int variant = rt_kvq_variant_idx(fp8, bf16, sc_f16, D, GC);"
+      "                        if (variant < 0) continue;"
+      "                        if (variant >= RT_KVQ_NVAR) return 4;"
+      "                        if (seen[variant]++) continue;"
+      "                        RtKvqBuf buf = {0};"
+      "                        bool ok = bf16 ? rt_kvq_gen_decode_mma_ptx(&buf, fp8, sc_f16, D, true)"
+      "                                       : rt_kvq_gen_decode_f32_ptx(&buf, fp8, sc_f16, D, GC, true);"
+      "                        if (!ok) return 2;"
+      "                        char kname[96], fpath[512];"
+      "                        rt_kvq_kernel_name(kname, sizeof(kname), fp8, bf16, sc_f16, D, GC);"
+      "                        snprintf(fpath, sizeof(fpath), \"%s/%s.ptx\", outdir, kname);"
+      "                        FILE *f = fopen(fpath, \"wb\");"
+      "                        if (!f) return 3;"
+      "                        fwrite(buf.p, 1, buf.n, f);"
+      "                        fclose(f);"
+      "                        printf(\"rt_cuda_kv_quant.h %s\\n\", kname);"
+      "                        free(buf.p);"
+      "                    }"
+      "#endif"
+      "    return 0;"
+      "}")
+    "\n"))
+
+;; Reads each emitted `<header> <kname>` PTX file from td into a module tuple #(id header ptx).
+(def- read-emitted-variants ((lines (list str)) (td str) (acc (list (tuple str str str))))
+    -> (list (tuple str str str)) !fs-ro
+  (if (null lines)
+    (reverse acc)
+    (let ((parts (s/split-ws (car lines))))
+      (if (fx< (length parts) 2)
+        (read-emitted-variants (cdr lines) td acc)
+        (let* ((hdr (car parts))
+               (kname (cadr parts))
+               (ptx (read-file (sh/path-join td (cat kname ".ptx")))))
+          (read-emitted-variants (cdr lines) td (cons (vec (cat hdr "::" kname) hdr ptx) acc)))))))
+
+;; Compiles and runs the C11 decode variant generator in a temp dir to emit paged-attention / KV-quant PTX modules.
+(def- extract-decode-variants ((ext-ml-dir str) (cc-bin str)) -> (list (tuple str str str)) (!fs-ro !fs !exec !try)
+  (let ((have-pa (sh/file-p (sh/path-join ext-ml-dir "rt_cuda_paged_attn.h")))
+        (have-kvq (sh/file-p (sh/path-join ext-ml-dir "rt_cuda_kv_quant.h"))))
+    (if (and (not have-pa) (not have-kvq))
+      nil
+      (sh/with-temp-dir "decode-audit"
+        (lambda (td)
+          (let* ((src (sh/path-join td "dump_pa.c"))
+                 (exe (sh/path-join td "dump_pa"))
+                 (_w (write-file src (decode-gen-c-source)))
+                 (base (list cc-bin "-std=c11" "-O2" "-I" ext-ml-dir))
+                 (f1 (if have-pa (append base (list "-DHAVE_RT_PA=1")) base))
+                 (f2 (if have-kvq (append f1 (list "-DHAVE_RT_KVQ=1")) f1))
+                 (cc-cmd (append f2 (list src "-o" exe)))
+                 (r1 (sh/exec-cmd cc-cmd "")))
+            (if (not (fx= (at r1 0) 0))
+              (error (cat "Decode generator exited " (str (at r1 0)) ": " (s/trim (at r1 2))))
+              (let ((r2 (sh/exec-cmd (list exe td) "")))
+                (if (not (fx= (at r2 0) 0))
+                  (error (cat "Decode generator exited " (str (at r2 0)) ": " (s/trim (at r2 2))))
+                  (read-emitted-variants (s/split-lines (at r2 1)) td nil))))))))))
+
+;; Returns t iff path ends with .h, .c, or .inc.
+(def- c-source-path-p ((p str)) -> bool
+  (or (s/ends-with p ".h") (s/ends-with p ".c") (s/ends-with p ".inc")))
+
+;; Recursively collects all .h/.c/.inc file paths under dir.
+(def- walk-c-files-entries ((dir str) (ents (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null ents)
+    acc
+    (let* ((name (car ents))
+           (full (sh/path-join dir name)))
+      (cond
+        ((or (equal name ".") (equal name ".."))
+         (walk-c-files-entries dir (cdr ents) acc))
+        ((sh/dir-p full)
+         (let ((sub-ents (sys-readdir full)))
+           (walk-c-files-entries dir (cdr ents)
+                                 (if (pairp sub-ents) (walk-c-files-entries full sub-ents acc) acc))))
+        ((and (sh/file-p full) (c-source-path-p full))
+         (walk-c-files-entries dir (cdr ents) (cons full acc)))
+        (t
+         (walk-c-files-entries dir (cdr ents) acc))))))
+
+;; Returns t iff ptx contains a line starting with optional whitespace followed by `.version` at a word boundary.
+(def- has-version-directive-loop ((lines (list str))) -> bool
+  (if (null lines)
+    nil
+    (let* ((ln (s/trim-left (car lines)))
+           (nl (len ln)))
+      (if (and (s/starts-with ln ".version")
+               (or (fx= nl 8) (not (word-p (byte ln 8)))))
+        t
+        (has-version-directive-loop (cdr lines))))))
+
+;; Filters extracted C arrays from one file to those holding PTX modules.
+(def- filter-ptx-arrays ((fname str) (arrs (list (pair str str))) (acc (list (tuple str str str))))
+    -> (list (tuple str str str))
+  (if (null arrs)
+    acc
+    (let* ((name (car (car arrs)))
+           (ptx (cdr (car arrs))))
+      (if (or (s/contains (pc/ascii-lower name) "ptx")
+              (has-version-directive-loop (s/split-lines ptx)))
+        (filter-ptx-arrays fname (cdr arrs) (cons (vec (cat fname "::" name) fname ptx) acc))
+        (filter-ptx-arrays fname (cdr arrs) acc)))))
+
+;; Processes sorted C source paths and accumulates all embedded PTX modules.
+(def- discover-static-loop ((paths (list str)) (acc (list (tuple str str str))))
+    -> (list (tuple str str str)) (!fs-ro !exec)
+  (if (null paths)
+    (reverse acc)
+    (let* ((p (car paths))
+           (fname (sh/basename p))
+           (arrs (pc/extract-arrays (pc/preprocess p)))
+           (acc1 (filter-ptx-arrays fname arrs acc)))
+      (discover-static-loop (cdr paths) acc1))))
+
+;; Collects #(id header ptx) for every static and dynamically generated PTX module under ext/ml.
+(def- discover-all-ptx-modules ((ext-ml-dir str) (cc-bin str)) -> (list (tuple str str str)) (!fs-ro !fs !exec !try)
+  (let* ((ents (sys-readdir ext-ml-dir))
+         (raw-files (if (pairp ents) (walk-c-files-entries ext-ml-dir ents nil) nil))
+         (sorted-files (s/sort-strings raw-files))
+         (static-mods (discover-static-loop sorted-files nil))
+         (dyn-mods (extract-decode-variants ext-ml-dir cc-bin)))
+    (append static-mods dyn-mods)))
+
+;; ===========================================================================
+;; PTX Entry Splitting & Target Detection
+;; ===========================================================================
+
+;; Walks backwards from pos skipping horizontal whitespace [ \t]* and returns the start index.
+(def- back-hws ((text str) (pos i64)) -> i64
+  (if (and (fx> pos 0) (hws-p (byte text (fx- pos 1))))
+    (back-hws text (fx- pos 1))
+    pos))
+
+;; Walks backwards from pos skipping any ASCII whitespace and returns the start index.
+(def- back-ws ((text str) (pos i64)) -> i64
+  (if (and (fx> pos 0) (ws-p (byte text (fx- pos 1))))
+    (back-ws text (fx- pos 1))
+    pos))
+
+;; Checks if pos is preceded by `^` or `[;}]\s*` after optional `[ \t]*`, returning match start or -1.
+(def- entry-boundary-start ((text str) (pos i64)) -> i64
+  (let ((p0 (back-hws text pos)))
+    (cond
+      ((or (fx= p0 0) (fx= (byte text (fx- p0 1)) 10)) p0)
+      (t
+       (let ((p1 (back-ws text p0)))
+         (if (and (fx> p1 0)
+                  (or (fx= (byte text (fx- p1 1)) 59)
+                      (fx= (byte text (fx- p1 1)) 125)))
+           (fx- p1 1)
+           -1))))))
+
+;; Finds the start index of an optional `(?:\.visible\s+|\.weak\s+)` prefix before `.entry`, or -1.
+(def- entry-match-start ((text str) (entry-pos i64)) -> i64
+  (let ((direct (entry-boundary-start text entry-pos)))
+    (if (fx>= direct 0)
+      direct
+      (let ((p1 (back-ws text entry-pos)))
+        (cond
+          ((fx= p1 entry-pos) -1)
+          ((and (fx>= p1 8) (string-eq-at text (fx- p1 8) ".visible"))
+           (entry-boundary-start text (fx- p1 8)))
+          ((and (fx>= p1 5) (string-eq-at text (fx- p1 5) ".weak"))
+           (entry-boundary-start text (fx- p1 5)))
+          (t -1))))))
+
+;; Collects all (cons start-pos name) matches for `.entry` declarations in ptx-text.
+(def- find-entry-matches ((ptx str) (pos i64) (n i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (let ((idx (string-find ptx ".entry" pos)))
+    (if (fx< idx 0)
+      (reverse acc)
+      (let* ((after (fx+ idx 6))
+             (p1 (skip-ws ptx after n)))
+        (if (or (fx= p1 after) (fx>= p1 n))
+          (find-entry-matches ptx after n acc)
+          (let ((p2 (skip-entry-name ptx p1 n)))
+            (if (fx= p2 p1)
+              (find-entry-matches ptx after n acc)
+              (let ((st (entry-match-start ptx idx)))
+                (if (fx< st 0)
+                  (find-entry-matches ptx after n acc)
+                  (find-entry-matches ptx p2 n (cons (cons st (sub ptx p1 p2)) acc)))))))))))
+
+;; Slices ptx-text between consecutive `.entry` matches into a map from entry name to PTX body.
+(def- build-entry-map ((ptx str) (n i64) (ms (list (pair i64 str))) (acc (map str str))) -> (map str str)
+  (if (null ms)
+    acc
+    (let* ((cur (car ms))
+           (rest (cdr ms))
+           (st (car cur))
+           (name (cdr cur))
+           (en (if (null rest) n (car (car rest)))))
+      (build-entry-map ptx n rest (put acc name (sub ptx st en))))))
+
+;; Maps each kernel `.entry` name in ptx-text to its PTX body text.
+(def- split-ptx-entries ((ptx-text str)) -> (map str str)
+  (let* ((n (len ptx-text))
+         (ms (find-entry-matches ptx-text 0 n nil)))
+    (build-entry-map ptx-text n ms (make-map))))
+
+;; Parses the first `^\s*\.target\s+sm_(\d+)([a-z]?)` directive in lines, returning (cons major suffix).
+(def- find-target-loop ((lines (list str))) -> (pair i64 str)
+  (if (null lines)
+    (cons 80 "")
+    (let ((ln (s/trim-left (car lines))))
+      (if (not (s/starts-with ln ".target"))
+        (find-target-loop (cdr lines))
+        (let* ((n (len ln))
+               (p1 (skip-ws ln 7 n)))
+          (if (and (fx> p1 7) (fx<= (fx+ p1 3) n) (string-eq-at ln p1 "sm_"))
+            (let* ((d0 (fx+ p1 3))
+                   (d1 (skip-digits ln d0 n)))
+              (if (fx> d1 d0)
+                (let* ((major (parse-dec-slice ln d0 d1 0))
+                       (suf (if (and (fx< d1 n)
+                                     (fx>= (byte ln d1) 97)
+                                     (fx<= (byte ln d1) 122))
+                              (sub ln d1 (fx+ d1 1))
+                              "")))
+                  (cons major suf))
+                (find-target-loop (cdr lines))))
+            (find-target-loop (cdr lines))))))))
+
+;; Returns (cons low-arch high-arch) for ptxas assembly: sm_80/sm_90 raised to any higher declared .target.
+(def- audit-archs ((ptx-text str)) -> (pair str str)
+  (let* ((tgt (find-target-loop (s/split-lines ptx-text)))
+         (major (car tgt))
+         (suf (cdr tgt))
+         (low (if (fx> major 80) (cat "sm_" (str major) suf) "sm_80"))
+         (high (if (fx>= major 90) (cat "sm_" (str major) suf) "sm_90")))
+    (cons low high)))
+
+;; ===========================================================================
+;; A100 SM 8.0 Occupancy & Static Hazard Scanner
+;; ===========================================================================
+
+;; Rounds 100.0 * k / 64.0 to 2 decimal places using exact banker's rounding (matching Python round(x, 2)).
+(def- occ-pct-from-warps ((warps i64)) -> f64
+  (let* ((num (fx* 625 warps))
+         (q (fx/ num 4))
+         (r (fxmod num 4))
+         (rounded (cond
+                    ((fx= r 3) (fx+ q 1))
+                    ((and (fx= r 2) (fx= (fxand q 1) 1)) (fx+ q 1))
+                    (t q))))
+    (f64/ (f64 rounded) 100.0)))
+
+;; Formats an occupancy percentage float cleanly (trimming redundant trailing zero like Python str(round(x, 2))).
+(def- fmt-occ-pct ((v f64)) -> str
+  (let* ((s2 (s/fmt-f64-2 v))
+         (n (len s2)))
+    (if (and (fx> n 3) (fx= (byte s2 (fx- n 1)) 48) (not (fx= (byte s2 (fx- n 2)) 46)))
+      (sub s2 0 (fx- n 1))
+      s2)))
+
+;; Computes theoretical A100 (SM 8.0) active warps and occupancy percentages.
+(def- a100-sm80-occupancy ((regs i64) (smem-bytes i64) (threads-per-block i64)) -> (map str any)
+  (let* ((max-warps 64)
+         (max-blocks 32)
+         (wpb0 (fx/ (fx+ threads-per-block 31) 32))
+         (warps-per-block (if (fx< wpb0 1) 1 wpb0))
+         (warps-reg (if (fx<= regs 0)
+                      max-warps
+                      (let* ((gran (fx/ (fx+ regs 7) 8))
+                             (wps (fx/ 64 gran)))
+                        (min2 max-warps (fx* 4 wps)))))
+         (blocks-reg (fx/ warps-reg warps-per-block))
+         (blocks-thr (fx/ max-warps warps-per-block))
+         (blocks-smem (if (fx> smem-bytes 0)
+                        (let ((smem-alloc (fx* (fx/ (fx+ smem-bytes 1023) 1024) 1024)))
+                          (fx/ 167936 smem-alloc))
+                        max-blocks))
+         (active-blocks (min2 max-blocks (min2 blocks-reg (min2 blocks-thr blocks-smem))))
+         (active-warps (min2 max-warps (fx* active-blocks warps-per-block))))
+    (map "active_warps" active-warps
+         "occ_pct" (occ-pct-from-warps active-warps)
+         "reg_ceiling_warps" warps-reg
+         "reg_ceiling_pct" (occ-pct-from-warps warps-reg)
+         "assumed_threads" threads-per-block)))
+
+;; Parses optional `, <int>` after pos in text, returning (cons val next-pos).
+(def- parse-opt-comma-int ((text str) (pos i64) (n i64)) -> (pair i64 i64)
+  (let ((p0 (skip-ws text pos n)))
+    (if (and (fx< p0 n) (fx= (byte text p0) 44))
+      (let* ((p1 (skip-ws text (fx+ p0 1) n))
+             (p2 (skip-digits text p1 n)))
+        (if (fx> p2 p1)
+          (cons (parse-dec-slice text p1 p2 0) p2)
+          (cons 1 pos)))
+      (cons 1 pos))))
+
+;; Parses `.maxntid` or `.reqntid` thread-block size hint from PTX body, or returns nil.
+(def- parse-threads-hint ((body str)) -> (? i64)
+  (let* ((i1 (string-find body ".maxntid" 0))
+         (i2 (string-find body ".reqntid" 0))
+         (idx (cond
+                ((and (fx>= i1 0) (fx>= i2 0)) (min2 i1 i2))
+                ((fx>= i1 0) i1)
+                (t i2))))
+    (if (fx< idx 0)
+      nil
+      (let* ((n (len body))
+             (p0 (skip-ws body (fx+ idx 8) n))
+             (p1 (skip-digits body p0 n)))
+        (if (or (fx= p0 (fx+ idx 8)) (fx= p1 p0))
+          nil
+          (let* ((tx (parse-dec-slice body p0 p1 0))
+                 (r2 (parse-opt-comma-int body p1 n))
+                 (ty (car r2))
+                 (r3 (parse-opt-comma-int body (cdr r2) n))
+                 (tz (car r3)))
+            (fx* tx (fx* ty tz))))))))
+
+;; Parses a PTX register token `%[A-Za-z0-9_]+` starting at pos, returning (cons reg next-pos) or nil.
+(def- parse-reg-at ((line str) (pos i64) (n i64)) -> (? (pair str i64))
+  (if (or (fx>= pos n) (not (fx= (byte line pos) 37)))
+    nil
+    (let ((e (skip-reg-name line (fx+ pos 1) n)))
+      (if (fx= e (fx+ pos 1)) nil (cons (sub line pos e) e)))))
+
+;; Finds the leftmost whole-word match among ops on line, returning index right after it or -1.
+(def- find-any-op-loop ((line str) (ops (list str)) (best-pos i64) (best-end i64)) -> i64
+  (if (null ops)
+    best-end
+    (let* ((op (car ops))
+           (idx (find-whole-word line op 0)))
+      (if (and (fx>= idx 0) (or (fx< best-pos 0) (fx< idx best-pos)))
+        (find-any-op-loop line (cdr ops) idx (fx+ idx (len op)))
+        (find-any-op-loop line (cdr ops) best-pos best-end)))))
+
+;; Matches the leftmost opcode from ops as a whole word on line, returning index right after it or -1.
+(def- find-any-op ((line str) (ops (list str))) -> i64
+  (find-any-op-loop line ops -1 -1))
+
+;; Extracts dst reg from `\b(?:mul\.lo|mad\.lo)\.(?:u32|s32)\s+(%\w+)\s*,`, or returns nil.
+(def- match-u32-mul-dst ((line str)) -> (? str)
+  (let ((after (find-any-op line (list "mul.lo.u32" "mul.lo.s32" "mad.lo.u32" "mad.lo.s32"))))
+    (if (fx< after 0)
+      nil
+      (let* ((n (len line))
+             (p1 (skip-ws line after n)))
+        (if (fx= p1 after)
+          nil
+          (let ((r (parse-reg-at line p1 n)))
+            (if (null r)
+              nil
+              (let ((p2 (skip-ws line (cdr r) n)))
+                (if (and (fx< p2 n) (fx= (byte line p2) 44)) (car r) nil)))))))))
+
+;; Extracts (cons dst src) from `\bshl\.b32\s+(%\w+)\s*,\s*(%\w+)\s*,\s*\d+`, or returns nil.
+(def- match-u32-shl ((line str)) -> (? (pair str str))
+  (let ((idx (find-whole-word line "shl.b32" 0)))
+    (if (fx< idx 0)
+      nil
+      (let* ((n (len line))
+             (p1 (skip-ws line (fx+ idx 7) n))
+             (r1 (if (fx> p1 (fx+ idx 7)) (parse-reg-at line p1 n) nil)))
+        (if (null r1)
+          nil
+          (let ((c1 (skip-ws line (cdr r1) n)))
+            (if (or (fx>= c1 n) (not (fx= (byte line c1) 44)))
+              nil
+              (let* ((p2 (skip-ws line (fx+ c1 1) n))
+                     (r2 (parse-reg-at line p2 n)))
+                (if (null r2)
+                  nil
+                  (let ((c2 (skip-ws line (cdr r2) n)))
+                    (if (or (fx>= c2 n) (not (fx= (byte line c2) 44)))
+                      nil
+                      (let* ((p3 (skip-ws line (fx+ c2 1) n))
+                             (p4 (skip-digits line p3 n)))
+                        (if (fx> p4 p3) (cons (car r1) (car r2)) nil)))))))))))))
+
+;; Extracts (cons dst64 src32) from 32->64 widening cvt/mul.wide instruction, or returns nil.
+(def- match-widen-op ((line str)) -> (? (pair str str))
+  (let ((after (find-any-op line (list "cvt.u64.u32" "cvt.u64.s32" "cvt.s64.u32"
+                                       "cvt.s64.s32" "mul.wide.u32" "mul.wide.s32"))))
+    (if (fx< after 0)
+      nil
+      (let* ((n (len line))
+             (p1 (skip-ws line after n))
+             (r1 (if (fx> p1 after) (parse-reg-at line p1 n) nil)))
+        (if (null r1)
+          nil
+          (let ((c1 (skip-ws line (cdr r1) n)))
+            (if (or (fx>= c1 n) (not (fx= (byte line c1) 44)))
+              nil
+              (let* ((p2 (skip-ws line (fx+ c1 1) n))
+                     (r2 (parse-reg-at line p2 n)))
+                (if (null r2) nil (cons (car r1) (car r2)))))))))))
+
+;; Returns t iff line contains whole-word op followed by dst64 later on the same line.
+(def- line-op-uses-reg-p ((ln str) (op str) (dst64 str)) -> bool
+  (let ((idx (find-whole-word ln op 0)))
+    (and (fx>= idx 0) (fx>= (string-find ln dst64 (fx+ idx (len op))) 0))))
+
+;; Checks whether any line in the next up to rem lines uses dst64 in add.u64, add.s64, or shl.b64.
+(def- window-uses-addr64-p ((lines (list str)) (rem i64) (dst64 str)) -> bool
+  (if (or (fx<= rem 0) (null lines))
+    nil
+    (let ((ln (car lines)))
+      (if (or (line-op-uses-reg-p ln "add.u64" dst64)
+              (line-op-uses-reg-p ln "add.s64" dst64)
+              (line-op-uses-reg-p ln "shl.b64" dst64))
+        t
+        (window-uses-addr64-p (cdr lines) (fx- rem 1) dst64)))))
+
+;; Scans PTX body lines for scalar/vectorized global loads and 32-bit address overflow hazards.
+(def- scan-lines-loop ((lines (list str)) (scalar-ld i64) (vec-ld i64)
+                       (mul-regs (map str bool)) (hits (list str)))
+    -> (tuple i64 i64 (list str))
+  (if (null lines)
+    (vec scalar-ld vec-ld (reverse hits))
+    (let* ((ln (s/trim (car lines)))
+           (rest (cdr lines)))
+      (if (or (fx= (len ln) 0) (s/starts-with ln "//"))
+        (scan-lines-loop rest scalar-ld vec-ld mul-regs hits)
+        (let* ((has-ld (fx>= (find-whole-word ln "ld.global" 0) 0))
+               (is-vec (and has-ld (or (s/contains ln ".v2.") (s/contains ln ".v4."))))
+               (sc1 (if (and has-ld (not is-vec)) (fx+ scalar-ld 1) scalar-ld))
+               (vc1 (if is-vec (fx+ vec-ld 1) vec-ld))
+               (mul-dst (match-u32-mul-dst ln))
+               (mr1 (if (null mul-dst) mul-regs (put mul-regs mul-dst t)))
+               (shl-pr (match-u32-shl ln))
+               (mr2 (if (and (not (null shl-pr)) (has mr1 (cdr shl-pr)))
+                      (put mr1 (car shl-pr) t)
+                      mr1))
+               (wid (match-widen-op ln))
+               (hit-p (and (not (null wid))
+                           (has mr2 (cdr wid))
+                           (window-uses-addr64-p rest 9 (car wid))))
+               (hits1 (if hit-p (cons ln hits) hits)))
+          (scan-lines-loop rest sc1 vc1 mr2 hits1))))))
+
+;; Takes up to k elements from xs.
+(def- take-n ((xs (list str)) (k i64) (acc (list str))) -> (list str)
+  (if (or (fx<= k 0) (null xs))
+    (reverse acc)
+    (take-n (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Runs static PTX pattern audit for thread-block hints, scalar loads, and 32-bit address overflow risks.
+(def- scan-ptx-hazards ((body str)) -> (map str any)
+  (let* ((threads-hint (parse-threads-hint body))
+         (scanned (scan-lines-loop (s/split-lines body) 0 0 (make-map) nil))
+         (scalar-ld (at scanned 0))
+         (vec-ld (at scanned 1))
+         (hits (at scanned 2))
+         (nhits (length hits))
+         (h1 (if (fx> nhits 0) (list (cat "32bit_addr_arith(" (str nhits) ")")) nil))
+         (h2 (if (and (fx>= scalar-ld 4) (fx= vec-ld 0))
+               (append h1 (list (cat "scalar_only_ld(" (str scalar-ld) ")")))
+               h1)))
+    (map "threads_hint" (if (null threads-hint) (j/json-null) threads-hint)
+         "scalar_ld" scalar-ld
+         "vec_ld" vec-ld
+         "u32_addr_hits" nhits
+         "u32_addr_samples" (list->vec (take-n hits 3 nil))
+         "hazards" h2)))
+
+;; ===========================================================================
+;; ptxas -v Output Parser
+;; ===========================================================================
+
+;; Creates a zero-initialized per-kernel ptxas resource statistics map.
+(def- empty-kstats () -> (map str i64)
+  (map "regs" 0 "smem" 0 "cmem" 0 "stack" 0 "spill_stores" 0 "spill_loads" 0 "barriers" 0))
+
+;; Extracts the decimal integer immediately before `suffix` on line (with whitespace), or -1.
+(def- parse-int-before ((line str) (suffix str) (start i64)) -> (pair i64 i64)
+  (let ((idx (string-find line suffix start)))
+    (if (fx< idx 0)
+      (cons -1 -1)
+      (let* ((p1 (back-ws line idx))
+             (p0 (back-digits line p1)))
+        (if (fx= p0 p1)
+          (parse-int-before line suffix (fx+ idx 1))
+          (cons (parse-dec-slice line p0 p1 0) (fx+ idx (len suffix))))))))
+
+;; Walks backwards past decimal digits in text.
+(def- back-digits ((text str) (pos i64)) -> i64
+  (if (and (fx> pos 0) (digit-p (byte text (fx- pos 1))))
+    (back-digits text (fx- pos 1))
+    pos))
+
+;; Extracts the decimal integer immediately after `prefix` + whitespace on line, or -1.
+(def- parse-int-after ((line str) (prefix str)) -> i64
+  (let ((idx (string-find line prefix 0)))
+    (if (fx< idx 0)
+      -1
+      (let* ((n (len line))
+             (p0 (skip-ws line (fx+ idx (len prefix)) n))
+             (p1 (skip-digits line p0 n)))
+        (if (and (fx> p0 (fx+ idx (len prefix))) (fx> p1 p0))
+          (parse-dec-slice line p0 p1 0)
+          -1)))))
+
+;; Sums all `<N> bytes cmem[<bank>]` occurrences on a ptxas output line.
+(def- sum-cmem-line ((line str) (pos i64) (acc i64)) -> i64
+  (let ((pr (parse-int-before line "bytes cmem[" pos)))
+    (if (fx< (car pr) 0)
+      acc
+      (sum-cmem-line line (cdr pr) (fx+ acc (car pr))))))
+
+;; Parses `<st> bytes stack frame, <ss> bytes spill stores, <sl> bytes spill loads` on line, or nil.
+(def- parse-stack-spills ((line str)) -> (? (tuple i64 i64 i64))
+  (let ((r1 (parse-int-before line "bytes stack frame," 0)))
+    (if (fx< (car r1) 0)
+      nil
+      (let ((r2 (parse-int-before line "bytes spill stores," (cdr r1))))
+        (if (fx< (car r2) 0)
+          nil
+          (let ((r3 (parse-int-before line "bytes spill loads" (cdr r2))))
+            (if (fx< (car r3) 0)
+              nil
+              (vec (car r1) (car r2) (car r3)))))))))
+
+;; Parses `Compiling entry function '<name>'` on line, returning name or nil.
+(def- parse-compiling-entry ((line str)) -> (? str)
+  (let ((idx (string-find line "Compiling entry function '" 0)))
+    (if (fx< idx 0)
+      nil
+      (let* ((s0 (fx+ idx 26))
+             (q (string-find line "'" s0)))
+        (if (fx> q s0) (sub line s0 q) nil)))))
+
+;; Parses `Function properties for <name>` on line, returning name or nil.
+(def- parse-fn-props ((line str)) -> (? str)
+  (let ((idx (string-find line "Function properties for " 0)))
+    (if (fx< idx 0)
+      nil
+      (let* ((n (len line))
+             (s0 (fx+ idx 24))
+             (e (scan-non-ws line s0 n)))
+        (if (fx> e s0) (sub line s0 e) nil)))))
+
+;; Advances past non-whitespace characters in text[i..n).
+(def- scan-non-ws ((text str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (not (ws-p (byte text i)))) (scan-non-ws text (fx+ i 1) n) i))
+
+;; Updates per-kernel register, smem, cmem, and barrier counts from one ptxas -v line.
+(def- update-kstats-line ((ks (map str i64)) (line str)) -> (map str i64)
+  (let* ((regs (parse-int-after line "Used"))
+         (ok-regs (and (fx>= regs 0) (s/contains line "registers")))
+         (ks1 (if ok-regs (put ks "regs" regs) ks))
+         (smem (car (parse-int-before line "bytes smem" 0)))
+         (ks2 (if (fx>= smem 0) (put ks1 "smem" smem) ks1))
+         (cmem (sum-cmem-line line 0 0))
+         (ks3 (if (fx> cmem 0) (put ks2 "cmem" (fx+ (get ks2 "cmem") cmem)) ks2))
+         (bars (parse-int-after line "used"))
+         (ok-bars (and (fx>= bars 0) (s/contains line "barriers"))))
+    (if ok-bars (put ks3 "barriers" bars) ks3)))
+
+;; Parses all lines of ptxas -v output into #(kernels properties reports).
+(def- parse-ptxas-lines ((lines (list str)) (cur (? str)) (kernels (map str (map str i64)))
+                         (props (map str bool)) (reports (list (tuple (? str) i64 i64 i64))))
+    -> (tuple (map str (map str i64)) (map str bool) (list (tuple (? str) i64 i64 i64)))
+  (if (null lines)
+    (vec kernels props (reverse reports))
+    (let* ((ln (car lines))
+           (rest (cdr lines))
+           (ce (parse-compiling-entry ln)))
+      (if (not (null ce))
+        (parse-ptxas-lines rest ce (put kernels ce (empty-kstats)) props reports)
+        (let* ((fp (parse-fn-props ln))
+               (cur1 (if (null fp) cur fp))
+               (ss (parse-stack-spills ln))
+               (props1 (if (and (not (null ss)) (stringp cur1)) (put props cur1 t) props))
+               (reps1 (if (not (null ss))
+                        (cons (vec cur1 (at ss 0) (at ss 1) (at ss 2)) reports)
+                        reports))
+               (k1 (if (and (not (null ss)) (stringp cur1) (has kernels cur1))
+                     (let ((ks (get kernels cur1)))
+                       (put kernels cur1
+                            (put (put (put ks "stack" (at ss 0))
+                                      "spill_stores" (at ss 1))
+                                 "spill_loads" (at ss 2))))
+                     kernels))
+               (k2 (if (and (stringp cur1) (has k1 cur1))
+                     (put k1 cur1 (update-kstats-line (get k1 cur1) ln))
+                     k1)))
+          (parse-ptxas-lines rest cur1 k2 props1 reps1))))))
+
+;; Collects keys in a that are absent from b (or absent from both b and c).
+(def- missing-keys ((ks (list str)) (b (map str any)) (c (map str any)) (acc (list str))) -> (list str)
+  (if (null ks)
+    (s/sort-strings acc)
+    (let ((k (car ks)))
+      (if (and (has b k) (has c k))
+        (missing-keys (cdr ks) b c acc)
+        (missing-keys (cdr ks) b c (cons k acc))))))
+
+;; Collects keys in a that are absent from b.
+(def- extra-keys ((ks (list str)) (b (map str any)) (acc (list str))) -> (list str)
+  (if (null ks)
+    (s/sort-strings acc)
+    (let ((k (car ks)))
+      (if (has b k)
+        (extra-keys (cdr ks) b acc)
+        (extra-keys (cdr ks) b (cons k acc))))))
+
+;; Checks whether any non-entry function report has nonzero stack or spill counts.
+(def- find-nonzero-device-report ((reps (list (tuple (? str) i64 i64 i64))) (kernels (map str (map str i64))))
+    -> (? str)
+  (if (null reps)
+    nil
+    (let* ((r (car reps))
+           (nm (at r 0))
+           (st (at r 1))
+           (ss (at r 2))
+           (sl (at r 3)))
+      (if (and (not (and (stringp nm) (has kernels nm)))
+               (or (fx> st 0) (fx> ss 0) (fx> sl 0)))
+        (cat (if (stringp nm) nm "None") ": nonzero device function stack/spills ("
+             (str st) ", " (str ss) ", " (str sl) ")")
+        (find-nonzero-device-report (cdr reps) kernels)))))
+
+;; Formats a list of strings as a bracketed Python-style list for diagnostic messages.
+(def- fmt-str-list ((xs (list str))) -> str
+  (if (null xs)
+    "[]"
+    (cat "['" (string-join xs "', '") "']")))
+
+;; Validates and parses one ptxas -v execution result against the module's declared `.entry` kernels.
+(def- parse-ptxas-result ((ptx-text str) (rc i64) (stdout str) (stderr str)) -> (map str any)
+  (let ((combined (cat stdout "\n" stderr)))
+    (if (not (fx= rc 0))
+      (map "ok" nil "returncode" rc "error" (s/trim combined) "kernels" (make-map))
+      (let* ((parsed (parse-ptxas-lines (s/split-lines combined) nil (make-map) (make-map) nil))
+             (kernels (at parsed 0))
+             (props (at parsed 1))
+             (reports (at parsed 2))
+             (expected (split-ptx-entries ptx-text))
+             (exp-ks (map-keys expected))
+             (missing (missing-keys exp-ks kernels props nil))
+             (extra (extra-keys (map-keys kernels) expected nil)))
+        (if (or (null exp-ks) (pairp missing) (pairp extra))
+          (map "ok" nil "returncode" 0
+               "error" (cat "Incomplete ptxas report (missing " (fmt-str-list missing)
+                            ", extra " (fmt-str-list extra) ")")
+               "kernels" kernels)
+          (let ((dev-err (find-nonzero-device-report reports kernels)))
+            (if (not (null dev-err))
+              (map "ok" nil "returncode" 0 "error" dev-err "kernels" kernels)
+              (map "ok" t "returncode" 0 "error" "" "kernels" kernels))))))))
+
+;; ===========================================================================
+;; Parallel Assembly & Row Building
+;; ===========================================================================
+
+;; Stages all module PTX files into td and builds two ptxas job specs (low & high arch) per module.
+(def- stage-ptxas-jobs ((ptxas-bin str) (mods (list (tuple str str str))) (td str) (idx i64) (acc (list any)))
+    -> (list any) !fs
+  (if (null mods)
+    (reverse acc)
+    (let* ((m (car mods))
+           (ptx (at m 2))
+           (archs (audit-archs ptx))
+           (low (car archs))
+           (high (cdr archs))
+           (ptx-p (sh/path-join td (cat "m" (str idx) ".ptx")))
+           (c-lo (sh/path-join td (cat "m" (str idx) "_lo.cubin")))
+           (c-hi (sh/path-join td (cat "m" (str idx) "_hi.cubin")))
+           (_w (write-file ptx-p ptx))
+           (j-lo (vec (cons idx 'lo) (list ptxas-bin (cat "-arch=" low) "-v" ptx-p "-o" c-lo) nil nil nil))
+           (j-hi (vec (cons idx 'hi) (list ptxas-bin (cat "-arch=" high) "-v" ptx-p "-o" c-hi) nil nil nil)))
+      (stage-ptxas-jobs ptxas-bin (cdr mods) td (fx+ idx 1) (cons j-hi (cons j-lo acc))))))
+
+;; Indexes parallel ptxas results by (idx . 'lo/'hi) key.
+(def- index-ptxas-results ((res-list (list any)) (acc (map str any))) -> (map str any)
+  (if (null res-list)
+    acc
+    (let* ((r (car res-list))
+           (id (at r 0))
+           (key (cat (str (car id)) ":" (if (eq (cdr id) 'lo) "lo" "hi"))))
+      (index-ptxas-results (cdr res-list) (put acc key r)))))
+
+;; Safely reads an integer stat from a kernel stats map, defaulting to 0.
+(def- kstat-int ((ks (map str i64)) (k str)) -> i64
+  (if (and (not (null ks)) (has ks k)) (get ks k) 0))
+
+;; Builds diagnostic flag strings for one kernel row.
+(def- build-kernel-flags ((k80 (map str i64)) (k90 (map str i64)) (haz (map str any))) -> (list str)
+  (let* ((s80-st (kstat-int k80 "spill_stores"))
+         (s80-ld (kstat-int k80 "spill_loads"))
+         (s90-st (kstat-int k90 "spill_stores"))
+         (s90-ld (kstat-int k90 "spill_loads"))
+         (st80 (kstat-int k80 "stack"))
+         (st90 (kstat-int k90 "stack"))
+         (r80 (kstat-int k80 "regs"))
+         (r90 (kstat-int k90 "regs"))
+         (f1 (if (or (fx> s80-st 0) (fx> s80-ld 0))
+               (list (cat "SPILL_SM80(st=" (str s80-st) ",ld=" (str s80-ld) ")"))
+               nil))
+         (f2 (if (or (fx> s90-st 0) (fx> s90-ld 0))
+               (append f1 (list (cat "SPILL_SM90(st=" (str s90-st) ",ld=" (str s90-ld) ")")))
+               f1))
+         (f3 (if (or (fx> st80 0) (fx> st90 0))
+               (append f2 (list (cat "STACK(80=" (str st80) ",90=" (str st90) ")")))
+               f2))
+         (f4 (if (fx> r80 64)
+               (append f3 (list (cat "HIGH_REGS_SM80(" (str r80) ")")))
+               f3))
+         (f5 (if (fx> r90 64)
+               (append f4 (list (cat "HIGH_REGS_SM90(" (str r90) ")")))
+               f4)))
+    (append f5 (get haz "hazards"))))
+
+;; Builds audit rows for all kernels in one module.
+(def- build-module-rows ((mod-id str) (hdr str) (knames (list str)) (entries (map str str))
+                         (k80-map (map str (map str i64))) (k90-map (map str (map str i64)))
+                         (acc (list (map str any))))
+    -> (list (map str any))
+  (if (null knames)
+    acc
+    (let* ((kn (car knames))
+           (k80 (if (has k80-map kn) (get k80-map kn) (make-map)))
+           (k90 (if (has k90-map kn) (get k90-map kn) (make-map)))
+           (body (if (has entries kn) (get entries kn) ""))
+           (haz (scan-ptx-hazards body))
+           (th (get haz "threads_hint"))
+           (thr (if (and (fixnump th) (fx> th 0)) th 256))
+           (occ (a100-sm80-occupancy (kstat-int k80 "regs") (kstat-int k80 "smem") thr))
+           (flags (build-kernel-flags k80 k90 haz))
+           (row (map "module" mod-id "header" hdr "kernel" kn
+                     "sm80" k80 "sm90" k90 "occ_sm80" occ
+                     "static" haz "flags" flags)))
+      (build-module-rows mod-id hdr (cdr knames) entries k80-map k90-map (cons row acc)))))
+
+;; Collects rows and compile errors across all assembled modules in discovery order.
+(def- collect-audit-rows ((mods (list (tuple str str str))) (res-map (map str any)) (idx i64)
+                          (rows (list (map str any))) (errs (list (tuple str str str))))
+    -> (pair (list (map str any)) (list (tuple str str str)))
+  (if (null mods)
+    (cons (reverse rows) (reverse errs))
+    (let* ((m (car mods))
+           (mod-id (at m 0))
+           (hdr (at m 1))
+           (ptx (at m 2))
+           (archs (audit-archs ptx))
+           (low (car archs))
+           (high (cdr archs))
+           (raw-lo (get res-map (cat (str idx) ":lo")))
+           (raw-hi (get res-map (cat (str idx) ":hi")))
+           (res80 (parse-ptxas-result ptx (at raw-lo 1) (at raw-lo 2) (at raw-lo 3)))
+           (res90 (parse-ptxas-result ptx (at raw-hi 1) (at raw-hi 2) (at raw-hi 3)))
+           (e1 (if (not (get res80 "ok")) (cons (vec mod-id low (get res80 "error")) errs) errs))
+           (e2 (if (not (get res90 "ok")) (cons (vec mod-id high (get res90 "error")) e1) e1))
+           (entries (split-ptx-entries ptx))
+           (k80-map (get res80 "kernels"))
+           (k90-map (get res90 "kernels"))
+           (all-ks (s/uniq-sorted (s/sort-strings (append (map-keys entries)
+                                                          (append (map-keys k80-map) (map-keys k90-map))))))
+           (rows1 (build-module-rows mod-id hdr all-ks entries k80-map k90-map rows)))
+      (collect-audit-rows (cdr mods) res-map (fx+ idx 1) rows1 e2))))
+
+;; Assembles every discovered PTX module in parallel via sh/run-parallel and builds per-kernel rows.
+(def- audit-modules ((ptxas-bin str) (mods (list (tuple str str str))) (jobs i64))
+    -> (pair (list (map str any)) (list (tuple str str str))) (!io !fs-ro !fs !exec !actors !try)
+  (sh/with-temp-dir "ptxas_audit"
+    (lambda (td)
+      (let* ((job-specs (stage-ptxas-jobs ptxas-bin mods td 0 nil))
+             (raw-res (sh/run-parallel jobs job-specs))
+             (res-map (index-ptxas-results raw-res (make-map))))
+        (collect-audit-rows mods res-map 0 nil nil)))))
+
+;; ===========================================================================
+;; Summary, Printing & Report Generation
+;; ===========================================================================
+
+;; Returns t iff any flag string in fs starts with prefix.
+(def- any-flag-prefix-p ((fs (list str)) (pfx str)) -> bool
+  (cond
+    ((null fs) nil)
+    ((s/starts-with (car fs) pfx) t)
+    (t (any-flag-prefix-p (cdr fs) pfx))))
+
+;; Partitions audit rows into defect category buckets.
+(def- summarize-rows-loop ((rows (list (map str any)))
+                           (s80 (list (map str any))) (s90 (list (map str any)))
+                           (stk (list (map str any))) (hr80 (list (map str any)))
+                           (u32 (list (map str any))) (sc (list (map str any))))
+    -> (map str (list (map str any)))
+  (if (null rows)
+    (map "spills_80" (reverse s80) "spills_90" (reverse s90) "stack_any" (reverse stk)
+         "high_reg_80" (reverse hr80) "u32_risk" (reverse u32) "scalar_only" (reverse sc))
+    (let* ((r (car rows))
+           (k80 (get r "sm80"))
+           (k90 (get r "sm90"))
+           (st (get r "static"))
+           (fl (get r "flags"))
+           (has-s80 (or (fx> (kstat-int k80 "spill_stores") 0) (fx> (kstat-int k80 "spill_loads") 0)))
+           (has-s90 (or (fx> (kstat-int k90 "spill_stores") 0) (fx> (kstat-int k90 "spill_loads") 0)))
+           (has-stk (or (fx> (kstat-int k80 "stack") 0) (fx> (kstat-int k90 "stack") 0)))
+           (has-hr (fx> (kstat-int k80 "regs") 64))
+           (has-u32 (fx> (get st "u32_addr_hits") 0))
+           (has-sc (any-flag-prefix-p fl "scalar_only_ld")))
+      (summarize-rows-loop (cdr rows)
+                           (if has-s80 (cons r s80) s80)
+                           (if has-s90 (cons r s90) s90)
+                           (if has-stk (cons r stk) stk)
+                           (if has-hr (cons r hr80) hr80)
+                           (if has-u32 (cons r u32) u32)
+                           (if has-sc (cons r sc) sc)))))
+
+;; Prints compile error entries to stdout.
+(def- print-compile-errors ((errs (list (tuple str str str)))) -> i64 !io
+  (if (null errs)
+    0
+    (let ((e (car errs)))
+      (print (cat "[" (at e 0) " " (at e 1) "] " (at e 2)))
+      (print-compile-errors (cdr errs)))))
+
+;; Formats a kernel stats map concisely for defect printing.
+(def- fmt-kstats ((ks (map str i64))) -> str
+  (cat "{regs=" (str (kstat-int ks "regs"))
+       ", smem=" (str (kstat-int ks "smem"))
+       ", stack=" (str (kstat-int ks "stack"))
+       ", spill_st=" (str (kstat-int ks "spill_stores"))
+       ", spill_ld=" (str (kstat-int ks "spill_loads")) "}"))
+
+;; Prints deduplicated spill/stack defect rows.
+(def- print-defects ((rows (list (map str any))) (seen (map str bool))) -> i64 !io
+  (if (null rows)
+    0
+    (let* ((r (car rows))
+           (key (cat (get r "module") "::" (get r "kernel"))))
+      (if (has seen key)
+        (print-defects (cdr rows) seen)
+        (progn
+          (print (cat "  " (get r "header") "::" (get r "kernel")
+                      ": sm80=" (fmt-kstats (get r "sm80"))
+                      " sm90=" (fmt-kstats (get r "sm90"))))
+          (print-defects (cdr rows) (put seen key t)))))))
+
+;; Inserts row into a list sorted descending by sm80 register count.
+(def- insert-by-regs-desc ((row (map str any)) (sorted (list (map str any)))) -> (list (map str any))
+  (cond
+    ((null sorted) (list row))
+    ((fx>= (kstat-int (get row "sm80") "regs") (kstat-int (get (car sorted) "sm80") "regs"))
+     (cons row sorted))
+    (t (cons (car sorted) (insert-by-regs-desc row (cdr sorted))))))
+
+;; Sorts rows descending by sm80 register count.
+(def- sort-by-regs-desc ((rows (list (map str any))) (acc (list (map str any)))) -> (list (map str any))
+  (if (null rows)
+    acc
+    (sort-by-regs-desc (cdr rows) (insert-by-regs-desc (car rows) acc))))
+
+;; Prints high-register (>64) kernels sorted by sm80 register count descending.
+(def- print-high-regs ((rows (list (map str any)))) -> i64 !io
+  (if (null rows)
+    0
+    (let* ((r (car rows))
+           (k80 (get r "sm80"))
+           (k90 (get r "sm90"))
+           (occ (get r "occ_sm80")))
+      (print (cat "  " (get r "header") "::" (get r "kernel")
+                  ": sm80_regs=" (str (kstat-int k80 "regs"))
+                  " sm90_regs=" (str (kstat-int k90 "regs"))
+                  " smem=" (str (kstat-int k80 "smem"))
+                  " occ=" (fmt-occ-pct (get occ "occ_pct"))
+                  "% (reg_ceil=" (fmt-occ-pct (get occ "reg_ceiling_pct")) "%)"))
+      (print-high-regs (cdr rows)))))
+
+;; Prints 32-bit address arithmetic overflow candidate rows.
+(def- print-u32-risks ((rows (list (map str any)))) -> i64 !io
+  (if (null rows)
+    0
+    (let* ((r (car rows))
+           (st (get r "static")))
+      (print (cat "  " (get r "header") "::" (get r "kernel")
+                  ": hits=" (str (get st "u32_addr_hits"))
+                  " sample=" (j/encode (get st "u32_addr_samples"))))
+      (print-u32-risks (cdr rows)))))
+
+;; Prints the human-readable audit summary and any flagged kernels.
+(def- print-summary ((rows (list (map str any))) (errs (list (tuple str str str)))
+                     (buckets (map str (list (map str any))))) -> i64 !io
+  (let ((s80 (get buckets "spills_80"))
+        (s90 (get buckets "spills_90"))
+        (stk (get buckets "stack_any"))
+        (hr80 (get buckets "high_reg_80"))
+        (u32 (get buckets "u32_risk"))
+        (sc (get buckets "scalar_only")))
+    (print (cat "\n=== PTX/SASS AUDIT SUMMARY (" (str (length rows)) " kernels) ==="))
+    (print (cat "Compile errors:      " (str (length errs))))
+    (print (cat "Spills (sm_80):      " (str (length s80))))
+    (print (cat "Spills (sm_90):      " (str (length s90))))
+    (print (cat "Stack frame > 0:     " (str (length stk))))
+    (print (cat "Regs > 64 (sm_80):   " (str (length hr80))))
+    (print (cat "32-bit addr hazard:  " (str (length u32))))
+    (print (cat "Scalar-only ld >=4:  " (str (length sc))))
+    (if (pairp errs)
+      (progn (print "\n--- COMPILE ERRORS ---") (print-compile-errors errs))
+      0)
+    (let ((defects (append s80 (append s90 stk))))
+      (if (pairp defects)
+        (progn (print "\n--- SPILL / STACK DEFECTS ---") (print-defects defects (make-map)))
+        0))
+    (if (pairp hr80)
+      (progn (print "\n--- HIGH REGISTER (>64) KERNELS (sm_80) ---")
+             (print-high-regs (sort-by-regs-desc hr80 nil)))
+      0)
+    (if (pairp u32)
+      (progn (print "\n--- 32-BIT ADDRESS ARITHMETIC OVERFLOW CANDIDATES ---")
+             (print-u32-risks u32))
+      0)
+    0))
+
+;; Converts one audit row to a sjson-encodable map (converting list fields to vectors).
+(def- row-to-json ((r (map str any))) -> (map str any)
+  (let* ((st (get r "static"))
+         (st-j (put st "hazards" (list->vec (get st "hazards")))))
+    (put (put r "static" st-j) "flags" (list->vec (get r "flags")))))
+
+;; Converts a list of audit rows into a JSON vector.
+(def- rows-to-json-vec ((rows (list (map str any))) (acc (list (map str any)))) -> (vec any)
+  (if (null rows)
+    (list->vec (reverse acc))
+    (rows-to-json-vec (cdr rows) (cons (row-to-json (car rows)) acc))))
+
+;; Converts compile error tuples into a JSON vector of 3-element vectors.
+(def- errs-to-json-vec ((errs (list (tuple str str str))) (acc (list any))) -> (vec any)
+  (if (null errs)
+    (list->vec (reverse acc))
+    (let ((e (car errs)))
+      (errs-to-json-vec (cdr errs) (cons (vec (at e 0) (at e 1) (at e 2)) acc)))))
+
+;; Formats Markdown table rows for all audited kernels.
+(def- format-md-rows ((rows (list (map str any))) (acc (list str))) -> (list str)
+  (if (null rows)
+    (reverse acc)
+    (let* ((r (car rows))
+           (s80 (get r "sm80"))
+           (s90 (get r "sm90"))
+           (occ (get r "occ_sm80"))
+           (fl-list (get r "flags"))
+           (fl (if (pairp fl-list) (string-join fl-list ", ") "OK"))
+           (line (cat "| `" (get r "header") "` | `" (get r "kernel") "` | "
+                      (str (kstat-int s80 "regs")) " | " (str (kstat-int s90 "regs")) " | "
+                      (str (kstat-int s80 "smem")) " | " (str (kstat-int s80 "cmem")) " | "
+                      (str (kstat-int s80 "stack")) "/" (str (kstat-int s90 "stack")) " | "
+                      (str (kstat-int s80 "spill_stores")) "/" (str (kstat-int s80 "spill_loads")) " | "
+                      (str (kstat-int s90 "spill_stores")) "/" (str (kstat-int s90 "spill_loads")) " | "
+                      (fmt-occ-pct (get occ "occ_pct")) "% (" (fmt-occ-pct (get occ "reg_ceiling_pct")) "%) | "
+                      fl " |")))
+      (format-md-rows (cdr rows) (cons line acc)))))
+
+;; Writes optional JSON and Markdown audit reports when --json-out or --md-out is set.
+(def- write-reports ((json-out str) (md-out str) (ptxas-bin str) (ver str)
+                     (rows (list (map str any))) (errs (list (tuple str str str)))
+                     (buckets (map str (list (map str any))))) -> i64 !fs
+  (let ((total (length rows))
+        (n-err (length errs))
+        (n-s80 (length (get buckets "spills_80")))
+        (n-s90 (length (get buckets "spills_90")))
+        (n-stk (length (get buckets "stack_any")))
+        (n-hr (length (get buckets "high_reg_80")))
+        (n-u32 (length (get buckets "u32_risk")))
+        (n-sc (length (get buckets "scalar_only"))))
+    (if (fx> (len json-out) 0)
+      (let ((doc (map "ptxas" ptxas-bin
+                      "ptxas_version" ver
+                      "compile_errors" (errs-to-json-vec errs nil)
+                      "summary" (map "total_kernels" total
+                                     "spills_sm80" n-s80
+                                     "spills_sm90" n-s90
+                                     "stack_gt_0" n-stk
+                                     "high_regs_sm80" n-hr
+                                     "u32_addr_hazard" n-u32
+                                     "scalar_only_ld" n-sc)
+                      "kernels" (rows-to-json-vec rows nil))))
+        (write-file json-out (j/encode-pretty doc)))
+      0)
+    (if (fx> (len md-out) 0)
+      (let* ((hdr-lines (list
+                          (cat "# Full PTX/SASS Audit Matrix (" (str total) " Kernels)\n")
+                          (cat "- **Assembler**: `" ptxas-bin "` (`" ver "`)")
+                          (cat "- **Total Kernels**: " (str total) " | **Compile Errors**: " (str n-err))
+                          (cat "- **Spills (sm_80 / sm_90)**: " (str n-s80) " / " (str n-s90)
+                               " | **Stack > 0**: " (str n-stk)
+                               " | **Regs > 64 (sm_80)**: " (str n-hr)
+                               " | **32-bit Addr Candidates**: " (str n-u32)
+                               " | **Scalar-only ld >= 4**: " (str n-sc) "\n")
+                          "| Header | Kernel | sm_80 Regs | sm_90 Regs | Smem (B) | Cmem (B) | Stack (80/90) | Spill St/Ld (80) | Spill St/Ld (90) | A100 Occ % (Reg Ceil %) | Flags |"
+                          "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"))
+             (body-lines (format-md-rows rows nil)))
+        (write-file md-out (cat (string-join (append hdr-lines body-lines) "\n") "\n")))
+      0)
+    0))
+
+;; ===========================================================================
+;; Discover-Only Mode & CLI Entrypoint
+;; ===========================================================================
+
+;; Runs static-only discovery and hazard scanning without ptxas (for --discover-only).
+(def- run-discover-only-loop ((mods (list (tuple str str str))) (nk i64) (nu32 i64) (nsc i64))
+    -> (tuple i64 i64 i64)
+  (if (null mods)
+    (vec nk nu32 nsc)
+    (let* ((ptx (at (car mods) 2))
+           (entries (split-ptx-entries ptx))
+           (ks (s/sort-strings (map-keys entries))))
+      (run-discover-entries ks entries (cdr mods) nk nu32 nsc))))
+
+;; Scans static hazards across all entries of one module in --discover-only mode.
+(def- run-discover-entries ((ks (list str)) (entries (map str str)) (rest-mods (list (tuple str str str)))
+                            (nk i64) (nu32 i64) (nsc i64)) -> (tuple i64 i64 i64)
+  (if (null ks)
+    (run-discover-only-loop rest-mods nk nu32 nsc)
+    (let* ((haz (scan-ptx-hazards (get entries (car ks))))
+           (u32 (if (fx> (get haz "u32_addr_hits") 0) 1 0))
+           (sc (if (any-flag-prefix-p (get haz "hazards") "scalar_only_ld") 1 0)))
+      (run-discover-entries (cdr ks) entries rest-mods (fx+ nk 1) (fx+ nu32 u32) (fx+ nsc sc)))))
+
+;; Returns the last non-empty line of text, or empty string.
+(def- last-line ((text str)) -> str
+  (let ((lines (s/split-lines (s/trim text))))
+    (if (null lines) "" (car (reverse lines)))))
+
+;; Builds CLI option specifications for audit-all-ptx-sass.
+(def- cli-specs ((def-jobs i64)) -> (list any)
+  (list
+    (list "repo" 'str nil "." "Path to Alien repo root")
+    (list "ptxas" 'str nil nil "Explicit path to ptxas binary (overrides PTXAS env)")
+    (list "json-out" 'str nil "" "Optional path to write full JSON results")
+    (list "md-out" 'str nil "" "Optional path to write Markdown summary table")
+    (list "jobs" 'pos-int nil def-jobs "Parallel modules")
+    (list "fail-on-spill" 'flag nil nil "Exit non-zero on compile errors or spills/stack > 0")
+    (list "strict" 'flag nil nil "Exit non-zero if ptxas or gcc/cc is missing")
+    (list "discover-only" 'flag nil nil "Run discovery and static hazard scan without ptxas")))
+
+;; Executes the full or discover-only audit workflow after CLI parsing.
+(def- run-audit ((opts (map str any))) -> i64 (!io !fs-ro !fs !exec !actors !try)
+  (let* ((repo-raw (get opts "repo"))
+         (repo-abs (sh/realpath repo-raw))
+         (repo-dir (if (stringp repo-abs) repo-abs repo-raw))
+         (ext-ml-dir (sh/path-join repo-dir "ext/ml"))
+         (strict (not (null (get opts "strict"))))
+         (disc-only (not (null (get opts "discover-only"))))
+         (cc-raw (pc/find-cc))
+         (cc-bin (if (stringp cc-raw) cc-raw "")))
+    (if disc-only
+      (if (fx= (len cc-bin) 0)
+        (progn
+          (print (if strict "[FAIL] PTX/SASS audit: gcc/cc not found (--strict)" "[SKIP] PTX/SASS audit: gcc/cc not found"))
+          (if strict 1 0))
+        (let* ((mods (discover-all-ptx-modules ext-ml-dir cc-bin))
+               (stats (run-discover-only-loop mods 0 0 0)))
+          (print (cat "Discovered " (str (length mods)) " PTX modules/variants in " ext-ml-dir))
+          (print (cat "Static scan: " (str (at stats 0)) " kernels, 32-bit addr hazard="
+                      (str (at stats 1)) ", scalar-only ld >=4=" (str (at stats 2))))
+          0))
+      (let* ((ptxas-res (find-ptxas (get opts "ptxas")))
+             (ptxas-val (cdr ptxas-res))
+             (ptxas-str (if (stringp ptxas-val) ptxas-val "")))
+        (cond
+          ((eq (car ptxas-res) 'err)
+           (print-err ptxas-str)
+           1)
+          ((fx= (len ptxas-str) 0)
+           (print (if strict "[FAIL] PTX/SASS audit: ptxas not found (--strict)" "[SKIP] PTX/SASS audit: ptxas not found"))
+           (if strict 1 0))
+          ((fx= (len cc-bin) 0)
+           (print (if strict "[FAIL] PTX/SASS audit: gcc/cc not found (--strict)" "[SKIP] PTX/SASS audit: gcc/cc not found"))
+           (if strict 1 0))
+          (t
+           (let* ((ptxas-bin ptxas-str)
+                  (ver-ex (sh/exec-cmd (list ptxas-bin "--version") ""))
+                  (ver (last-line (at ver-ex 1)))
+                  (_p1 (print (cat "ptxas: " ptxas-bin " (" ver ")")))
+                  (mods (discover-all-ptx-modules ext-ml-dir cc-bin)))
+             (if (null mods)
+               (progn (print-err "No PTX modules discovered") 1)
+               (let* ((_p2 (print (cat "Discovered " (str (length mods)) " PTX modules/variants in " ext-ml-dir)))
+                      (audited (audit-modules ptxas-bin mods (get opts "jobs")))
+                      (all-rows (car audited))
+                      (errs (cdr audited))
+                      (buckets (summarize-rows-loop all-rows nil nil nil nil nil nil))
+                      (_ps (print-summary all-rows errs buckets))
+                      (_wr (write-reports (get opts "json-out") (get opts "md-out")
+                                          ptxas-bin ver all-rows errs buckets))
+                      (fail-spill (not (null (get opts "fail-on-spill")))))
+                 (cond
+                   ((pairp errs) 2)
+                   ((and fail-spill
+                         (or (pairp (get buckets "spills_80"))
+                             (pairp (get buckets "spills_90"))
+                             (pairp (get buckets "stack_any"))))
+                    1)
+                   (t 0)))))))))))
+
+;; CLI entrypoint for audit-all-ptx-sass.aln.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !try)
+  (let* ((ncpu (sh/nproc))
+         (def-jobs (min2 4 (if (fx< ncpu 1) 1 ncpu)))
+         (specs (cli-specs def-jobs))
+         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
+    (if (not (cli/ok-p parsed))
+      (progn
+        (print-err (cdr parsed))
+        2)
+      (let ((opts (cdr parsed)))
+        (if (get opts "help")
+          (progn
+            (print (cli/format-usage "audit-all-ptx-sass.aln"
+                                     "Audit all Alien-ML PTX modules with ptxas sm_80 and sm_90"
+                                     specs))
+            0)
+          (run-audit opts))))))
