@@ -1677,6 +1677,7 @@ public final class AlienTouchHost implements AutoCloseable {
     }
 
     private final int[] animTickScratch = new int[256];
+    private boolean animTickInProgress = false;
 
     public long startSpringAnimation(int nodeId, int propKind, int valueFormat,
                                      double pos, double vel, double target,
@@ -1703,20 +1704,31 @@ public final class AlienTouchHost implements AutoCloseable {
 
     public int tickPhysics(int dtUs, PhysicsFrameListener listener) {
         checkOwnerAndOpen();
-        int n = AlienJniBridge.nativeAnimTick(handle, dtUs, animTickScratch);
-        if (listener != null) {
-            for (int i = 0; i < n; i++) {
-                int base = i * 4;
-                int flags = animTickScratch[base + 2];
-                listener.onPhysicsValue(
-                        animTickScratch[base],
-                        animTickScratch[base + 1],
-                        flags & 0xFF,
-                        ((flags >>> 8) & 1) != 0,
-                        animTickScratch[base + 3]);
-            }
+        if (animTickInProgress) {
+            throw new IllegalStateException("Re-entrant tickPhysics is not permitted");
         }
-        return n;
+        animTickInProgress = true;
+        try {
+            int n = AlienJniBridge.nativeAnimTick(handle, dtUs, animTickScratch);
+            int maxRecords = animTickScratch.length / 4;
+            if (n < 0) n = 0;
+            if (n > maxRecords) n = maxRecords;
+            if (listener != null) {
+                for (int i = 0; i < n; i++) {
+                    int base = i * 4;
+                    int flags = animTickScratch[base + 2];
+                    listener.onPhysicsValue(
+                            animTickScratch[base],
+                            animTickScratch[base + 1],
+                            flags & 0xFF,
+                            ((flags >>> 8) & 1) != 0,
+                            animTickScratch[base + 3]);
+                }
+            }
+            return n;
+        } finally {
+            animTickInProgress = false;
+        }
     }
 
     public static int computeSheetAnchor(int detent, int viewport, int keyboard, int peek, int top) {
