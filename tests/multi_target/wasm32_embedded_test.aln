@@ -420,11 +420,14 @@
     (write-file f (emb-air kind))
     (list "./build/alien-compiler" "--call" "xa-obj-wasm-nosimd-check-cli" "--" f)))
 
-;; CLI and backend rejections: non-wasm target, out-of-range and malformed --wasm-min-pages (through the driver and the
-;; direct compiler entry), and the fail-closed --wasm-no-simd diagnostics. Returns the number of passing checks.
+;; CLI and backend rejections: non-wasm target, out-of-range and malformed --wasm-min-pages / --wasm-max-pages
+;; (through the driver and the direct compiler entry), --wasm-import-memory on non-wasm32-web targets, and the
+;; fail-closed --wasm-no-simd diagnostics. Returns the number of passing checks.
 (def- emb-rejects ((src str) (dir str)) -> i64 (!fs !exec !io)
   (let* ((wl (list "--target" "wasm32-unknown-unknown" "--lib" "--file" src "--out-obj" (cat dir "/x.wasm")))
-         (msg "--wasm-min-pages expects a page count from 1 to 4095")
+         (wasi (list "--target" "wasm32-wasi" "--lib" "--file" src "--out-obj" (cat dir "/xw.wasm")))
+         (min-msg "--wasm-min-pages expects a page count from 1 to 65536")
+         (max-msg "--wasm-max-pages expects a page count from 1 to 65536")
          (cp (list "./build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"))
          (copy (emb-run "--wasm-no-simd 128-bit copy" (emb-air-argv dir "copy")))
          (_c (if (fx>= (string-find copy "compiled without SIMD" 0) 0) (print "[PASS] --wasm-no-simd scalarizes a copy")
@@ -432,15 +435,280 @@
     (+ 1
        (emb-reject "non-wasm target rejects --wasm-strip" "--wasm-* flags require"
          (list "./build/alien" "--lib" "--wasm-strip" "--file" src "--out-obj" (cat dir "/x.o")))
-       (emb-reject "--wasm-min-pages 0 rejected" msg (append (list "./build/alien" "--wasm-min-pages" "0") wl))
-       (emb-reject "--wasm-min-pages 4096 rejected" msg (append (list "./build/alien" "--wasm-min-pages" "4096") wl))
-       (emb-reject "compiler --wasm-min-pages 4096 rejected" msg (append cp (list "--wasm-min-pages" "4096") wl))
-       (emb-reject "compiler --wasm-min-pages 1:x rejected" msg (append cp (list "--wasm-min-pages" "1:x") wl))
-       (emb-reject "compiler --wasm-min-pages 16: rejected" msg (append cp (list "--wasm-min-pages" "16:") wl))
+       (emb-reject "non-wasm target rejects --wasm-import-memory" "--wasm-* flags require"
+         (list "./build/alien" "--target" "x86-64-linux" "--lib" "--wasm-import-memory" "--file" src "--out-obj"
+               (cat dir "/xi.o")))
+       (emb-reject "wasm32-wasi rejects --wasm-import-memory" "--wasm-import-memory requires --target wasm32-web"
+         (append (list "./build/alien" "--wasm-import-memory") wasi))
+       (emb-reject "compiler wasm32-wasi rejects --wasm-import-memory"
+         "--wasm-import-memory requires wasm32-web" (append cp (list "--wasm-import-memory") wasi))
+       (emb-reject "--wasm-min-pages 0 rejected" min-msg (append (list "./build/alien" "--wasm-min-pages" "0") wl))
+       (emb-reject "--wasm-min-pages 65537 rejected" min-msg (append (list "./build/alien" "--wasm-min-pages" "65537") wl))
+       (emb-reject "--wasm-min-pages 4097 exceeds default max-pages 4096" "exceeds --wasm-max-pages"
+         (append (list "./build/alien" "--wasm-min-pages" "4097") wl))
+       (emb-reject "compiler --wasm-min-pages 65537 rejected" min-msg
+         (append cp (list "--wasm-min-pages" "65537") wl))
+       (emb-reject "compiler --wasm-min-pages 1:x rejected" min-msg (append cp (list "--wasm-min-pages" "1:x") wl))
+       (emb-reject "compiler --wasm-min-pages 16: rejected" min-msg (append cp (list "--wasm-min-pages" "16:") wl))
+       (emb-reject "--wasm-max-pages 0 rejected" max-msg (append (list "./build/alien" "--wasm-max-pages" "0") wl))
+       (emb-reject "--wasm-max-pages 65537 rejected" max-msg
+         (append (list "./build/alien" "--wasm-max-pages" "65537") wl))
+       (emb-reject "compiler --wasm-max-pages abc rejected" max-msg (append cp (list "--wasm-max-pages" "abc") wl))
+       (emb-reject "--wasm-min-pages 128 > --wasm-max-pages 64 rejected" "exceeds --wasm-max-pages"
+         (append (list "./build/alien" "--wasm-min-pages" "128" "--wasm-max-pages" "64") wl))
+       (emb-reject "static image exceeding --wasm-max-pages 1 rejected" "exceeds wasm32 memory maximum"
+         (append (list "./build/alien" "--wasm-max-pages" "1") wl))
        (emb-reject "--wasm-no-simd rejects an explicit SIMD op" "unsupported on wasm32: SIMD op v.load under --wasm-no-simd"
          (emb-air-argv dir "add"))
        (emb-reject "--wasm-no-simd rejects a v128 value" "with --wasm-no-simd: v128 value in f"
          (emb-air-argv dir "param")))))
+
+;; Decode import entries from section 2 into (list (list mod field kind extra) ...).
+(def- tc1-decode-imports ((b str) (p i64) (n i64) (acc list)) -> list
+  (if (fx<= n 0)
+    (reverse acc)
+    (let* ((ml (leb-val b p 0 0)) (ms (leb-end b p)) (m (sub b ms (fx+ ms ml))) (fp (fx+ ms ml))
+           (fl (leb-val b fp 0 0)) (fs (leb-end b fp)) (f (sub b fs (fx+ fs fl))) (kp (fx+ fs fl))
+           (k (at b kp))
+           (extra (if (fx= k 2)
+                    (let* ((flg (at b (fx+ kp 1))) (mn (leb-val b (fx+ kp 2) 0 0))
+                           (mxp (leb-end b (fx+ kp 2)))
+                           (mx (if (fx= (fxand flg 1) 1) (leb-val b mxp 0 0) -1)))
+                      (list flg mn mx))
+                    nil)))
+      (tc1-decode-imports b (import-end b p) (fx- n 1) (cons (list m f k extra) acc)))))
+
+;; Decode defined memory limits `(list flag min max)` from section 5, or nil when section 5 is absent.
+(def- tc1-decode-mem-sec ((b str) (ss list)) -> any
+  (let ((s (sec ss 5)))
+    (if (null s)
+      nil
+      (let* ((p (leb-end b (nth 2 s))) (flg (at b p)) (mn (leb-val b (fx+ p 1) 0 0))
+             (mxp (leb-end b (fx+ p 1)))
+             (mx (if (fx= (fxand flg 1) 1) (leb-val b mxp 0 0) -1)))
+        (list flg mn mx)))))
+
+;; Decode section-2 imports and section-5 memory of a compiled .wasm module.
+(def- tc1-inspect ((path str)) -> list !fs-ro
+  (let* ((b (read-file path)) (ss (sections b 8 nil)) (s2 (sec ss 2))
+         (imps (if (null s2) nil
+                 (tc1-decode-imports b (leb-end b (nth 2 s2)) (leb-val b (nth 2 s2) 0 0) nil)))
+         (m5 (tc1-decode-mem-sec b ss)))
+    (list imps m5)))
+
+;; TC1 app source with the 3 desktop worker port imports (port_exec, port_read, port_wait) and GC churn.
+(def- tc1-ports-source () -> str
+  (cat "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
+       "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
+       "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
+       "(def- alloc-churn ((k i64) (acc any)) -> any\n"
+       "  (if (<= k 0) acc (alloc-churn (- k 1) (cons (cat \"p-\" (str k) \"-0123456789abcdef\") acc))))\n"
+       "(def- sum-lens ((xs any) (acc i64)) -> i64\n"
+       "  (if (null xs) acc (sum-lens (cdr xs) (+ acc (len (car xs))))))\n"
+       "(def run-ports ((x i64)) -> i64 !ffi\n"
+       "  (let* ((a (port-exec 1 x)) (b (port-read a)) (c (port-wait b))\n"
+       "         (g (sum-lens (alloc-churn 200 nil) 0)))\n"
+       "    (+ a b c g)))\n"
+       "(export-c \"run_ports\" run-ports ((x i64)) -> i64)\n"))
+
+;; TC1 app source with zero function imports (exercises memory-only section 2 and >256 MiB kernel max pages).
+(def- tc1-noimp-source () -> str
+  (cat "(def- mk ((k i64) (acc any)) -> any\n"
+       "  (if (<= k 0) acc (mk (- k 1) (cons (cat \"k-\" (str k) \"-0123456789abcdef\") acc))))\n"
+       "(def- slen ((xs any) (acc i64)) -> i64 (if (null xs) acc (slen (cdr xs) (+ acc (len (car xs))))))\n"
+       "(def work ((n i64)) -> i64 (slen (mk n nil) 0))\n"
+       "(export-c \"work\" work ((n i64)) -> i64)\n"))
+
+;; TC1 app source for >2 GiB linear-memory pointer round-trips (raw c-str + lib/web/wasm_bridge.mjs).
+(def- tc1-hi2g-source () -> str
+  (cat "(def- push-past-2g ((n i64)) -> i64 !ffi\n"
+       "  (if (<= n 0) 0\n"
+       "    (let ((p (ffi-alloc-buf 67108864)))\n"
+       "      (if (>= p 2147483648) p (push-past-2g (- n 1))))))\n"
+       "(def cstr-len ((s str)) -> i64 (len s))\n"
+       "(def rpc-enc ((v i64) (out-ptr int) (out-cap i64)) -> i64 !ffi\n"
+       "  (if (< out-cap 70000)\n"
+       "    (progn (push-past-2g 40) -70001)\n"
+       "    (if (< out-ptr 2147483648)\n"
+       "      -1\n"
+       "      (let* ((s (str v)) (n (len s)))\n"
+       "        (ffi-memset out-ptr 32 70000)\n"
+       "        (ffi-write-bytes out-ptr 70000 s)\n"
+       "        70000))))\n"
+       "(def rpc-dec ((in-ptr int) (in-len i64) (out-ptr int) (out-cap i64)) -> i64 !ffi\n"
+       "  (if (< out-cap 70000)\n"
+       "    -70001\n"
+       "    (if (or (< in-ptr 2147483648) (< out-ptr 2147483648))\n"
+       "      -1\n"
+       "      (let ((s (ffi-read-str in-ptr in-len)))\n"
+       "        (ffi-write-bytes out-ptr out-cap s)\n"
+       "        in-len))))\n"
+       "(export-c \"cstr_len\" cstr-len ((s c-str)) -> i64)\n"
+       "(export-c \"aln_rpc_encode_i61\" rpc-enc ((v i64) (out-ptr c-ptr) (out-cap i64)) -> i64)\n"
+       "(export-c \"aln_rpc_decode_i61_text\" rpc-dec ((in-ptr c-ptr) (in-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)\n"))
+
+;; Live Node/Bun verifier for TC1 imported-memory and >256 MiB max-pages modes.
+(def- tc1-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "import path from 'node:path';\n"
+       "import { pathToFileURL } from 'node:url';\n"
+       "const [mode, pathArg, minP, maxP] = process.argv.slice(2);\n"
+       "const bytes = fs.readFileSync(pathArg);\n"
+       "if (!WebAssembly.validate(bytes)) throw new Error('WebAssembly.validate failed');\n"
+       "if (mode === 'hi2g') {\n"
+       "  const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+       "  const e = instance.exports;\n"
+       "  if (e.alien_lib_init() !== 0) throw new Error('init failed');\n"
+       "  let rawPtr = 0;\n"
+       "  for (let i = 0; i < 40; i++) {\n"
+       "    rawPtr = e.alien_wasm_alloc(64 * 1024 * 1024);\n"
+       "    if (rawPtr === 0) throw new Error('alloc OOM before 2 GiB');\n"
+       "    if (rawPtr < 0) break;\n"
+       "  }\n"
+       "  const uptr = rawPtr >>> 0;\n"
+       "  if (!(rawPtr < 0 && uptr >= 0x80000000)) throw new Error('expected negative i32 >= 2 GiB, got ' + rawPtr);\n"
+       "  const msg = new TextEncoder().encode('hello-above-2gib\\0');\n"
+       "  new Uint8Array(e.memory.buffer, uptr, msg.length).set(msg);\n"
+       "  const clen = e.cstr_len(rawPtr);\n"
+       "  e.alien_wasm_free(rawPtr, 64 * 1024 * 1024);\n"
+       "  if (clen !== 16n) throw new Error('cstr_len mismatch: ' + clen);\n"
+       "  const bridgeUrl = pathToFileURL(path.resolve(process.cwd(), 'lib/web/wasm_bridge.mjs')).href;\n"
+       "  const { createAlienRpcWasmClient } = await import(bridgeUrl);\n"
+       "  const cli = await createAlienRpcWasmClient(bytes);\n"
+       "  try {\n"
+       "    const enc = cli.encodeI61(123456789n);\n"
+       "    if (enc.length !== 70000) throw new Error('bridge encode length ' + enc.length);\n"
+       "    const dec = cli.decodeI61Text(enc).trim();\n"
+       "    console.log('hi2g=ok neg=1 cstr=' + clen + ' bridge=' + dec);\n"
+       "  } finally { cli.close(); }\n"
+       "  process.exit(0);\n"
+       "}\n"
+       "const log = [];\n"
+       "let mem = null;\n"
+       "const env = {};\n"
+       "if (mode === 'ports' || mode === 'noimp' || mode === 'fixed' || mode === 'imp2g') {\n"
+       "  mem = new WebAssembly.Memory({ initial: Number(minP), maximum: Number(maxP) });\n"
+       "  env.memory = mem;\n"
+       "}\n"
+       "if (mode === 'ports') {\n"
+       "  env.port_exec = (op, arg) => { log.push('exec:' + op + ':' + arg); return op * 10n + arg; };\n"
+       "  env.port_read = (slot) => { log.push('read:' + slot); return slot + 5n; };\n"
+       "  env.port_wait = (ms) => { log.push('wait:' + ms); return ms * 2n; };\n"
+       "}\n"
+       "const { instance } = await WebAssembly.instantiate(bytes, Object.keys(env).length ? { env } : {});\n"
+       "const e = instance.exports;\n"
+       "if (e.alien_lib_init() !== 0) throw new Error('init failed');\n"
+       "if (mode === 'ports') {\n"
+       "  const r = e.run_ports(7n);\n"
+       "  let grewPast = false; try { mem.grow(Number(maxP) + 1); grewPast = true; } catch (_) {}\n"
+       "  if (grewPast) throw new Error('memory grew past max');\n"
+       "  console.log('ports=' + r + ' calls=' + log.join(',') + ' capfail=ok');\n"
+       "} else if (mode === 'fixed') {\n"
+       "  const r = e.work(120n);\n"
+       "  let grew = false; try { mem.grow(1); grew = true; } catch (_) {}\n"
+       "  if (grew) throw new Error('fixed memory grew');\n"
+       "  console.log('fixed=' + r + ' capfail=ok');\n"
+       "} else {\n"
+       "  const m = mem || e.memory;\n"
+       "  const before = m.buffer.byteLength / 65536;\n"
+       "  const r = e.work(150n);\n"
+       "  const g = m.grow(4);\n"
+       "  const after = m.buffer.byteLength / 65536;\n"
+       "  let grewPast = false; try { m.grow(Number(maxP) + 1); grewPast = true; } catch (_) {}\n"
+       "  if (g < 0 || before < Number(minP) || after !== before + 4 || grewPast) throw new Error('grow check failed');\n"
+       "  console.log(mode + '=' + r + ' grow=+4 capfail=ok');\n"
+       "}\n"))
+
+;; Run TC1 imported-memory + >256 MiB max-pages binary decode and live engine checks; returns pass count.
+(def- run-tc1 ((dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((psrc (cat dir "/tc1_ports.aln")) (nsrc (cat dir "/tc1_noimp.aln")) (js (cat dir "/tc1.mjs"))
+         (_w0 (write-file psrc (tc1-ports-source))) (_w1 (write-file nsrc (tc1-noimp-source)))
+         (_w2 (write-file js (tc1-js)))
+         ;; 1. ports + --wasm-import-memory --wasm-min-pages 16 --wasm-max-pages 4096 (compact so image <= 16)
+         (p-wasm (cat dir "/tc1_ports.wasm"))
+         (_b1 (emb-run "build tc1 ports"
+                (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                      "--wasm-import-memory" "--wasm-min-pages" "16" "--wasm-max-pages" "4096"
+                      "--file" psrc "--out-obj" p-wasm)))
+         (i1 (tc1-inspect p-wasm))
+         (_c1 (if (and (null (nth 1 i1))
+                       (equal (nth 0 i1)
+                         (list (list "env" "port_exec" 0 nil) (list "env" "port_read" 0 nil)
+                               (list "env" "port_wait" 0 nil) (list "env" "memory" 2 (list 1 16 4096)))))
+                (print "[PASS] tc1 decode ports + env.memory import (4 imports, no section 5, non-shared)")
+                (error (cat "tc1 ports decode mismatch: " (format-sexp i1)))))
+         ;; 2. zero function imports + --wasm-import-memory
+         (n-wasm (cat dir "/tc1_noimp.wasm"))
+         (_b2 (emb-run "build tc1 noimp"
+                (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                      "--wasm-import-memory" "--wasm-min-pages" "16" "--wasm-max-pages" "4096"
+                      "--file" nsrc "--out-obj" n-wasm)))
+         (i2 (tc1-inspect n-wasm))
+         (_c2 (if (and (null (nth 1 i2)) (equal (nth 0 i2) (list (list "env" "memory" 2 (list 1 16 4096)))))
+                (print "[PASS] tc1 decode memory-only import (0 fn imports, section 2 present, no section 5)")
+                (error (cat "tc1 noimp decode mismatch: " (format-sexp i2)))))
+         ;; 3. kernel max > 256 MiB: 2 GiB (32768 pages) defined + 1 GiB (16384) defined + 2 GiB imported
+         (k2g (cat dir "/tc1_2g.wasm")) (k1g (cat dir "/tc1_1g.wasm")) (imp2g (cat dir "/tc1_imp2g.wasm"))
+         (_b3 (emb-run "build tc1 2g"
+                (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-max-pages" "32768"
+                      "--file" nsrc "--out-obj" k2g)))
+         (_b4 (emb-run "build tc1 1g"
+                (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-max-pages" "16384"
+                      "--file" nsrc "--out-obj" k1g)))
+         (_b5 (emb-run "build tc1 imp2g"
+                (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-import-memory"
+                      "--wasm-max-pages" "32768" "--file" nsrc "--out-obj" imp2g)))
+         (i3 (tc1-inspect k2g)) (i4 (tc1-inspect k1g)) (i5 (tc1-inspect imp2g))
+         (_c3 (if (and (null (nth 0 i3)) (equal (nth 1 i3) (list 1 128 32768))
+                       (null (nth 0 i4)) (equal (nth 1 i4) (list 1 128 16384))
+                       (null (nth 1 i5)) (equal (nth 0 i5) (list (list "env" "memory" 2 (list 1 128 32768)))))
+                (print "[PASS] tc1 decode >256 MiB max pages (16384 & 32768 defined + 32768 imported)")
+                (error (cat "tc1 >256 MiB decode mismatch: " (format-sexp (list i3 i4 i5))))))
+         ;; 4. exact fixed-size memory (init == max == 64)
+         (fix64 (cat dir "/tc1_fixed64.wasm"))
+         (_b6 (emb-run "build tc1 fixed64"
+                (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                      "--wasm-import-memory" "--wasm-min-pages" "64" "--wasm-max-pages" "64"
+                      "--file" nsrc "--out-obj" fix64)))
+         (i6 (tc1-inspect fix64))
+         (_c4 (if (and (null (nth 1 i6)) (equal (nth 0 i6) (list (list "env" "memory" 2 (list 1 64 64)))))
+                (print "[PASS] tc1 decode fixed-size imported memory (min == max == 64)")
+                (error (cat "tc1 fixed64 decode mismatch: " (format-sexp i6)))))
+         ;; 5. >2 GiB high-pointer module (--wasm-max-pages 36864 = 2.25 GiB)
+         (hsrc (cat dir "/tc1_hi2g.aln")) (hi2g (cat dir "/tc1_hi2g.wasm"))
+         (_wh (write-file hsrc (tc1-hi2g-source)))
+         (_b7 (emb-run "build tc1 hi2g"
+                (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                      "--wasm-max-pages" "36864" "--file" hsrc "--out-obj" hi2g)))
+         ;; 6. xa-obj-wasm encoder unit selftest (includes memory-import encoding cases)
+         (pp (emb-run "xa-obj-wasm-pp-selftest-cli"
+               (list "./build/alien-compiler" "--call" "xa-obj-wasm-pp-selftest-cli")))
+         (_c5 (if (fx>= (string-find pp "[PASS]" 0) 0) (print (trim-ws pp))
+                (error (cat "xa-obj-wasm-pp-selftest-cli failed: " pp))))
+         ;; 7. live execution on Node (and Bun if present)
+         (cases (list (list "ports" p-wasm "16" "4096" "ports=4375 calls=exec:1:7,read:17,wait:22 capfail=ok")
+                      (list "noimp" n-wasm "16" "4096" "noimp=3192 grow=+4 capfail=ok")
+                      (list "def2g" k2g "128" "32768" "def2g=3192 grow=+4 capfail=ok")
+                      (list "def1g" k1g "128" "16384" "def1g=3192 grow=+4 capfail=ok")
+                      (list "imp2g" imp2g "128" "32768" "imp2g=3192 grow=+4 capfail=ok")
+                      (list "fixed" fix64 "64" "64" "fixed=2532 capfail=ok")
+                      (list "hi2g" hi2g "128" "36864" "hi2g=ok neg=1 cstr=16 bridge=123456789")))
+         (n-live (+ (run-tc1-engine "node" js cases 0) (run-tc1-engine "bun" js cases 0))))
+    (+ 5 n-live)))
+
+;; Run every TC1 live case on one JavaScript engine (SKIP when absent).
+(def- run-tc1-engine ((name str) (js str) (cases list) (acc i64)) -> i64 (!fs-ro !exec !io)
+  (let ((exe (emb-engine name)))
+    (cond
+      ((null exe) (progn (print (cat "[SKIP] tc1 live: " name " not found")) acc))
+      ((null cases) acc)
+      (t (let* ((c (car cases))
+                (out (trim-ws (emb-run (cat "tc1 " name " " (nth 0 c))
+                                (list exe js (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c))))))
+           (if (equal out (nth 4 c))
+             (progn (print (cat "[PASS] tc1 " name " " (nth 0 c) ": " out))
+                    (run-tc1-engine name js (cdr cases) (fx+ acc 1)))
+             (error (cat "tc1 " name " " (nth 0 c) " mismatch\nexpected: " (nth 4 c) "\nactual:   " out))))))))
 
 ;; Build all fixtures in a private scratch directory and run every check.
 (def xa-cli-main () -> i64 (!fs !fs-ro !exec !io)
@@ -453,7 +721,8 @@
          (vs (emb-variants))
          (built (build-all src dir vs 0 nil))
          (rej (emb-rejects src dir))
-         (runs (+ (run-engine "node" js dir vs (cdr built) 0) (run-engine "bun" js dir vs (cdr built) 0))))
+         (runs (+ (run-engine "node" js dir vs (cdr built) 0) (run-engine "bun" js dir vs (cdr built) 0)))
+         (tc1 (run-tc1 dir)))
     (sh/rm-rf dir)
-    (print (cat "wasm32 embedded: PASS=" (str (+ (car built) rej runs)) " FAIL=0"))
+    (print (cat "wasm32 embedded: PASS=" (str (+ (car built) rej runs tc1)) " FAIL=0"))
     0))

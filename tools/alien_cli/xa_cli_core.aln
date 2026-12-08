@@ -1259,7 +1259,9 @@
     (print "                            (self tail loops stay in constant stack; other tail-call chains use the host stack)")
     (print "  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery")
     (print "  --wasm-strip              wasm32: omit the custom name section")
-    (print "  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..4095 (default: 128)")
+    (print "  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..65536 (default: min(128, max-pages))")
+    (print "  --wasm-max-pages <N>      wasm32: linear memory maximum in 64 KiB pages, 1..65536 (default: 4096)")
+    (print "  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5")
     (print "  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip")
     (print "                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)")
     0))
@@ -1475,11 +1477,12 @@
   (or (equal (get opts "target") "wasm32-unknown-unknown")
       (equal (get opts "target") "wasm32-wasi")))
 
-;; Check whether any opt-in embedded wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
-;; -min-pages) is set.
+;; Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
+;; -import-memory/-min-pages/-max-pages) is set.
 (def xac-wasm-flags-p ((opts xac-Opts)) -> bool
   (or (get opts "wasm-no-eh") (get opts "wasm-no-simd") (get opts "wasm-no-tail-call") (get opts "wasm-compact")
-      (get opts "wasm-strip") (get opts "wasm-embedded") (not (null (get opts "wasm-min-pages")))))
+      (get opts "wasm-strip") (get opts "wasm-embedded") (get opts "wasm-import-memory")
+      (not (null (get opts "wasm-min-pages"))) (not (null (get opts "wasm-max-pages")))))
 
 ;; Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
 (def xac-elf-exe-target-p ((opts xac-Opts)) -> bool
@@ -1695,6 +1698,7 @@
     ((equal a "--wasm-no-tail-call") "wasm-no-tail-call")
     ((equal a "--wasm-compact") "wasm-compact")
     ((equal a "--wasm-strip") "wasm-strip")
+    ((equal a "--wasm-import-memory") "wasm-import-memory")
     ((equal a "--wasm-embedded") "wasm-embedded")
     ((equal a "--auto-xao") "auto-xao")
     ((equal a "--raw") "raw")
@@ -1759,6 +1763,7 @@
     ((equal a "--workers") "workers")
     ((equal a "--bench") "bench")
     ((equal a "--wasm-min-pages") "wasm-min-pages")
+    ((equal a "--wasm-max-pages") "wasm-max-pages")
     (t nil)))
 
 ;; Parse all CLI argv tokens into a HAMT options map, rejecting unknown flags and post-'--' args.

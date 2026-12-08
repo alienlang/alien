@@ -1821,6 +1821,8 @@
       ((not (null e6)) e6)
       ((and (xac-wasm-flags-p opts) (not (and (xac-wasm-target-p opts) (not (null out-obj)))))
        "--wasm-* flags require --target wasm32-unknown-unknown or wasm32-wasi with --out-obj <path.wasm>")
+      ((and (get opts "wasm-import-memory") (not (equal (get opts "target") "wasm32-unknown-unknown")))
+       "--wasm-import-memory requires --target wasm32-web (wasm32-unknown-unknown)")
       ((not (null (xac-soname-err opts))) (xac-soname-err opts))
       ((and (not (null hdr)) (not (null primary))
             (or (equal hdr primary) (xac-output-alias-p hdr primary)))
@@ -2199,7 +2201,7 @@
          (xac-skip-str-bytes s (fx+ idx 2) n))
         (t (xac-skip-str-bytes s (fx+ idx 1) n))))))
 
-;; Forward the opt-in embedded wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
+;; Forward the opt-in wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
 ;; --wasm-min-pages after it still overrides its page floor.
 (def xac-push-wasm-flags ((opts xac-Opts) (rev xac-StrList)) -> xac-StrList
   (let* ((r0 (xac-push-opt-flag rev "--wasm-embedded" (get opts "wasm-embedded")))
@@ -2207,5 +2209,7 @@
          (r2 (xac-push-opt-flag r1 "--wasm-no-simd" (get opts "wasm-no-simd")))
          (r3 (xac-push-opt-flag r2 "--wasm-no-tail-call" (get opts "wasm-no-tail-call")))
          (r4 (xac-push-opt-flag r3 "--wasm-compact" (get opts "wasm-compact")))
-         (r5 (xac-push-opt-flag r4 "--wasm-strip" (get opts "wasm-strip"))))
-    (xac-push-opt-kv r5 "--wasm-min-pages" (get opts "wasm-min-pages"))))
+         (r5 (xac-push-opt-flag r4 "--wasm-strip" (get opts "wasm-strip")))
+         (r6 (xac-push-opt-flag r5 "--wasm-import-memory" (get opts "wasm-import-memory")))
+         (r7 (xac-push-opt-kv r6 "--wasm-min-pages" (get opts "wasm-min-pages"))))
+    (xac-push-opt-kv r7 "--wasm-max-pages" (get opts "wasm-max-pages"))))

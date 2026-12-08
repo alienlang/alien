@@ -1119,25 +1119,31 @@
         ((and (fx> (len a) 7) (equal (sub a 0 7) "--wasm-")) (xa-obj-cli-wasm-opt a rest opts))
         (t (xa-dwarf-obj-cli-opt a rest opts))))))
 
-;; Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
-;; --wasm-compact, --wasm-strip, --wasm-min-pages <1..4095> (plain digits only), and the --wasm-embedded preset (all
-;; five, minimal pages unless set).
+;; Parse a plain decimal wasm32 page count in 1..65536, failing closed on any non-digit or out-of-range value.
+(def xa-obj-cli-wasm-pages (raw flag)
+  (let ((n (if (or (fx= (len raw) 0) (fx> (len raw) 5) (not (equal (string-find raw ":" 0) -1))) nil
+             (xa-parse-uint-until (cat raw ":") 0 (fx+ (len raw) 1) 58 0 nil))))
+    (if (or (null n) (fx< n 1) (fx> n 65536))
+      (error (cat flag " expects a page count from 1 to 65536, got: " raw))
+      n)))
+
+;; Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
+;; --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
+;; and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
 (def xa-obj-cli-wasm-opt (a rest opts)
   (let* ((wo (let ((m (get opts "wasm"))) (if (null m) (map) m)))
          (k (sub a 7 (len a))))
     (cond
-      ((equal k "min-pages")
+      ((or (equal k "min-pages") (equal k "max-pages"))
        (let* ((raw (if (null rest) "" (car rest)))
-              (n (if (or (fx= (len raw) 0) (fx> (len raw) 4) (not (equal (string-find raw ":" 0) -1))) nil
-                   (xa-parse-uint-until (cat raw ":") 0 (fx+ (len raw) 1) 58 0 nil))))
-         (if (or (null n) (fx< n 1) (fx> n 4095))
-           (error (cat "--wasm-min-pages expects a page count from 1 to 4095, got: " raw))
-           (xa-obj-cli-parse (cdr rest) (put opts "wasm" (put wo "min-pages" n))))))
+              (n (xa-obj-cli-wasm-pages raw a)))
+         (xa-obj-cli-parse (cdr rest) (put opts "wasm" (put wo k n)))))
       ((equal k "embedded")
        (xa-obj-cli-parse rest
          (put opts "wasm" (put (put (put (put (put (put wo "min-pages" (let ((n (get wo "min-pages"))) (if (null n) 1 n)))
                                                    "no-eh" t) "no-simd" t) "no-tail-call" t) "compact" t) "strip" t))))
-      ((or (equal k "no-eh") (equal k "no-simd") (equal k "no-tail-call") (equal k "compact") (equal k "strip"))
+      ((or (equal k "no-eh") (equal k "no-simd") (equal k "no-tail-call") (equal k "compact") (equal k "strip")
+           (equal k "import-memory"))
        (xa-obj-cli-parse rest (put opts "wasm" (put wo k t))))
       (t (error (cat "xa-compile-air-obj-cli: unknown option: " a))))))
 
@@ -1183,6 +1189,14 @@
          (wo (get opts "wasm"))
          (_wchk (if (or (null wo) (and (pairp td0) (xa-tgt-wasm-p td0))) t
                   (error (cat "Target error: --wasm-* flags require a wasm32 target, got " (str (get opts "target"))))))
+         (_ichk (if (and (not (null wo)) (get wo "import-memory") (xa-tgt-wasi-p td0))
+                  (error "Target error: --wasm-import-memory requires wasm32-web (wasm32-unknown-unknown), not wasm32-wasi") t))
+         (_mchk (if (and (not (null wo)) (numberp (get wo "min-pages")))
+                  (let ((mn (get wo "min-pages"))
+                        (mx (let ((m (get wo "max-pages"))) (if (numberp m) m (xa-be-wasm-max-pages)))))
+                    (if (fx> mn mx)
+                      (error (cat "--wasm-min-pages (" (str mn) ") exceeds --wasm-max-pages (" (str mx) ")")) t))
+                  t))
          ;; Descriptor slot 8 carries the --wasm-* map to the wasm32 backend (xa-be-wasm-o); unset keeps 8 slots.
          (td (if (null wo) td0 (xa-append-fast td0 (list wo))))
          (lib-p (not (null (get opts "lib"))))

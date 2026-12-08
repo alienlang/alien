@@ -8345,9 +8345,10 @@
 ;;;   imports list of (module field typeidx) function imports
 ;;;   funcs   list of (typeidx locals body) with locals a list of valtype bytes and body the forward
 ;;;           instruction byte list WITHOUT the final `end`
-;;;   table   nil or (min max) funcref table 0
-;;;   memory  nil or (min max) memory 0 (page counts)
-;;;   tags    list of typeidx exception tags (legacy EH)
+;;;   table      nil or (min max) funcref table 0
+;;;   memory     nil or (min max) memory 0 (page counts)
+;;;   mem-import nil or (module field min max) non-shared imported memory 0 (mutually exclusive with memory)
+;;;   tags       list of typeidx exception tags (legacy EH)
 ;;;   globals list of (valtype mutable-p init-bytes) with init-bytes a forward constant expression without `end`
 ;;;   exports list of (name kind index) with kind 0 func, 1 table, 2 memory, 3 global
 ;;;   start   nil or a function index
@@ -8619,6 +8620,31 @@
       (xa-obj-wasm-enc-imports (cdr is)
         (xa-obj-wasm-uleb (nth 2 i0) (cons 0 (xa-obj-wasm-name (nth 1 i0) (xa-obj-wasm-name (nth 0 i0) acc))))))))
 
+;; Validate non-shared linear memory limits (1 <= mn <= mx <= 65536).
+(def xa-obj-wasm-check-mem-limits (mn mx)
+  (cond
+    ((or (not (numberp mn)) (fx< mn 1))
+     (error (cat "xa-obj-wasm: invalid memory min pages " (str mn))))
+    ((or (not (numberp mx)) (fx< mx mn) (fx> mx 65536))
+     (error (cat "xa-obj-wasm: invalid memory max pages " (str mx) " (min " (str mn) ")")))
+    (t t)))
+
+;; Encode one non-shared linear memory import `(module field min max)` (kind 0x02, limits flag 0x01 = min+max).
+(def xa-obj-wasm-enc-mem-import (mi acc)
+  (let ((md (nth 0 mi))
+        (fl (nth 1 mi))
+        (mn (nth 2 mi))
+        (mx (nth 3 mi)))
+    (cond
+      ((or (not (stringp md)) (fx= (len md) 0))
+       (error "xa-obj-wasm: mem-import module must be a non-empty string"))
+      ((or (not (stringp fl)) (fx= (len fl) 0))
+       (error "xa-obj-wasm: mem-import field must be a non-empty string"))
+      (t
+       (progn
+         (xa-obj-wasm-check-mem-limits mn mx)
+         (xa-obj-wasm-limits mn mx (cons 2 (xa-obj-wasm-name fl (xa-obj-wasm-name md acc)))))))))
+
 ;; Encode the function section (type index per defined function).
 (def xa-obj-wasm-enc-funcsec (fs acc)
   (if (null fs)
@@ -8729,6 +8755,15 @@
          (funcs (xa-obj-wasm-spec-get spec 'funcs))
          (table (xa-obj-wasm-spec-get spec 'table))
          (memory (xa-obj-wasm-spec-get spec 'memory))
+         (mem-import (xa-obj-wasm-spec-get spec 'mem-import))
+         (_ (if (and (not (null memory)) (not (null mem-import)))
+              (error "xa-obj-wasm: cannot both import and define linear memory") t))
+         (_ (if (null memory) t (xa-obj-wasm-check-mem-limits (nth 0 memory) (nth 1 memory))))
+         (imp-cnt (fx+ (xa-obj-wasm-len imports) (if (null mem-import) 0 1)))
+         (imp-body (if (fx= imp-cnt 0)
+                     nil
+                     (let ((b0 (xa-obj-wasm-enc-imports imports (xa-obj-wasm-uleb imp-cnt nil))))
+                       (if (null mem-import) b0 (xa-obj-wasm-enc-mem-import mem-import b0)))))
          (tags (xa-obj-wasm-spec-get spec 'tags))
          (globals (xa-obj-wasm-spec-get spec 'globals))
          (exports (xa-obj-wasm-spec-get spec 'exports))
@@ -8743,8 +8778,7 @@
          (a0 (xa-obj-wasm-bs (list 0 97 115 109 1 0 0 0) nil))
          (a1 (xa-obj-wasm-section 1 (xa-obj-wasm-enc-types types (xa-obj-wasm-uleb (xa-obj-wasm-len types) nil))
                (not (null types)) a0))
-         (a2 (xa-obj-wasm-section 2 (xa-obj-wasm-enc-imports imports (xa-obj-wasm-uleb (xa-obj-wasm-len imports) nil))
-               (not (null imports)) a1))
+         (a2 (xa-obj-wasm-section 2 imp-body (fx> imp-cnt 0) a1))
          (a3 (xa-obj-wasm-section 3 (xa-obj-wasm-enc-funcsec funcs (xa-obj-wasm-uleb (xa-obj-wasm-len funcs) nil))
                (not (null funcs)) a2))
          (a4 (xa-obj-wasm-section 4
@@ -9436,11 +9470,33 @@
                   (list 32 0 66 1 124 33 1 66 5 32 1 124 32 1 124 26)))
       nil)))
 
+;; Verify memory-import binary encoding (alone, alongside function imports, and >256 MiB max pages).
+(def xa-obj-wasm-mem-import-selftest ()
+  (let* ((only-mem (xa-obj-wasm-emit
+                     (list (cons 'mem-import (list "env" "memory" 16 4096)))))
+         (with-fn (xa-obj-wasm-emit
+                    (list (cons 'types (list (list nil nil)))
+                          (cons 'imports (list (list "env" "p" 0)))
+                          (cons 'mem-import (list "env" "memory" 64 32768)))))
+         (big-def (xa-obj-wasm-emit
+                    (list (cons 'memory (list 16 65536))))))
+    (xa-obj-wasm-pp-check
+      (list (list "mem-import-only" only-mem
+                  (list 0 97 115 109 1 0 0 0 2 17 1 3 101 110 118 6 109 101 109 111 114 121 2 1 16 128 32))
+            (list "mem-import-with-fn" with-fn
+                  (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 2 26 2
+                        3 101 110 118 1 112 0 0
+                        3 101 110 118 6 109 101 109 111 114 121 2 1 64 128 128 2))
+            (list "mem-def-65536" big-def
+                  (list 0 97 115 109 1 0 0 0 5 6 1 1 16 128 128 4)))
+      nil)))
+
 ;; CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
 (def xa-obj-wasm-pp-selftest-cli () !io
-  (let ((bad (xa-append-fast (xa-obj-wasm-pp-selftest) (xa-obj-wasm-pp-copy-selftest))))
+  (let ((bad (xa-append-fast (xa-obj-wasm-pp-selftest)
+               (xa-append-fast (xa-obj-wasm-pp-copy-selftest) (xa-obj-wasm-mem-import-selftest)))))
     (if (null bad)
-      (progn (print "[PASS] wasm body post-pass self-test (35 cases)") 0)
+      (progn (print "[PASS] wasm body post-pass self-test (38 cases)") 0)
       (error (cat "wasm body post-pass self-test failed: " (format-sexp bad))))))
 
 ;;; ============================================================================
@@ -230886,7 +230942,7 @@ PG U2 ^ !PG0 xA8w
 ;; Initial extent of the non-moving host FFI exchange arena after static data (4 MiB, 64 KiB under --wasm-compact).
 (def xa-be-wasm-ffi-size (mc) (if (xa-be-wasm-o mc "compact") 65536 4194304))
 
-;; Maximum linear memory pages (256 MiB ceiling).
+;; Default maximum linear memory pages (256 MiB; override via --wasm-max-pages up to 65536 = 4 GiB).
 (def xa-be-wasm-max-pages () 4096)
 
 ;; Global index of the heap pointer ($hp).
@@ -232441,8 +232497,9 @@ PG U2 ^ !PG0 xA8w
     ((null rvt) (->> acc (xa-obj-wasm-i32-const 1) (xa-obj-wasm-global-set (xa-be-wasm-g-mvn)) (xa-obj-wasm-i64-const 7)))
     (t (xa-be-wasm-conv rvt 126 acc))))
 
-;;; The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The 256 MiB
-;;; instance limit includes runtime/heap, static data, and headers. Hosts must refresh views after growth.
+;;; The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The configured
+;;; instance limit (default 256 MiB, up to 4 GiB) includes runtime/heap, static data, and headers.
+;;; Hosts must refresh views after growth and normalize exported i32 pointers with `>>> 0`.
 ;; Allocate contiguous, non-moving FFI blocks and return 0 if no range can satisfy a request.
 (def xa-be-wasm-rt-ffi-routines ()
   '(
@@ -232477,7 +232534,7 @@ PG U2 ^ !PG0 xA8w
                 (progn (set! h last) (set! link last-link))))))
         (let* ((need i64 (and (+ h sz 65535) -65536))
                (top i64 (shl (call "rt_wasm_memory_size") 16)))
-          ;; The memory section enforces the 4096-page maximum. Failure changes no allocator state.
+          ;; The memory section or import enforces the configured max-pages limit. Failure changes no allocator state.
           (if (u> need top)
             (if (< (call "rt_wasm_memory_grow" (shr (- need top) 16)) 0) (ret 0)))
           (if (!= brk end)
@@ -232886,7 +232943,7 @@ PG U2 ^ !PG0 xA8w
   (if (null ps) (reverse acc) (xa-be-wasm-ffi-pvts (cdr ps) (cons (xa-be-wasm-ffi-vt (cdr (car ps))) acc))))
 
 ;; Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
-;; ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages"); nil when unset (defaults byte-identical).
+;; ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
 (def xa-be-wasm-o (mc k) (let ((o (get mc "wo"))) (if (null o) nil (get o k))))
 
 ;; Wrap a host helper body under the activation protocol of export-c wrappers: recover a trapped previous activation,
@@ -233464,8 +233521,8 @@ PG U2 ^ !PG0 xA8w
          (imp-r (xa-be-wasm-import-types imports mc5 nil))
          (mc6 (cdr imp-r))
          (image-pages (/ mmap-base 65536))
-         (min-pages (let ((n (xa-be-wasm-o mc6 "min-pages"))) (if (numberp n) n 128)))
-         (init-pages (if (fx> image-pages min-pages) image-pages min-pages))
+         (mplan (xa-be-wasm-mem-plan image-pages wasi mc6))
+         (init-pages (nth 0 mplan)) (max-pages (nth 1 mplan)) (imp-mem (nth 2 mplan))
          (nthunk (get mc6 "nthunk"))
          (gen-names (xa-be-wasm-rec-names (xa-append-fast gens helpers) nil))
          (exports0 (cons (list "memory" 2 0)
@@ -233480,7 +233537,8 @@ PG U2 ^ !PG0 xA8w
                      (cons 'imports (nth 1 types))
                      (cons 'funcs (nth 2 types))
                      (cons 'table (list (fx+ nthunk 1) (fx+ nthunk 1)))
-                     (cons 'memory (list init-pages (xa-be-wasm-max-pages)))
+                     (cons 'memory (if imp-mem nil (list init-pages max-pages)))
+                     (cons 'mem-import (if imp-mem (list "env" "memory" init-pages max-pages) nil))
                      (cons 'tags (if (xa-be-wasm-o mc6 "no-eh") nil (list (xa-be-wasm-void-type) (xa-be-wasm-void-type))))
                      (cons 'globals (xa-be-wasm-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6))
                      (cons 'exports exports)
@@ -233490,9 +233548,7 @@ PG U2 ^ !PG0 xA8w
                      (cons 'names (if (xa-be-wasm-o mc6 "strip") nil
                                     (xa-be-wasm-keep-names (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin))
                                       0 remap nil))))))
-    (if (fx>= init-pages (xa-be-wasm-max-pages))
-      (error "xa-be-wasm: static image exceeds the 256 MiB wasm32 memory ceiling")
-      (xa-obj-wasm-emit spec))))
+    (xa-obj-wasm-emit spec)))
 
 ;; Encoder import entries with interned type indices.
 (def xa-be-wasm-import-types (imps mc acc)
@@ -236899,6 +236955,30 @@ PG U2 ^ !PG0 xA8w
          (src (read-file (car args))))
     (xa-obj-write-file (nth 1 args) (if (nth 2 args) (xa-be-wasm-fpx-fixture-bytes src) (xa-be-wasm-sdot-fixture-bytes src)))
     0))
+
+;; Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
+;; Placed in this shard to keep xa_be_wasm.aln below the 3,000-line file cap.
+(def xa-be-wasm-mem-plan (image-pages wasi mc)
+  (let* ((raw-max (xa-be-wasm-o mc "max-pages"))
+         (max-pages (if (numberp raw-max) raw-max (xa-be-wasm-max-pages)))
+         (_mchk (if (or (fx< max-pages 1) (fx> max-pages 65536))
+                  (error (cat "xa-be-wasm: invalid max-pages " (str max-pages) " (expected 1..65536)")) t))
+         (imp-mem (not (null (xa-be-wasm-o mc "import-memory"))))
+         (_ichk (if (and imp-mem wasi)
+                  (error "xa-be-wasm: --wasm-import-memory is only supported on wasm32-web (wasm32-unknown-unknown)") t))
+         (raw-min (xa-be-wasm-o mc "min-pages"))
+         (min-pages
+           (cond
+             ((numberp raw-min) raw-min)
+             ((fx< max-pages 128) max-pages)
+             (t 128)))
+         (_nchk (if (or (fx< min-pages 1) (fx> min-pages max-pages))
+                  (error (cat "xa-be-wasm: min-pages (" (str min-pages) ") exceeds max-pages (" (str max-pages) ")")) t))
+         (init-pages (if (fx> image-pages min-pages) image-pages min-pages)))
+    (if (fx>= image-pages max-pages)
+      (error (cat "xa-be-wasm: static image (" (str image-pages) " pages) meets or exceeds wasm32 memory maximum ("
+                  (str max-pages) " pages)"))
+      (list init-pages max-pages imp-mem))))
 
 ;;; xa_comp_mac.aln -- Compiler module/ctx structs, builtin table and arity ranges, gradual type representation
 ;;; and builtin signatures (macro expansion lives in the xa_comp_mac_*.aln sub-shards)
@@ -329484,25 +329564,31 @@ PG U2 ^ !PG0 xA8w
         ((and (fx> (len a) 7) (equal (sub a 0 7) "--wasm-")) (xa-obj-cli-wasm-opt a rest opts))
         (t (xa-dwarf-obj-cli-opt a rest opts))))))
 
-;; Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
-;; --wasm-compact, --wasm-strip, --wasm-min-pages <1..4095> (plain digits only), and the --wasm-embedded preset (all
-;; five, minimal pages unless set).
+;; Parse a plain decimal wasm32 page count in 1..65536, failing closed on any non-digit or out-of-range value.
+(def xa-obj-cli-wasm-pages (raw flag)
+  (let ((n (if (or (fx= (len raw) 0) (fx> (len raw) 5) (not (equal (string-find raw ":" 0) -1))) nil
+             (xa-parse-uint-until (cat raw ":") 0 (fx+ (len raw) 1) 58 0 nil))))
+    (if (or (null n) (fx< n 1) (fx> n 65536))
+      (error (cat flag " expects a page count from 1 to 65536, got: " raw))
+      n)))
+
+;; Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
+;; --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
+;; and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
 (def xa-obj-cli-wasm-opt (a rest opts)
   (let* ((wo (let ((m (get opts "wasm"))) (if (null m) (map) m)))
          (k (sub a 7 (len a))))
     (cond
-      ((equal k "min-pages")
+      ((or (equal k "min-pages") (equal k "max-pages"))
        (let* ((raw (if (null rest) "" (car rest)))
-              (n (if (or (fx= (len raw) 0) (fx> (len raw) 4) (not (equal (string-find raw ":" 0) -1))) nil
-                   (xa-parse-uint-until (cat raw ":") 0 (fx+ (len raw) 1) 58 0 nil))))
-         (if (or (null n) (fx< n 1) (fx> n 4095))
-           (error (cat "--wasm-min-pages expects a page count from 1 to 4095, got: " raw))
-           (xa-obj-cli-parse (cdr rest) (put opts "wasm" (put wo "min-pages" n))))))
+              (n (xa-obj-cli-wasm-pages raw a)))
+         (xa-obj-cli-parse (cdr rest) (put opts "wasm" (put wo k n)))))
       ((equal k "embedded")
        (xa-obj-cli-parse rest
          (put opts "wasm" (put (put (put (put (put (put wo "min-pages" (let ((n (get wo "min-pages"))) (if (null n) 1 n)))
                                                    "no-eh" t) "no-simd" t) "no-tail-call" t) "compact" t) "strip" t))))
-      ((or (equal k "no-eh") (equal k "no-simd") (equal k "no-tail-call") (equal k "compact") (equal k "strip"))
+      ((or (equal k "no-eh") (equal k "no-simd") (equal k "no-tail-call") (equal k "compact") (equal k "strip")
+           (equal k "import-memory"))
        (xa-obj-cli-parse rest (put opts "wasm" (put wo k t))))
       (t (error (cat "xa-compile-air-obj-cli: unknown option: " a))))))
 
@@ -329548,6 +329634,14 @@ PG U2 ^ !PG0 xA8w
          (wo (get opts "wasm"))
          (_wchk (if (or (null wo) (and (pairp td0) (xa-tgt-wasm-p td0))) t
                   (error (cat "Target error: --wasm-* flags require a wasm32 target, got " (str (get opts "target"))))))
+         (_ichk (if (and (not (null wo)) (get wo "import-memory") (xa-tgt-wasi-p td0))
+                  (error "Target error: --wasm-import-memory requires wasm32-web (wasm32-unknown-unknown), not wasm32-wasi") t))
+         (_mchk (if (and (not (null wo)) (numberp (get wo "min-pages")))
+                  (let ((mn (get wo "min-pages"))
+                        (mx (let ((m (get wo "max-pages"))) (if (numberp m) m (xa-be-wasm-max-pages)))))
+                    (if (fx> mn mx)
+                      (error (cat "--wasm-min-pages (" (str mn) ") exceeds --wasm-max-pages (" (str mx) ")")) t))
+                  t))
          ;; Descriptor slot 8 carries the --wasm-* map to the wasm32 backend (xa-be-wasm-o); unset keeps 8 slots.
          (td (if (null wo) td0 (xa-append-fast td0 (list wo))))
          (lib-p (not (null (get opts "lib"))))

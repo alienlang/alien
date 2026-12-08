@@ -269,7 +269,9 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 | `--wasm-no-tail-call` | `wasm32`: emit `call` + `return` instead of `return_call` / `return_call_indirect` (self tail loops keep constant stack; other tail-call chains use the host stack). |
 | `--wasm-compact` | `wasm32`: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena, and 64 KiB default nursery (explicit `--gc-size` still overrides). |
 | `--wasm-strip` | `wasm32`: omit the custom `name` section. |
-| `--wasm-min-pages <N>` | `wasm32`: initial linear memory floor in 64 KiB pages, `1..4095` (default `128`; actual initial pages = `max(image pages, N)`). |
+| `--wasm-min-pages <N>` | `wasm32`: initial linear memory floor in 64 KiB pages, `1..65536` (default `min(128, max-pages)`; actual initial pages = `max(image pages, N)`). |
+| `--wasm-max-pages <N>` | `wasm32`: linear memory maximum in 64 KiB pages, `1..65536` (default `4096` = 256 MiB; e.g. `32768` = 2 GiB). |
+| `--wasm-import-memory` | `wasm32-web` only: import non-shared `env.memory` with certified `(init-pages, max-pages)` limits and omit section 5 (no defined memory). |
 | `--wasm-embedded` | `wasm32`: shorthand for `--wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip --wasm-min-pages 1` (needs no exception-handling, SIMD, or tail-call Wasm proposal). |
 | `--emit-header <path>` | Emit a deterministic C99/C++ header for lifecycle and `(export-c ...)` symbols. |
 | `--emit-modulemap <path>` | Emit a Clang/Swift `module.modulemap` for the `--emit-header` header. |
