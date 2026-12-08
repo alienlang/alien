@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 177 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_amir_top_entry_lbl_p/1, xav_env_ext_entry_p/1, xav_env_ext_call_p/1, xav_a64_fn_lbl_ok_p/2, xav_env_ungrounded/2, xav_sclo_lbl_p/1, xav_sclo_code_lbls/1, xav_sclo_err/5, xav_sclo_roots/7, xav_amir_compute_interproc/3, xav_env_unbounded/0, xav_a64_env_extents/3, xav_a64_arg_masks/1, xav_a64_alloc_roots/5, xav_amir_fn_same_unit_p/1, xav_a64_env_cfgs/2, xav_a64_env_roots/3, xav_a64_env_fix_rounds/4, xav_amir_compute_ipra/3]).
+-export([xav_amir_top_entry_lbl_p/1, xav_env_ext_entry_p/1, xav_env_ext_call_p/1, xav_a64_fn_lbl_ok_p/2, xav_env_ungrounded/2, xav_sclo_lbl_p/1, xav_sclo_code_lbls/1, xav_sclo_err/5, xav_sclo_roots/7, xav_amir_compute_interproc/3, xav_env_unbounded/0, xav_a64_env_extents/3, xav_a64_arg_masks/1, xav_a64_alloc_roots/5, xav_amir_fn_same_unit_p/1, xav_a64_env_cfgs/3, xav_a64_env_roots/3, xav_a64_env_fix_rounds/4, xav_amir_compute_ipra/3]).
 
 %% SysV GPR argument mask for a fixed arity `n` (rdi, rsi, rdx, rcx, r8, r9 in order; 6 or more means all six).
 % local
@@ -4515,8 +4515,8 @@ xav_a64_x9_live_in_p(Cfg, Env, Live, K) ->
 %% and `scl` the static closure records its `adr-lbl`s name (xav-a64-addr-tgts), and the whole CFG is reused by
 %% xav-a64-verify-fn instead of indexing the function twice.
 % local
-% -spec xav_a64_x9_cfg(any()) -> list().
-xav_a64_x9_cfg(Fe) ->
+% -spec xav_a64_x9_cfg(any(), boolean()) -> list().
+xav_a64_x9_cfg(Fe, StrictP) ->
     case (not ((is_list(Fe) andalso Fe =/= []) andalso
         (xav_list_len(Fe) >= 5) andalso
         is_list(al_nth(0, Fe)) andalso
@@ -4526,7 +4526,7 @@ xav_a64_x9_cfg(Fe) ->
             Insts = al_nth(4, Fe),
             Imap = al_apply(vec, Insts),
             N = al_len(Imap),
-            case (not (xav_a64_precheck_loop(Imap, 0, N, nil, al_nth(0, Fe)) =:= "")) of
+            case (not (xav_a64_precheck_loop(Imap, 0, N, nil, al_nth(0, Fe), StrictP) =:= "")) of
                 true -> nil;
                 false ->
                     Ix = xav_a64_index_loop(Insts, 0, 0, 0, nil, nil, #{}, #{}),
@@ -4638,8 +4638,8 @@ xav_a64_env_round(Cfgs, Env, Fresh, Added) ->
 %% walked while it is still cache-hot: (values cfgs env added), `cfgs` the `(name . cfg)` pairs (xav-a64-x9-cfg) of the
 %% dump functions `fents`, `env` the function entries with every function found to read x9 on entry marked
 %% (xav-a64-env-fn-p, as in xav-a64-env-round), and `added` the functions this round marked.
-% -spec xav_a64_env_cfgs(any(), xai_str_set()) -> {list(), xai_str_set(), xai_str_set()}.
-xav_a64_env_cfgs(Fents, Env) ->
+% -spec xav_a64_env_cfgs(any(), xai_str_set(), boolean()) -> {list(), xai_str_set(), xai_str_set()}.
+xav_a64_env_cfgs(Fents, Env, StrictP) ->
     xav_a64_env_cfgs_loop(
         case (is_list(Fents) andalso Fents =/= []) of
             true -> Fents;
@@ -4647,13 +4647,14 @@ xav_a64_env_cfgs(Fents, Env) ->
         end,
         nil,
         Env,
-        #{}
+        #{},
+        StrictP
     ).
 
 %% Loop of xav-a64-env-cfgs over the remaining entries `fents`.
 % local
-% -spec xav_a64_env_cfgs_loop(list(), list(), xai_str_set(), xai_str_set()) -> {list(), xai_str_set(), xai_str_set()}.
-xav_a64_env_cfgs_loop(Fents, Cfgs, Env, Added) ->
+% -spec xav_a64_env_cfgs_loop(list(), list(), xai_str_set(), xai_str_set(), boolean()) -> {list(), xai_str_set(), xai_str_set()}.
+xav_a64_env_cfgs_loop(Fents, Cfgs, Env, Added, StrictP) ->
     case (not (is_list(Fents) andalso Fents =/= [])) of
         true -> {values, Cfgs, Env, Added};
         false ->
@@ -4662,7 +4663,7 @@ xav_a64_env_cfgs_loop(Fents, Cfgs, Env, Added) ->
                 true -> al_car(Fe);
                 false -> nil
             end,
-            Cfg = xav_a64_x9_cfg(Fe),
+            Cfg = xav_a64_x9_cfg(Fe, StrictP),
             case ((is_list(Cfg) andalso Cfg =/= []) andalso
                 is_list(Nm) andalso
                 (not al_truthy(xav_a64_env_fn_p(Nm, Env))) andalso
@@ -4672,9 +4673,10 @@ xav_a64_env_cfgs_loop(Fents, Cfgs, Env, Added) ->
                         al_cdr(Fents),
                         al_cons(al_cons(Nm, Cfg), Cfgs),
                         al_put(Env, ("\n" ++ Nm), true),
-                        al_put(Added, Nm, true)
+                        al_put(Added, Nm, true),
+                        StrictP
                     );
-                false -> xav_a64_env_cfgs_loop(al_cdr(Fents), al_cons(al_cons(Nm, Cfg), Cfgs), Env, Added)
+                false -> xav_a64_env_cfgs_loop(al_cdr(Fents), al_cons(al_cons(Nm, Cfg), Cfgs), Env, Added, StrictP)
             end
     end.
 

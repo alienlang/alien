@@ -3828,7 +3828,7 @@ pub fn xav_amir_verify_fns_loop(fents: Vec<Val>, fn_entries: XaiStrSet, rt_tbls:
 
 /// Analysis 0 (shape) fused with the label pre-passes in ONE traversal of the instruction stream `insts` of function
 /// `fname` (each pass over the parsed dump is memory-bound, so one walk replaces four): every IR instruction must be a
-/// proper list headed by a fixnum opcode in 0..237, checked before any later pass reads an operand, so a malformed dump
+/// proper list headed by a fixnum opcode in 0..238, checked before any later pass reads an operand, so a malformed dump
 /// (empty instruction, non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of
 /// crashing. Each label `(0 lbl)` joins the dump's code labels `code-lbls`, the label owners `owners` (a string or
 /// numeric label some function already defines, in its stream or as a metadata jump table, is `dup-err`, the first
@@ -3843,8 +3843,8 @@ fn xav_amir_pre_insts(insts: Val, idx: i64, fname: String, code_lbls: XaiStrSet,
     } else {
         let ins = head(insts);
         let alen = (if pairp(ins) { xav_list_len(ins) } else { -1 });
-        if (!((alen > 0) && numberp(head(ins)) && (head(ins) >= 0) && (head(ins) <= 237))) {
-            (concat(fname, "@", idx.to_string(), ": malformed IR instruction (expected a proper list headed by an opcode 0..237): ", ins.to_string()), code_lbls, owners, dup_err, ll)
+        if (!((alen > 0) && numberp(head(ins)) && (head(ins) >= 0) && (head(ins) <= 238))) {
+            (concat(fname, "@", idx.to_string(), ": malformed IR instruction (expected a proper list headed by an opcode 0..238): ", ins.to_string()), code_lbls, owners, dup_err, ll)
         } else if ((!(al_eq(head(ins), 0))) || (alen < 2)) {
             xav_amir_pre_insts(tail(insts), al_wrap((idx + 1)), fname, code_lbls, owners, dup_err, ll)
         } else {

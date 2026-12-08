@@ -3864,7 +3864,12 @@ function xaAirOptKdStepInst(ins: unknown, valtbl: unknown, st: unknown): unknown
       al_equal(opstr, "l.gt") ||
       al_equal(opstr, "l.ge") ||
       al_equal(opstr, "l.eq") ||
-      al_equal(opstr, "l.ne")))) {
+      al_equal(opstr, "l.ne")) &&
+    al_truthy((() => {
+      const t0 = al_str(xaAirVOpType(nth(0n, args), valtbl));
+      const t1 = al_str(xaAirVOpType(nth(1n, args), valtbl));
+      return ((al_equal(t0, "i64") || al_equal(t0, "val")) && (al_equal(t1, "i64") || al_equal(t1, "val")));
+    })()))) {
     const a0 = nth(0n, args);
     const a1 = nth(1n, args);
     const ra = xaAirOptKdOpnd(a0, locRng);
@@ -4586,8 +4591,11 @@ function xaAirOptLhCountInsts(insts: readonly unknown[], i: bigint, n: bigint, c
   } else {
     const ins = al_vec_ref(insts, i);
     const op = al_str(xaAirInstOp(ins));
+    const dsts = xaAirInstDsts(ins);
     const args = xaAirInstArgs(ins);
     if ((al_truthy(xaAirOptLhOpOkP(op)) &&
+      pairp(dsts) &&
+      al_equal(al_str(xaAirVDstType(head(dsts))), "i64") &&
       pairp(args) &&
       pairp(tail(args)) &&
       (!(al_equal(op, "l.add") && al_equal(nth(1n, args), [sym("imm-i"), 0n]))) &&
@@ -4661,18 +4669,25 @@ function xaAirOptLhRwInsts(insts: readonly unknown[], i: bigint, n: bigint, km: 
   } else {
     const ins = al_vec_ref(insts, i);
     const op = al_str(xaAirInstOp(ins));
+    const dsts = xaAirInstDsts(ins);
     const args = xaAirInstArgs(ins);
     const hit = (
       al_truthy(xaAirOptLhOpOkP(op))
         ? (
-          pairp(args) &&
+          pairp(dsts) &&
           (
-            pairp(tail(args)) &&
+            al_equal(al_str(xaAirVDstType(head(dsts))), "i64") &&
             (
-              al_bool((!(al_equal(op, "l.add") && al_equal(nth(1n, args), [sym("imm-i"), 0n])))) &&
+              pairp(args) &&
               (
-                al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
-                al_bool(km.has(xaAirVOpArg1(nth(1n, args))))
+                pairp(tail(args)) &&
+                (
+                  al_bool((!(al_equal(op, "l.add") && al_equal(nth(1n, args), [sym("imm-i"), 0n])))) &&
+                  (
+                    al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+                    al_bool(km.has(xaAirVOpArg1(nth(1n, args))))
+                  )
+                )
               )
             )
           )

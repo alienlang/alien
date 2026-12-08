@@ -4920,6 +4920,7 @@ private func xaBeX64SpMentionsRegP(_ ins: Any?, _ r: Any?) -> Any? {
         op == 64 ||
         op == 65 ||
         op == 66 ||
+        op == 238 ||
         op == 67 ||
         op == 70 ||
         op == 137 ||

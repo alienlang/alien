@@ -184,7 +184,7 @@ private func xavA64ChkInstG1(_ ins: [Any], _ fnName: String, _ idx: Int64, _ op:
         } else {
             return fnName + "@" + String(idx) + ": invalid stlxr operand"
         }
-    case "add-r", "adds-r", "sub-r", "subs-r", "add-ext", "sub-ext", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "v-sha256h", "v-sha256h2", "v-sha256su1", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "casal-x", "casal-w", "casal-h", "casal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w":
+    case "add-r", "adds-r", "sub-r", "subs-r", "add-ext", "sub-ext", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "v-sha256h", "v-sha256h2", "v-sha256su1", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "casal-x", "casal-w", "casal-h", "casal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w":
         if (n == 4 && xavA64Reg31P(xavI1(ins)) && xavA64Reg31P(xavI2(ins)) && xavA64Reg31P(xavI3(ins))) {
             return ""
         } else {
@@ -605,11 +605,11 @@ private func xavA64ChkInstG2(_ ins: [Any], _ fnName: String, _ idx: Int64, _ op:
 }
 
 /// Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
-func xavA64CheckInstOp(_ ins: Any?, _ fnName: String, _ idx: Int64, _ prevTrapBl: Bool) -> String {
+func xavA64CheckInstOp(_ ins: Any?, _ fnName: String, _ idx: Int64, _ prevTrapBl: Bool, _ strictP: Bool) -> String {
     if !pairp(ins) {
         return fnName + "@" + String(idx) + ": non-list AArch64 instruction"
     } else if xavA64D4aPrivOpP(ins.0) != nil {
-        return xavA64ChkD4aOp(ins, fnName, idx)
+        return xavA64ChkD4aOp(ins, fnName, idx, strictP)
     } else if xavA64PrivOpP(ins.0) {
         return fnName + "@" + String(idx) + ": forbidden privileged/system instruction: " + String(ins.0)
     } else if (ins.0 == "brk" && !prevTrapBl) {
@@ -892,7 +892,7 @@ private func xavA64GprValReadMask(_ ins: [Any]) -> Int64 {
         return xavA64RegBit(xavI2(ins), nil)
     case "v-dup-gpr":
         return xavA64RegBit(xavI3(ins), nil)
-    case "add-r", "adds-r", "sub-r", "subs-r", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "csel", "csinc", "csinv", "csneg":
+    case "add-r", "adds-r", "sub-r", "subs-r", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "csel", "csinc", "csinv", "csneg":
         return xavA64RegBit(xavI2(ins), nil) | xavA64RegBit(xavI3(ins), nil)
     case "madd", "msub":
         return xavA64RegBit(xavI2(ins), nil) | (xavA64RegBit(xavI3(ins), nil) | xavA64RegBit(xavI4(ins), nil))
@@ -3403,18 +3403,18 @@ private func xavA64IndexLoop(_ insts: [Any], _ idx: Int64, _ curS: Int64, _ nb: 
     }
 }
 
-/// Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, no dup labels).
-private func xavA64PrecheckLoop(_ imap: [Any], _ i: Int64, _ n: Int64, _ prevTrapBl: Bool, _ fnName: String) -> String {
+/// Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, `--strict-unpriv`).
+private func xavA64PrecheckLoop(_ imap: [Any], _ i: Int64, _ n: Int64, _ prevTrapBl: Bool, _ fnName: String, _ strictP: Bool) -> String {
     if i >= n {
         return ""
     } else {
         let ins = imap[i]
-        let e = xavA64CheckInstOp(ins, fnName, i, prevTrapBl)
+        let e = xavA64CheckInstOp(ins, fnName, i, prevTrapBl, strictP)
         if !(e == "") {
             return e
         } else {
             let isTrapBl = (pairp(ins) && ins.0 == "bl" && xavA64TrapLblP(xavI1(ins)))
-            return xavA64PrecheckLoop(imap, i + 1, n, isTrapBl, fnName)
+            return xavA64PrecheckLoop(imap, i + 1, n, isTrapBl, fnName, strictP)
         }
     }
 }
@@ -4207,7 +4207,7 @@ private func xavA64VerifyFnCfg(_ fent: [Any], _ fnEntries: XaiStrSet, _ strictP:
             if !(pairp(entryIns) && entryIns.0 == "lbl" && nth(1, entryIns) == fnName) {
                 return (nil, fnName + ": AArch64 function must start with (lbl \"" + fnName + "\")", 0)
             } else {
-                let pe = (pairp(cfg) ? "" : xavA64PrecheckLoop(imap, 0, n, nil, fnName))
+                let pe = (pairp(cfg) ? "" : xavA64PrecheckLoop(imap, 0, n, nil, fnName, strictP))
                 if !(pe == "") {
                     return (nil, pe, 0)
                 } else {
@@ -4310,7 +4310,7 @@ func xavA64VerifyFormRt(_ form: Any?, _ rtTbls: [Any]) -> (Bool, String, Int64, 
                 if dup != nil {
                     return (nil, "[" + mode + " A64-MIR] " + dup, nfH + nfL, 0, 0)
                 } else {
-                    let (cfgs, env1, added) = xavA64EnvCfgs(mirFns, xavA64CollectEntries(mirFns, [:]))
+                    let (cfgs, env1, added) = xavA64EnvCfgs(mirFns, xavA64CollectEntries(mirFns, [:]), strictP)
                     let entries = (Int64(added.count) == 0 ? env1 : xavA64EnvFixRounds(cfgs, env1, added, 63))
                     let roots = xavA64AllocRoots(
                         cfgs,
