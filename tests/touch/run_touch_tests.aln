@@ -40,8 +40,9 @@
 (def- pure-touch-modules () -> (list str)
   (list "proto_ids" "ui" "dsl" "layout" "reconcile_wire" "reconcile_dryrun"
         "reconcile_props" "reconcile" "codec" "app" "fe_sexpr" "fe_builtins"
-        "fe" "bc_emit" "aot_c11" "aot_arm64" "aot_wasm32_enc" "aot_wasm32_opt"
-        "aot_wasm32_eq" "aot_wasm32_link" "aot_wasm32_stubs" "aot_wasm32"
+        "fe" "bc_emit" "inc_compile" "aot_c11_emit" "aot_c11"
+        "aot_arm64_enc" "aot_arm64_emit" "aot_arm64_mir" "aot_arm64_opt" "aot_arm64_stubs" "aot_arm64"
+        "aot_wasm32_enc" "aot_wasm32_opt" "aot_wasm32_eq" "aot_wasm32_link" "aot_wasm32_stubs" "aot_wasm32"
         "mvc" "verify_touch" "dev_server" "offline_sync"))
 
 ;; Surface complete child diagnostics and normalize each gate to zero or one failure.
@@ -1068,8 +1069,10 @@
          (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
                 (list "build/alien-run" "--no-cache"
                       "tests/touch/test_r80_arm64_m4_fuzz.aln"
-                      (cat root "/r80_arm64_m4")))))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28)))))))))))))))))))))))))))))
+                      (cat root "/r80_arm64_m4"))))
+         (f29 (run "Incremental function compiler, AMDP, and VM parity"
+                (list "build/alien-run" "--no-cache" "-O2" "--lib-dir" "lib" "tests/touch/test_inc_compile.aln"))))
+    (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28))))))))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.

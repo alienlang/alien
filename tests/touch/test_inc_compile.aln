@@ -1,0 +1,414 @@
+#!/usr/bin/env alien-run
+;;; Incremental compiler regression, AMDP wire, C VM parity and scaling checks.
+
+(import touch.inc_compile :as inc)
+(import touch.bc_emit :as bc)
+(import str :as s)
+(import sh :as sh)
+
+;; Fail the script at the first unexpected result, retaining its test label.
+(def- require ((label str) (ok bool)) -> nil
+  (if ok nil (error (cat "[FAIL] " label))))
+
+;; Unwrap a successful edit while checking its mode and precise work count.
+(def- expect ((label str) (r inc/IncResult) (mode i64) (n i64)) -> (tuple inc/IncSession str str)
+  (match r
+    ((inc/IncErr c msg) (error (cat label ": " (str c) ": " msg)))
+    ((inc/IncOk sess ambc delta stats)
+     (progn
+       (require (cat label ": mode " (str (inc/incstats-mode stats))) (= mode (inc/incstats-mode stats)))
+       (require (cat label ": recompiled count") (= n (inc/incstats-recompiled-fns stats)))
+       (require (cat label ": AMDP presence") (equal (= mode (inc/INC-MODE-FAST)) (> (len delta) 0)))
+       (vec sess ambc delta)))))
+
+;; A failed incremental edit must report exactly the cold compiler's diagnostic.
+(def- expect-error ((label str) (sess inc/IncSession) (src str)) -> nil
+  (match (inc/inc-update sess src)
+    ((inc/IncOk _ _ _ _) (error (cat label ": edit unexpectedly succeeded")))
+    ((inc/IncErr c msg)
+     (match (bc/bc-compile-src src)
+       ((bc/BcErr d other) (require label (and (= c d) (equal msg other))))
+       (_ (error (cat label ": cold compile succeeded")))))))
+
+;; Exercise reader boundaries and a known little-endian FNV-1a-64 value for ().
+(def- test-split () -> nil
+  (let* ((raw1 "(def |raw;)(| () \"\\\";)(\\\\\" ; (ignore\n  1)")
+         (src (cat " ; outer )\n\t" raw1 "() ; eof ("))
+         (fs (inc/inc-split-forms src))
+         (f (car fs))
+         (g (car (cdr fs))))
+    (progn
+      (require "split list count" (= (len fs) 2))
+      (require "split escaped symbol, string and inner comment" (equal (inc/topform-raw f) raw1))
+      (require "split source range" (and (= (inc/topform-start f) 12) (= (inc/topform-end f) (+ 12 (len raw1)))))
+      (require "split adjacent form and FNV" (and (equal (inc/topform-raw g) "()")
+                                                (equal (s/bytes-to-hex (inc/topform-hash g)) "5a66a6b4071fe107")))
+      (require "split unmatched close" (null (inc/inc-split-forms "() )")))
+      (require "split unmatched open" (null (inc/inc-split-forms "()(x")))
+      (require "split unterminated string" (null (inc/inc-split-forms "()(\"x\\")))
+      (require "pipe inside atom is not a delimiter" (= (len (inc/inc-split-forms "(foo|bar)()")) 2)))))
+
+;; Offset of the AMBC string table's raw payload.
+(def- raw-offset ((ambc str)) -> i64
+  (+ 52 (* 12 (bytes-u32-at ambc 24)) (* 8 (bytes-u32-at ambc 28))))
+
+;; Locate the function table after strings and their four-byte alignment.
+(def- fn-table-offset ((ambc str)) -> i64
+  (let* ((raw-size (bytes-u32-at ambc (+ 48 (* 12 (bytes-u32-at ambc 24)))))
+         (padded (fxand (+ raw-size 3) -4)))
+    (+ (raw-offset ambc) padded)))
+
+;; Independently decode the string records and compare them with target AMBC slots.
+(def- check-delta-strs ((patch str) (target str) (p i64) (idx i64) (n i64)) -> i64
+  (if (= idx n) p
+    (let* ((tab (+ 52 (* (bytes-u32-at target 24) 12) (* idx 8)))
+           (off (+ (raw-offset target) (bytes-u32-at target tab)))
+           (size (bytes-u32-at target (+ tab 4)))
+           (end (+ p 4 size)))
+      (progn
+        (require "AMDP string length" (= (bytes-u32-at patch p) size))
+        (require "AMDP string bytes" (equal (sub patch (+ p 4) end) (sub target off (+ off size))))
+        (check-delta-strs patch target end (+ idx 1) n)))))
+
+;; Check replacement ordering, twelve-byte headers, and exact instruction bytes.
+(def- check-delta-fns ((patch str) (target str) (p i64) (prev i64) (n i64)) -> nil
+  (if (= n 0) (require "AMDP exact extent" (= p (len patch)))
+    (let* ((idx (bytes-u16-at patch p))
+           (table (fn-table-offset target))
+           (nf (bytes-u16-at target 32))
+           (entry (+ table (* idx 12)))
+           (pc (bytes-u32-at target entry))
+           (words (- (bytes-u32-at target (+ entry 4)) pc))
+           (off (+ table (* 12 nf) (* 4 pc)))
+           (end (+ p 12 (* words 4))))
+      (progn
+        (require "AMDP replacement index/order" (and (> idx prev) (< idx nf)))
+        (require "AMDP arity/locals" (= (bytes-u32-at patch (+ p 2)) (bytes-u32-at target (+ entry 8))))
+        (require "AMDP reserved field" (= (bytes-u16-at patch (+ p 6)) 0))
+        (require "AMDP word count" (= (bytes-u32-at patch (+ p 8)) words))
+        (require "AMDP replacement code" (equal (sub patch (+ p 12) end) (sub target off (+ off (* 4 words)))))
+        (check-delta-fns patch target end idx (- n 1))))))
+
+;; Verify the wire contract against independent AMBC parsing, including both digests.
+(def- check-delta ((patch str) (base str) (target str) (nf i64) (nc i64) (ns i64)) -> nil
+  (let* ((old-nc (bytes-u32-at base 24))
+         (old-ns (bytes-u32-at base 28))
+         (nc1 (bytes-u32-at target 24))
+         (ns1 (bytes-u32-at target 28))
+         (const-end (+ 84 (* nc 12))))
+    (progn
+      (require "AMDP 84-byte header" (>= (len patch) 84))
+      (require "AMDP magic/version/flags" (and (equal (sub patch 0 4) "AMDP") (= (bytes-u32-at patch 4) 1)))
+      (require "AMDP digests" (and (equal (sub patch 8 40) (sub base (- (len base) 32) (len base)))
+                                   (equal (sub patch 40 72) (sub target (- (len target) 32) (len target)))))
+      (require "AMDP header counts and reserved bytes"
+        (and (= (bytes-u32-at patch 72) nc) (= nc (- nc1 old-nc))
+             (= (bytes-u32-at patch 76) ns) (= ns (- ns1 old-ns)) (= (bytes-u32-at patch 80) nf)))
+      (require "AMDP constant suffix"
+        (equal (sub patch 84 const-end) (sub target (+ 48 (* old-nc 12)) (+ 48 (* nc1 12)))))
+      (require "AMBC constant and string-offset prefixes not rewritten"
+        (and (equal (sub base 48 (+ 48 (* old-nc 12))) (sub target 48 (+ 48 (* old-nc 12))))
+             (equal (sub base (+ 52 (* old-nc 12)) (raw-offset base))
+                    (sub target (+ 52 (* nc1 12)) (+ 52 (* nc1 12) (* old-ns 8))))))
+      (check-delta-fns patch target (check-delta-strs patch target const-end old-ns ns1) -1 nf))))
+
+;; Save incremental and cold modules for frame parity checks by the C VM.
+(def- save-pair ((dest str) (target str) (src str)) -> str !fs
+  (match (bc/bc-compile-src src)
+    ((bc/BcErr _ msg) (error (cat dest ": cold compile: " msg)))
+    ((bc/BcOk cold)
+     (progn
+       (write-file (cat dest ".inc") target)
+       (write-file (cat dest ".cold") cold)
+       dest))))
+
+;; Run a one-function edit, a chained literal edit, and a two-function edit on a shipped app.
+(def- app-edits ((dir str) (path str) (name str) (n i64) (sha str)
+                 (body-old str) (body-new str) (lit str)) -> (list str) (!fs !fs-ro)
+  (let* ((src (read-file path))
+         (base (expect name (inc/inc-init src) (inc/INC-MODE-FULL) n))
+         (sess (at base 0))
+         (ambc (at base 1))
+         (noop (expect "comment-only" (inc/inc-update sess (cat "; NEW comment ()\n" src "\n; EOF")) (inc/INC-MODE-NOOP) 0))
+         (body (s/replace-all src body-old body-new))
+         (lits (s/replace-all body lit "(str-cat \"Δ ; () \\\" new \\\\\" (int->str 98765))"))
+         (r1 (expect "body edit" (inc/inc-update sess body) (inc/INC-MODE-FAST) 1))
+         (r2 (expect "new literals" (inc/inc-update (at r1 0) lits) (inc/INC-MODE-FAST) 1))
+         (r3 (expect "two bodies" (inc/inc-update sess lits) (inc/INC-MODE-FAST) 2)))
+    (progn
+      (require (cat name ": pre-incremental AMBC digest") (equal (s/bytes-to-hex (bc/bc-sha256 ambc)) sha))
+      (require (cat name ": cached bytes") (equal ambc (at noop 1)))
+      (require (cat name ": compact patch") (< (len (at r1 2)) 600))
+      (check-delta (at r1 2) ambc (at r1 1) 1 0 0)
+      (check-delta (at r2 2) (at r1 1) (at r2 1) 1 2 1)
+      (check-delta (at r3 2) ambc (at r3 1) 2 2 1)
+      (require (cat name ": chained bytes") (equal (at r2 1) (at r3 1)))
+      (expect "entry visibility edit" (inc/inc-update sess (s/replace-all src "(def view " "(def- view ")) (inc/INC-MODE-FULL) n)
+      (expect "State field edit" (inc/inc-update sess (s/replace-all
+          (s/replace-all src "(struct State " "(struct State (edit-marker bool) ") "(make-State " "(make-State t "))
+        (inc/INC-MODE-SCHEMA) n)
+      (expect-error "bad source after staged body edit" sess (cat body "(def"))
+      (expect-error "bad State annotation" sess (s/replace-all body "-> State" "-> UnknownStateType"))
+      (expect "recover on original snapshot" (inc/inc-update sess body) (inc/INC-MODE-FAST) 1)
+      (list (save-pair (cat dir "/" name "-body") (at r1 1) body)
+            (save-pair (cat dir "/" name "-literal") (at r2 1) lits)
+            (save-pair (cat dir "/" name "-multi") (at r3 1) lits)))))
+
+;; A small app, with a private helper whose signature can change independently.
+(def- small-app () -> str
+  (cat "(struct State (count i64))\n"
+       "(def- step ((x i64)) -> i64 (->> x (+ 1)))\n"
+       "(def init () (make-State 0))\n"
+       "(def update ((s State) (e Event)) (cons (make-State (step (State-count s))) nil))\n"
+       "(def view ((s State)) (v-text 1 (default-style) (int->str (State-count s))))\n"))
+
+;; Signature changes, non-function forms, syntax/type/emit failures and schema changes use cold diagnostics.
+(def- test-fallback () -> nil
+  (let* ((src (small-app))
+         (base (expect "small cold" (inc/inc-init src) (inc/INC-MODE-FULL) 4))
+         (sess (at base 0))
+         (fixed (s/replace-all src "(+ 1)" "(+ 2)"))
+         (schema (s/replace-all (s/replace-all src "(count i64))" "(count i64) (ok bool))")
+                   "(make-State 0)" "(make-State 0 t)"))
+         (schema (s/replace-all schema "(step (State-count s)))" "(step (State-count s)) t)"))
+         (untyped "(def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")
+         (scalar (expect "untyped" (inc/inc-init untyped) (inc/INC-MODE-FULL) 3)))
+    (progn
+      (expect "parameter rename" (inc/inc-update sess (s/replace-all (s/replace-all src "(x i64)" "(y i64)") "->> x" "->> y")) (inc/INC-MODE-FULL) 4)
+      (expect "parameter type change" (inc/inc-update sess (s/replace-all src "(x i64)" "(x bool)")) (inc/INC-MODE-FULL) 4)
+      (expect "return type change" (inc/inc-update sess (s/replace-all src "-> i64" "-> bool")) (inc/INC-MODE-FULL) 4)
+      (expect "visibility change" (inc/inc-update sess (s/replace-all src "def- step" "def step")) (inc/INC-MODE-FULL) 4)
+      (expect "function rename" (inc/inc-update sess (s/replace-all src "step " "advance ")) (inc/INC-MODE-FULL) 4)
+      (expect "function arity change" (inc/inc-update sess (s/replace-all (s/replace-all src "((x i64))" "((x i64) y)") "(step (State-count s))" "(step (State-count s) 1)")) (inc/INC-MODE-FULL) 4)
+      (expect "form count change" (inc/inc-update sess (cat src "(def- helper () 0)")) (inc/INC-MODE-FULL) 5)
+      (expect "struct State field addition" (inc/inc-update sess schema) (inc/INC-MODE-SCHEMA) 4)
+      (expect "inferred State type change" (inc/inc-update (at scalar 0) (s/replace-all untyped "() 0" "() \"x\"")) (inc/INC-MODE-SCHEMA) 3)
+      (expect-error "syntax error" sess (cat fixed "("))
+      (expect-error "type error" sess (s/replace-all fixed "(x i64)" "(x UnsupportedType)"))
+      (expect-error "lowering error" sess (s/replace-all fixed "(+ 2)" "(not-a-known-op 2)"))
+      (expect-error "emit error" sess
+        (s/replace-all fixed "(->> x (+ 2))" (cat "(vec " (s/repeat "1 " 64) ")")))
+      (let ((r (expect "recover from errors" (inc/inc-update sess fixed) (inc/INC-MODE-FAST) 1)))
+        (check-delta (at r 2) (at base 1) (at r 1) 1 0 0)))))
+
+;; Reuse a cached signed integer and an embedded-NUL string across successive edits.
+(def- test-pool-reuse () -> nil
+  (let* ((src (small-app))
+         (initial (expect "empty edit pool" (inc/inc-init src) (inc/INC-MODE-FULL) 4))
+         (literal (cat "\"é" (bytes-byte 0) "end\""))
+         (with-lits (s/replace-all src "(->> x (+ 1))" (cat "(progn " literal " -288230376151711744)")))
+         (r1 (expect "new signed literal and NUL string" (inc/inc-update (at initial 0) with-lits) (inc/INC-MODE-FAST) 1))
+         (shared (s/replace-all with-lits "(int->str (State-count s))"
+                   (cat "(str-cat " literal " (int->str -288230376151711744))")))
+         (r2 (expect "reuse both literals in a different slot" (inc/inc-update (at r1 0) shared) (inc/INC-MODE-FAST) 1)))
+    (progn
+      (check-delta (at r1 2) (at initial 1) (at r1 1) 1 2 1)
+      (require "AMDP signed constant" (= (bytes-i64-at (at r1 2) 100) -288230376151711744))
+      (check-delta (at r2 2) (at r1 1) (at r2 1) 1 0 0))))
+
+;; Generate unique integer literals for the large pool and compaction tests.
+(def- gen-lines ((i i64) (n i64) (prefix str) (suffix str) (sb !strbuf)) -> !strbuf
+  (if (= i n) sb
+    (gen-lines (+ i 1) n prefix suffix (strbuf-push-str! sb (cat prefix (str i) suffix)))))
+
+;; Cross the initial-size threshold, then verify that the fresh session can emit deltas again.
+(def- test-compaction () -> nil
+  (let* ((src (small-app))
+         (base (expect "compaction setup" (inc/inc-init src) (inc/INC-MODE-FULL) 4))
+         (full-body (strbuf-to-str (gen-lines 80000 81040 "" " " (strbuf-new 8192))))
+         (big (s/replace-all src "(->> x (+ 1))" (cat "(progn " full-body " x)")))
+         (compacted (expect "pool compacted" (inc/inc-update (at base 0) big) (inc/INC-MODE-FULL) 4))
+         (small (s/replace-all big "81039" "81040")))
+    (progn
+      (require "compacted image is cold image" (equal (at compacted 1) (bc/bc-ok-bytes (bc/bc-compile-src big))))
+      (expect "delta after compaction" (inc/inc-update (at compacted 0) small) (inc/INC-MODE-FAST) 1)
+      nil)))
+
+;; Generate 200 functions with 50 lines apiece and 9,600 unique large constants.
+(def- gen-app ((i i64) (sb !strbuf)) -> str
+  (if (= i 200) (strbuf-to-str sb)
+    (let* ((start (+ 70000 (* i 48)))
+           ((head !strbuf) (strbuf-push-str! sb (cat "(def- f" (str i) " ((x i64)) -> i64\n")))
+           ((body !strbuf) (gen-lines start (+ start 48) "  (+ x " ")\n" head)))
+      (gen-app (+ i 1) (strbuf-push-str! body "  x)\n")))))
+
+;; Sample after a warm edit; use the median so one scheduler interruption is not a failure.
+(def- update-samples ((sess inc/IncSession) (src str) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (= n 0) acc
+    (let* ((t0 (sys-time-ns))
+           (r (inc/inc-update sess src))
+           (dt (- (sys-time-ns) t0)))
+      (progn
+        (expect "timed one-slot edit" r (inc/INC-MODE-FAST) 1)
+        (update-samples sess src (- n 1) (cons dt acc))))))
+
+;; Compare full native compilation with a warm edit of one large-pool function.
+(def- test-scaling () -> nil !io
+  (let* ((src (gen-app 0 (strbuf-push-str! (strbuf-new 160000) (small-app))))
+         (edit (s/replace-all src "(+ x 79599)" "(+ x 69999)"))
+         (t0 (sys-time-ns))
+         (r (inc/inc-init src))
+         (cold (- (sys-time-ns) t0))
+         (base (expect "large cold" r (inc/INC-MODE-FULL) 204))
+         (sess (at base 0))
+         (_ (expect "warm edit" (inc/inc-update sess edit) (inc/INC-MODE-FAST) 1))
+         (samples (s/sort-i64s (update-samples sess edit 11 nil)))
+         (fast (nth 5 samples)))
+    (progn
+      (print (cat "10,000-LOC / 204-function app: cold " (str cold) " ns, median edit " (str fast) " ns"))
+      (require "single function edit under 2 ms" (< fast 2000000))
+      (require "single function edit at least 15x faster" (>= cold (* 15 fast))))))
+
+;; C oracle: verify both binaries and compare committed AMBP frames from the same viewport trace.
+(def- vm-driver () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"am_runtime.h\"\n"
+    "static void require(int ok, const char *what) {\n"
+    "  if (!ok) { fprintf(stderr, \"%s\\n\", what); exit(1); }\n"
+    "}\n"
+    "static AmApp *load(const char *prefix, const char *suffix, uint32_t profile) {\n"
+    "  char path[4096];\n"
+    "  int n = snprintf(path, sizeof(path), \"%s.%s\", prefix, suffix);\n"
+    "  require(n > 0 && (size_t)n < sizeof(path), \"path length\");\n"
+    "  FILE *f = fopen(path, \"rb\");\n"
+    "  require(f != NULL, path);\n"
+    "  uint8_t *b = malloc(4194304);\n"
+    "  require(b != NULL, \"allocate bytecode buffer\");\n"
+    "  size_t len = fread(b, 1, 4194304, f);\n"
+    "  require(!ferror(f) && fclose(f) == 0, \"read bytecode\");\n"
+    "  AmApp *app = am_app_create_with_config_profile(profile, UINT32_MAX, &AM_SLAB_MAX);\n"
+    "  AmBcView view;\n"
+    "  require(app != NULL, \"allocate app\");\n"
+    "  int rc = profile == AM_PROFILE_LEGACY_V1 ? am_bc_verify(b, len, UINT32_MAX, app->verify_scratch, &view)\n"
+    "    : am_bc_verify_profile(profile, b, len, UINT32_MAX, app->verify_scratch, &view);\n"
+    "  if (rc != AM_OK) fprintf(stderr, \"verify rc=%d: \", rc);\n"
+    "  require(rc == AM_OK, path);\n"
+    "  rc = am_app_load_bytecode(app, b, len);\n"
+    "  if (rc != AM_OK) fprintf(stderr, \"load rc=%d: \", rc);\n"
+    "  require(rc == AM_OK, path);\n"
+    "  free(b); return app;\n"
+    "}\n"
+    "static int measure(AmApp *app, AmPatchEnvelope *patch, AmMeasureEnvelope *m) {\n"
+    "  uint8_t reply[AM_AMMR_HDR_SIZE + 12 * AM_MAX_MEASURE_BATCH];\n"
+    "  uint32_t count = am_rd_u32(m->ammq_bytes + 20);\n"
+    "  require(count <= AM_MAX_MEASURE_BATCH, \"measure count\");\n"
+    "  require(am_ammr_write_header(reply, sizeof(reply), m->round, m->pending_token,\n"
+    "            m->measure_env_gen, count) == AM_AMMR_HDR_SIZE, \"measure header\");\n"
+    "  size_t pos = AM_AMMQ_HDR_SIZE;\n"
+    "  for (uint32_t i = 0; i < count; ++i) {\n"
+    "    const uint8_t *req = m->ammq_bytes + pos;\n"
+    "    uint8_t *row = reply + AM_AMMR_HDR_SIZE + 12 * i;\n"
+    "    uint16_t text_len = am_rd_u16(req + 18);\n"
+    "    int32_t size = am_rd_i32(req + 8);\n"
+    "    am_wr_u32(row, am_rd_u32(req));\n"
+    "    am_wr_i32(row + 4, (int32_t)((int64_t)text_len * size / 2));\n"
+    "    am_wr_i32(row + 8, size * 5 / 4); pos += 20 + text_len;\n"
+    "  }\n"
+    "  require(pos == m->ammq_len, \"measure extent\");\n"
+    "  return am_app_provide_measures(app, m->pending_token, reply, AM_AMMR_HDR_SIZE + 12 * count, patch, m);\n"
+    "}\n"
+    "static AmPatchEnvelope step(AmApp *app, uint32_t turn, uint32_t target) {\n"
+    "  uint8_t ev[AM_AMEV_HDR_SIZE + 2 * AM_AMEV_REC_HDR_SIZE];\n"
+    "  uint32_t epoch = am_app_committed_view_epoch(app);\n"
+    "  bool pair = !target && app->profile == AM_PROFILE_UI_V1;\n"
+    "  int hdr = am_amev_write_header(ev, sizeof(ev), 0, epoch, am_app_committed_frame_seq(app), pair ? 2 : 1);\n"
+    "  require(hdr == AM_AMEV_HDR_SIZE, \"event header\");\n"
+    "  AmEvRec r = {0};\n"
+    "  if (target) {\n"
+    "    r.kind = AM_EV_TAP; r.target_node_id = target; r.handler_id = 1; r.arg3 = (int32_t)epoch;\n"
+    "  } else {\n"
+    "    r.kind = AM_EV_VIEWPORT; r.arg0 = 16; r.arg1 = (int32_t)(320 + 24 * turn) * 16;\n"
+    "    r.arg2 = 640 * 16; r.aux_seq = turn + 1;\n"
+    "  }\n"
+    "  int bytes = am_amev_write_record(ev + hdr, sizeof(ev) - (size_t)hdr, &r);\n"
+    "  require(bytes == AM_AMEV_REC_HDR_SIZE, \"event record\");\n"
+    "  if (pair) {\n"
+    "    AmEvRec insets = {0}; insets.kind = AM_EV_INSETS; insets.aux_seq = r.aux_seq;\n"
+    "    int extra = am_amev_write_record(ev + hdr + bytes, sizeof(ev) - (size_t)(hdr + bytes), &insets);\n"
+    "    require(extra == AM_AMEV_REC_HDR_SIZE, \"insets record\"); bytes += extra;\n"
+    "  }\n"
+    "  AmPatchEnvelope patch; AmMeasureEnvelope m;\n"
+    "  int rc = am_app_step(app, ev, (size_t)(hdr + bytes), &patch, &m);\n"
+    "  for (int round = 0; rc == AM_STATUS_MEASURE_PENDING && round < 16; ++round)\n"
+    "    rc = measure(app, &patch, &m);\n"
+    "  if (rc != AM_STATUS_PATCH_PENDING) fprintf(stderr, \"am_app_step status %d\\n\", rc);\n"
+    "  require(rc == AM_STATUS_PATCH_PENDING, \"expected an AMBP frame\");\n"
+    "  return patch;\n"
+    "}\n"
+    "static uint32_t button(const AmPatchEnvelope *p) {\n"
+    "  size_t pos = AM_AMBP_HDR_SIZE; uint32_t ops = 0, id = 0, epoch, seq; uint16_t flags;\n"
+    "  require(am_ambp_parse_header(p->patch_bytes, p->patch_len, &flags, &epoch, &seq, &ops) == AM_OK, \"AMBP header\");\n"
+    "  for (uint32_t i = 0; i < ops; ++i) {\n"
+    "    AmBpOp op;\n"
+    "    require(am_ambp_next_op(p->patch_bytes, p->patch_len, &pos, &op) == AM_OK, \"AMBP op\");\n"
+    "    if (op.op == AM_BP_BIND_EVENT && op.a == AM_EV_TAP && op.b == 1) id = op.node_id;\n"
+    "  }\n"
+    "  require(id != 0, \"counter button\"); return id;\n"
+    "}\n"
+    "int main(int argc, char **argv) {\n"
+    "  for (int i = 1; i < argc; ++i) {\n"
+    "    const char *name = strrchr(argv[i], '/');\n"
+    "    int counter = name && strncmp(name + 1, \"counter-\", 8) == 0;\n"
+    "    uint32_t profile = name && strncmp(name + 1, \"alienpic-\", 9) == 0 ? AM_PROFILE_UI_V1 : AM_PROFILE_LEGACY_V1;\n"
+    "    AmApp *a = load(argv[i], \"inc\", profile), *b = load(argv[i], \"cold\", profile);\n"
+    "    uint32_t target = 0;\n"
+    "    for (uint32_t turn = 0; turn < 3; ++turn) {\n"
+    "      AmPatchEnvelope x = step(a, turn, target), y = step(b, turn, target);\n"
+    "      require(x.patch_len == y.patch_len && memcmp(x.patch_bytes, y.patch_bytes, x.patch_len) == 0, argv[i]);\n"
+    "      if (counter && !turn) target = button(&x);\n"
+    "      require(am_app_commit(a, x.pending_token) == AM_OK && am_app_commit(b, y.pending_token) == AM_OK, \"commit frame\");\n"
+    "    }\n"
+    "    am_app_destroy(a); am_app_destroy(b);\n"
+    "  }\n"
+    "  puts(\"[PASS] C verification and byte-identical incremental/cold AMBP frames\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Build and run the C oracle in the script's own scratch directory.
+(def- run-vm-tests ((dir str) (pairs (list str)) (cc str)) -> i64 (!io !fs !exec)
+  (let* ((driver (cat dir "/parity.c"))
+         (bin (cat dir "/parity"))
+         (_ (write-file driver (vm-driver)))
+         (compile (sh/exec-cmd
+                    (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" driver
+                      "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+                      "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "-o" bin) "")))
+    (progn
+      (require (at compile 2) (= (at compile 0) 0))
+      (let ((run (sh/exec-cmd (cons bin pairs) "")))
+        (require (at run 2) (= (at run 0) 0))
+        (print (at run 1))
+        0))))
+
+;; Optionally run C verifier + AMBP frame parity; pure compiler checks need no C toolchain.
+(def- vm-tests ((dir str) (pairs (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (sh/sys-which "cc")))
+    (if (null cc)
+      (progn (print "[SKIP] incremental C AMBC and AMBP parity: cc not found") 0)
+      (run-vm-tests dir pairs cc))))
+
+;; Run the scripted coverage with private scratch artifacts.
+(def- run-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (progn
+    (test-split)
+    (test-fallback)
+    (test-pool-reuse)
+    (test-compaction)
+    (test-scaling)
+    (let ((pairs (append
+                   (app-edits dir "examples/touch/counter.aln" "counter" 3
+                     "37156bbfa7282a27dc4609f5cf3b9f1b4d1d9408f141c8aaabe8e3502017630d"
+                     "(make-State 0)" "(make-State 1)" "\"Count: \"")
+                   (append
+                     (app-edits dir "examples/touch/pulse_feed.aln" "pulse" 4
+                       "dc81d6854612bf0f466ab00a326092ddbd39959104659351e6512c152650f942"
+                       "(make-State 10000)" "(make-State 9999)" "\"Pulse \"")
+                     (app-edits dir "examples/alienpic/alienpic.aln" "alienpic" 42
+                       "aaf9955da91ec9188345928dbb6db0f9d877f7f47250afd290c6a0ab8e88c479"
+                       "(vec -1 256 0 0 256" "(vec -1 257 0 0 256" "\"Europa\"")))))
+      (print "[PASS] Incremental compiler, AMDP wire, and scaling")
+      (vm-tests dir pairs))))
+
+;; Translate a failure into a nonzero script status; the runner keeps child diagnostics.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "touch-inc" run-tests))
