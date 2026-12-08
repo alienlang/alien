@@ -16,8 +16,12 @@
 ;;;      structurally invalid blobs).
 
 (import result :as res)
+(import os_hal_types :as ht)
+(import os_hal_core :as hc)
 (import os_hal_fdt :as fdt)
 (import os_hal_acpi :as acpi)
+(import os_hal_gic :as gic)
+(import os_hal_psci :as psci)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Binary builder, hex, SHA-256 & assertion helpers
@@ -1360,10 +1364,491 @@
          "r2-O-L2: DMAR SATC scopes, include-all scopes/order, dup DRHD base, size align & RMRR overlap")))
 
 ;; ---------------------------------------------------------------------------
-;; 10. Entrypoint
+;; 10. Arm64 GICv3, Generic Timer & PSCI deterministic model & fuzz tests
 ;; ---------------------------------------------------------------------------
 
-;; Run all ahal-5 firmware-table parser tests and exit non-zero on any failure.
+;; Extract the last MmioRd or FwCall op from a BusOp list, or nil.
+(def- last-read-op ((ops (list ht/BusOp))) -> (? ht/BusOp)
+  (if (null ops)
+    nil
+    (let ((tail (last-read-op (cdr ops))))
+      (if (not (null tail))
+        tail
+        (match (car ops)
+          ((ht/MmioRd _ _ _ _) (car ops))
+          ((ht/FwCall _ _ _ _ _ _) (car ops))
+          (_ nil))))))
+
+;; True iff every op in ops is valid and any done outcome is valid.
+(def- step-valid-p ((sp ht/DrvStep)) -> bool
+  (and (ht/bus-ops-valid-p (ht/drvstep-ops sp))
+       (or (not (ht/drvstep-done sp)) (hc/hal-outcome-valid-p (ht/drvstep-out sp)))))
+
+;; Run gicd-init-step against a deterministic MMIO model with configurable RWP busy counts and readback drop.
+(def- run-gicd-init-model ((typer i64) (init-ctlr i64) (rwp1 i64) (rwp2 i64) (rwp3 i64)
+                           (drop-en bool) (max-polls i64)) -> (pair bool ht/DevOutcome)
+  (gicd-init-loop (gic/gicd-init-begin max-polls) (ht/EvStart) typer init-ctlr
+                  rwp1 rwp2 rwp3 drop-en 0 t))
+
+;; Loop driving gicd-init-step through simulated GICD_TYPER and GICD_CTLR reads/writes.
+(def- gicd-init-loop ((st ht/DrvState) (ev ht/DevEvent) (typer i64) (ctlr i64)
+                      (rwp1 i64) (rwp2 i64) (rwp3 i64) (drop-en bool) (steps i64) (all-ok bool))
+    -> (pair bool ht/DevOutcome)
+  (if (fx> steps 200)
+    (cons nil (hc/hal-err 1 "ERR_DEV_TIMEOUT" 99))
+    (let* ((sp (gic/gicd-init-step st ev))
+           (ok-now (and all-ok (step-valid-p sp))))
+      (if (ht/drvstep-done sp)
+        (cons ok-now (ht/drvstep-out sp))
+        (let* ((nctlr (gicd-apply-wr (ht/drvstep-ops sp) ctlr drop-en))
+               (rop (last-read-op (ht/drvstep-ops sp))))
+          (match rop
+            ((ht/MmioRd _w off _wd rd-id)
+             (cond
+               ((fx= off (gic/GICD-TYPER))
+                (gicd-init-loop (ht/drvstep-state sp) (ht/EvRead rd-id typer 0) typer nctlr
+                                rwp1 rwp2 rwp3 drop-en (fx+ steps 1) ok-now))
+               ((fx= rd-id 3)
+                (let ((v (if (fx> rwp1 0) (fxor nctlr (gic/GICD-CTLR-RWP)) nctlr)))
+                  (gicd-init-loop (ht/drvstep-state sp) (ht/EvRead rd-id v 0) typer nctlr
+                                  (if (fx> rwp1 0) (fx- rwp1 1) 0) rwp2 rwp3 drop-en (fx+ steps 1) ok-now)))
+               ((fx= rd-id 4)
+                (let ((v (if (fx> rwp2 0) (fxor nctlr (gic/GICD-CTLR-RWP)) nctlr)))
+                  (gicd-init-loop (ht/drvstep-state sp) (ht/EvRead rd-id v 0) typer nctlr
+                                  rwp1 (if (fx> rwp2 0) (fx- rwp2 1) 0) rwp3 drop-en (fx+ steps 1) ok-now)))
+               ((fx= rd-id 5)
+                (let ((v (if (fx> rwp3 0) (fxor nctlr (gic/GICD-CTLR-RWP)) nctlr)))
+                  (gicd-init-loop (ht/drvstep-state sp) (ht/EvRead rd-id v 0) typer nctlr
+                                  rwp1 rwp2 (if (fx> rwp3 0) (fx- rwp3 1) 0) drop-en (fx+ steps 1) ok-now)))
+               (t (gicd-init-loop (ht/drvstep-state sp) (ht/EvRead rd-id nctlr 0) typer nctlr
+                                  rwp1 rwp2 rwp3 drop-en (fx+ steps 1) ok-now))))
+            (_ (cons nil (hc/hal-err 1 "ERR_STATE" 0)))))))))
+
+;; Apply GICD_CTLR writes in ops to the simulated register value.
+(def- gicd-apply-wr ((ops (list ht/BusOp)) (ctlr i64) (drop-en bool)) -> i64
+  (if (null ops)
+    ctlr
+    (let ((nxt (match (car ops)
+                 ((ht/MmioWr _w off _wd lo _hi)
+                  (if (fx= off (gic/GICD-CTLR))
+                    (if drop-en (fxand lo (fxxor 4294967295 (gic/GICD-CTLR-ENABLE-GRP1NS))) lo)
+                    ctlr))
+                 (_ ctlr))))
+      (gicd-apply-wr (cdr ops) nxt drop-en))))
+
+;; Apply MMIO register writes from ops into a simulated (offset -> (lo, hi)) map.
+(def- mmio-apply-ops ((ops (list ht/BusOp)) (regs (map i64 (pair i64 i64)))) -> (map i64 (pair i64 i64))
+  (if (null ops)
+    regs
+    (let ((nr (match (car ops)
+                ((ht/MmioWr _w off _wd lo hi) (put regs off (cons lo hi)))
+                (_ regs))))
+      (mmio-apply-ops (cdr ops) nr))))
+
+;; Run gicd-spi-cfg-step against a register map model with configurable RWP busy counts.
+(def- run-spi-cfg-model ((st ht/DrvState) (regs (map i64 (pair i64 i64))) (rwp-dis i64) (rwp-en i64))
+    -> (pair (pair bool ht/DevOutcome) (map i64 (pair i64 i64)))
+  (spi-cfg-loop st (ht/EvStart) regs rwp-dis rwp-en 0 t))
+
+;; Loop driving gicd-spi-cfg-step through simulated distributor registers.
+(def- spi-cfg-loop ((st ht/DrvState) (ev ht/DevEvent) (regs (map i64 (pair i64 i64)))
+                    (rwp-dis i64) (rwp-en i64) (steps i64) (all-ok bool))
+    -> (pair (pair bool ht/DevOutcome) (map i64 (pair i64 i64)))
+  (if (fx> steps 200)
+    (cons (cons nil (hc/hal-err 1 "ERR_DEV_TIMEOUT" 99)) regs)
+    (let* ((sp (gic/gicd-spi-cfg-step st ev))
+           (ok-now (and all-ok (step-valid-p sp)))
+           (nregs (mmio-apply-ops (ht/drvstep-ops sp) regs)))
+      (if (ht/drvstep-done sp)
+        (cons (cons ok-now (ht/drvstep-out sp)) nregs)
+        (match (last-read-op (ht/drvstep-ops sp))
+          ((ht/MmioRd _w off _wd rd-id)
+           (let ((cur (if (has nregs off) (get nregs off) (cons 0 0))))
+             (cond
+               ((fx= rd-id 10)
+                (let ((v (if (fx> rwp-dis 0) (gic/GICD-CTLR-RWP) 0)))
+                  (spi-cfg-loop (ht/drvstep-state sp) (ht/EvRead rd-id v 0) nregs
+                                (if (fx> rwp-dis 0) (fx- rwp-dis 1) 0) rwp-en (fx+ steps 1) ok-now)))
+               ((fx= rd-id 18)
+                (let ((v (if (fx> rwp-en 0) (gic/GICD-CTLR-RWP) 0)))
+                  (spi-cfg-loop (ht/drvstep-state sp) (ht/EvRead rd-id v 0) nregs
+                                rwp-dis (if (fx> rwp-en 0) (fx- rwp-en 1) 0) (fx+ steps 1) ok-now)))
+               (t (spi-cfg-loop (ht/drvstep-state sp) (ht/EvRead rd-id (car cur) (cdr cur)) nregs
+                                rwp-dis rwp-en (fx+ steps 1) ok-now)))))
+          (_ (cons (cons nil (hc/hal-err 1 "ERR_STATE" 0)) nregs)))))))
+
+;; Verify GICv3 Distributor init, RWP timeouts, register table, SPI config and host-side quarantine stop.
+(def- test-gic-distributor ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((tbl (gic/gic-reg-table))
+         (s1 (chk st (and (fx>= (len tbl) 20)
+                          (fx= (gic/gic-max-spi-from-typer 0) 31)
+                          (fx= (gic/gic-max-spi-from-typer 1) 63)
+                          (fx= (gic/gic-max-spi-from-typer 3) 127)
+                          (fx= (gic/gic-max-spi-from-typer 31) 1019)
+                          (not (gic/gic-spi-valid-p 31 127))
+                          (not (gic/gic-spi-valid-p 128 127))
+                          (not (gic/gic-spi-valid-p 1020 1019))
+                          (not (gic/gic-spi-valid-p 32 31))
+                          (gic/gic-spi-valid-p 32 127)
+                          (gic/gic-spi-valid-p 1019 1019))
+                  "gic-dist: reg table & TYPER ITLinesNumber SPI bounds"))
+         (r-ok (run-gicd-init-model 3 3 2 1 1 nil 8))
+         (r-to1 (run-gicd-init-model 3 3 5 0 0 nil 2))
+         (r-to2 (run-gicd-init-model 3 3 0 5 0 nil 2))
+         (r-to3 (run-gicd-init-model 3 3 0 0 5 nil 2))
+         (r-drop (run-gicd-init-model 3 3 0 0 0 t 4))
+         (s2 (chk s1 (and (car r-ok)
+                          (fx= (ht/dev-outcome-tag (cdr r-ok)) 0)
+                          (match (ht/dev-outcome-value (cdr r-ok)) ((ht/DvInt x) (fx= x 127)) (_ nil))
+                          (car r-to1) (equal (ht/dev-outcome-token (cdr r-to1)) "ERR_DEV_TIMEOUT")
+                          (fx= (ht/dev-outcome-diag (cdr r-to1)) 1)
+                          (car r-to2) (equal (ht/dev-outcome-token (cdr r-to2)) "ERR_DEV_TIMEOUT")
+                          (fx= (ht/dev-outcome-diag (cdr r-to2)) 2)
+                          (car r-to3) (equal (ht/dev-outcome-token (cdr r-to3)) "ERR_DEV_TIMEOUT")
+                          (fx= (ht/dev-outcome-diag (cdr r-to3)) 3)
+                          (car r-drop) (equal (ht/dev-outcome-token (cdr r-drop)) "ERR_DEV_FAULT"))
+                  "gic-dist: init sequence, RWP polling/timeouts & readback fault"))
+         ;; SPI 33 config preserving neighbor bytes in IPRIORITYR and neighbor fields in ICFGR
+         (seed-regs (put (put (put (map)
+                                (fx+ (gic/GICD-IGROUPR) 4) (cons 1 0))
+                              (fx+ (gic/GICD-IPRIORITYR) 32) (cons 287454020 0))
+                         (fx+ (gic/GICD-ICFGR) 8) (cons 12 0)))
+         (sp33 (run-spi-cfg-model (gic/gicd-spi-cfg-begin 33 127 160 2 1 2 3 4 1 8) seed-regs 1 1))
+         (m33 (cdr sp33))
+         (prio-w (car (get m33 (fx+ (gic/GICD-IPRIORITYR) 32))))
+         (cfg-w (car (get m33 (fx+ (gic/GICD-ICFGR) 8))))
+         (rtr-p (get m33 (fx+ (gic/GICD-IROUTER) (fx* 8 33))))
+         (en-w (car (get m33 (fx+ (gic/GICD-ISENABLER) 4))))
+         ;; Invalid SPIs and illegal trigger encoding (1 and 3) refused immediately
+         (sp-bad1 (gic/gicd-spi-cfg-step (gic/gicd-spi-cfg-begin 31 127 128 0 0 0 0 0 1 4) (ht/EvStart)))
+         (sp-bad2 (gic/gicd-spi-cfg-step (gic/gicd-spi-cfg-begin 128 127 128 0 0 0 0 0 1 4) (ht/EvStart)))
+         (sp-bad3 (gic/gicd-spi-cfg-step (gic/gicd-spi-cfg-begin 1020 1019 128 0 0 0 0 0 1 4) (ht/EvStart)))
+         (sp-bad4 (gic/gicd-spi-cfg-step (gic/gicd-spi-cfg-begin 33 127 128 1 0 0 0 0 1 4) (ht/EvStart)))
+         (sp-bad5 (gic/gicd-spi-cfg-step (gic/gicd-spi-cfg-begin 33 127 128 3 0 0 0 0 1 4) (ht/EvStart)))
+         (q-ok (gic/gic-quarantine-stop-spis (list 33 64 127) 127))
+         (q-bad (gic/gic-quarantine-stop-spis (list 33 128) 127))
+         (s3 (chk s2 (and (car (car sp33))
+                          (fx= (ht/dev-outcome-tag (cdr (car sp33))) 0)
+                          ;; Neighbor bytes 0x11, 0x33, 0x44 preserved; byte 1 updated to 0xA0 (160)
+                          (fx= prio-w 287481924)
+                          ;; Neighbor ICFGR bits [3:2]=0b11 preserved, SPI 33 bits [3:2] -> wait: 33%16=1 -> bits [3:2]=2
+                          (fx= (fxand cfg-w 12) 8)
+                          (fx= (car rtr-p) (gic/gic-irouter-lo 2 3 4))
+                          (fx= (cdr rtr-p) 1)
+                          (fx= en-w 2)
+                          (ht/drvstep-done sp-bad1) (equal (ht/dev-outcome-token (ht/drvstep-out sp-bad1)) "ERR_ARG")
+                          (ht/drvstep-done sp-bad2) (equal (ht/dev-outcome-token (ht/drvstep-out sp-bad2)) "ERR_ARG")
+                          (ht/drvstep-done sp-bad3) (equal (ht/dev-outcome-token (ht/drvstep-out sp-bad3)) "ERR_ARG")
+                          (ht/drvstep-done sp-bad4) (equal (ht/dev-outcome-token (ht/drvstep-out sp-bad4)) "ERR_ARG")
+                          (ht/drvstep-done sp-bad5) (equal (ht/dev-outcome-token (ht/drvstep-out sp-bad5)) "ERR_ARG")
+                          (match q-ok ((res/Ok ops) (and (ht/bus-ops-valid-p ops) (fx= (length ops) 7))) (_ nil))
+                          (res/err-p q-bad))
+                  "gic-dist: SPI config neighbor preservation, IROUTER64, illegal trig & quarantine stop")))
+    s3))
+
+;; Run gicr-find-wake-step against a simulated map of GICR_TYPER offsets and WAKER busy polls.
+(def- run-gicr-wake-model ((target-aff i64) (fw-stride i64) (max-frames i64) (max-polls i64)
+                           (typers (map i64 (pair i64 i64))) (asleep-polls i64))
+    -> (pair bool ht/DevOutcome)
+  (gicr-wake-loop (gic/gicr-find-wake-begin target-aff fw-stride max-frames max-polls)
+                  (ht/EvStart) typers asleep-polls 0 t))
+
+;; Loop driving gicr-find-wake-step through simulated redistributor frames and GICR_WAKER.
+(def- gicr-wake-loop ((st ht/DrvState) (ev ht/DevEvent) (typers (map i64 (pair i64 i64)))
+                      (asleep-polls i64) (steps i64) (all-ok bool)) -> (pair bool ht/DevOutcome)
+  (if (fx> steps 200)
+    (cons nil (hc/hal-err 1 "ERR_DEV_TIMEOUT" 99))
+    (let* ((sp (gic/gicr-find-wake-step st ev))
+           (ok-now (and all-ok (step-valid-p sp))))
+      (if (ht/drvstep-done sp)
+        (cons ok-now (ht/drvstep-out sp))
+        (match (last-read-op (ht/drvstep-ops sp))
+          ((ht/MmioRd _w off _wd rd-id)
+           (cond
+             ((fx= rd-id 20)
+              (let ((tp (if (has typers off) (get typers off) (cons (gic/GICR-TYPER-LAST) 0))))
+                (gicr-wake-loop (ht/drvstep-state sp) (ht/EvRead rd-id (car tp) (cdr tp))
+                                typers asleep-polls (fx+ steps 1) ok-now)))
+             ((fx= rd-id 21)
+              (gicr-wake-loop (ht/drvstep-state sp) (ht/EvRead rd-id 6 0)
+                              typers asleep-polls (fx+ steps 1) ok-now))
+             ((fx= rd-id 22)
+              (let ((v (if (fx> asleep-polls 0) (gic/GICR-WAKER-CHILDREN-ASLEEP) 0)))
+                (gicr-wake-loop (ht/drvstep-state sp) (ht/EvRead rd-id v 0)
+                                typers (if (fx> asleep-polls 0) (fx- asleep-polls 1) 0)
+                                (fx+ steps 1) ok-now)))
+             (t (cons nil (hc/hal-err 1 "ERR_STATE" rd-id)))))
+          (_ (cons nil (hc/hal-err 1 "ERR_STATE" 0))))))))
+
+;; Run gicr-sgi-ppi-cfg-step against a register map model with configurable RWP busy counts.
+(def- run-sgi-ppi-model ((st ht/DrvState) (regs (map i64 (pair i64 i64))) (rwp1 i64) (rwp2 i64))
+    -> (pair (pair bool ht/DevOutcome) (map i64 (pair i64 i64)))
+  (sgi-ppi-loop st (ht/EvStart) regs rwp1 rwp2 0 t))
+
+;; Loop driving gicr-sgi-ppi-cfg-step through simulated SGI_base registers.
+(def- sgi-ppi-loop ((st ht/DrvState) (ev ht/DevEvent) (regs (map i64 (pair i64 i64)))
+                    (rwp1 i64) (rwp2 i64) (steps i64) (all-ok bool))
+    -> (pair (pair bool ht/DevOutcome) (map i64 (pair i64 i64)))
+  (if (fx> steps 200)
+    (cons (cons nil (hc/hal-err 1 "ERR_DEV_TIMEOUT" 99)) regs)
+    (let* ((sp (gic/gicr-sgi-ppi-cfg-step st ev))
+           (ok-now (and all-ok (step-valid-p sp)))
+           (nregs (mmio-apply-ops (ht/drvstep-ops sp) regs)))
+      (if (ht/drvstep-done sp)
+        (cons (cons ok-now (ht/drvstep-out sp)) nregs)
+        (match (last-read-op (ht/drvstep-ops sp))
+          ((ht/MmioRd _w off _wd rd-id)
+           (let ((cur (if (has nregs off) (get nregs off) (cons 0 0))))
+             (cond
+               ((fx= rd-id 30)
+                (let ((v (if (fx> rwp1 0) (gic/GICR-CTLR-RWP) 0)))
+                  (sgi-ppi-loop (ht/drvstep-state sp) (ht/EvRead rd-id v 0) nregs
+                                (if (fx> rwp1 0) (fx- rwp1 1) 0) rwp2 (fx+ steps 1) ok-now)))
+               ((fx= rd-id 37)
+                (let ((v (if (fx> rwp2 0) (gic/GICR-CTLR-RWP) 0)))
+                  (sgi-ppi-loop (ht/drvstep-state sp) (ht/EvRead rd-id v 0) nregs
+                                rwp1 (if (fx> rwp2 0) (fx- rwp2 1) 0) (fx+ steps 1) ok-now)))
+               (t (sgi-ppi-loop (ht/drvstep-state sp) (ht/EvRead rd-id (car cur) (cdr cur)) nregs
+                                rwp1 rwp2 (fx+ steps 1) ok-now)))))
+          (_ (cons (cons nil (hc/hal-err 1 "ERR_STATE" 0)) nregs)))))))
+
+;; Verify GICv3 Redistributor stride (128K/256K VLPIS/firmware), Last, WAKER timeout, SGI/PPI,
+;; CPU interface, special INTIDs 1020..1023, storm masking and Generic Timer policy.
+(def- test-gic-redist-cpu-timer ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((aff0 (gic/gic-mpidr-aff 0 0))
+         (aff1 (gic/gic-mpidr-aff 1 0))
+         (aff2 (gic/gic-mpidr-aff 258 1))
+         ;; 128 KiB stride table (VLPIS = 0)
+         (t128 (put (put (put (map) 8 (cons 0 aff0))
+                         (fx+ 131072 8) (cons 0 aff1))
+                    (fx+ 262144 8) (cons (gic/GICR-TYPER-LAST) aff2)))
+         ;; 256 KiB stride table (VLPIS = 1)
+         (t256 (put (put (map) 8 (cons (gic/GICR-TYPER-VLPIS) aff0))
+                    (fx+ 262144 8) (cons (fxor (gic/GICR-TYPER-VLPIS) (gic/GICR-TYPER-LAST)) aff2)))
+         (w128 (run-gicr-wake-model aff2 0 8 4 t128 2))
+         (w256 (run-gicr-wake-model aff2 0 8 4 t256 1))
+         (w-fw (run-gicr-wake-model aff2 262144 8 4 t256 0))
+         (w-miss (run-gicr-wake-model (gic/gic-aff-pack 9 9 9 9) 0 8 4 t128 0))
+         (w-to (run-gicr-wake-model aff0 0 8 2 t128 5))
+         (s1 (chk st (and (car w128) (fx= (ht/dev-outcome-tag (cdr w128)) 0)
+                          (match (ht/dev-outcome-value (cdr w128)) ((ht/DvInt x) (fx= x 262144)) (_ nil))
+                          (car w256) (fx= (ht/dev-outcome-tag (cdr w256)) 0)
+                          (match (ht/dev-outcome-value (cdr w256)) ((ht/DvInt x) (fx= x 262144)) (_ nil))
+                          (car w-fw) (fx= (ht/dev-outcome-tag (cdr w-fw)) 0)
+                          (car w-miss) (equal (ht/dev-outcome-token (cdr w-miss)) "ERR_DEV_FAULT")
+                          (car w-to) (equal (ht/dev-outcome-token (cdr w-to)) "ERR_DEV_TIMEOUT"))
+                  "gic-redist: 128K/256K VLPIS/fw stride, Last stop & WAKER wakeup/timeout"))
+         ;; Configure PPI 27 (Generic Timer) at frame-off 131072 and SGI 3
+         (ppi27 (run-sgi-ppi-model (gic/gicr-sgi-ppi-cfg-begin 131072 (gic/ARM-TIMER-INTID) 128 0 1 8)
+                                   (map) 1 1))
+         (sgi3 (run-sgi-ppi-model (gic/gicr-sgi-ppi-cfg-begin 131072 3 64 2 1 8) (map) 0 0))
+         (sgi-bad (gic/gicr-sgi-ppi-cfg-step (gic/gicr-sgi-ppi-cfg-begin 131072 3 64 0 1 8) (ht/EvStart)))
+         (s2 (chk s1 (and (car (car ppi27)) (fx= (ht/dev-outcome-tag (cdr (car ppi27))) 0)
+                          (car (car sgi3)) (fx= (ht/dev-outcome-tag (cdr (car sgi3))) 0)
+                          (ht/drvstep-done sgi-bad)
+                          (equal (ht/dev-outcome-token (ht/drvstep-out sgi-bad)) "ERR_ARG"))
+                  "gic-redist: SGI/PPI config with GICR_CTLR.RWP waits & SGI level refusal"))
+         ;; CPU interface & special INTIDs 1020..1023 never EOIed / never device interrupts
+         (cfg (gic/gic-cpu-init-cfg))
+         (sp1020 (gic/gic-classify-iar 1020 127))
+         (sp1021 (gic/gic-classify-iar 1021 127))
+         (sp1022 (gic/gic-classify-iar 1022 127))
+         (sp1023 (gic/gic-classify-iar 1023 127))
+         (cl-spi (gic/gic-classify-iar 40 127))
+         (cl-oob (gic/gic-classify-iar 128 127))
+         ;; Storm accounting (limit = 2 per ms) + level-triggered mask-until-ack
+         (st0 (res/result-unwrap-or (gic/gic-storm-init 2) (gic/make-gicstormstate -1 0 2 nil)))
+         (a1 (gic/gic-ack-spi 40 127 1000 st0 t))
+         (a2 (gic/gic-ack-spi 40 127 1000 (car a1) nil))
+         (a3 (gic/gic-ack-spi 40 127 1000 (car a2) nil))
+         (a-spur (gic/gic-ack-spi 1023 127 1000 st0 t))
+         (s3 (chk s2 (and (gic/gic-cpu-cfg-valid-p cfg)
+                          (not (gic/gic-cpu-cfg-valid-p (gic/make-giccpucfg 0 240 0 0 1)))
+                          (fx= (gic/gicackresult-cls sp1020) (gic/IRQ-CLS-SPECIAL))
+                          (not (gic/gicackresult-should-eoi sp1020)) (not (gic/gicackresult-is-device sp1020))
+                          (not (gic/gicackresult-should-eoi sp1021)) (not (gic/gicackresult-should-eoi sp1022))
+                          (not (gic/gicackresult-should-eoi sp1023)) (not (gic/gicackresult-is-device sp1023))
+                          (fx= (gic/gicackresult-cls cl-spi) (gic/IRQ-CLS-SPI))
+                          (gic/gicackresult-should-eoi cl-spi) (gic/gicackresult-is-device cl-spi)
+                          (fx= (gic/gicackresult-cls cl-oob) (gic/IRQ-CLS-INVALID))
+                          (not (null (gic/gicackresult-mask-ops (cdr a1))))
+                          (not (gic/gicackresult-quarantine (cdr a1)))
+                          (null (gic/gicackresult-mask-ops (cdr a2)))
+                          (gic/gicackresult-quarantine (cdr a3))
+                          (not (null (gic/gicackresult-mask-ops (cdr a3))))
+                          (not (gic/gicackresult-should-eoi (cdr a-spur)))
+                          (null (gic/gicackresult-mask-ops (cdr a-spur))))
+                  "gic-cpu: ICC cfg, special 1020..1023 never EOIed, level mask & storm quarantine"))
+         ;; Arm64 Generic Timer (PPI 11 = INTID 27, CNTFRQ fallback, overflow-safe deadline, ClockSource)
+         (tf1 (gic/gic-timer-freq 24000000 0))
+         (tf2 (gic/gic-timer-freq 0 62500000))
+         (tf0 (gic/gic-timer-freq 0 0))
+         (dl1 (gic/gic-timer-deadline 1000 1000 24000000))
+         (dl-ov (gic/gic-timer-deadline 4503599627370400 1000 1099511627776))
+         (cs-ok (gic/gic-timer-clocksource 24000000 1 50 t))
+         (s4 (chk s3 (and (fx= (gic/ARM-TIMER-PPI) 11) (fx= (gic/ARM-TIMER-INTID) 27)
+                          (match tf1 ((res/Ok f) (fx= f 24000000)) (_ nil))
+                          (match tf2 ((res/Ok f) (fx= f 62500000)) (_ nil))
+                          (res/err-p tf0)
+                          (match dl1 ((res/Ok v) (fx= v 25000)) (_ nil))
+                          (res/err-p dl-ov)
+                          (fx= (gic/gic-timer-ctl-arm) 1) (fx= (gic/gic-timer-ctl-mask) 3)
+                          (fx= (gic/gic-timer-ctl-disable) 0) (gic/gic-timer-istatus-p 5)
+                          (res/ok-p cs-ok))
+                  "gic-timer: PPI 11/INTID 27, CNTFRQ fallback, overflow-safe deadline & ClockSource")))
+    s4))
+
+;; Drive psci-step for one single-FwCall operation returning raw-lo.
+(def- run-psci-single ((st ht/DrvState) (raw-lo i64)) -> (pair bool ht/DevOutcome)
+  (let* ((s1 (psci/psci-step st (ht/EvStart)))
+         (ok1 (step-valid-p s1)))
+    (if (ht/drvstep-done s1)
+      (cons ok1 (ht/drvstep-out s1))
+      (match (last-read-op (ht/drvstep-ops s1))
+        ((ht/FwCall _c _f _a _b _x rd-id)
+         (let ((s2 (psci/psci-step (ht/drvstep-state s1) (ht/EvRead rd-id raw-lo 0))))
+           (cons (and ok1 (step-valid-p s2) (ht/drvstep-done s2)) (ht/drvstep-out s2))))
+        (_ (cons nil (hc/hal-err 1 "ERR_STATE" 0)))))))
+
+;; Drive psci-cpu-on-begin through CPU_ON, AFFINITY_INFO polling and secondary entry ack.
+(def- run-psci-cpu-on ((conduit i64) (mpidr i64) (known-on i64) (max-polls i64)
+                       (cpu-on-ret i64) (aff-pending-n i64) (ack-ok bool)) -> (pair bool ht/DevOutcome)
+  (psci-cpu-on-loop (psci/psci-cpu-on-begin conduit mpidr 1073741824 42 known-on max-polls 50000)
+                    (ht/EvStart) mpidr cpu-on-ret aff-pending-n ack-ok 0 t))
+
+;; Loop driving CPU_ON -> AFFINITY_INFO -> secondary ack.
+(def- psci-cpu-on-loop ((st ht/DrvState) (ev ht/DevEvent) (mpidr i64) (cpu-on-ret i64)
+                        (aff-pending-n i64) (ack-ok bool) (steps i64) (all-ok bool)) -> (pair bool ht/DevOutcome)
+  (if (fx> steps 200)
+    (cons nil (hc/hal-err 1 "ERR_DEV_TIMEOUT" 99))
+    (let* ((sp (psci/psci-step st ev))
+           (ok-now (and all-ok (step-valid-p sp))))
+      (if (ht/drvstep-done sp)
+        (cons ok-now (ht/drvstep-out sp))
+        (match (last-read-op (ht/drvstep-ops sp))
+          ((ht/FwCall _c fid _a _b _x rd-id)
+           (if (fx= fid (psci/PSCI-FID-CPU-ON))
+             (psci-cpu-on-loop (ht/drvstep-state sp) (ht/EvRead rd-id (psci/psci-encode-ret cpu-on-ret) 0)
+                               mpidr cpu-on-ret aff-pending-n ack-ok (fx+ steps 1) ok-now)
+             (let ((st-val (if (fx> aff-pending-n 0) (psci/PSCI-AFF-ON-PENDING) (psci/PSCI-AFF-ON))))
+               (psci-cpu-on-loop (ht/drvstep-state sp) (ht/EvRead rd-id st-val 0) mpidr cpu-on-ret
+                                 (if (fx> aff-pending-n 0) (fx- aff-pending-n 1) 0)
+                                 ack-ok (fx+ steps 1) ok-now))))
+          (_ (let ((nev (if ack-ok (ht/EvComplete mpidr 0) (ht/EvTimeout (ht/WAIT-COMPLETION)))))
+               (psci-cpu-on-loop (ht/drvstep-state sp) nev mpidr cpu-on-ret
+                                 aff-pending-n ack-ok (fx+ steps 1) ok-now))))))))
+
+;; Verify PSCI conduits, version/features gating, CPU_ON lifecycle, SYSTEM_OFF/RESET fault-on-return,
+;; all error codes -1..-6 and PlatformOps wiring.
+(def- test-psci ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((s1 (chk st (and (match (psci/psci-conduit-from-method "hvc") ((res/Ok c) (fx= c (ht/FW-HVC))) (_ nil))
+                          (match (psci/psci-conduit-from-method "smc") ((res/Ok c) (fx= c (ht/FW-SMC))) (_ nil))
+                          (res/err-p (psci/psci-conduit-from-method "acpi"))
+                          (res/err-p (psci/psci-conduit-from-method ""))
+                          (not (psci/psci-version-ok-p (psci/psci-version-pack 0 1)))
+                          (psci/psci-version-ok-p (psci/psci-version-pack 0 2))
+                          (psci/psci-version-ok-p (psci/psci-version-pack 1 0))
+                          (not (psci/psci-supports-features-p (psci/psci-version-pack 0 2)))
+                          (psci/psci-supports-features-p (psci/psci-version-pack 1 0)))
+                  "psci: HVC/SMC conduits, 0.1 rejected, 0.2/1.0 version & FEATURES gating"))
+         (v01 (run-psci-single (psci/psci-version-begin (ht/FW-HVC)) (psci/psci-version-pack 0 1)))
+         (v02 (run-psci-single (psci/psci-version-begin (ht/FW-SMC)) (psci/psci-version-pack 0 2)))
+         (v10 (run-psci-single (psci/psci-version-begin (ht/FW-HVC)) (psci/psci-version-pack 1 0)))
+         (vneg (run-psci-single (psci/psci-version-begin (ht/FW-HVC)) (psci/psci-encode-ret -1)))
+         (f02 (psci/psci-step (psci/psci-features-begin (ht/FW-HVC) (psci/psci-version-pack 0 2)
+                                (psci/PSCI-FID-CPU-ON)) (ht/EvStart)))
+         (f10 (run-psci-single (psci/psci-features-begin (ht/FW-SMC) (psci/psci-version-pack 1 0)
+                                 (psci/PSCI-FID-CPU-ON)) 0))
+         (s2 (chk s1 (and (car v01) (equal (ht/dev-outcome-token (cdr v01)) "ERR_DEV_FAULT")
+                          (car v02) (fx= (ht/dev-outcome-tag (cdr v02)) 0)
+                          (car v10) (fx= (ht/dev-outcome-tag (cdr v10)) 0)
+                          (car vneg) (equal (ht/dev-outcome-token (cdr vneg)) "ERR_DEV_FAULT")
+                          (fx= (ht/dev-outcome-diag (cdr vneg)) -1)
+                          ;; PSCI 0.2 refuses PSCI_FEATURES without emitting any FwCall
+                          (ht/drvstep-done f02) (null (ht/drvstep-ops f02))
+                          (equal (ht/dev-outcome-token (ht/drvstep-out f02)) "ERR_DEV_FAULT")
+                          (fx= (ht/dev-outcome-diag (ht/drvstep-out f02)) -1)
+                          (car f10) (fx= (ht/dev-outcome-tag (cdr f10)) 0))
+                  "psci: PSCI_VERSION & PSCI_FEATURES transducers"))
+         ;; CPU_ON: SUCCESS, ON_PENDING + AFFINITY_INFO polls, AFFINITY_INFO timeout, secondary ack timeout, ALREADY_ON
+         (c-ok (run-psci-cpu-on (ht/FW-HVC) 1 0 8 0 0 t))
+         (c-pend (run-psci-cpu-on (ht/FW-SMC) 2 0 8 -5 2 t))
+         (c-affto (run-psci-cpu-on (ht/FW-HVC) 3 0 2 -5 5 t))
+         (c-ackto (run-psci-cpu-on (ht/FW-HVC) 4 0 8 0 0 nil))
+         (c-aon-u (run-psci-cpu-on (ht/FW-HVC) 5 0 8 -4 0 t))
+         (c-aon-k (run-psci-cpu-on (ht/FW-HVC) 6 1 8 -4 0 t))
+         (cpus0 (psci/psci-cpu-record-outcome (map) 1 (cdr c-ok)))
+         (cpus1 (psci/psci-cpu-record-outcome cpus0 4 (cdr c-ackto)))
+         (s3 (chk s2 (and (car c-ok) (fx= (ht/dev-outcome-tag (cdr c-ok)) 0)
+                          (car c-pend) (fx= (ht/dev-outcome-tag (cdr c-pend)) 0)
+                          (car c-affto) (equal (ht/dev-outcome-token (cdr c-affto)) "ERR_DEV_TIMEOUT")
+                          (car c-ackto) (equal (ht/dev-outcome-token (cdr c-ackto)) "ERR_DEV_TIMEOUT")
+                          (psci/psci-cpu-schedulable-p cpus1 1)
+                          (not (psci/psci-cpu-schedulable-p cpus1 4))
+                          (car c-aon-u) (equal (ht/dev-outcome-token (cdr c-aon-u)) "ERR_DEV_FAULT")
+                          (fx= (ht/dev-outcome-diag (cdr c-aon-u)) -4)
+                          (car c-aon-k) (fx= (ht/dev-outcome-tag (cdr c-aon-k)) 0))
+                  "psci: CPU_ON, ON_PENDING, AFFINITY_INFO, secondary ack timeout & ALREADY_ON"))
+         ;; SYSTEM_OFF / SYSTEM_RESET return-as-fault (even 0!) and all error codes -1..-6
+         (off0 (run-psci-single (psci/psci-system-off-begin (ht/FW-HVC)) 0))
+         (rst0 (run-psci-single (psci/psci-system-reset-begin (ht/FW-SMC)) 0))
+         (e1 (run-psci-single (psci/psci-system-reset-begin (ht/FW-HVC)) (psci/psci-encode-ret -1)))
+         (e2 (run-psci-single (psci/psci-system-reset-begin (ht/FW-HVC)) (psci/psci-encode-ret -2)))
+         (e3 (run-psci-single (psci/psci-system-reset-begin (ht/FW-HVC)) (psci/psci-encode-ret -3)))
+         (e4 (run-psci-single (psci/psci-system-reset-begin (ht/FW-HVC)) (psci/psci-encode-ret -4)))
+         (e5 (run-psci-single (psci/psci-system-reset-begin (ht/FW-HVC)) (psci/psci-encode-ret -5)))
+         (e6 (run-psci-single (psci/psci-system-reset-begin (ht/FW-HVC)) (psci/psci-encode-ret -6)))
+         (po-hvc (psci/psci-platform-ops (ht/FW-HVC) (psci/psci-version-pack 1 1) t 8))
+         (po-smc (psci/psci-platform-ops (ht/FW-SMC) (psci/psci-version-pack 0 2) nil 4))
+         (po-bad (psci/psci-platform-ops (ht/FW-HVC) (psci/psci-version-pack 0 1) t 4))
+         (s4 (chk s3 (and (car off0) (equal (ht/dev-outcome-token (cdr off0)) "ERR_DEV_FAULT")
+                          (fx= (ht/dev-outcome-diag (cdr off0)) 0)
+                          (car rst0) (equal (ht/dev-outcome-token (cdr rst0)) "ERR_DEV_FAULT")
+                          (fx= (ht/dev-outcome-diag (cdr rst0)) 0)
+                          (fx= (ht/dev-outcome-diag (cdr e1)) -1) (fx= (ht/dev-outcome-diag (cdr e2)) -2)
+                          (fx= (ht/dev-outcome-diag (cdr e3)) -3) (fx= (ht/dev-outcome-diag (cdr e4)) -4)
+                          (fx= (ht/dev-outcome-diag (cdr e5)) -5) (fx= (ht/dev-outcome-diag (cdr e6)) -6)
+                          (match po-hvc ((res/Ok p) (hc/hal-platform-ok-p p)) (_ nil))
+                          (match po-smc ((res/Ok p) (hc/hal-platform-ok-p p)) (_ nil))
+                          (res/err-p po-bad))
+                  "psci: SYSTEM_OFF/RESET return-as-fault, error codes -1..-6 & PlatformOps wiring")))
+    s4))
+
+;; Deterministic fuzz loop over GICv3 and PSCI pure transducers and helpers.
+(def- arm64-fuzz-loop ((seed i64) (i i64) (n i64) (ok bool)) -> bool
+  (if (or (fx>= i n) (not ok))
+    ok
+    (let* ((s1 (lcg seed)) (s2 (lcg s1)) (s3 (lcg s2)) (s4 (lcg s3))
+           (iar (fxand s1 2047))
+           (max-spi (fx+ 32 (fxmod s2 988)))
+           (cl (gic/gic-classify-iar iar max-spi))
+           (sp-ok (if (and (fx>= iar 1020) (fx<= iar 1023))
+                    (and (not (gic/gicackresult-should-eoi cl)) (not (gic/gicackresult-is-device cl)))
+                    t))
+           (pw (gic/gic-ipriorityr-word-update s1 (fxand s2 1023) (fxand s3 255)))
+           (cw (gic/gic-icfgr-word-update s1 (fxand s2 1023) (if (fx= (fxand s3 1) 0) 0 2)))
+           (dl (gic/gic-timer-deadline (fxand s1 1073741823) (fxand s2 1048575) (fx+ 1 (fxand s3 1073741823))))
+           (dl-ok (match dl ((res/Ok v) (fx>= v (fxand s1 1073741823))) ((res/Err _e) t)))
+           (sp-gic (gic/gicd-spi-cfg-step
+                     (gic/gicd-spi-cfg-begin (fxmod s1 1100) max-spi (fxand s2 255) (fxand s3 3)
+                                             (fxand s4 255) 0 0 0 (fxand s4 1) 4)
+                     (ht/EvStart)))
+           (sp-psci (psci/psci-step
+                      (psci/psci-features-begin (fx+ 1 (fxand s1 1)) (fxand s2 131071) (psci/PSCI-FID-CPU-ON))
+                      (ht/EvStart)))
+           (v-ok (and sp-ok dl-ok (fx>= pw 0) (fx<= pw 4294967295) (fx>= cw 0) (fx<= cw 4294967295)
+                      (step-valid-p sp-gic) (step-valid-p sp-psci))))
+      (arm64-fuzz-loop s4 (fx+ i 1) n v-ok))))
+
+;; Run deterministic fuzzing over GICv3 and PSCI control-plane logic.
+(def- test-arm64-fuzz ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (chk st (arm64-fuzz-loop 133742 0 512 t) "arm64-fuzz: 512 deterministic GICv3/PSCI iterations"))
+
+;; ---------------------------------------------------------------------------
+;; 11. Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Run all ahal-5 firmware-table parser and Arm64 platform core tests and exit non-zero on any failure.
 (def xa-cli-main () -> i64 !io
   (let* ((s0 (cons 0 0))
          (s1 (test-fdt-c3 s0))
@@ -1378,7 +1863,11 @@
          (s10 (test-acpi-regressions s9))
          (s11 (test-acpi-r2-regressions s10))
          (s12 (test-fuzz s11))
-         (passed (car s12))
-         (failed (cdr s12)))
-    (print (cat "[ahal-5-fw-parsers] passed=" (str passed) " failed=" (str failed)))
+         (s13 (test-gic-distributor s12))
+         (s14 (test-gic-redist-cpu-timer s13))
+         (s15 (test-psci s14))
+         (s16 (test-arm64-fuzz s15))
+         (passed (car s16))
+         (failed (cdr s16)))
+    (print (cat "[ahal-5-platform] passed=" (str passed) " failed=" (str failed)))
     (if (fx= failed 0) 0 1)))
