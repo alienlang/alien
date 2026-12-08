@@ -240,6 +240,7 @@ static int run_record(cursor *c, const ampk_tier *tier, const char *kind, long i
 /* Run a whole vector file: "COUNT n" first, then exactly n records. Returns 0, 1 (mismatch) or 2. */
 int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
     const ampk_tier *tier = ampk_find_tier(tier_name);
+    n_fail = 0;
     if (tier == 0) {
         hx_puts(2, "[FAIL] unknown or unavailable tier\n");
         return 2;

@@ -2,7 +2,9 @@
  * Sections 5.4, 5.5 and 7.1). Each tier unit defines AMPK_NEON_TIER (its name suffix) and, for DotProd,
  * AMPK_NEON_DOTPROD, then includes this header once. Every kernel performs the scalar tier's operation
  * sequence lane by lane, so results are bit-identical:
- * - A8_32: the same finiteness check, an exact maximum of absolute values, the same scalar division and
+ * - A8_32: the same finiteness check, done on the bits before any floating-point instruction touches an
+ *   input (a signaling NaN must not raise the invalid flag), the exact maximum of absolute values as an
+ *   unsigned maximum of the sign-cleared bits (order-preserving for finite values), the same scalar division and
  *   integer binary16 narrowing, a binary32 multiply per lane and fcvtns (round to nearest, ties to even,
  *   independent of FPCR), the same clamp and an exact integer sum.
  * - Q8_0 and Q4_0 with A8_32: the exact int32 block sum (smull and sadalp, or sdot), then the scalar
@@ -35,15 +37,17 @@ static inline int32x4_t ampk_neon_dot16(int32x4_t acc, int8x16_t a, int8x16_t b)
 static int ampk_neon_quant_block(const float *x, uint8_t *blk) {
     float32x4_t v[8];
     uint32x4_t bad = vdupq_n_u32(0);
-    float32x4_t m = vdupq_n_f32(0.0f);
+    uint32x4_t mag = vdupq_n_u32(0);
     const uint32x4_t expo = vdupq_n_u32(0x7F800000u);
+    const uint32x4_t abs_mask = vdupq_n_u32(0x7FFFFFFFu);
     for (int i = 0; i < 8; i++) {
         v[i] = vld1q_f32(x + 4 * i);
-        bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v[i]), expo), expo));
-        m = vmaxq_f32(m, vabsq_f32(v[i]));
+        uint32x4_t u = vreinterpretq_u32_f32(v[i]);
+        bad = vorrq_u32(bad, vceqq_u32(vandq_u32(u, expo), expo));
+        mag = vmaxq_u32(mag, vandq_u32(u, abs_mask));
     }
     if (vmaxvq_u32(bad) != 0) return AMPK_ERR_NONFINITE;
-    float amax = vmaxvq_f32(m);
+    float amax = ampk_bits_f32(vmaxvq_u32(mag));
     uint16_t h = ampk_f32_to_f16(amax / 127.0f);
     if (h == 0x7C00u) return AMPK_ERR_RANGE;
     if (h == 0) {

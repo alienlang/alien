@@ -1,7 +1,11 @@
 /* CPU dispatch test (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.1 and 10.2). It checks the tier that
  * detection plus selection picks for the running CPU against the expected name (run under qemu-aarch64
  * CPU models: cortex-a53 has no DotProd, cortex-a76 has DotProd without I8MM), then the selection rule
- * on forced hwcap masks, including I8MM without DotProd. Usage: dispatch_test EXPECTED_TIER */
+ * on forced hwcap masks, including I8MM without DotProd. It then calls all four entry points of the detected
+ * tier on fixed inputs and compares them with the scalar tier bit for bit, so a tier whose table points at
+ * code the CPU lacks faults here (a forced mask stays a selection-only check). With DOTPROD and I8MM (0 or 1) it
+ * also checks the features detection reads from the real auxiliary vector, which validates the hwcap bit
+ * constants themselves. Usage: dispatch_test EXPECTED_TIER [DOTPROD I8MM] */
 #include "harness_io.h"
 
 #include "ampk_kernels.h"
@@ -26,9 +30,43 @@ static int expect_tier(const char *what, const ampk_tier *got, const char *want)
     return 1;
 }
 
+/* Run every entry point of tier t on fixed inputs and compare with the scalar tier; returns the mismatch count. */
+static int run_tier(const ampk_tier *t) {
+    static float x[64], y[64];
+    static uint8_t qa[2 * AMPK_A8_32_BYTES], qs[2 * AMPK_A8_32_BYTES];
+    static uint8_t w8[2 * AMPK_Q8_0_BYTES], w4[2 * AMPK_Q4_0_BYTES];
+    const ampk_tier *ref = &ampk_tier_scalar;
+    for (int i = 0; i < 64; i++) {
+        x[i] = (float)((i * 37) % 23 - 11) * 0.37f;
+        y[i] = (float)((i * 11) % 17 - 8) * 0.21f;
+    }
+    for (int b = 0; b < 2; b++) {
+        w8[b * AMPK_Q8_0_BYTES] = 0x00;
+        w8[b * AMPK_Q8_0_BYTES + 1] = 0x3C;
+        w4[b * AMPK_Q4_0_BYTES] = 0x00;
+        w4[b * AMPK_Q4_0_BYTES + 1] = 0x38;
+        for (int i = 0; i < 32; i++) w8[b * AMPK_Q8_0_BYTES + 2 + i] = (uint8_t)(i * 29 + b * 7);
+        for (int i = 0; i < 16; i++) w4[b * AMPK_Q4_0_BYTES + 2 + i] = (uint8_t)(i * 53 + b * 3);
+    }
+    int bad = 0;
+    int rc_t = t->quant_a8_32(x, 64, qa), rc_r = ref->quant_a8_32(x, 64, qs);
+    if (rc_t != rc_r) bad++;
+    for (size_t i = 0; i < 2 * AMPK_A8_32_BYTES; i++) {
+        if (qa[i] != qs[i]) bad++;
+    }
+    if (ampk_f32_bits(t->dot_q8_0(w8, qs, 2)) != ampk_f32_bits(ref->dot_q8_0(w8, qs, 2))) bad++;
+    if (ampk_f32_bits(t->dot_q4_0(w4, qs, 2)) != ampk_f32_bits(ref->dot_q4_0(w4, qs, 2))) bad++;
+    if (ampk_f32_bits(t->dot_f32(x, y, 64)) != ampk_f32_bits(ref->dot_f32(x, y, 64))) bad++;
+    if (ampk_f32_bits(t->dot_f32(x, y, 61)) != ampk_f32_bits(ref->dot_f32(x, y, 61))) bad++;
+    if (bad != 0) {
+        hx_puts(2, "[FAIL] dispatch: the detected tier's kernels differ from the scalar tier\n");
+    }
+    return bad;
+}
+
 int hx_main(int argc, char **argv) {
-    if (argc != 2) {
-        hx_puts(2, "usage: dispatch_test EXPECTED_TIER\n");
+    if (argc != 2 && argc != 4) {
+        hx_puts(2, "usage: dispatch_test EXPECTED_TIER [DOTPROD I8MM]\n");
         return 2;
     }
 #if defined(__aarch64__)
@@ -37,15 +75,24 @@ int hx_main(int argc, char **argv) {
     const char *none = "scalar", *dp = "scalar", *i8 = "scalar", *both = "scalar";
 #endif
     int bad = expect_tier("on this CPU", ampk_select_tier(ampk_cpu_detect()), argv[1]);
+    if (argc == 4) {
+        ampk_cpu_features f = ampk_cpu_detect();
+        unsigned want_dp = argv[2][0] == '1', want_i8 = argv[3][0] == '1';
+        if ((f.dotprod != 0) != want_dp || (f.i8mm != 0) != want_i8) {
+            hx_puts(2, "[FAIL] dispatch: detected features differ from the CPU model's (DotProd, I8MM)\n");
+            bad++;
+        }
+    }
     bad += expect_tier("forced mask: no features", ampk_select_tier(ampk_cpu_from_hwcap(0, 0)), none);
     bad += expect_tier("forced mask: DotProd", ampk_select_tier(ampk_cpu_from_hwcap(AMPK_HWCAP_ASIMDDP, 0)), dp);
     bad += expect_tier("forced mask: I8MM without DotProd", ampk_select_tier(ampk_cpu_from_hwcap(0, AMPK_HWCAP2_I8MM)), i8);
     bad += expect_tier("forced mask: DotProd and I8MM",
                        ampk_select_tier(ampk_cpu_from_hwcap(AMPK_HWCAP_ASIMDDP, AMPK_HWCAP2_I8MM)), both);
     bad += expect_tier("registry lookup", ampk_find_tier(argv[1]), argv[1]);
+    if (bad == 0) bad += run_tier(ampk_select_tier(ampk_cpu_detect()));
     if (bad != 0) return 1;
     hx_puts(1, "[PASS] dispatch selects ");
     hx_puts(1, argv[1]);
-    hx_puts(1, " on this CPU, and the forced masks select their tiers\n");
+    hx_puts(1, " on this CPU and its kernels run and match the scalar tier; the forced masks select their tiers\n");
     return 0;
 }

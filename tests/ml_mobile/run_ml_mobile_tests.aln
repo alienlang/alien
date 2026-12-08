@@ -107,37 +107,45 @@
     ((and (fx= (byte t0 i) 42) (fx= (byte t0 (fx+ i 1)) 47)) (cons (fx+ i 2) nl))
     (t (skip-block t0 (fx+ i 1) n (if (fx= (byte t0 i) 10) (fx+ nl 1) nl)))))
 
-;; The longest C function body as (lines . first line): a depth-0 brace block opened right after a ")",
-;; counted from its "{" line to its "}" line, whatever the signature's layout. Strings, character literals
-;; and comments are skipped.
-(def- c-longest ((t0 str) (i i64) (n i64) (line i64) (depth i64) (prev i64) (start i64) (best (pair i64 i64))) -> (pair i64 i64)
+;; The longest C function definition as (lines . first line): a depth-0 brace block opened right after a ")",
+;; counted from the first line of its declaration (where the depth-0 statement began) to its closing "}".
+;; Strings, character literals, comments and preprocessor lines are skipped.
+(def- c-longest ((t0 str) (i i64) (n i64) (line i64) (depth i64) (prev i64) (stmt i64) (start i64) (best (pair i64 i64))) -> (pair i64 i64)
   (if (fx>= i n)
     best
     (let ((c (byte t0 i)) (c2 (if (fx< (fx+ i 1) n) (byte t0 (fx+ i 1)) 0)))
       (cond
-        ((fx= c 10) (c-longest t0 (fx+ i 1) n (fx+ line 1) depth prev start best))
-        ((and (fx= c 47) (fx= c2 47)) (c-longest t0 (skip-line t0 i n) n line depth prev start best))
+        ((fx= c 10) (c-longest t0 (fx+ i 1) n (fx+ line 1) depth prev stmt start best))
+        ((and (fx= c 47) (fx= c2 47)) (c-longest t0 (skip-line t0 i n) n line depth prev stmt start best))
         ((and (fx= c 47) (fx= c2 42))
-         (let ((r (skip-block t0 (fx+ i 2) n 0))) (c-longest t0 (car r) n (fx+ line (cdr r)) depth prev start best)))
-        ((or (fx= c 34) (fx= c 39))
-         (let ((r (skip-quoted t0 (fx+ i 1) n c 0))) (c-longest t0 (car r) n (fx+ line (cdr r)) depth c start best)))
-        ((fx= c 123)
-         (c-longest t0 (fx+ i 1) n line (fx+ depth 1) c (if (and (fx= depth 0) (fx= prev 41)) line start) best))
-        ((fx= c 125)
-         (let* ((d (fx- depth 1))
-                (closes (and (fx= d 0) (fx>= start 0)))
-                (len-here (fx+ (fx- line start) 1)))
-           (c-longest t0 (fx+ i 1) n line d c (if closes -1 start)
-                      (if (and closes (fx> len-here (car best))) (cons len-here start) best))))
-        ((or (fx= c 32) (fx= c 9) (fx= c 13)) (c-longest t0 (fx+ i 1) n line depth prev start best))
-        (t (c-longest t0 (fx+ i 1) n line depth c start best))))))
+         (let ((r (skip-block t0 (fx+ i 2) n 0))) (c-longest t0 (car r) n (fx+ line (cdr r)) depth prev stmt start best)))
+        ((and (fx= c 35) (fx= depth 0) (fx< stmt 0)) (c-longest t0 (skip-line t0 i n) n line depth prev stmt start best))
+        ((or (fx= c 32) (fx= c 9) (fx= c 13)) (c-longest t0 (fx+ i 1) n line depth prev stmt start best))
+        (t (c-step t0 i n line depth prev (if (and (fx= depth 0) (fx< stmt 0)) line stmt) start best c))))))
+
+;; One significant C character: strings and literals, braces (opening a function at depth 0 after ")"), and
+;; statement ends at depth 0.
+(def- c-step ((t0 str) (i i64) (n i64) (line i64) (depth i64) (prev i64) (stmt i64) (start i64) (best (pair i64 i64)) (c i64)) -> (pair i64 i64)
+  (cond
+    ((or (fx= c 34) (fx= c 39))
+     (let ((r (skip-quoted t0 (fx+ i 1) n c 0))) (c-longest t0 (car r) n (fx+ line (cdr r)) depth c stmt start best)))
+    ((fx= c 123)
+     (c-longest t0 (fx+ i 1) n line (fx+ depth 1) c stmt (if (and (fx= depth 0) (fx= prev 41)) stmt start) best))
+    ((fx= c 125)
+     (let* ((d (fx- depth 1))
+            (closes (and (fx= d 0) (fx>= start 0)))
+            (len-here (fx+ (fx- line start) 1)))
+       (c-longest t0 (fx+ i 1) n line d c (if (fx= d 0) -1 stmt) (if closes -1 start)
+                  (if (and closes (fx> len-here (car best))) (cons len-here start) best))))
+    ((and (fx= c 59) (fx= depth 0)) (c-longest t0 (fx+ i 1) n line depth c -1 start best))
+    (t (c-longest t0 (fx+ i 1) n line depth c stmt start best))))
 
 ;; True when the text at i (just past a "(") begins a definition form: def, def-, defun or defmacro.
 (def- def-head-p ((t0 str) (i i64) (n i64)) -> bool
   (and (fx< (fx+ i 3) n) (fx= (byte t0 i) 100) (fx= (byte t0 (fx+ i 1)) 101) (fx= (byte t0 (fx+ i 2)) 102)))
 
-;; The longest Alien definition as (lines . first line): a (def...) form at paren depth 0, or 1 inside a
-;; (module ...), counted from its first to its last line. Strings, comments, |symbols| and #\ characters are
+;; The longest Alien definition as (lines . first line): a (def...) form at any depth that is not inside another
+;; definition (so module- and impl-nested methods count), counted from its first to its last line. Strings, comments, |symbols| and #\ characters are
 ;; skipped.
 (def- aln-longest ((t0 str) (i i64) (n i64) (line i64) (depth i64) (ddepth i64) (start i64) (best (pair i64 i64))) -> (pair i64 i64)
   (if (fx>= i n)
@@ -150,7 +158,7 @@
         ((fx= c 124) (let ((r (skip-quoted t0 (fx+ i 1) n 124 0))) (aln-longest t0 (car r) n (fx+ line (cdr r)) depth ddepth start best)))
         ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (byte t0 (fx+ i 1)) 92)) (aln-longest t0 (fx+ i 3) n line depth ddepth start best))
         ((fx= c 40)
-         (let ((opens (and (fx< ddepth 0) (fx<= depth 1) (def-head-p t0 (fx+ i 1) n))))
+         (let ((opens (and (fx< ddepth 0) (def-head-p t0 (fx+ i 1) n))))
            (aln-longest t0 (fx+ i 1) n line (fx+ depth 1) (if opens depth ddepth) (if opens line start) best)))
         ((fx= c 41)
          (let* ((d (fx- depth 1))
@@ -168,7 +176,7 @@
          (fn-cap (or c (and (s/ends-with path ".aln") (not (s/starts-with path "lib/")))))
          (lf (cond
                ((not fn-cap) (cons 0 0))
-               (c (c-longest text 0 (len text) 1 0 0 -1 (cons 0 0)))
+               (c (c-longest text 0 (len text) 1 0 0 -1 -1 (cons 0 0)))
                (t (aln-longest text 0 (len text) 1 0 -1 -1 (cons 0 0)))))
          (too-long (fx> (len lines) 2000))
          (fn-long (fx> (car lf) 150)))
@@ -183,19 +191,20 @@
 (def- filler ((n i64) (pre str) (post str)) -> str
   (if (fx<= n 0) "" (cat pre (cat (str n) (cat post (filler (fx- n 1) pre post))))))
 
-;; Over-cap fixtures the scanners must flag: a C function whose brace sits on the line after a two-line
-;; signature, and an Alien definition nested in a module. Returns the failure count.
+;; Over-cap fixtures the scanners must flag: a C function whose brace-to-brace span is exactly 150 lines but
+;; whose two-line declaration makes it 152, and a 151-line method nested in a module's impl. Returns the
+;; failure count.
 (def- size-canaries ((dir str)) -> i64 (!io !fs !fs-ro)
   (let* ((cpath (cat dir "/canary_next_line_brace.c"))
          (apath (cat dir "/canary_nested.aln"))
-         (_ (write-file cpath (cat "static int f(int x,\n             int y)\n{\n" (cat (filler 150 "    x += " ";\n") "    return x + y;\n}\n"))))
-         (_ (write-file apath (cat "(module m\n  (export f)\n  ;; f\n  (def f ((x i64)) -> i64\n    (fx+ x\n"
-                                    (cat (filler 150 "      " "\n") "      0)))\n"))))
-         (cl (c-longest (read-file cpath) 0 (len (read-file cpath)) 1 0 0 -1 (cons 0 0)))
+         (_ (write-file cpath (cat "static int f(int x,\n             int y)\n{\n" (cat (filler 147 "    x += " ";\n") "    return x + y;\n}\n"))))
+         (_ (write-file apath (cat "(module m\n  (export f)\n  (impl Thing\n    ;; f\n    (def f ((x i64)) -> i64\n      (fx+ x\n"
+                                    (cat (filler 149 "        " "\n") "        0))))\n"))))
+         (cl (c-longest (read-file cpath) 0 (len (read-file cpath)) 1 0 0 -1 -1 (cons 0 0)))
          (al (aln-longest (read-file apath) 0 (len (read-file apath)) 1 0 -1 -1 (cons 0 0)))
          (ok (and (fx> (car cl) 150) (fx> (car al) 150))))
     (if ok
-      (progn (print (cat "[PASS] size canaries: a next-line-brace C function (" (cat (str (car cl)) (cat " lines) and a module-nested definition ("
+      (progn (print (cat "[PASS] size canaries: a C function with a two-line signature (" (cat (str (car cl)) (cat " lines) and an impl-nested method ("
                          (cat (str (car al)) " lines) are measured")))))
              0)
       (progn (print-err (cat "[FAIL] size canaries: measured " (cat (str (car cl)) (cat " and " (cat (str (car al)) " lines, want > 150 each")))))
@@ -220,7 +229,8 @@
 
 ;; Run one in-process suite; its failure count becomes the exit status (1 on any failure).
 (def- run-suite ((id str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((fails (cond
+  (let* ((_ (sh/mkdir-p dir))
+         (fails (cond
                  ((equal id "manifest") (run-manifest))
                  ((equal id "pure") (run-pure dir))
                  ((equal id "fmt") (run-fmt))

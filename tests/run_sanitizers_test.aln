@@ -51,9 +51,17 @@
 ;; The ml_mobile executor units plus the FP-environment test that drives them (docs/ALIEN-ML-MOBILE-DESIGN.md); the
 ;; FP wrapper ampk_fenv.c is compiled on its own with -frounding-math, as in production.
 (def- mlm-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tier_dotprod.c"
-        "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c" "tests/ml_mobile/fenv_test.c"
-        "tests/ml_mobile/harness_hosted.c"))
+  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
+        "ext/ml_mobile/ampk_cpu.c" "tests/ml_mobile/fenv_test.c" "tests/ml_mobile/harness_hosted.c"))
+
+;; The DotProd unit's architecture flags on this host, as the Makefile's MLM_ISA_DOTPROD gives them (none off
+;; AArch64; -mcpu=generic too on Apple).
+(def- mlm-dotprod-isa () -> (list str) (!io !exec)
+  (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((equal m "aarch64") (list "-march=armv8.2-a+dotprod"))
+      ((equal m "arm64") (list "-mcpu=generic" "-march=armv8.2-a+dotprod"))
+      (t nil))))
 
 ;; The production floating-point flags of every ml_mobile unit (Section 5.1).
 (def- mlm-flags () -> (list str)
@@ -106,7 +114,7 @@
                            nil nil 300)))))))
 
 ;; Compile jobs of one tier: the Stage-0 VM executable, the ml_mobile FP-environment test and each Touch core object.
-(def- compile-specs ((wd str) (t0 Tier)) -> (list any)
+(def- compile-specs ((wd str) (t0 Tier)) -> (list any) (!io !exec)
   (core-obj-specs wd t0 (touch-core)
     (list (vec (cat (tier-name t0) " stage0_vm build")
                (append (tier-base t0) (list "-o" (art wd t0 "stage0_vm") "tools/bootstrap/stage0_vm.c" "-lm"))
@@ -114,6 +122,10 @@
           (vec (cat (tier-name t0) " ml_mobile ampk_fenv.o")
                (append (tier-base t0) (append (mlm-flags) (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c"
                                                                 "-o" (art wd t0 "ampk_fenv.o"))))
+               nil nil 300)
+          (vec (cat (tier-name t0) " ml_mobile ampk_tier_dotprod.o")
+               (append (tier-base t0) (append (mlm-flags) (append (mlm-dotprod-isa) (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c"
+                                                                                          "-o" (art wd t0 "ampk_tier_dotprod.o")))))
                nil nil 300))))
 
 ;; Paths of one tier's prebuilt Touch core objects.
@@ -214,7 +226,7 @@
   (report (sh/run-parallel 16 specs) (no-wants specs nil) 0))
 
 ;; Concatenate the compile, link, or run jobs of every tier selected by `kind`.
-(def- tier-jobs ((wd str) (tiers (list Tier)) (kind sym) (acc (list any))) -> (list any) !fs-ro
+(def- tier-jobs ((wd str) (tiers (list Tier)) (kind sym) (acc (list any))) -> (list any) (!io !fs-ro !exec)
   (if (null tiers)
     acc
     (let ((t0 (car tiers)))
@@ -225,6 +237,7 @@
                   ((eq kind 'link)
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
+                                                                                                  (art wd t0 "ampk_tier_dotprod.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test")))))
                               nil nil 300)
                          (link-specs wd t0 (touch-harnesses) nil)))
