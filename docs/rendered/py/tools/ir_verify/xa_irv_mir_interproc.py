@@ -3285,14 +3285,14 @@ def xav_a64_x9_live_in_p(cfg: list[Any], env: XaiStrSet, live: XaiIntSet, k: int
 # and `scl` the static closure records its `adr-lbl`s name (xav-a64-addr-tgts), and the whole CFG is reused by
 # xav-a64-verify-fn instead of indexing the function twice.
 # local
-def xav_a64_x9_cfg(fe) -> list[Any]:
+def xav_a64_x9_cfg(fe, strict_p: bool) -> list[Any]:
     if (not (pairp(fe) and (xav_list_len(fe) >= 5) and stringp(nth(0, fe)) and pairp(nth(4, fe)))):
         return None
     else:
         insts = nth(4, fe)
         imap = vec(*insts)
         n = al_len(imap)
-        if (not al_equal(xav_a64_precheck_loop(imap, 0, n, None, nth(0, fe)), "")):
+        if (not al_equal(xav_a64_precheck_loop(imap, 0, n, None, nth(0, fe), strict_p), "")):
             return None
         else:
             ix = xav_a64_index_loop(insts, 0, 0, 0, None, None, {}, {})
@@ -3361,25 +3361,25 @@ def xav_a64_env_round(cfgs: list[Any], env: XaiStrSet, fresh: Any, added: XaiStr
 # walked while it is still cache-hot: (values cfgs env added), `cfgs` the `(name . cfg)` pairs (xav-a64-x9-cfg) of the
 # dump functions `fents`, `env` the function entries with every function found to read x9 on entry marked
 # (xav-a64-env-fn-p, as in xav-a64-env-round), and `added` the functions this round marked.
-def xav_a64_env_cfgs(fents, env: XaiStrSet) -> tuple[list[Any], XaiStrSet, XaiStrSet]:
-    return xav_a64_env_cfgs_loop((fents if pairp(fents) else None), None, env, {})
+def xav_a64_env_cfgs(fents, env: XaiStrSet, strict_p: bool) -> tuple[list[Any], XaiStrSet, XaiStrSet]:
+    return xav_a64_env_cfgs_loop((fents if pairp(fents) else None), None, env, {}, strict_p)
 
 # Loop of xav-a64-env-cfgs over the remaining entries `fents`.
 # local
-def xav_a64_env_cfgs_loop(fents: list[Any], cfgs: list[Any], env: XaiStrSet, added: XaiStrSet) -> tuple[list[Any], XaiStrSet, XaiStrSet]:
+def xav_a64_env_cfgs_loop(fents: list[Any], cfgs: list[Any], env: XaiStrSet, added: XaiStrSet, strict_p: bool) -> tuple[list[Any], XaiStrSet, XaiStrSet]:
     if (not pairp(fents)):
         return (cfgs, env, added)
     else:
         fe = head(fents)
         nm = (head(fe) if pairp(fe) else None)
-        cfg = xav_a64_x9_cfg(fe)
+        cfg = xav_a64_x9_cfg(fe, strict_p)
         if (pairp(cfg) and
             stringp(nm) and
             (not al_truthy(xav_a64_env_fn_p(nm, env))) and
             al_truthy(xav_a64_x9_live_in_p(cfg, env, {}, al_wrap((nth(2, cfg) + 2))))):
-            return xav_a64_env_cfgs_loop(tail(fents), cons(cons(nm, cfg), cfgs), map_put(env, ("\n" + nm), True), map_put(added, nm, True))
+            return xav_a64_env_cfgs_loop(tail(fents), cons(cons(nm, cfg), cfgs), map_put(env, ("\n" + nm), True), map_put(added, nm, True), strict_p)
         else:
-            return xav_a64_env_cfgs_loop(tail(fents), cons(cons(nm, cfg), cfgs), env, added)
+            return xav_a64_env_cfgs_loop(tail(fents), cons(cons(nm, cfg), cfgs), env, added, strict_p)
 
 # Environment readers of an AArch64 dump with no verified producer (xav-env-ungrounded over the liveness CFGs `cfgs`,
 # whose targets are the labels each function transfers to or takes the address of; `env` the x9 readers of

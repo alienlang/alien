@@ -159,6 +159,15 @@ Full rationale and the wave schedule: [`docs/REFACTORING-PLAN.md`](docs/REFACTOR
 - **Waivers (declarative tables only)**: decompose by default. A purely declarative data/prelude/test table that cannot reasonably go below 150 LOC (and still fits its file cap) may carry `;; lint:allow-long-fn <non-empty reason>` inside its adjacent contiguous `;;` docblock (a blank line breaks attachment; an empty reason fails), together with a reviewer-justified increment of `(max-waivers N)` in `tools/size_ratchet.sexp`.
 - **Module lists**: `Makefile` keeps the single-line `COMPILER_MODULES := $(addprefix src/xa_,...)`; Phase 0 checks exact ordered parity with `xat-compiler-modules`, `xac-compiler-modules`, `xrt-compiler-modules`, `tests/run_air_m5b_selftest.aln` and `tests/run_alien_s_num_selftest.aln`, so update all of them together when adding or reordering a module.
 
+## Binary Size & Consolidation Policy (Mobile & Wasm32 Lean Rule) (2026-12-08)
+
+Keep Alien binaries fast to download, quick to cold-boot, and free of duplicate implementations across all targets (especially the mobile stack: AlienTouch, `db_mobile`, `ml_mobile`, mobile media, and AlienBrowser mobile/Wasm32):
+
+- **Consolidate & Reuse First**: Before adding a new codec, parser, validator, storage engine, transport helper, or UI primitive, check `lib/` and reuse the shared pure module instead of writing a parallel copy. Actively merge duplicated helpers (e.g., color/CSS/URL/framing logic) across sibling modules whenever spotted.
+- **Keep Mobile & Wasm32 Entry Bundles Lean and Mean**: Treat binary size as a first-class metric alongside latency and throughput. Keep heavy optional capabilities (secondary media codecs, PDF/FLAC/Zstd, vector/graph/FTS/SQL extensions, devtools, debug symbol tables) strictly opt-in or lazy-loaded off the cold mobile/Wasm32 entry bundle.
+- **Use Lean Build Flags & Measure Before/After**: Use `--wasm-strip`, `--wasm-compact`, `--wasm-no-eh` (where appropriate), and `--aot-only` for release mobile/Wasm32 artifacts. Whenever a change adds a new transitive import to a mobile or Wasm32 entrypoint, measure stripped raw + gzip byte delta (and top per-module code-size contributors) and trim unnecessary transitive dependencies before landing.
+- **Avoid Transitive Bloat**: Mark internal helpers `def-` for dead-code elimination, keep pure zero-dep kernels separated from heavy optional codecs, and ratchet stripped binary sizes in subsystem benchmarks and gates.
+
 ## Testing & Validation Hygiene Policy (2026-12-07)
 
 Keep test and formal-verification coverage comprehensive, fast, and free of silent drift:

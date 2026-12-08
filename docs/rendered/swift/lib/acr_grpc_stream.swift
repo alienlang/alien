@@ -292,9 +292,9 @@ enum AcrGrpcStream {
         return 16777216
     }
 
-    /// Total unread request bytes held in a streaming input buffer and its decoded message queue.
+    /// Total unread request bytes held in a streaming input buffer and its decoded message queue (including 64 B/msg overhead).
     static func grpcInBuffered(_ buf: GrpcInput, _ mq: MsgQueue) -> Int64 {
-        return (Int64(buf.prefix.count) + buf.buffered) + mq.bytes
+        return (Int64(buf.prefix.count) + buf.buffered) + (mq.bytes + (mq.count * 64))
     }
 
     /// Subtract released bytes from a connection buffer counter, clamping at zero.

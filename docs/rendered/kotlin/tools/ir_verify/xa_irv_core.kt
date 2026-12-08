@@ -2313,7 +2313,7 @@ private fun xavCheckInstOperands(ins: Any?, fnName: String, idx: Long, op: Any?,
                 return fnName + "@" + idx.toString() + ": invalid mov-ripr operand"
             }
         }
-        18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 138L, 207L, 235L, 236L -> {
+        18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 138L, 207L, 235L, 236L, 238L -> {
             if (alen == 2L && xavRegOkP(xavI1(ins))) {
                 return null
             } else {

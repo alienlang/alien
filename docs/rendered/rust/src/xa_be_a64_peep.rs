@@ -1244,7 +1244,16 @@ fn xa_be_a64_hc_count_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, cnt_m:
                 (xa_air_v_dst_type(head(dsts)).to_string() == "i64") ||
                 (
                     (xa_air_v_dst_type(head(dsts)).to_string() == "b1") &&
-                    (pairp(args) && ((xa_air_v_op_type(nth(0, args), valtbl)).to_string() == "i64"))
+                    (
+                        pairp(args) &&
+                        (
+                            pairp(tail(args)) &&
+                            (
+                                ((xa_air_v_op_type(nth(0, args), valtbl)).to_string() == "i64") &&
+                                ((xa_air_v_op_type(nth(1, args), valtbl)).to_string() == "i64")
+                            )
+                        )
+                    )
                 )
             )
         );
@@ -1340,7 +1349,16 @@ fn xa_be_a64_hc_rw_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, km: Val, 
                 (xa_air_v_dst_type(head(dsts)).to_string() == "i64") ||
                 (
                     (xa_air_v_dst_type(head(dsts)).to_string() == "b1") &&
-                    (pairp(args) && ((xa_air_v_op_type(nth(0, args), valtbl)).to_string() == "i64"))
+                    (
+                        pairp(args) &&
+                        (
+                            pairp(tail(args)) &&
+                            (
+                                ((xa_air_v_op_type(nth(0, args), valtbl)).to_string() == "i64") &&
+                                ((xa_air_v_op_type(nth(1, args), valtbl)).to_string() == "i64")
+                            )
+                        )
+                    )
                 )
             )
         );

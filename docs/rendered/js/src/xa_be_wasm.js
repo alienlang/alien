@@ -4154,7 +4154,7 @@ function xaBeWasmCompileMod(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, 
   const impR = xaBeWasmImportTypes(imports, mc5, null);
   const mc6 = tail(impR);
   const imagePages = al_div(mmapBase, 65536n);
-  const mplan = xaBeWasmMemPlan(imagePages, wasi, mc6);
+  const mplan = xaBeWasmMemPlan(imagePages, wasi, imports, mc6);
   const initPages = nth(0n, mplan);
   const maxPages = nth(1n, mplan);
   const impMem = nth(2n, mplan);

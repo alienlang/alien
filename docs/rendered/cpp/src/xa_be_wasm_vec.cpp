@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 19 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 21 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -205,6 +205,18 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   }
 }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_div(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
+    return static_cast<double>(a) / static_cast<double>(b);
+  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
+    if (y == 0) throw std::runtime_error("division by zero");
+    if (x == (-9223372036854775807LL - 1) && y == -1) return static_cast<int64_t>(-9223372036854775807LL - 1);
+    const int64_t q = x / y, r = x % y;
+    return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -338,6 +350,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 inline std::string al_read_file(const std::string&) { return {}; }
 inline std::vector<std::string> al_sys_argv() { return {}; }
+
+[[nodiscard]] AlVal xa_be_wasm_init_heap_pages(auto mc);
+[[nodiscard]] AlVal xa_be_wasm_env_import_p(auto imps, auto field);
 
 /// Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 [[nodiscard]] AlVal xa_be_wasm_vec_ready_p() {
@@ -747,8 +762,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
+/// The maximum must hold the static image plus the startup heap (xa-be-wasm-init-heap-pages), and an imported memory
+/// owns the `env.memory` import name, which no function import of `imports` may reuse (the module could never link).
 /// Placed in this shard to keep xa_be_wasm.aln below the 3,000-line file cap.
-[[nodiscard]] AlVal xa_be_wasm_mem_plan(auto image_pages, auto wasi, auto mc) {
+[[nodiscard]] AlVal xa_be_wasm_mem_plan(auto image_pages, auto wasi, auto imports, auto mc) {
   const auto raw_max = xa_be_wasm_o(mc, "max-pages");
   const auto max_pages = al_if(al_is_int(raw_max), [&]() { return raw_max; }, [&]() { return xa_be_wasm_max_pages(); });
   [[maybe_unused]] const auto _mchk = [&]() -> AlVal {
@@ -762,6 +779,13 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   [[maybe_unused]] const auto _ichk = [&]() -> AlVal {
     if (al_truthy(imp_mem) && al_truthy(wasi)) {
       throw std::runtime_error(al_str("xa-be-wasm: --wasm-import-memory is only supported on wasm32-web (wasm32-unknown-unknown)"));
+    } else {
+      return true;
+    }
+  }();
+  [[maybe_unused]] const auto _cchk = [&]() -> AlVal {
+    if (al_truthy(imp_mem) && al_truthy(xa_be_wasm_env_import_p(imports, "memory"))) {
+      throw std::runtime_error(al_str(al_cat("xa-be-wasm: --wasm-import-memory reserves the env.memory import, but extern-c symbol ", "\"memory\" also imports env.memory (rename the extern-c symbol)")));
     } else {
       return true;
     }
@@ -784,10 +808,32 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     }
   }();
   const auto init_pages = al_if((image_pages > min_pages), [&]() { return image_pages; }, [&]() { return min_pages; });
+  const auto need_pages = al_fx_add(image_pages, xa_be_wasm_init_heap_pages(mc));
   if (image_pages >= max_pages) {
     throw std::runtime_error(al_str(al_cat("xa-be-wasm: static image (", al_str(image_pages), " pages) meets or exceeds wasm32 memory maximum (", al_str(max_pages), " pages)")));
+  } else if (need_pages > max_pages) {
+    throw std::runtime_error(al_str(al_cat("xa-be-wasm: wasm32 memory maximum (", al_str(max_pages), " pages) cannot hold the static image (", al_str(image_pages), " pages) plus the runtime startup heap; it needs at least ", al_str(need_pages), " pages")));
   } else {
     return al_list(init_pages, max_pages, imp_mem);
+  }
+}
+
+/// Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
+/// nursery and the 135168-byte symbol table. A smaller maximum builds a module whose initialization always fails.
+[[nodiscard]] AlVal xa_be_wasm_init_heap_pages(auto mc) {
+  const auto nb = xa_be_wasm_mg(mc, "nursery");
+  return al_div(al_fx_add(al_fx_add(al_if(al_is_int(nb), [&]() { return nb; }, [&]() { return int64_t{4194304}; }), int64_t{135168}), int64_t{65535}), int64_t{65536});
+}
+
+/// True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
+[[nodiscard]] AlVal xa_be_wasm_env_import_p(auto imps, auto field) {
+  if (al_is_null(imps)) {
+    return nullptr;
+  } else if (al_equal(al_nth(int64_t{0}, al_head(imps)), "env") &&
+    al_equal(al_nth(int64_t{1}, al_head(imps)), field)) {
+    return true;
+  } else {
+    return xa_be_wasm_env_import_p(al_tail(imps), field);
   }
 }
 

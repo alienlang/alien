@@ -3807,6 +3807,7 @@ fn xa_be_x64_sp_mentions_reg_p(ins: Val, r: Val) -> Val {
         (op == 64) ||
         (op == 65) ||
         (op == 66) ||
+        (op == 238) ||
         (op == 67) ||
         (op == 70) ||
         (op == 137) ||
