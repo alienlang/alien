@@ -42,14 +42,14 @@
          (let ((h (get old-homes (lc/snapslot-key (car ss)))))
            (or (and (not (null h)) (not (equal h rk))) (slots-moved-p (cdr ss) rk old-homes)))))
 
-  ;; Elements of xs that are (keep = t) or are not (keep = nil) members of ys, in xs order.
-  (def- filter-in ((xs (list str)) (ys (list str)) (keep bool) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc)
-      (filter-in (cdr xs) ys keep (if (eq (not (null (member (car xs) ys))) keep) (cons (car xs) acc) acc))))
+  ;; Map from slot key to SnapSlot for O(1) lookup.
+  (def- slot-map ((ss (list lc/SnapSlot)) (acc (map str lc/SnapSlot))) -> (map str lc/SnapSlot)
+    (if (null ss) acc (slot-map (cdr ss) (put acc (lc/snapslot-key (car ss)) (car ss)))))
 
-  ;; Slot of key k among ss, or nil.
-  (def- slot-of ((ss (list lc/SnapSlot)) (k str)) -> (? lc/SnapSlot)
-    (cond ((null ss) nil) ((equal (lc/snapslot-key (car ss)) k) (car ss)) (t (slot-of (cdr ss) k))))
+  ;; Keys of xs that are (keep = t) or are not (keep = nil) present in m, in xs order.
+  (def- filter-map ((xs (list str)) (m (map str lc/SnapSlot)) (keep bool) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (filter-map (cdr xs) m keep (if (eq (has m (car xs)) keep) (cons (car xs) acc) acc))))
 
   ;; True iff xs starts with every element of ps in order.
   (def- prefix-p ((ps (list str)) (xs (list str))) -> bool
@@ -63,46 +63,116 @@
   (def- region-op ((r lc/SnapRegion)) -> (? lc/LiveOp)
     (match (lc/live-region-content-frag r) ((res/Ok f) (lc/PatchRegion (lc/snapregion-key r) f)) ((res/Err _) nil)))
 
-  ;; In-place ops of kept keys ks, in new order: a changed tag or body is a replace, else changed attributes an attrs op.
-  (def- kept-ops ((ks (list str)) (os (list lc/SnapSlot)) (ns (list lc/SnapSlot)) (acc (list lc/LiveOp))) -> (list lc/LiveOp)
-    (if (null ks) (reverse acc)
-      (let ((o (slot-of os (car ks))) (n (slot-of ns (car ks))))
-        (kept-ops (cdr ks) os ns
-          (cond
-            ((or (null o) (null n)) acc)
-            ((or (not (eq (lc/snapslot-tag o) (lc/snapslot-tag n))) (not (equal (lc/snapslot-body o) (lc/snapslot-body n))))
-             (cons (lc/PatchReplace (car ks) (lc/snapslot-frag n)) acc))
-            ((not (equal (lc/snapslot-shell o) (lc/snapslot-shell n)))
-             (let ((op (shell-op (lc/snapslot-tag n) (car ks) (lc/snapslot-attrs n)))) (if (null op) acc (cons op acc))))
-            (t acc))))))
+  ;; Single-slot diff between old o and new n (same key): Ok (op or nil), or Err when a needed shell fails to render.
+  (def- diff-slot ((o lc/SnapSlot) (n lc/SnapSlot)) -> (res/Result (? lc/LiveOp) str)
+    (let ((k (lc/snapslot-key n)))
+      (cond
+        ((or (not (eq (lc/snapslot-tag o) (lc/snapslot-tag n))) (not (equal (lc/snapslot-body o) (lc/snapslot-body n))))
+         (res/Ok (lc/PatchReplace k (lc/snapslot-frag n))))
+        ((not (equal (lc/snapslot-shell o) (lc/snapslot-shell n)))
+         (let ((op (shell-op (lc/snapslot-tag n) k (lc/snapslot-attrs n)))) (if (null op) (res/Err "slot shell") (res/Ok op))))
+        (t (res/Ok nil)))))
+
+  ;; Fast lockstep diff while old and new slots share keys in order; a pure append tail (old exhausted) or a pure
+  ;; truncation (new exhausted) finishes here in the general diff's op order (removes, in-place ops, appends); nil on
+  ;; any other key mismatch.
+  (def- lockstep-ops ((os (list lc/SnapSlot)) (ns (list lc/SnapSlot)) (rk str) (acc (list lc/LiveOp)))
+      -> (? (res/Result (list lc/LiveOp) str))
+    (cond
+      ((and (null os) (null ns)) (res/Ok (reverse acc)))
+      ((null os) (res/Ok (append (reverse acc) (append-ops ns rk nil))))
+      ((null ns) (res/Ok (append (remove-ops (slot-keys os nil) nil) (reverse acc))))
+      ((not (equal (lc/snapslot-key (car os)) (lc/snapslot-key (car ns)))) nil)
+      (t (match (diff-slot (car os) (car ns))
+           ((res/Err e) (res/Err e))
+           ((res/Ok op) (lockstep-ops (cdr os) (cdr ns) rk (if (null op) acc (cons op acc))))))))
+
+  ;; Appends of slots ns to region rk, in order.
+  (def- append-ops ((ns (list lc/SnapSlot)) (rk str) (acc (list lc/LiveOp))) -> (list lc/LiveOp)
+    (if (null ns) (reverse acc) (append-ops (cdr ns) rk (cons (lc/PatchAppend rk (lc/snapslot-frag (car ns))) acc))))
+
+  ;; In-place ops of kept keys ks, in new order, using O(1) map lookups; Err when a needed shell fails to render.
+  (def- kept-ops ((ks (list str)) (om (map str lc/SnapSlot)) (nm (map str lc/SnapSlot)) (acc (list lc/LiveOp)))
+      -> (res/Result (list lc/LiveOp) str)
+    (if (null ks) (res/Ok (reverse acc))
+      (let ((o (get om (car ks))) (n (get nm (car ks))))
+        (if (or (null o) (null n)) (kept-ops (cdr ks) om nm acc)
+          (match (diff-slot o n)
+            ((res/Err e) (res/Err e))
+            ((res/Ok op) (kept-ops (cdr ks) om nm (if (null op) acc (cons op acc)))))))))
 
   ;; Removes of keys ks, in order.
   (def- remove-ops ((ks (list str)) (acc (list lc/LiveOp))) -> (list lc/LiveOp)
     (if (null ks) (reverse acc) (remove-ops (cdr ks) (cons (lc/PatchRemove (car ks)) acc))))
 
   ;; Appends (forward) or prepends (in reverse order, built by consing) of new keys ks of region rk.
-  (def- insert-ops ((ks (list str)) (ns (list lc/SnapSlot)) (rk str) (append bool) (acc (list lc/LiveOp))) -> (list lc/LiveOp)
+  (def- insert-ops ((ks (list str)) (nm (map str lc/SnapSlot)) (rk str) (append bool) (acc (list lc/LiveOp))) -> (list lc/LiveOp)
     (if (null ks) (if append (reverse acc) acc)
-      (let ((n (slot-of ns (car ks))))
-        (insert-ops (cdr ks) ns rk append
+      (let ((n (get nm (car ks))))
+        (insert-ops (cdr ks) nm rk append
           (if (null n) acc (cons (if append (lc/PatchAppend rk (lc/snapslot-frag n)) (lc/PatchPrepend rk (lc/snapslot-frag n))) acc))))))
 
   ;; One region update of n as an op list, or Err when its content does not render.
   (def- region-update ((n lc/SnapRegion)) -> (res/Result (list lc/LiveOp) str)
     (let ((op (region-op n))) (if (null op) (res/Err "region content") (res/Ok (list op)))))
 
-  ;; Child ops of a kept region: removes, in-place edits and end insertions; a reorder or a middle insertion is one
-  ;; region update instead. Err when a needed payload does not render.
-  (def- child-ops ((o lc/SnapRegion) (n lc/SnapRegion)) -> (res/Result (list lc/LiveOp) str)
-    (let* ((os (lc/snapregion-slots o)) (ns (lc/snapregion-slots n)) (ok (slot-keys os nil)) (nk (slot-keys ns nil))
-           (kept-old (filter-in ok nk t nil)) (kept-new (filter-in nk ok t nil)) (news (filter-in nk ok nil nil))
-           (rk (lc/snapregion-key n)) (base (append (remove-ops (filter-in ok nk nil nil) nil) (kept-ops kept-new os ns nil))))
+  ;; General O(N) child diff when keys were added, removed or reordered (avoids building per-slot ops on reorders).
+  (def- child-ops-general ((o lc/SnapRegion) (n lc/SnapRegion)) -> (res/Result (list lc/LiveOp) str)
+    (let* ((os (lc/snapregion-slots o)) (ns (lc/snapregion-slots n)) (om (slot-map os (map))) (nm (slot-map ns (map)))
+           (ok (slot-keys os nil)) (nk (slot-keys ns nil))
+           (kept-old (filter-map ok nm t nil)) (kept-new (filter-map nk om t nil)) (news (filter-map nk om nil nil))
+           (rk (lc/snapregion-key n)))
       (cond
         ((not (equal kept-old kept-new)) (region-update n))
-        ((null news) (res/Ok base))
-        ((prefix-p kept-new nk) (res/Ok (append base (insert-ops news ns rk t nil))))
-        ((prefix-p news nk) (res/Ok (append base (insert-ops news ns rk nil nil))))
-        (t (region-update n)))))
+        ((and (not (null news)) (not (prefix-p kept-new nk)) (not (prefix-p news nk))) (region-update n))
+        (t (match (kept-ops kept-new om nm nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok kops)
+              (let ((base (append (remove-ops (filter-map ok nm nil nil) nil) kops)))
+                (cond
+                  ((null news) (res/Ok base))
+                  ((prefix-p kept-new nk) (res/Ok (append base (insert-ops news nm rk t nil))))
+                  (t (res/Ok (append base (insert-ops news nm rk nil nil))))))))))))
+
+  ;; ss without its first n slots.
+  (def- drop-slots ((ss (list lc/SnapSlot)) (n i64)) -> (list lc/SnapSlot) (if (or (null ss) (fx<= n 0)) ss (drop-slots (cdr ss) (fx- n 1))))
+
+  ;; True iff as and bs carry the same keys in the same order.
+  (def- same-keys-p ((as (list lc/SnapSlot)) (bs (list lc/SnapSlot))) -> bool
+    (cond ((null as) (null bs)) ((null bs) nil)
+          ((equal (lc/snapslot-key (car as)) (lc/snapslot-key (car bs))) (same-keys-p (cdr as) (cdr bs)))
+          (t nil)))
+
+  ;; Prepends of slots ns to region rk in the general diff's order (last new slot first).
+  (def- prepend-ops ((ns (list lc/SnapSlot)) (rk str) (acc (list lc/LiveOp))) -> (list lc/LiveOp)
+    (if (null ns) acc (prepend-ops (cdr ns) rk (cons (lc/PatchPrepend rk (lc/snapslot-frag (car ns))) acc))))
+
+  ;; First n slots of ss.
+  (def- take-slots ((ss (list lc/SnapSlot)) (n i64) (acc (list lc/SnapSlot))) -> (list lc/SnapSlot)
+    (if (or (null ss) (fx<= n 0)) (reverse acc) (take-slots (cdr ss) (fx- n 1) (cons (car ss) acc))))
+
+  ;; Pure head insertion (new = fresh slots ++ old keys) or pure head removal (old = removed slots ++ new keys) as
+  ;; the general diff would emit it, else nil.
+  (def- edge-ops ((os (list lc/SnapSlot)) (ns (list lc/SnapSlot)) (rk str)) -> (? (res/Result (list lc/LiveOp) str))
+    (let ((lo (len os)) (ln (len ns)))
+      (cond
+        ((and (fx> ln lo) (same-keys-p os (drop-slots ns (fx- ln lo))))
+         (match (lockstep-ops os (drop-slots ns (fx- ln lo)) rk nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok kops) (res/Ok (append kops (prepend-ops (take-slots ns (fx- ln lo) nil) rk nil))))))
+        ((and (fx> lo ln) (same-keys-p (drop-slots os (fx- lo ln)) ns))
+         (match (lockstep-ops (drop-slots os (fx- lo ln)) ns rk nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok kops) (res/Ok (append (remove-ops (slot-keys (take-slots os (fx- lo ln) nil) nil) nil) kops)))))
+        (t nil))))
+
+  ;; Child ops of a kept region: fast lockstep scan when keys match (pure tail appends and truncations included),
+  ;; pure head insertions and removals, else O(N) map diff (reorders and middle insertions collapse to one region
+  ;; update). Err when a needed payload does not render.
+  (def- child-ops ((o lc/SnapRegion) (n lc/SnapRegion)) -> (res/Result (list lc/LiveOp) str)
+    (let* ((os (lc/snapregion-slots o)) (ns (lc/snapregion-slots n)) (rk (lc/snapregion-key n)) (fast (lockstep-ops os ns rk nil)))
+      (if (not (null fast)) fast
+        (let ((edge (edge-ops os ns rk))) (if (null edge) (child-ops-general o n) edge)))))
 
   ;; Per-region diffs of zipped old and new regions (same keys and tags), or Err when a payload does not render.
   (def- region-diffs ((os (list lc/SnapRegion)) (ns (list lc/SnapRegion)) (acc (list RDiff))) -> (res/Result (list RDiff) str)
@@ -114,24 +184,25 @@
           ((res/Ok kids) (if (and (not same) (null attr)) (res/Err "region shell")
                            (region-diffs (cdr os) (cdr ns) (cons (make-rdiff attr kids n) acc))))))))
 
-  ;; The attribute op as a 0- or 1-element list.
-  (def- attr-list ((a (? lc/LiveOp))) -> (list lc/LiveOp) (if (null a) nil (list a)))
+  ;; Push xs onto reversed accumulator acc in order.
+  (def- push-rev ((xs (list lc/LiveOp)) (acc (list lc/LiveOp))) -> (list lc/LiveOp)
+    (if (null xs) acc (push-rev (cdr xs) (cons (car xs) acc))))
 
   ;; Full op list of region diffs: each region's attribute op first, then its child ops.
   (def- full-ops ((ds (list RDiff)) (acc (list lc/LiveOp))) -> (list lc/LiveOp)
-    (if (null ds) acc
-      (let ((d (car ds)))
-        (full-ops (cdr ds) (append acc (attr-list (rdiff-attr d)) (rdiff-kids d))))))
+    (if (null ds) (reverse acc)
+      (let* ((d (car ds)) (a (rdiff-attr d)) (acc1 (if (null a) acc (cons a acc))))
+        (full-ops (cdr ds) (push-rev (rdiff-kids d) acc1)))))
 
   ;; Collapsed op list: per region its attribute op, then one region update when its children changed; Err when a
   ;; region update does not render.
   (def- collapsed-ops ((ds (list RDiff)) (acc (list lc/LiveOp))) -> (res/Result (list lc/LiveOp) str)
-    (if (null ds) (res/Ok acc)
-      (let* ((d (car ds)) (a (attr-list (rdiff-attr d))))
-        (if (null (rdiff-kids d)) (collapsed-ops (cdr ds) (append acc a))
+    (if (null ds) (res/Ok (reverse acc))
+      (let* ((d (car ds)) (a (rdiff-attr d)) (acc1 (if (null a) acc (cons a acc))))
+        (if (null (rdiff-kids d)) (collapsed-ops (cdr ds) acc1)
           (match (region-update (rdiff-region d))
             ((res/Err e) (res/Err e))
-            ((res/Ok u) (collapsed-ops (cdr ds) (append acc a u))))))))
+            ((res/Ok u) (collapsed-ops (cdr ds) (push-rev u acc1))))))))
 
   ;; Ops as a patch when within LIVE-MAX-PATCH-OPS and LIVE-MAX-PATCH-BYTES framed, else nil.
   (def- within ((ops (list lc/LiveOp))) -> (? lc/LivePatch)

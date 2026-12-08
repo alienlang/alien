@@ -253,7 +253,7 @@
            (mount (if (symbolp name) (mvc__live-mount-id (str name)) "")) (ctrl (if (symbolp name) (sym (cat (str name) "Ctrl")) nil))
            (h (name-option (get-or (car tail) ':as (if (symbolp name) mount "live")))) (live (append base (list "_live" mount))))
       (cond
-        ((not (and (symbolp name) (pairp path) (null (cdr path)) (lit-path-p path) (null (cdr tail)) (> (len mount) 0) (<= (len mount) 16) (chars-ok mount 0 nil)
+        ((not (and (>= (len x) 3) (symbolp name) (not (null name)) (pairp path) (null (cdr path)) (lit-path-p path) (null (cdr tail)) (> (len mount) 0) (<= (len mount) 16) (chars-ok mount 0 nil)
                    (< (bytes-find-byte mount 0 45) 0)))
          (route-error "invalid :live declaration"))
         ((not (eq auth 'session)) (route-error ":live needs a 'session scope"))
