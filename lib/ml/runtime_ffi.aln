@@ -26,7 +26,8 @@
           rtf-upload-i64 rtf-download-i64
           rtf-tensor-view rtf-op rtf-fill rtf-arange rtf-ew-unary rtf-ew-binary rtf-cast
           rtf-gemm rtf-bmm rtf-rmsnorm-fwd rtf-batch-run
-          rtf-plan-create rtf-plan-run rtf-plan-run-direct rtf-plan-free rtf-plan-info
+          rtf-plan-create rtf-plan-run rtf-plan-run-direct rtf-plan-run-handles rtf-plan-run-repeat
+          rtf-pinned-alloc rtf-pinned-free rtf-plan-free rtf-plan-info
           rtf-quant-pack-w! rtf-quant-pack-s! rtf-qgemm! rtf-qgemm-step
           rtf-kv-pool-alloc! rtf-kv-pool-apply! rtf-paged-attn! rtf-paged-attn-step)
 
@@ -61,6 +62,14 @@
   (extern-c c-rt-ffi-plan-run "alien_ml_ffi_plan_run"
             ((st c-ptr) (plan-id i64) (ins c-ptr) (n-in i32) (don c-ptr) (n-don i32)
              (outs c-ptr) (out-cap i32) (n-out c-ptr)) -> i32)
+  (extern-c c-rt-ffi-plan-run-handles "alien_ml_ffi_plan_run_handles"
+            ((st c-ptr) (plan-id i32) (ins c-ptr) (n-in i32) (outs c-ptr) (max-out i32)
+             (out-n c-ptr) (flags u32)) -> i32)
+  (extern-c c-rt-ffi-plan-run-repeat "alien_ml_ffi_plan_run_repeat"
+            ((st c-ptr) (plan-id i32) (n-steps i32) (ins-tab c-ptr) (n-in i32) (per-step i32)
+             (outs c-ptr) (max-out i32) (out-n c-ptr) (flags u32)) -> i32)
+  (extern-c c-rt-ffi-pinned-alloc "alien_ml_ffi_pinned_alloc" ((st c-ptr) (nbytes u64) (out-ptr c-ptr)) -> i32)
+  (extern-c c-rt-ffi-pinned-free "alien_ml_ffi_pinned_free" ((st c-ptr) (ptr c-ptr)) -> i32)
   (extern-c c-rt-ffi-paged-attn-step "alien_ml_ffi_paged_attn_step"
             ((st c-ptr) (hs c-ptr) (n-new i64) (batch i64) (n-heads i64) (n-kv i64)
              (max-blocks i64) (causal i32) (scale f64) (out-h c-ptr)) -> i32)
@@ -930,6 +939,110 @@
         ((not (fx= rc 0)) (ffi-err "rtf-plan-run-direct" rc))
         ((fx> cnt cap) (cons 'err "rtf-plan-run-direct: output count exceeds its buffer"))
         (t (cons 'ok (read-handles outs (fx- cnt 1) nil))))))
+
+  ;; Zeroes handle slots [i..n) in a C u64 handle array so stale handles from prior calls cannot leak in.
+  (def- zero-handles ((p i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (ffi-write-i64 p (fx* 8 i) 0) (zero-handles p (fx+ i 1) n))))
+
+  ;; Runs compiled plan plan-id via alien_ml_ffi_plan_run_handles (zero ASCII, optional CG_PATCH / REUSE_OUTS).
+  (def rtf-plan-run-handles ((sess RtFfiSession) (plan-id i64) (in-hs (list i64)) (reuse-outs (list i64))
+                             (max-outs i64) (flags i64)) -> (pair sym any) !ffi
+    (let* ((cap (hbuf-slots))
+           (ni (length in-hs))
+           (nr (length reuse-outs))
+           (reuse-p (not (fx= (fxand flags 4) 0)))
+           (ocap (cond ((fx> nr max-outs) nr) ((fx< max-outs 1) 1) (t max-outs))))
+      (cond
+        ((dead-p sess) (dead-err "rtf-plan-run-handles"))
+        ((or (fx<= plan-id 0) (fx> plan-id 2147483647)) (cons 'err "rtf-plan-run-handles: invalid plan id"))
+        ((or (fx> ni cap) (fx> ocap cap)) (cons 'err "rtf-plan-run-handles: too many handles"))
+        ((and reuse-p (fx< nr max-outs))
+         (cons 'err "rtf-plan-run-handles: REUSE_OUTS requires at least max-outs reuse handles"))
+        (t
+         (let* ((oc (open-cell sess))
+                (cell (cdr oc))
+                (hb (cond ((fx= cell 0) 0) ((car oc) (rtffisession-hbuf sess)) (t (c-malloc (fx* 24 cap)))))
+                (res (if (fx= hb 0)
+                       (cons 'err "rtf-plan-run-handles: buffer allocation failed")
+                       (let* ((outs (fx+ hb (fx* 16 cap)))
+                              (_wi (write-handles hb in-hs 0))
+                              (_wo (if (not (null reuse-outs)) (write-handles outs reuse-outs 0) 0))
+                              (_zo (zero-handles outs nr ocap))
+                              (_z (ffi-write-i64 cell 0 0))
+                              (rc (c-rt-ffi-plan-run-handles (rtffisession-st sess) plan-id hb ni outs ocap cell flags))
+                              (cnt (fxand (ffi-read-i64 cell 0) 4294967295)))
+                         (if (fx= rc 0)
+                           (cons 'ok (read-handles outs (fx- cnt 1) nil))
+                           (ffi-err "rtf-plan-run-handles" rc))))))
+           (if (and (not (car oc)) (not (fx= hb 0))) (c-free hb) nil)
+           (close-cell sess oc)
+           res)))))
+
+  ;; Runs compiled plan plan-id n-steps times asynchronously via alien_ml_ffi_plan_run_repeat.
+  (def rtf-plan-run-repeat ((sess RtFfiSession) (plan-id i64) (n-steps i64) (ins-table (list i64)) (n-in i64)
+                            (per-step bool) (reuse-outs (list i64)) (max-outs i64) (flags i64))
+    -> (pair sym any) !ffi
+    (let* ((cap (hbuf-slots))
+           (ntab (length ins-table))
+           (nr (length reuse-outs))
+           (reuse-p (not (fx= (fxand flags 4) 0)))
+           (ocap (cond ((fx> nr max-outs) nr) ((fx< max-outs 1) 1) (t max-outs))))
+      (cond
+        ((dead-p sess) (dead-err "rtf-plan-run-repeat"))
+        ((or (fx<= plan-id 0) (fx> plan-id 2147483647) (fx<= n-steps 0))
+         (cons 'err "rtf-plan-run-repeat: invalid plan id or n-steps"))
+        ((or (fx< n-in 0) (fx> n-in cap) (fx> ocap cap) (not (fx= ntab (if per-step (fx* n-steps n-in) n-in))))
+         (cons 'err "rtf-plan-run-repeat: handle count or table length mismatch"))
+        ((and reuse-p (fx< nr max-outs))
+         (cons 'err "rtf-plan-run-repeat: REUSE_OUTS requires at least max-outs reuse handles"))
+        (t
+         (let* ((oc (open-cell sess))
+                (own (car oc))
+                (cell (cdr oc))
+                (big-in (or (not own) (fx> ntab cap)))
+                (in-p (cond ((fx= cell 0) 0) ((fx= ntab 0) 0) (big-in (c-malloc (fx* 8 ntab))) (t (rtffisession-hbuf sess))))
+                (out-p (cond ((fx= cell 0) 0) (own (fx+ (rtffisession-hbuf sess) (fx* 16 cap))) (t (c-malloc (fx* 8 ocap)))))
+                (res (if (or (fx= cell 0) (fx= out-p 0) (and (fx> ntab 0) (fx= in-p 0)))
+                       (cons 'err "rtf-plan-run-repeat: buffer allocation failed")
+                       (let* ((_wi (if (fx> ntab 0) (write-handles in-p ins-table 0) 0))
+                              (_wo (if (not (null reuse-outs)) (write-handles out-p reuse-outs 0) 0))
+                              (_zo (zero-handles out-p nr ocap))
+                              (_z (ffi-write-i64 cell 0 0))
+                              (rc (c-rt-ffi-plan-run-repeat (rtffisession-st sess) plan-id n-steps in-p n-in
+                                                            (if per-step 1 0) out-p ocap cell flags))
+                              (cnt (fxand (ffi-read-i64 cell 0) 4294967295)))
+                         (if (fx= rc 0)
+                           (cons 'ok (read-handles out-p (fx- cnt 1) nil))
+                           (ffi-err "rtf-plan-run-repeat" rc))))))
+           (if (and big-in (not (fx= in-p 0))) (c-free in-p) nil)
+           (if (and (not own) (not (fx= out-p 0))) (c-free out-p) nil)
+           (close-cell sess oc)
+           res)))))
+
+  ;; Allocates page-locked host memory via alien_ml_ffi_pinned_alloc, returning (ok . ptr-i64).
+  (def rtf-pinned-alloc ((sess RtFfiSession) (nbytes i64)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p sess) (dead-err "rtf-pinned-alloc"))
+      ((fx<= nbytes 0) (cons 'err "rtf-pinned-alloc: nbytes must be positive"))
+      (t
+       (let* ((oc (open-cell sess))
+              (cell (cdr oc))
+              (res (if (fx= cell 0)
+                     (cons 'err "rtf-pinned-alloc: buffer allocation failed")
+                     (let* ((_z (ffi-write-i64 cell 0 0))
+                            (rc (c-rt-ffi-pinned-alloc (rtffisession-st sess) nbytes cell)))
+                       (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err "rtf-pinned-alloc" rc))))))
+         (close-cell sess oc)
+         res))))
+
+  ;; Frees a host buffer returned by rtf-pinned-alloc.
+  (def rtf-pinned-free ((sess RtFfiSession) (ptr i64)) -> (pair sym any) !ffi
+    (if (dead-p sess)
+      (dead-err "rtf-pinned-free")
+      (let ((rc (c-rt-ffi-pinned-free (rtffisession-st sess) ptr)))
+        (if (fx= rc 0) (cons 'ok t) (ffi-err "rtf-pinned-free" rc)))))
 
   ;; Releases a compiled plan.
   (def rtf-plan-free ((sess RtFfiSession) (plan-id i64)) -> (pair sym any) !ffi

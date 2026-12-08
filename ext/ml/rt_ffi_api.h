@@ -362,6 +362,47 @@ RT_FFI_API int32_t alien_ml_ffi_download_multi(RtFfiState *st, int32_t count, co
  * Writes the executed op count to *out_count when non-NULL. */
 RT_FFI_API int32_t alien_ml_ffi_ext_multi(RtFfiState *st, const char *cmds, uint64_t cmds_len, int32_t *out_count);
 
+/* -------------------------------------------------------------------------
+ * Zero-RPC In-Process Compiled Plan, Repeat Replay & Pinned Sync I/O
+ * ------------------------------------------------------------------------- */
+
+/* Flags for alien_ml_ffi_plan_run_handles / alien_ml_ffi_plan_run_repeat / alien_ml_ffi_plan_sync_io. */
+#define RT_FFI_PLAN_ASYNC 1u      /* skip trailing stream sync on CUDA Graph replay */
+#define RT_FFI_PLAN_CG_PATCH 2u   /* enable zero-copy CUDA Graph pointer patching on this plan (sticky; respects ALIEN_ML_PLAN_CGRAPH=0) */
+#define RT_FFI_PLAN_REUSE_OUTS 4u /* write outputs into caller-provided out_handles[0..n_out-1] (0 alloc/free) */
+#define RT_FFI_PLAN_FLAGS_MASK (RT_FFI_PLAN_ASYNC | RT_FFI_PLAN_CG_PATCH | RT_FFI_PLAN_REUSE_OUTS)
+
+/* Executes compiled plan plan_id directly in C with zero ASCII formatting/parsing and zero pipe IPC.
+ * With RT_FFI_PLAN_REUSE_OUTS, writes outputs directly into pre-allocated out_handles[0..n_out-1]. */
+RT_FFI_API int32_t alien_ml_ffi_plan_run_handles(RtFfiState *st, int32_t plan_id, const int64_t *in_handles,
+                                                 int32_t n_in, int64_t *out_handles, int32_t max_out, int32_t *out_n,
+                                                 uint32_t flags);
+
+/* Executes compiled plan plan_id n_steps times asynchronously on GPU (using in_handles_table[step * n_in]
+ * when per_step_inputs != 0, or in_handles_table[0..n_in-1] on every step when 0) and synchronizes ONCE at
+ * the end (unless RT_FFI_PLAN_ASYNC is set). Writes the final step's output handles to out_handles.
+ * On any error (including a failure on step k > 0 or the final sync), if RT_FFI_PLAN_REUSE_OUTS was not
+ * set by the caller, the stream is synchronized, any outputs allocated by step 0 are freed,
+ * out_handles[0..n_out-1] are zeroed, and *out_n is set to 0 (0 leaked handles). */
+RT_FFI_API int32_t alien_ml_ffi_plan_run_repeat(RtFfiState *st, int32_t plan_id, int32_t n_steps,
+                                                const int64_t *in_handles_table, int32_t n_in, int32_t per_step_inputs,
+                                                int64_t *out_handles, int32_t max_out, int32_t *out_n, uint32_t flags);
+
+/* Allocates page-locked host memory via cuMemHostAlloc on CUDA (failing closed with RT_FFI_E_OOM /
+ * RT_FFI_E_UNSUPPORTED / RT_FFI_E_CUDA if unavailable, capturing, or allocation fails) or 64-byte aligned
+ * host memory on CPU. */
+RT_FFI_API int32_t alien_ml_ffi_pinned_alloc(RtFfiState *st, uint64_t nbytes, void **out_ptr);
+
+/* Frees a host buffer returned by alien_ml_ffi_pinned_alloc(). */
+RT_FFI_API int32_t alien_ml_ffi_pinned_free(RtFfiState *st, void *ptr);
+
+/* Single-call synchronous pinned-I/O E2E execution: async H2D inputs -> direct compiled plan launch ->
+ * async D2H outputs -> single stream sync (unless RT_FFI_PLAN_ASYNC is set). */
+RT_FFI_API int32_t alien_ml_ffi_plan_sync_io(RtFfiState *st, int32_t plan_id, const int64_t *in_handles,
+                                             const void *const *in_host_ptrs, const uint64_t *in_nbytes, int32_t n_in,
+                                             int64_t *out_handles, void *const *out_host_ptrs, const uint64_t *out_caps,
+                                             uint64_t *out_nbytes, int32_t max_out, int32_t *out_n, uint32_t flags);
+
 #ifdef __cplusplus
 }
 #endif
