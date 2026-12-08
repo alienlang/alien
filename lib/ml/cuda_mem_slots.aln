@@ -1,0 +1,89 @@
+;;; Static scratch slot assignment from inclusive tensor lifetimes.
+(module ml.cuda_mem_slots
+  (import binfmt_wire :as bw)
+  (export TensorLifetime make-tensorlifetime tensorlifetime-bytes tensorlifetime-first-use tensorlifetime-last-use
+          ReusePlan reuseplan-tensor-slots reuseplan-slot-bytes reuseplan-peak-before reuseplan-peak-after
+          mem-plan-reuse-slots)
+
+  ;; Describe scratch storage from its first through last operation, both inclusive.
+  (struct TensorLifetime (bytes int) (first-use int) (last-use int))
+
+  ;; Slot IDs map input order to capacities; peak counts a statically reserved workspace.
+  (struct ReusePlan (tensor-slots (pvec i64)) (slot-bytes (pvec int)) (peak-before int) (peak-after int))
+
+  ;; Remember input position while planning in ascending first-use order.
+  (type IndexedLifetime (pair i64 TensorLifetime))
+
+  ;; Attach input positions and reject invalid sizes or intervals before planning.
+  (def- index-lifetimes ((xs (list TensorLifetime)) (i i64) (acc (list IndexedLifetime))) -> (? (list IndexedLifetime))
+    (if (null xs) (reverse acc)
+      (let* ((x (car xs)) (first (tensorlifetime-first-use x)))
+        (if (or (< (tensorlifetime-bytes x) 0) (< first 0) (< (tensorlifetime-last-use x) first)) nil
+          (index-lifetimes (cdr xs) (fx+ i 1) (cons (cons i x) acc))))))
+
+  ;; Order equal start times stably for deterministic slot IDs.
+  (def- lifetime-start<= ((a IndexedLifetime) (b IndexedLifetime)) -> bool
+    (<= (tensorlifetime-first-use (cdr a)) (tensorlifetime-first-use (cdr b))))
+
+  ;; A closed interval can only reuse a slot after its previous occupant is dead.
+  (def- lifetime-disjoint-p ((previous-end int) (next-start int)) -> bool
+    (ensures (if result (< previous-end next-start) (>= previous-end next-start)))
+    (< previous-end next-start))
+
+  ;; The expiry heap orders reusable slots by end operation, breaking ties by slot ID.
+  (type SlotExpiry (pair int i64))
+  (type ExpiryHeap (pvec SlotExpiry))
+
+  ;; Order heap nodes by the first time their slot can be assigned again.
+  (def- expiry<? ((a SlotExpiry) (b SlotExpiry)) -> bool
+    (or (< (car a) (car b)) (and (= (car a) (car b)) (fx< (cdr a) (cdr b)))))
+
+  ;; Restore heap order above a newly appended live slot.
+  (def- expiry-up ((heap ExpiryHeap) (i i64) (x SlotExpiry)) -> ExpiryHeap
+    (if (fx= i 0) (pvec-set heap 0 x)
+      (let* ((parent (fx/ (fx- i 1) 2)) (p (pvec-ref heap parent)))
+        (if (expiry<? x p)
+          (expiry-up (pvec-set heap i p) parent x)
+          (pvec-set heap i x)))))
+
+  ;; Reschedule a reused slot below any earlier expirations, without a pop/push round trip.
+  (def- expiry-down ((heap ExpiryHeap) (i i64) (x SlotExpiry) (n i64)) -> ExpiryHeap
+    (let ((left (fx+ (fx* i 2) 1)))
+      (if (fx>= left n) (pvec-set heap i x)
+        (let* ((right (fx+ left 1))
+               (j (if (and (fx< right n) (expiry<? (pvec-ref heap right) (pvec-ref heap left))) right left))
+               (child (pvec-ref heap j)))
+          (if (expiry<? child x)
+            (expiry-down (pvec-set heap i child) j x n)
+            (pvec-set heap i x))))))
+
+  ;; Each heap root is the earliest expiry, so no scan is needed even if every lifetime overlaps.
+  (def- plan-lifetimes ((xs (list IndexedLifetime)) (slots (pvec i64)) (heap ExpiryHeap) (sizes (pvec int))
+                       (before int) (after int)) -> ReusePlan
+    (if (null xs) (make-reuseplan slots sizes before after)
+      (let* ((x (cdr (car xs)))
+             (bytes (tensorlifetime-bytes x))
+             (end (tensorlifetime-last-use x))
+             (n (pvec-len heap))
+             (idx (car (car xs)))
+             (earliest (pvec-get-or heap 0 (cons end n))))
+        (if (lifetime-disjoint-p (car earliest) (tensorlifetime-first-use x))
+          (let* ((slot (cdr earliest)) (old (pvec-ref sizes slot)) (cap (if (> bytes old) bytes old)))
+            (plan-lifetimes (cdr xs) (pvec-set slots idx slot) (expiry-down heap 0 (cons end slot) n)
+              (pvec-set sizes slot cap) (+ before bytes) (+ after (- cap old))))
+          (let ((entry (cons end n)))
+            (plan-lifetimes (cdr xs) (pvec-set slots idx n) (expiry-up (pvec-push heap entry) n entry)
+              (pvec-push sizes bytes) (+ before bytes) (+ after bytes)))))))
+
+  ;; Pre-size the logical assignment vector so sorted writes retain input order.
+  (def- empty-assignments ((n i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx= n 0) acc (empty-assignments (fx- n 1) (pvec-push acc 0))))
+
+  ;; Plan a fixed arena of raw byte slots; returns nil for an invalid lifetime.
+  ;; Peak is reserved capacity (one buffer per tensor vs. shared slots), not live tensor bytes.
+  (def mem-plan-reuse-slots ((lifetimes (list TensorLifetime))) -> (? ReusePlan)
+    (if (null lifetimes) (make-reuseplan (pvec-empty) (pvec-empty) 0 0)
+      (let ((indexed (index-lifetimes lifetimes 0 nil)))
+        (if (null indexed) nil
+          (plan-lifetimes (bw/sort-list indexed lifetime-start<=)
+            (empty-assignments (len indexed) (pvec-empty)) (pvec-empty) (pvec-empty) 0 0))))))
