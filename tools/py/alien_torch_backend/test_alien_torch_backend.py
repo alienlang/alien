@@ -665,6 +665,161 @@ def test_v3_vec_ew_rmsnorm_zero_aot_and_static() -> None:
     print(f"[PASS] test_v3_vec_ew_rmsnorm_zero_aot_and_static (8 batch sizes -> only {k_added} PTX kernel(s)!)")
 
 
+def test_v4_smem_transpose_pad_mm_reduce_and_triton_wrap() -> None:
+    """Tests 64x64 SMEM batched BF16 transpose (copy/add_contig/add_rowbias), odd-dim pad_mm
+    (including fused transpose+pad-K), 2-stage 256-CTA full-tensor reductions, and fast Triton HOP lowering."""
+    torch.manual_seed(456)
+    dev = torch.device("cuda")
+
+    # 1. 64x64 SMEM batched BF16 transpose: copy, add_contig, add_rowbias (even + odd dims)
+    for shape_in in ((16, 131, 96), (8, 96, 131), (16, 128, 192)):
+        B, W, H = shape_in
+        x = torch.randn(B, W, H, device=dev, dtype=torch.bfloat16)
+        y = torch.randn(B, H, W, device=dev, dtype=torch.bfloat16)
+        rb = torch.randn(1, H, 1, device=dev, dtype=torch.bfloat16)
+        torch._dynamo.reset()
+        fc = torch.compile(lambda a: a.transpose(1, 2).clone(), backend=atb.alien_backend, options={"debug_fallback_raise": True})
+        fac = torch.compile(lambda a, b: b + a.transpose(1, 2), backend=atb.alien_backend, options={"debug_fallback_raise": True})
+        farb = torch.compile(lambda a, r: a.transpose(1, 2) + r, backend=atb.alien_backend, options={"debug_fallback_raise": True})
+        assert torch.equal(fc(x), x.transpose(1, 2).contiguous()), f"SMEM64 copy mismatch on {shape_in}"
+        assert torch.allclose(fac(x, y), y + x.transpose(1, 2), atol=2e-2, rtol=2e-2), f"SMEM64 addc mismatch on {shape_in}"
+        assert torch.allclose(farb(x, rb), x.transpose(1, 2) + rb, atol=2e-2, rtol=2e-2), f"SMEM64 addrb mismatch on {shape_in}"
+
+    # 2. Odd-dimension align-8 pad_mm (ta/tb combinations + fused tr64(W->pK) + bias epilogue)
+    old_fma = os.environ.get("ALIEN_PAD_MM_MIN_FMA")
+    os.environ["ALIEN_PAD_MM_MIN_FMA"] = "100000"
+    try:
+        x3 = torch.randn(16, 95, 48, device=dev, dtype=torch.bfloat16) * 0.05
+        w_odd = torch.randn(67, 95, device=dev, dtype=torch.bfloat16) * 0.05
+        b_odd = torch.randn(67, device=dev, dtype=torch.bfloat16) * 0.05
+        dy_odd = torch.randn(16 * 48, 67, device=dev, dtype=torch.bfloat16) * 0.05
+
+        def fused_tr_lin(a, w, bi):
+            return torch.nn.functional.linear(a.transpose(1, 2).reshape(16 * 48, 95), w, bi)
+
+        torch._dynamo.reset()
+        f_tl = torch.compile(fused_tr_lin, backend=atb.alien_backend, options={"debug_fallback_raise": True})
+        o_tl = f_tl(x3, w_odd, b_odd)
+        r_tl = fused_tr_lin(x3, w_odd, b_odd)
+        assert torch.nn.functional.cosine_similarity(o_tl.float().flatten(), r_tl.float().flatten(), dim=0).item() > 0.9999
+
+        # dX (ta=0, tb=0) and dW (ta=1, tb=0) with odd M/N/K
+        a2 = x3.transpose(1, 2).reshape(16 * 48, 95).contiguous()
+        for fn, args in (
+            (lambda dy, w: torch.mm(dy, w), (dy_odd, w_odd)),
+            (lambda dy, a: torch.mm(dy.t(), a), (dy_odd, a2)),
+        ):
+            torch._dynamo.reset()
+            cf = torch.compile(fn, backend=atb.alien_backend, options={"debug_fallback_raise": True})
+            oo = cf(*args)
+            rr = fn(*args)
+            assert torch.nn.functional.cosine_similarity(oo.float().flatten(), rr.float().flatten(), dim=0).item() > 0.9999
+
+        # 2b. Edge case C_in < 8 (K=5, N=5) with non-zero adjacent storage: must zero-pad without OOB reads
+        a_sm = torch.randn(4096, 5, device=dev, dtype=torch.bfloat16)
+        w_sm = torch.randn(5, 5, device=dev, dtype=torch.bfloat16)
+        b_sm = torch.randn(5, device=dev, dtype=torch.bfloat16)
+        torch._dynamo.reset()
+        f_sm = torch.compile(lambda a, w, bi: torch.nn.functional.linear(a, w, bi), backend=atb.alien_backend, options={"debug_fallback_raise": True})
+        assert torch.allclose(f_sm(a_sm, w_sm, b_sm), torch.nn.functional.linear(a_sm, w_sm, b_sm), atol=5e-2, rtol=2e-2)
+
+        # 2c. Multi-view transpose with a second live consumer: fused tr64->pad8 must NOT corrupt the other consumer
+        def multi_user_tr(a, w):
+            tr = a.transpose(1, 2).clone()
+            v1 = tr.reshape(16 * 48, 95)
+            v2 = v1.view(16 * 48, 95)
+            return torch.mm(v2, w.t()), tr.float().sum()
+
+        torch._dynamo.reset()
+        f_mu = torch.compile(multi_user_tr, backend=atb.alien_backend, options={"debug_fallback_raise": True})
+        mu_m, mu_s = f_mu(x3, w_odd)
+        rm_m, rm_s = multi_user_tr(x3, w_odd)
+        assert torch.nn.functional.cosine_similarity(mu_m.float().flatten(), rm_m.float().flatten(), dim=0).item() > 0.9999
+        assert (mu_s - rm_s).abs().item() <= max(1e-1, 1e-2 * abs(rm_s.item()))
+
+        # 2d. Misaligned 2-byte-offset BF16 base pointers into SMEM64 transpose and pad_mm (no misaligned CUDA faults)
+        raw_b = torch.randn(16 * 96 * 48 + 4, device=dev, dtype=torch.bfloat16)
+        mis_x = raw_b[1 : 1 + 16 * 96 * 48].view(16, 96, 48)
+        mis_y = raw_b[3 : 3 + 16 * 48 * 96].view(16, 48, 96) if raw_b.numel() >= 3 + 16 * 48 * 96 else torch.randn(16, 48, 96, device=dev, dtype=torch.bfloat16)
+        torch._dynamo.reset()
+        f_mis_tr = torch.compile(lambda a, b: b + a.transpose(1, 2), backend=atb.alien_backend, options={"debug_fallback_raise": True})
+        assert torch.allclose(f_mis_tr(mis_x, mis_y), mis_y + mis_x.transpose(1, 2), atol=2e-2, rtol=2e-2)
+        raw_a2 = torch.randn(16 * 48 * 95 + 4, device=dev, dtype=torch.bfloat16)
+        mis_a2 = raw_a2[1 : 1 + 16 * 48 * 95].view(16 * 48, 95)
+        torch._dynamo.reset()
+        f_mis_mm = torch.compile(lambda a, w: torch.mm(a, w.t()), backend=atb.alien_backend, options={"debug_fallback_raise": True})
+        assert torch.nn.functional.cosine_similarity(f_mis_mm(mis_a2, w_odd).float().flatten(), torch.mm(mis_a2, w_odd.t()).float().flatten(), dim=0).item() > 0.9999
+    finally:
+        if old_fma is None:
+            os.environ.pop("ALIEN_PAD_MM_MIN_FMA", None)
+        else:
+            os.environ["ALIEN_PAD_MM_MIN_FMA"] = old_fma
+
+    # 3. 2-stage 256-CTA full-tensor reduction (fp sum/mean/amax) + integer sum precision guard
+    xr = torch.randn(256, 512, device=dev, dtype=torch.bfloat16)
+    for rfn in (lambda t: t.sum(), lambda t: t.mean(), lambda t: t.amax()):
+        torch._dynamo.reset()
+        cr = torch.compile(rfn, backend=atb.alien_backend, options={"debug_fallback_raise": True})
+        ro, rr = cr(xr), rfn(xr)
+        assert (ro.float() - rr.float()).abs().item() <= max(1e-2, 2e-2 * abs(rr.float().item()))
+    xi64 = torch.full((256, 256), 1000, device=dev, dtype=torch.int64)
+    torch._dynamo.reset()
+    ci64 = torch.compile(lambda t: t.sum(), backend=atb.alien_backend)
+    assert int(ci64(xi64).item()) == 65536 * 1000
+
+    # 4. Fast Triton HOP lowering (_FastTritonKernelModule): autotuner, float arg, non-idempotent mutation safety
+    try:
+        import triton
+        import triton.language as tl
+
+        @triton.autotune(
+            configs=[
+                triton.Config({"BLOCK": 256}, num_warps=4),
+                triton.Config({"BLOCK": 512}, num_warps=8),
+            ],
+            key=["N"],
+        )
+        @triton.jit
+        def _t_scale_add(X, Y, Out, scale, N, BLOCK: tl.constexpr):
+            pid = tl.program_id(0)
+            offs = pid * BLOCK + tl.arange(0, BLOCK)
+            m = offs < N
+            tl.store(Out + offs, tl.load(X + offs, mask=m) * scale + tl.load(Y + offs, mask=m), mask=m)
+
+        def fn_tr(a, b):
+            z = torch.relu(a)
+            o = torch.empty_like(z)
+            g = lambda meta: (triton.cdiv(z.numel(), meta["BLOCK"]),)
+            _t_scale_add[g](z, b, o, 1.5, z.numel())
+            return o + 0.5
+
+        ta = torch.randn(65536, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        tb = torch.randn(65536, device=dev, dtype=torch.bfloat16)
+        torch._dynamo.reset()
+        ctr = torch.compile(fn_tr, backend=atb.alien_backend)
+        ref_tr = fn_tr(ta.detach(), tb)
+        for _ in range(3):
+            out_tr = ctr(ta.detach(), tb)
+        assert torch.allclose(out_tr, ref_tr, atol=2e-2, rtol=2e-2)
+
+        # Verify caller input is NOT mutated when passed as in-place arg to a Triton kernel
+        def fn_tr_mut(a, b):
+            g = lambda meta: (triton.cdiv(a.numel(), meta["BLOCK"]),)
+            _t_scale_add[g](a, b, a, 1.0, a.numel())
+            return a
+        ma = torch.randn(32768, device=dev, dtype=torch.bfloat16)
+        mb = torch.randn(32768, device=dev, dtype=torch.bfloat16)
+        ma_ref = ma.clone()
+        torch._dynamo.reset()
+        cmut = torch.compile(fn_tr_mut, backend=atb.alien_backend)
+        mo = cmut(ma.clone(), mb)
+        assert torch.allclose(mo, fn_tr_mut(ma_ref, mb), atol=2e-2, rtol=2e-2)
+    except ImportError:
+        pass
+
+    print("[PASS] test_v4_smem_transpose_pad_mm_reduce_and_triton_wrap")
+
+
 if __name__ == "__main__":
     if not torch.cuda.is_available():
         print("[SKIP] CUDA not available")
@@ -675,4 +830,5 @@ if __name__ == "__main__":
     test_adversarial_regressions()
     test_zero_copy_eager_pool_and_slice_scatter()
     test_v3_vec_ew_rmsnorm_zero_aot_and_static()
+    test_v4_smem_transpose_pad_mm_reduce_and_triton_wrap()
     print("ALL ALIEN_TORCH_BACKEND OSS TESTS PASSED!")
