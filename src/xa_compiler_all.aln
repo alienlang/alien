@@ -6544,16 +6544,16 @@
         (t
          (xa-obj-compact-bss-syms (cdr sorted) bss-sz ref-m next-off new-off acc))))))
 
-;; Prune unreferenced standalone runtime `.bss` buffers from an ObjBundle before ELF64, Mach-O, or PE/COFF emission.
-;; Fails closed (returning `bundle` unchanged) if `xa_bss_base` is referenced, any global lies in `.bss`, or any
-;; non-runtime `.bss` layout is present.
+;; Prune unreferenced standalone runtime `.bss` buffers from a `--lib` ObjBundle before ELF64, Mach-O, or PE/COFF
+;; emission (other objects keep the full runtime `.bss`). Fails closed (returning `bundle` unchanged) if `xa_bss_base`
+;; is referenced, any global lies in `.bss`, or any non-runtime `.bss` layout is present.
 (def xa-obj-prune-bss-bundle (bundle)
   (let* ((bss-sz (xa-obj-b-bss bundle))
          (trelocs (xa-obj-b-trelocs bundle))
          (drelocs (xa-obj-b-drelocs bundle))
          (local-defs (xa-obj-b-locals bundle))
          (global-defs (xa-obj-b-globals bundle)))
-    (if (or (not (numberp bss-sz)) (fx<= bss-sz 0) (xa-obj-has-bss-global-p global-defs))
+    (if (or (not (xa-obj-b-lib-p bundle)) (not (numberp bss-sz)) (fx<= bss-sz 0) (xa-obj-has-bss-global-p global-defs))
       bundle
       (let ((ref-m (xa-obj-bss-dreloc-refs drelocs (xa-obj-bss-treloc-refs trelocs (map)))))
         (if (has ref-m "xa_bss_base")
