@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 159 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -801,20 +801,9 @@ function xaAirOptLvUNoflags(fs, ms, fx, conds) {
   if ((fs === null)) {
     return cons(conds, ms);
   } else {
-    const z = xaAirOptLoopZexts(fs, ms, fx, null);
-    const o = xaAirOptLvUOrs(tail(head(z)), head(head(z)), tail(z), fx);
+    const o = xaAirOptLoopFold("l.or", fs, ms, fx);
     const e = xaAirOptLoopEmit(tail(o), "lv_nf", "b1", "l.eq", [head(o), [sym("imm-i"), 0n]], fx);
     return cons(cons(head(e), conds), tail(e));
-  }
-}
-
-/** Bitwise or of `i64` operands onto an accumulator operand: returns (operand . state). */
-function xaAirOptLvUOrs(zs, acc, ms, fx) {
-  if ((zs === null)) {
-    return cons(acc, ms);
-  } else {
-    const e = xaAirOptLoopEmit(ms, "lv_or", "i64", "l.or", [acc, head(zs)], fx);
-    return xaAirOptLvUOrs(tail(zs), head(e), tail(e), fx);
   }
 }
 
@@ -2239,9 +2228,9 @@ function xaAirOptLvUFold(its, adds, acc) {
 
 /**
  * Vector-loop body block: the SLP form of the codegen walk `wc` under `plan` at `w` lanes per vector (kept integer
- * items, sub-group vector values, stores) or, with no plan, every renamed trace item; then the jump to the vector
- * header `vh` with the renamed latch arguments, or, for a single-latch plan ('s), the header values with the IV
- * advanced by `u` steps. Returns (block . taken) or nil.
+ * items, sub-group vector values, stores, then the kept items only the latch uses, xa-air-opt-lv-u-sink) or, with no
+ * plan, every renamed trace item; then the jump to the vector header `vh` with the renamed latch arguments, or, for a
+ * single-latch plan ('s), the header values with the IV advanced by `u` steps. Returns (block . taken) or nil.
  */
 /** @param {bigint} w */
 function xaAirOptLvUBody(vbNm, vh, wc, plan, cx, bm, iv, w) {
@@ -2269,9 +2258,111 @@ function xaAirOptLvUBody(vbNm, vh, wc, plan, cx, bm, iv, w) {
     return null;
   } else {
     return cons(
-      xaAirMkBlk(-1n, vbNm, null, xaAirListToVec(reverse(al_vec_ref(ms2, 0n))), term, null),
+      xaAirMkBlk(
+        -1n,
+        vbNm,
+        null,
+        xaAirListToVec(xaAirOptLvUSink(reverse(al_vec_ref(ms2, 0n)), args)),
+        term,
+        null
+      ),
       al_vec_ref(ms2, 1n)
     );
+  }
+}
+
+/**
+ * SLP body instructions `insts` (in order) with every pure integer instruction whose results only the latch jump
+ * arguments `jargs` or other such instructions use (the trace's IV increment and its re-tagging, typically) moved, in
+ * order, behind all the others. The next IV value then becomes live only after the last vector access that reads the
+ * current one, so the allocator updates the IV register in place instead of copying a second register on the back
+ * edge. Moving pure, single-block, trap-free values later keeps every definition before its uses.
+ */
+function xaAirOptLvUSink(insts, jargs) {
+  const lat = xaAirOptLvUSinkScan(reverse(insts), xaAirOptLvUSinkNames(jargs, new Map()), new Map(), new Map());
+  if ((al_len(lat) === 0n)) {
+    return insts;
+  } else {
+    return append(xaAirOptLvUSinkPick(insts, lat, null, null), xaAirOptLvUSinkPick(insts, lat, true, null));
+  }
+}
+
+/** The map `m` with the variable names among operands `as` added. */
+function xaAirOptLvUSinkNames(as, m) {
+  if ((as === null)) {
+    return m;
+  } else if (al_truthy(xaAirOptLicmVarP(head(as)))) {
+    return xaAirOptLvUSinkNames(tail(as), mapPut(m, nth(1n, head(as)), true));
+  } else {
+    return xaAirOptLvUSinkNames(tail(as), m);
+  }
+}
+
+/**
+ * Backward scan of xa-air-opt-lv-u-sink over the reversed instructions `rv`: `luse` holds the names the latch jump or a
+ * latch-only instruction reads, `nuse` the names any other instruction reads. An instruction is latch-only when it is a
+ * movable integer op (xa-air-opt-lv-u-sink-op-p) whose destinations some latch use reads and no other use does.
+ * Returns the map of the latch-only instructions' first destination names.
+ */
+function xaAirOptLvUSinkScan(rv, luse, nuse, lat) {
+  if ((rv === null)) {
+    return lat;
+  } else {
+    const ins = head(rv);
+    const ds = xaAirInstDsts(ins);
+    const nm = (pairp(ds) ? nth(0n, head(ds)) : null);
+    const ok = (
+      stringp(nm)
+        ? (
+          (tail(ds) === null)
+            ? (
+              luse.has(nm)
+                ? ((!nuse.has(nm)) ? xaAirOptLvUSinkOpP(xaAirOptLicmOpstr(xaAirInstOp(ins))) : null)
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    if (al_truthy(ok)) {
+      return xaAirOptLvUSinkScan(tail(rv), xaAirOptLvUSinkNames(xaAirInstArgs(ins), luse), nuse, mapPut(lat, nm, true));
+    } else {
+      return xaAirOptLvUSinkScan(tail(rv), luse, xaAirOptLvUSinkNames(xaAirInstArgs(ins), nuse), lat);
+    }
+  }
+}
+
+/** True for the pure, trap-free integer ops an SLP body may move toward its latch. */
+function xaAirOptLvUSinkOpP(op) {
+  return (
+    al_equal(op, "l.add") ||
+    (
+      al_equal(op, "l.sub") ||
+      (
+        al_equal(op, "l.shl") ||
+        (
+          al_equal(op, "l.sar") ||
+          (
+            al_equal(op, "l.and") ||
+            (
+              al_equal(op, "l.or") ||
+              (al_equal(op, "l.xor") || (al_equal(op, "l.fix.word") || al_equal(op, "l.val.bits")))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Instructions of `insts` in order whose first destination is (`moved` true) or is not (`moved` nil) in `lat`. */
+function xaAirOptLvUSinkPick(insts, lat, moved, acc) {
+  if ((insts === null)) {
+    return reverse(acc);
+  } else {
+    const ds = xaAirInstDsts(head(insts));
+    const inP = (pairp(ds) && al_bool(lat.has(nth(0n, head(ds)))));
+    return xaAirOptLvUSinkPick(tail(insts), lat, moved, (al_eq((al_truthy(inP) ? true : null), moved) ? cons(head(insts), acc) : acc));
   }
 }
 
@@ -2745,16 +2836,53 @@ function xaAirOptLvUSlp(fn, fx, lp, iv, dk, cx, plan, wa, plan4) {
 }
 
 /**
- * The plan of a two-latch trace when it also runs 4 lanes per vector (`f64` lanes, every lane group a multiple of 4
- * lanes, so a 256-bit sub-group never straddles two groups), else nil.
+ * The plan of a two-latch trace when it also runs 4 lanes per vector (lanes with a 256-bit form for every value-tree
+ * op, xa-air-opt-lv-w4-ety-p, and every lane group a multiple of 4 lanes, so a 256-bit sub-group never straddles two
+ * groups), else nil.
  */
 function xaAirOptLvW4Plan(plan) {
   if (((!(plan === null)) &&
-    al_equal(al_vec_ref(plan, 0n), "f64") &&
+    al_truthy(xaAirOptLvW4EtyP(al_vec_ref(plan, 0n), al_vec_ref(plan, 2n))) &&
     al_truthy(xaAirOptLvW4GsP(al_vec_ref(plan, 2n))))) {
     return plan;
   } else {
     return null;
+  }
+}
+
+/**
+ * True when lane groups `gs` of element type `ety` have a register-resident 256-bit form for every value-tree op: any
+ * `f64` tree (vaddpd / vsubpd / vmulpd / vdivpd / vsqrtpd), or `i64` trees whose ops are all adds, xors or ors
+ * (vpaddq / vpxor / vpor, each lane exactly the wrapping scalar op; AVX2 has no 4-lane 64-bit multiply, and the
+ * 256-bit `i64` sub and and forms are not lowered).
+ */
+function xaAirOptLvW4EtyP(ety, gs) {
+  if (al_equal(ety, "f64")) {
+    return true;
+  } else if (al_equal(ety, "i64")) {
+    return xaAirOptLvW4OpsP(xaAirOptLvMsTrees(gs, null));
+  } else {
+    return null;
+  }
+}
+
+/** True when every op node of the value trees in worklist `wl` is an add, xor or or (no unary node). */
+function xaAirOptLvW4OpsP(wl) {
+  if ((wl === null)) {
+    return true;
+  } else if ((head(wl) === null)) {
+    return xaAirOptLvW4OpsP(tail(wl));
+  } else if (al_eq(head(head(wl)), sym("o"))) {
+    const op = nth(1n, head(wl));
+    return (
+      (al_equal(op, "v.add") || al_equal(op, "v.xor") || al_equal(op, "v.or"))
+        ? xaAirOptLvW4OpsP(cons(nth(2n, head(wl)), cons(nth(3n, head(wl)), tail(wl))))
+        : null
+    );
+  } else if (al_eq(head(head(wl)), sym("u"))) {
+    return null;
+  } else {
+    return xaAirOptLvW4OpsP(tail(wl));
   }
 }
 
@@ -3100,9 +3228,9 @@ function xaAirOptLvSPlan(ws, cx, c, u) {
 /**
  * Attempts the iteration-lane SLP rewrite of a canonical single-latch loop (`lp`, `iv`) the other families miss
  * (offset indices, deeper `+ - * /` and `f64` sqrt trees, in-place maps): two iterations per 128-bit vector iteration
- * under the guard `X <= L - 2 step`, checks left in the body hoisted over [X0, XL + step]; an `f64` plan whose alias
- * screen also holds for four iterations per vector adds the dual-width 256-bit arm (xa-air-opt-lv-u-dual). Returns
- * (new-fn . vhdr-name) or nil.
+ * under the guard `X <= L - 2 step`, checks left in the body hoisted over [X0, XL + step]; a plan with 256-bit lane
+ * ops (xa-air-opt-lv-w4-ety-p: `f64`, or `i64` adds / xors / ors and fills) whose alias screen also holds for four
+ * iterations per vector adds the dual-width 256-bit arm (xa-air-opt-lv-u-dual). Returns (new-fn . vhdr-name) or nil.
  */
 function xaAirOptLvSTry(fn, fx, lp, iv) {
   const c = al_vec_ref(iv, 5n);
@@ -3146,7 +3274,7 @@ function xaAirOptLvSTry(fn, fx, lp, iv) {
     const cx = [lp2, fx, al_vec_ref(dk, 2n), al_vec_ref(wa, 1n), al_vec_ref(iv, 1n), al_vec_ref(iv, 2n), hinv];
     const plan = ((al_len(hinv) === al_wrap((xaListLen(hps) - 1n))) ? xaAirOptLvSPlan(wa, cx, c, 2n) : null);
     const plan4 = (
-      ((!(plan === null)) && al_equal(al_vec_ref(plan, 0n), "f64"))
+      ((!(plan === null)) && al_truthy(xaAirOptLvW4EtyP(al_vec_ref(plan, 0n), al_vec_ref(plan, 2n))))
         ? xaAirOptLvSPlan(wa, cx, c, 4n)
         : null
     );

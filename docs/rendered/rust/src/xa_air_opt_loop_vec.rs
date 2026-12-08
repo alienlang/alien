@@ -2196,65 +2196,63 @@ pub fn xa_air_opt_lv_emit_map(fn_: Val, fx: Val, lp: Val, iv: Val, spec: Val) ->
 /// Prepares and broadcasts a scalar operand for a map expression, adding exact-f32 or i32-range preheader guards:
 /// returns `(list vsc conds state)` or nil.
 pub fn xa_air_opt_lv_map_prep_sc(ety: Val, vty: Val, expr: Val, lp: Val, fx: Val, am: Val, conds: Val, ms: Val) -> Val {
+    let sv = xa_air_opt_lv_map_sc_val(ety, expr, lp, fx, am, conds, ms);
+    if sv.is_none() {
+        None
+    } else if (nth(0, sv)).is_none() {
+        sv
+    } else {
+        let vsc = xa_air_opt_loop_emit(
+            nth(2, sv),
+            "lv_vs",
+            vty,
+            "v.broadcast",
+            vec![vec![sym("imm-type"), vty], nth(0, sv)],
+            fx
+        );
+        vec![head(vsc), nth(1, sv), tail(vsc)]
+    }
+}
+
+/// The loop-invariant scalar operand of map expression `expr` (an axpy multiplier or a `('sc op tag-p)` leaf)
+/// materialized in the preheader as the lane value every width broadcasts: an `f32` lane takes the scalar narrowed to
+/// `f32` (guarded by an exact round trip, so the scalar op is the lane op), an `i32` lane the untagged scalar (guarded
+/// to the `i32` range, or to 16 bits for a multiply), any other lane the scalar itself. Returns
+/// `(list scalar-or-nil conds state)`, the guards consed onto `conds`, or nil when it cannot be materialized.
+pub fn xa_air_opt_lv_map_sc_val(ety: Val, expr: Val, lp: Val, fx: Val, am: Val, conds: Val, ms: Val) -> Val {
     let sc_info = (if al_eq(head(expr), sym("axpy")) { vec![nth(3, expr), None] } else { (if al_eq(head(nth(2, expr)), sym("sc")) { vec![nth(1, nth(2, expr)), nth(2, nth(2, expr))] } else { (if al_eq(head(nth(3, expr)), sym("sc")) { vec![nth(1, nth(3, expr)), nth(2, nth(3, expr))] } else { None }) }) });
+    let msc = (if sc_info.is_none() { None } else { xa_air_opt_loop_mat(nth(0, sc_info), lp, fx, am, ms, 0) });
     if sc_info.is_none() {
         vec![None, conds, ms]
-    } else {
-        let msc = xa_air_opt_loop_mat(nth(0, sc_info), lp, fx, am, ms, 0);
-        if msc.is_none() {
-            None
-        } else if (ety == "f32") {
-            let f32s = xa_air_opt_loop_emit(tail(msc), "lv_sf", "f32", "l.cvt.f32.f64", vec![head(msc)], fx);
-            let f64b = xa_air_opt_loop_emit(tail(f32s), "lv_sb", "f64", "l.cvt.f64.f32", vec![head(f32s)], fx);
-            let ceq = xa_air_opt_loop_emit(
-                tail(f64b),
-                "lv_se",
-                "b1",
-                "l.fcmp",
-                vec![vec![sym("imm-sym"), "oeq"], head(f64b), head(msc)],
-                fx
-            );
-            let vsc = xa_air_opt_loop_emit(
-                tail(ceq),
-                "lv_vs",
-                vty,
-                "v.broadcast",
-                vec![vec![sym("imm-type"), vty], head(f32s)],
-                fx
-            );
-            vec![head(vsc), cons(head(ceq), conds), tail(vsc)]
-        } else if (ety == "i32") {
-            let tag_p = nth(1, sc_info);
-            let su = if al_truthy(&(tag_p)) {
-                xa_air_opt_loop_emit(tail(msc), "lv_su", "i64", "l.sar", vec![head(msc), vec![sym("imm-i"), 3]], fx)
-            } else {
-                msc
-            };
-            let mul_p = (al_eq(head(expr), sym("bin")) && (nth(1, expr) == "v.mul"));
-            let lo = (if al_truthy(&(mul_p)) { -32768 } else { -2147483648 });
-            let hi = (if al_truthy(&(mul_p)) { 32767 } else { 2147483647 });
-            let cge = xa_air_opt_loop_emit(tail(su), "lv_s1", "b1", "l.ge", vec![head(su), vec![sym("imm-i"), lo]], fx);
-            let cle = xa_air_opt_loop_emit(tail(cge), "lv_s2", "b1", "l.le", vec![head(su), vec![sym("imm-i"), hi]], fx);
-            let vsc = xa_air_opt_loop_emit(
-                tail(cle),
-                "lv_vs",
-                vty,
-                "v.broadcast",
-                vec![vec![sym("imm-type"), vty], head(su)],
-                fx
-            );
-            vec![head(vsc), cons(head(cge), cons(head(cle), conds)), tail(vsc)]
+    } else if msc.is_none() {
+        None
+    } else if (ety == "f32") {
+        let f32s = xa_air_opt_loop_emit(tail(msc), "lv_sf", "f32", "l.cvt.f32.f64", vec![head(msc)], fx);
+        let f64b = xa_air_opt_loop_emit(tail(f32s), "lv_sb", "f64", "l.cvt.f64.f32", vec![head(f32s)], fx);
+        let ceq = xa_air_opt_loop_emit(
+            tail(f64b),
+            "lv_se",
+            "b1",
+            "l.fcmp",
+            vec![vec![sym("imm-sym"), "oeq"], head(f64b), head(msc)],
+            fx
+        );
+        vec![head(f32s), cons(head(ceq), conds), tail(ceq)]
+    } else if (ety == "i32") {
+        let tag_p = nth(1, sc_info);
+        let su = if al_truthy(&(tag_p)) {
+            xa_air_opt_loop_emit(tail(msc), "lv_su", "i64", "l.sar", vec![head(msc), vec![sym("imm-i"), 3]], fx)
         } else {
-            let vsc = xa_air_opt_loop_emit(
-                tail(msc),
-                "lv_vs",
-                vty,
-                "v.broadcast",
-                vec![vec![sym("imm-type"), vty], head(msc)],
-                fx
-            );
-            vec![head(vsc), conds, tail(vsc)]
-        }
+            msc
+        };
+        let mul_p = (al_eq(head(expr), sym("bin")) && (nth(1, expr) == "v.mul"));
+        let lo = (if al_truthy(&(mul_p)) { -32768 } else { -2147483648 });
+        let hi = (if al_truthy(&(mul_p)) { 32767 } else { 2147483647 });
+        let cge = xa_air_opt_loop_emit(tail(su), "lv_s1", "b1", "l.ge", vec![head(su), vec![sym("imm-i"), lo]], fx);
+        let cle = xa_air_opt_loop_emit(tail(cge), "lv_s2", "b1", "l.le", vec![head(su), vec![sym("imm-i"), hi]], fx);
+        vec![head(su), cons(head(cge), cons(head(cle), conds)), tail(cle)]
+    } else {
+        vec![head(msc), conds, tail(msc)]
     }
 }
 
@@ -2311,49 +2309,73 @@ pub fn xa_air_opt_lv_map_ovf_exit(ve_nm: Val, lp: Val, dps: Val, ovf_kind: Val, 
     )
 }
 
-/// Second half of xa-air-opt-lv-emit-map: a dual-width `f64` map (xa-air-opt-lv-map-w4-p) goes to
+/// Second half of xa-air-opt-lv-emit-map: a map that also runs on 256-bit vectors (xa-air-opt-lv-map-wide) goes to
 /// xa-air-opt-lv-emit-map-dual; otherwise broadcasts any scalar operand and builds `vhdr`, `vbody`, optional `vexit`, and
 /// `dblk`.
 pub fn xa_air_opt_lv_emit_map_build(fn_: Val, fx: Val, lp: Val, iv: Val, spec: Val, dk: Val, pr: Val, mdst: Val, msrcs: Val, conds: Val, ms: Val) -> Val {
-    if al_truthy(&(xa_air_opt_lv_map_w4_p(spec))) {
+    if (xa_air_opt_lv_map_wide(spec) > 0) {
         xa_air_opt_lv_emit_map_dual(fn_, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, ms)
     } else {
         xa_air_opt_lv_emit_map_w2(fn_, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, ms)
     }
 }
 
-/// True when an `f64` map expression also runs 4 lanes per vector: an elementwise or scalar-broadcast add, sub, mul or
-/// div, or an axpy (`min`/`max` keep the 2-lane form).
-pub fn xa_air_opt_lv_map_w4_p(spec: Val) -> Val {
+/// Lanes of the 256-bit arm of a family 3 map, or 0 for a 128-bit-only map: every lane of the vector op must be exactly
+/// the scalar op and have a register-resident AVX2 form (xa-be-x64-v-binop-opc). `f64` takes 4 lanes for an add, sub,
+/// mul, div or axpy (`min`/`max` keep the 2-lane form), `f32` 8 lanes for an add or mul (vaddps / vmulps, each lane
+/// correctly rounded like the scalar op it replaces), `i64` 4 lanes for a wrapping add, xor or or, and `i32` 8 or `i8`
+/// 32 lanes for an xor or or. An `i32` add, sub or mul, whose overflow tracking needs per-lane AND and SUB forms, keeps
+/// the 128-bit loop.
+pub fn xa_air_opt_lv_map_wide(spec: Val) -> Val {
+    let ety = spec[0];
     let expr = spec[7];
     let vop = (if al_eq(head(expr), sym("bin")) { nth(1, expr) } else { "" });
-    (
-        (spec[0] == "f64") &&
-        (
-            al_eq(head(expr), sym("axpy")) ||
-            ((vop == "v.add") || ((vop == "v.sub") || ((vop == "v.mul") || (vop == "v.div"))))
-        )
-    )
-}
-
-/// Loop-invariant scalar operand of a map expression (the axpy multiplier or a `('sc op _)` leaf), or nil.
-pub fn xa_air_opt_lv_map_sc_op(expr: Val) -> Val {
-    if al_eq(head(expr), sym("axpy")) {
-        nth(3, expr)
-    } else if al_eq(head(nth(2, expr)), sym("sc")) {
-        nth(1, nth(2, expr))
-    } else if al_eq(head(nth(3, expr)), sym("sc")) {
-        nth(1, nth(3, expr))
+    let bits_p = ((vop == "v.xor") || (vop == "v.or"));
+    if (ety == "f64") {
+        if (al_eq(head(expr), sym("axpy")) ||
+            (vop == "v.add") ||
+            (vop == "v.sub") ||
+            (vop == "v.mul") ||
+            (vop == "v.div")) {
+            4
+        } else {
+            0
+        }
+    } else if (ety == "f32") {
+        if ((vop == "v.add") || (vop == "v.mul")) {
+            8
+        } else {
+            0
+        }
+    } else if (ety == "i64") {
+        if (al_truthy(&(bits_p)) || (vop == "v.add")) {
+            4
+        } else {
+            0
+        }
+    } else if (ety == "i32") {
+        if al_truthy(&(bits_p)) {
+            8
+        } else {
+            0
+        }
+    } else if (ety == "i8") {
+        if al_truthy(&(bits_p)) {
+            32
+        } else {
+            0
+        }
     } else {
-        None
+        0
     }
 }
 
-/// One arm of a dual-width `f64` map at `w` lanes: the vector header `X <= lim` (exit redirected to the `v.zeroupper`
-/// block `vz-nm` when given), a preheader `pre-nm` broadcasting the materialized scalar `msc` (nil: none) at that width,
-/// and the map body. Returns (list vhdr-blk pre-blk body-blk vh-name taken hvars).
+/// One arm of a dual-width map at `w` lanes: the vector header `X <= lim` (exit redirected to the `v.zeroupper` block
+/// `vz-nm` when given), a preheader `pre-nm` broadcasting the prepared scalar `msc` (nil: none, see
+/// xa-air-opt-lv-map-sc-val) at that width, and the map body. Returns (list vhdr-blk pre-blk body-blk vh-name taken
+/// hvars).
 pub fn xa_air_opt_lv_map_arm(fx: Val, lp: Val, iv: Val, spec: Val, w: i64, lim: Val, msc: Val, mdst: Val, msrcs: Val, pre_nm: Val, vb_nm: Val, vz_nm: Val, vh_args: Val, taken: Val) -> Val {
-    let vty = vec![sym("vec"), "f64", w];
+    let vty = vec![sym("vec"), spec[0], w];
     let vh = xa_air_opt_lv_mk_vhdr(lp, iv, fx, lim, None, vb_nm, None, taken);
     let bc = if msc.is_none() {
         cons(None, xa_air_opt_loop_ms(nth(5, vh)))
@@ -2386,26 +2408,27 @@ pub fn xa_air_opt_lv_map_arm(fx: Val, lp: Val, iv: Val, spec: Val, w: i64, lim: 
     ]
 }
 
-/// Dual-width elementwise `f64` map: the dispatch of xa-air-opt-lv-emit-map (bounds, writability and disjointness) also
-/// materializes the scalar operand once and the 4-lane limit L - 4 step (exact: the 2-lane conditions give L >= 2 step
-/// >= 0), then an `lv-avx2` select (xa-air-opt-lv-avx2-sel) picks the 4-lane loop (its broadcast in its own preheader,
-/// exit through `v.zeroupper`) or the 2-lane loop; both leave at most 3 or 1 iterations to the original scalar loop.
-/// Returns (new-fn . (vh2-name vh4-name)) or nil.
+/// Dual-width elementwise map: the dispatch of xa-air-opt-lv-emit-map (bounds, writability and disjointness) also
+/// prepares the scalar operand once (xa-air-opt-lv-map-sc-val, its guards joining the dispatch conditions) and the wide
+/// limit L - W step for the W = xa-air-opt-lv-map-wide lanes (exact: the 128-bit conditions give L >= W/2 step >= 0),
+/// then an `lv-avx2` select (xa-air-opt-lv-avx2-sel) picks the W-lane loop (its broadcast in its own preheader, exit
+/// through `v.zeroupper`) or the 128-bit loop; both leave fewer than one vector of iterations to the original scalar
+/// loop. Returns (new-fn . (vh2-name vh4-name)) or nil.
 pub fn xa_air_opt_lv_emit_map_dual(fn_: Val, fx: Val, lp: Val, iv: Val, spec: Val, dk: Val, pr: Val, mdst: Val, msrcs: Val, conds: Val, ms: Val) -> Val {
-    let sc = xa_air_opt_lv_map_sc_op(spec[7]);
-    let msc = (if sc.is_none() { cons(None, ms) } else { xa_air_opt_loop_mat(sc, lp, fx, dk[2], ms, 0) });
-    if msc.is_none() {
+    let scv = xa_air_opt_lv_map_sc_val(spec[0], spec[7], lp, fx, dk[2], conds, ms);
+    let wide = xa_air_opt_lv_map_wide(spec);
+    if scv.is_none() {
         None
     } else {
         let l4 = xa_air_opt_loop_emit(
-            tail(msc),
+            nth(2, scv),
             "lv_v4",
             "i64",
             "l.sub",
-            vec![pr[2], vec![sym("imm-i"), al_wrap((4 * iv[5]))]],
+            vec![pr[2], vec![sym("imm-i"), al_wrap((wide * iv[5]))]],
             fx
         );
-        let all = xa_air_opt_loop_all(conds, tail(l4), fx);
+        let all = xa_air_opt_loop_all(nth(1, scv), tail(l4), fx);
         let nm = xa_air_opt_lv_u_dual_names(lp, fx, tail(all)[1]);
         let dps = xa_air_opt_loop_param_vars(dk[1], None);
         let pwf_idx = spec[6];
@@ -2414,8 +2437,8 @@ pub fn xa_air_opt_lv_emit_map_dual(fn_: Val, fx: Val, lp: Val, iv: Val, spec: Va
         } else {
             dps
         };
-        let arm2 = xa_air_opt_lv_map_arm(fx, lp, iv, spec, 2, pr[1], head(msc), mdst, msrcs, nm[3], nm[5], None, vh_args, nm[7]);
-        let arm4 = xa_air_opt_lv_map_arm(fx, lp, iv, spec, 4, head(l4), head(msc), mdst, msrcs, nm[2], nm[4], nm[6], vh_args, nth(4, arm2));
+        let arm2 = xa_air_opt_lv_map_arm(fx, lp, iv, spec, spec[3], pr[1], nth(0, scv), mdst, msrcs, nm[3], nm[5], None, vh_args, nm[7]);
+        let arm4 = xa_air_opt_lv_map_arm(fx, lp, iv, spec, wide, head(l4), nth(0, scv), mdst, msrcs, nm[2], nm[4], nm[6], vh_args, nth(4, arm2));
         let sel = xa_air_opt_lv_avx2_sel(nm[1], nm[2], nm[3], nth(4, arm4), fx);
         let dblk = xa_air_opt_loop_disp_blk(
             dk,

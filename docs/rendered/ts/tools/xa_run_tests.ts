@@ -2894,6 +2894,7 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
       xrtAlnScript(repo, "tests/compiler/w13_x64_edge_table_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "avx2-wide-map", "", [repo, needCd, "avx2wide", xrtAlnScript(repo, "tests/compiler/avx2_wide_map_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "p12-typefacts", "", [
       repo,
       needCd,
