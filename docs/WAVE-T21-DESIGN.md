@@ -435,13 +435,19 @@ identity of a runtime value is decided statically or rejected:
    the tag and the length, never a field, so `(tuple i64 UserId)` forges `(MkO OrderId)` while `(vec i64)` only ever
    forges a genuine `(H3 i64)`, and no plain vector passes the test of a raw unboxed struct, `xa-mty-raw-struct-p`), a
    type parameter or length-indexed vector member (`xa-mty-rigid-p`: it may hold any representation), and an unknown
-   member when no unknown value may be cast to the nominal. An exact record type pattern checks each field type under
+   member when no unknown value may be cast to the nominal (under `--strict-types`, whenever the pattern binds a
+   declared field, `xa-mty-payload-p`). An exact record type pattern checks each field type under
    the same rules against the type the member gives that key (`xa-mty-rec-fld-bad-p`; a key an open or row record does
    not declare holds an unknown value). The arm's binders would read a
    forged value's fields (a `Port` or `OrderId` field) as declared. A nested
-   variant pattern carries its variant and priors in its narrowing marker and is checked by the same rule
-   (`xa-mty-chk-var-at`); under `--strict-types` a plain `match` over a non-ADT scrutinee binds variant fields opaque
-   (`xa-gtyp-eval-mfld`).
+   variant or struct pattern carries its nominal and priors in its narrowing marker and is checked by the same rule
+   (`xa-mty-chk-var-at`; a struct's fields then read the narrowed value); under `--strict-types` a plain `match` over
+   a non-ADT scrutinee binds variant fields opaque (`xa-gtyp-eval-mfld`). A binder the checker types by joining
+   members (a final binder arm, the value `(: p vec)`, `(: p map)` or `(: p any)` narrows for `p`, a record field
+   binder, a binder of `or` alternatives holding record or type patterns) keeps the gradual join only when it loses no
+   member's type; when the join would be `any`, or would give an `any` slot or field, a bare container or an open
+   record tail to a member without one, the binder takes the closed union of the members (`xa-mty-join-lossy-p`), so
+   `(or (tuple i64 UserId) DO)` or `(or UserId i64)` reaches the nested pattern instead of `any`.
 5. **Unions** over one representation are legal types; they erase to the base and guard as the base.
 6. **Equality.** `equal` / `eq` (and the `__xa_b_` aliases, including those `match` and `case` literal arms expand to)
    between two known, different nominal identities with at least one newtype are rejected (message 13). Through `any`
