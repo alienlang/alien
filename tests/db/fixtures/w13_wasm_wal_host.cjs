@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
-const groups = ['tests', 'roundtrip', 'cuts', 'checkpoints', 'malformed', 'values'];
+const groups = ['tests', 'roundtrip', 'cuts', 'checkpoints', 'malformed', 'values', 'packed', 'mixed-snapshot'];
 
 // A child host loads the exact compiled binary, checking that it needs no imports.
 if (process.argv[2] === '--verify') {
@@ -16,7 +16,7 @@ if (process.argv[2] === '--verify') {
   assert.equal(e.w13_wire(), BigInt(process.argv[4]), 'native/Wasm wire fingerprint');
   console.log('[PASS] W13 Wasm wire fingerprint');
   for (const group of groups) {
-    assert.equal(e['w13_' + group](), 0n, group);
+    assert.equal(e['w13_' + group.replaceAll('-', '_')](), 0n, group);
     console.log('[PASS] W13 Wasm ' + group);
   }
   process.exit(0);
@@ -62,7 +62,7 @@ try {
   run(compiler, [...flags, '--target', 'wasm32-wasi', '--file', moduleSource, '--lib', '--out-obj', path.join(dir, 'wal.wasi.wasm')]);
   console.log('[PASS] W13 wasm32 and WASI --lib');
   const fixture = path.join(dir, 'tests.aln');
-  const exports = [...groups, 'wire'].map(group => '(export-c "w13_' + group + '" w13-' + group + ' () -> i64)').join('\n');
+  const exports = [...groups, 'wire'].map(group => '(export-c "w13_' + group.replaceAll('-', '_') + '" w13-' + group + ' () -> i64)').join('\n');
   fs.writeFileSync(fixture, fs.readFileSync(source, 'utf8') + '\n' + exports + '\n');
   const wasm = path.join(dir, 'tests.wasm');
   run(compiler, [...flags, '--target', 'wasm32', '--file', fixture, '--lib', '--out-obj', wasm]);
