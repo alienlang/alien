@@ -113,6 +113,8 @@ Endpoints:
   shapes and versions. It returns 503 once the engine process has exited.
 - `GET /metrics`: Prometheus text with global counters and latency quantiles
   plus per-model `aln_serve_model_*` series; `?format=json` returns JSON.
+  The global `recsys_serve_active_version` gauge counts successful reloads
+  across all models; per-model versions are in `aln_serve_model_version`.
 - `POST /predict/<model>`: the body is `{"inputs": [[...], ...]}` (rows) or
   `{"inputs": [...]}` (one row). Every row needs exactly the model's
   `input_dim` JSON numbers (integers or floats, finite, within f32 range); the
@@ -169,6 +171,15 @@ Design and limits:
   code, so inference runs in a separate `aln_serve_engine` process that links
   `libalien_ml_rt.so`. Run the daemon with `LD_LIBRARY_PATH` naming the
   directory that holds the library (`ext/ml/build` after `make ml-runtime`).
+- Startup is bounded: the daemon records the engine's pid from `/proc` right
+  after spawning it (and refuses to start without one), waits at most
+  `--startup-timeout-ms` (default 300000) for `READY`, and kills and reaps an
+  engine it will not serve (bad READY, timeout, failed bind). Stray lines
+  before `READY` are logged and skipped. An `--engine` wrapper script must
+  `exec` the engine so the pid it reports is the spawned child.
+- Cleanup signals only the spawned child. Processes it forks itself, and an
+  engine left behind if the daemon is killed with SIGKILL, are expected to
+  exit when their stdin closes, as `aln_serve_engine` does.
 - One engine process serves every model and runs one batch at a time.
 - Every engine reply echoes its request's sequence number; other lines the
   engine writes to stdout are logged to stderr and skipped.

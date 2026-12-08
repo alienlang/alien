@@ -16,7 +16,7 @@ for tool in "$ckpt" "$score" "$runner" "$engine" "$serve" "$bins/aln_serve_engin
         exit 1
     fi
 done
-for tool in awk cat chmod cmp cp dirname grep kill ln mkfifo mktemp ps rm sed sleep timeout truncate; do
+for tool in awk cat chmod cmp cp dirname grep kill ln mkfifo mktemp ps rm sed sleep timeout tr truncate; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         printf '[FAIL] native tools require %s\n' "$tool" >&2
         exit 1
@@ -25,7 +25,19 @@ done
 
 tmp=$(mktemp -d)
 daemon_pids=
-trap 'for p in $daemon_pids; do kill "$p" 2>/dev/null || :; done; rm -rf -- "$tmp"' EXIT
+engine_pids=
+# Kill any paused engine that is still a child of one of our servers (never a recycled pid), then the servers.
+cleanup() {
+    for p in $engine_pids; do
+        parent=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d " ") || parent=
+        for d in $daemon_pids; do
+            if [ -n "$parent" ] && [ "$parent" = "$d" ]; then kill -KILL "$p" 2>/dev/null || :; fi
+        done
+    done
+    for p in $daemon_pids; do kill "$p" 2>/dev/null || :; done
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 fail() { printf '[FAIL] %s\n' "$*" >&2; exit 1; }
@@ -458,21 +470,39 @@ predict 200 demo '{"inputs":[1,2,3]}'
 grep -Fqx '{"model":"demo","version":2,"outputs":[[109.0,104.5]]}' "$tmp/http.out"
 rm -f "$tmp/demo.json"
 cp "$fixtures/serve_mlp_v1.json" "$tmp/demo.json"
-call "$tmp/reloads.out" --method POST --path /reload/demo --concurrency 4
-[ "$(grep -cx 'STATUS 200' "$tmp/reloads.out")" -eq 4 ] || fail 'concurrent reloads failed'
+# Coalescing: with the engine paused mid-reload, three more reloads queue and then share one engine reload.
 predict 200 demo '{"inputs":[1,2,3]}'
-grep -Fqx '{"model":"demo","version":1,"outputs":[[9.0,5.5]]}' "$tmp/http.out" ||
-    grep -Fq '"outputs":[[9.0,5.5]]' "$tmp/http.out" || fail 'reloaded v1 weights are not serving'
+engine_pid=$(ps -o pid= --ppid "$daemon_pid" | awk 'NR == 1 {print $1}')
+[ -n "$engine_pid" ] || fail 'cannot find the engine process'
+engine_pids="$engine_pids $engine_pid"
+kill -STOP "$engine_pid"
+call "$tmp/reload_a.out" --method POST --path /reload/demo &
+reload_a=$!
+sleep 0.5
+call "$tmp/reload_b.out" --method POST --path /reload/demo --concurrency 3 &
+reload_b=$!
+sleep 0.5
+kill -CONT "$engine_pid"
+wait "$reload_a" || fail 'first reload failed'
+wait "$reload_b" || fail 'coalesced reloads failed'
+grep -Fqx '{"model":"demo","status":"reloaded","version":3}' "$tmp/reload_a.out" || { cat "$tmp/reload_a.out" >&2; fail 'first reload did not produce version 3'; }
+[ "$(grep -Fcx '{"model":"demo","status":"reloaded","version":4}' "$tmp/reload_b.out")" -eq 3 ] ||
+    { cat "$tmp/reload_b.out" >&2; fail 'queued reloads were not coalesced into version 4'; }
+predict 200 demo '{"inputs":[1,2,3]}'
+grep -Fqx '{"model":"demo","version":4,"outputs":[[9.0,5.5]]}' "$tmp/http.out" || fail 'reloaded v1 weights are not serving'
 expect_http 200 "$tmp/metrics.prom" --path /metrics
+grep -Fqx 'aln_serve_model_reloads_total{model="demo"} 3' "$tmp/metrics.prom" || fail 'expected 3 engine reloads'
 grep -Fqx 'aln_serve_model_reload_failures_total{model="demo"} 3' "$tmp/metrics.prom"
-grep -Fqx 'aln_serve_model_requests_total{model="demo"} 5' "$tmp/metrics.prom"
+grep -Fqx 'aln_serve_model_requests_total{model="demo"} 6' "$tmp/metrics.prom"
+grep -Fqx 'recsys_serve_active_version 3' "$tmp/metrics.prom" || fail 'global reload generation is not monotonic'
 grep -Fqx 'aln_serve_engine_up 1' "$tmp/metrics.prom"
 grep -Fq 'recsys_serve_batches_total ' "$tmp/metrics.prom"
-printf '[PASS] model server atomic hot reload, coalesced reloads and rejected reloads\n'
+printf '[PASS] model server atomic hot reload, exact reload coalescing and rejected reloads\n'
 
 # A hung engine: requests time out (504), the watchdog stops the engine, and the server fails closed (503).
 engine_pid=$(ps -o pid= --ppid "$daemon_pid" | awk 'NR == 1 {print $1}')
 [ -n "$engine_pid" ] || fail 'cannot find the engine process'
+engine_pids="$engine_pids $engine_pid"
 kill -STOP "$engine_pid"
 predict 504 demo '{"inputs":[1,2,3]}'
 i=0
@@ -488,7 +518,13 @@ expect_http 503 "$tmp/http.out" --method POST --path /reload/demo
 expect_http 200 "$tmp/metrics.prom" --path /metrics
 grep -Fqx 'aln_serve_model_timeouts_total{model="demo"} 1' "$tmp/metrics.prom"
 grep -Fqx 'aln_serve_engine_up 0' "$tmp/metrics.prom"
-[ -z "$(ps -o pid= --ppid "$daemon_pid")" ] || fail 'the stopped engine was not reaped'
+i=0
+while [ -n "$(ps -o pid= --ppid "$daemon_pid")" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 100 ] || fail 'the stopped engine was not reaped'
+    sleep 0.1
+done
+grep -Fqx 'aln_serve_model_reload_failures_total{model="demo"} 4' "$tmp/metrics.prom" || fail 'a 503 reload was not counted'
 kill -0 "$daemon_pid" || fail 'model server exited after its engine was stopped'
 stop_server
 printf '[PASS] model server engine watchdog and fail-closed 503s\n'
@@ -502,6 +538,9 @@ sleep 0.5
 predict 422 demo '{"inputs":[[3e38,3e38,3e38]]}'
 wait "$mixed_pid" || fail 'mixed-batch client failed'
 [ "$(grep -cx 'STATUS 200' "$tmp/mixed.out")" -eq 3 ] || { cat "$tmp/mixed.out" >&2; fail 'a bad row failed its batch peers'; }
+expect_http 200 "$tmp/metrics.json" --path '/metrics?format=json'
+grep -Fq '"demo":{"batches":1,"errors":1,"max_batch_rows":4,' "$tmp/metrics.json" ||
+    { cat "$tmp/metrics.json" >&2; fail 'the bad row was not batched with its peers'; }
 call "$tmp/burst.out" --method POST --path /predict/demo --body '{"inputs":[[1,2,3]]}' --concurrency 16
 [ "$(grep -cx 'STATUS 200' "$tmp/burst.out")" -eq 16 ] || fail 'concurrent predictions failed'
 [ "$(grep -Fcx '{"model":"demo","version":1,"outputs":[[9.0,5.5]]}' "$tmp/burst.out")" -eq 16 ] || fail 'wrong batched outputs'
@@ -535,6 +574,25 @@ q_port=$port
 stop_server
 printf '[PASS] model server queue bound (429) and idle crash detection\n'
 
+# Expired queued requests are pruned before a new request is refused with 429 while the engine is busy.
+start_server "$tmp/prune" --model "demo=$fixtures/serve_mlp_v1.json" --port 0 --max-batch-rows 64 \
+    --max-batch-delay-ms 100 --max-queue-rows 2 --request-timeout-ms 1000 --engine-timeout-ms 20000
+engine_pid=$(ps -o pid= --ppid "$daemon_pid" | awk 'NR == 1 {print $1}')
+engine_pids="$engine_pids $engine_pid"
+predict 200 demo '{"inputs":[1,2,3]}'
+kill -STOP "$engine_pid"
+predict 504 demo '{"inputs":[1,2,3]}'
+call "$tmp/prune.out" --method POST --path /predict/demo --body '{"inputs":[[1,2,3]]}' --concurrency 2
+[ "$(grep -cx 'STATUS 504' "$tmp/prune.out")" -eq 2 ] || { cat "$tmp/prune.out" >&2; fail 'expected 2 queued timeouts'; }
+predict 504 demo '{"inputs":[1,2,3]}'
+kill -CONT "$engine_pid"
+predict 200 demo '{"inputs":[1,2,3]}'
+expect_http 200 "$tmp/metrics.prom" --path /metrics
+grep -Fqx 'aln_serve_model_rejected_total{model="demo"} 0' "$tmp/metrics.prom" || fail 'expired requests caused a false 429'
+grep -Fqx 'aln_serve_model_requests_total{model="demo"} 2' "$tmp/metrics.prom" || fail 'timed-out requests were counted as successes'
+stop_server
+printf '[PASS] model server prunes expired queue entries before 429\n'
+
 # With --bind any, reload is refused unless explicitly allowed.
 "$serve" --model "demo=$fixtures/serve_mlp_v1.json" --bind any --port "$q_port" > "$tmp/any.out" 2> "$tmp/any.err" &
 daemon_pid=$!
@@ -554,6 +612,29 @@ else
     stop_server
     printf '[SKIP] model server remote reload refusal: port %s was not free again\n' "$q_port"
 fi
+
+# Startup is bounded and always discards an engine it will not serve.
+gone() { i=0; while ps -eo args | grep -q -- "$1"; do i=$((i + 1)); [ "$i" -lt 100 ] || return 1; sleep 0.1; done; }
+gone_exact() { i=0; while ps -eo args | grep -qx -- "$1"; do i=$((i + 1)); [ "$i" -lt 100 ] || return 1; sleep 0.1; done; }
+printf '#!/bin/sh\nexec sleep 7777\n' > "$tmp/stuck-engine"
+printf '#!/bin/sh\necho banner\necho more banner\nexec "%s" "$@"\n' "$(cd "$bins" && pwd)/aln_serve_engine" > "$tmp/noisy-engine"
+printf '#!/bin/sh\n"%s" "$@"\n' "$(cd "$bins" && pwd)/aln_serve_engine" > "$tmp/fork-engine"
+chmod +x "$tmp/stuck-engine" "$tmp/noisy-engine" "$tmp/fork-engine"
+expect_status 2 "$serve" --model "demo=$fixtures/serve_mlp_v1.json" --engine "$tmp/stuck-engine" --startup-timeout-ms 1000 \
+    --port 0 > /dev/null 2> "$tmp/stuck.err"
+grep -Fq 'did not report READY' "$tmp/stuck.err"
+gone_exact 'sleep 7777' || fail 'a stuck engine survived the startup timeout'
+expect_status 2 "$serve" --model "forked=$fixtures/serve_mlp_v1.json" --engine "$tmp/fork-engine" --port 0 > /dev/null 2> "$tmp/fork.err"
+grep -Fq 'engine pid does not match' "$tmp/fork.err"
+gone '[a]ln_serve_engine .*--model forked=' || fail 'a forking engine wrapper left its engine running'
+start_server "$tmp/noisy" --model "demo=$fixtures/serve_mlp_v1.json" --engine "$tmp/noisy-engine" --port 0
+grep -Fq 'ignoring engine output: banner' "$tmp/noisy.err"
+predict 200 demo '{"inputs":[1,2,3]}'
+expect_status 2 "$serve" --model "bindfail=$fixtures/serve_mlp_v1.json" --port "$port" > /dev/null 2> "$tmp/bind.err"
+grep -Fq 'cannot listen' "$tmp/bind.err"
+gone '[a]ln_serve_engine .*--model bindfail=' || fail 'a failed bind left its engine running'
+stop_server
+printf '[PASS] model server bounded startup and engine cleanup\n'
 
 # Startup refuses unsafe or invalid configurations.
 expect_status 2 "$serve" --model "a/b=$fixtures/serve_mlp_v1.json" --port 0 > /dev/null 2>&1
