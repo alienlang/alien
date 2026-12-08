@@ -9,7 +9,8 @@
 ;;;     Supports mixed (dense-dt, sparse-dt, out-dt) so 16-bit DLRM reads f32 TBE outputs directly
 ;;;     and writes padded 16-bit features for Tensor Core over_arch.0 without intermediate casts.
 ;;;   * dlrm-bias-relu-inplace-ptx: 128-bit v4.f32 (or 64-bit v2.u32 for 16-bit) vectorized in-place
-;;;     Y[r, c] = max(0, Y[r, c] + bias[c]) with race-free scalar handling for odd widths.
+;;;     Y[r, c] = max(0, Y[r, c] + bias[c]) with race-free scalar handling for odd widths (the ReLU keeps
+;;;     NaN through max.NaN.f32, as rt_relu_f32 and the fused PTX ReLUs do).
 ;;;   * dlrm-skinny-out-ptx: warp-per-row fused [B, K] x [K, 1] + bias[0] output head with 128-bit
 ;;;     vectorized loads for aligned K and butterfly warp-shuffle reduction.
 ;;;   * dlrm-fused-pack-params: pure host-side weight/bias layout packer enforcing the caller contract
@@ -24,6 +25,12 @@
 ;;;     a.x ([B, dense_in] in active dt).
 ;;;   * MLP weights and biases: pack raw row-major [N, K] f32 weights and [N] f32 biases with
 ;;;     dlrm-fused-pack-params, then upload each DlrmPackedParam in its reported target dtype (dt).
+;;;
+;;; Launch safety: every kernel loads each slice's element count and traps fail-closed before touching
+;;; global memory unless blockDim.x is 256, every slice holds its documented element count, every count
+;;; and partial product stays below 2^32, and the kernel's scalar bounds hold (the host-side *-args-ok-p
+;;; limits, plus out_stride >= D + P for the dot-interact). Vector paths alignment-test their bases, so
+;;; element-aligned caller buffers (DLPack views, offset weights) take a scalar path with the same coverage.
 
 (module ml.cuda_dlrm_fused
   (export DlrmFusedCfg make-dlrmfusedcfg dlrmfusedcfg-p dlrmfusedcfg-prec dlrmfusedcfg-b
@@ -108,11 +115,12 @@
   (def- last-i64 ((xs (list i64))) -> i64
     (if (null (cdr xs)) (car xs) (last-i64 (cdr xs))))
 
-  ;; True when every dimension in dims is positive and B * dim fits in u32 element indices.
+  ;; True when every dimension in dims is in [1, 2^31) (the bias-relu and skinny-out launch bounds) and B * dim fits
+  ;; in u32 element indices.
   (def- dims-ok-p ((b i64) (dims (list i64))) -> bool
     (cond
       ((null dims) t)
-      ((or (fx<= (car dims) 0) (not (dlrm-index-ok-p b (car dims)))) nil)
+      ((or (fx<= (car dims) 0) (fx> (car dims) 2147483647) (not (dlrm-index-ok-p b (car dims)))) nil)
       (t (dims-ok-p b (cdr dims)))))
 
   ;; True when every consecutive weight matrix [prev, cur] fits in u32 element indices.
@@ -130,12 +138,12 @@
   (def dlrm-skinny-out-args-ok-p ((b i64) (k i64)) -> bool
     (and (fx>= b 1) (fx<= b 2147483647) (fx>= k 1) (fx<= k 2147483647) (dlrm-index-ok-p b k)))
 
-  ;; True when dlrm-dot-interact-concat launch args satisfy out_stride >= D + P and < 2^32 index bounds.
+  ;; True when dlrm-dot-interact-concat launch args satisfy D + P <= out_stride < 2^31 and < 2^32 index bounds.
   (def dlrm-dot-interact-concat-args-ok-p ((b i64) (nt i64) (d i64) (out-stride i64)) -> bool
     (and (fx>= b 1) (fx<= b 2147483647)
          (fx>= nt 1) (fx<= nt 4096)
          (fx>= d 1) (fx<= d 4096)
-         (fx>= out-stride (dlrm-inter-dim nt d))
+         (fx>= out-stride (dlrm-inter-dim nt d)) (fx<= out-stride 2147483647)
          (dlrm-index-ok-p b d)
          (dlrm-index-ok-p b (fx* nt d))
          (dlrm-index-ok-p b out-stride)))
@@ -250,7 +258,8 @@
       (if (fx> smem 0) (list (cat "  .shared .align 16 .b8 dlrm_smem[" (str smem) "];")) nil)
       (list (ins "mov.b16 %h7, 0"))))
 
-  ;; Loads slice pointers into %rd1.. and u32 scalars into %r80..
+  ;; Loads slice pointers into %rd1.. with their element counts into %rd20.. (the counts feed the fail-closed launch
+  ;; guard) and u32 scalars into %r80..
   (def- load-params ((ps (list any)) (rd i64) (ru i64)) -> (list str)
     (if (null ps) nil
       (let ((k (car (car ps))) (n (cdr (car ps))))
@@ -259,8 +268,80 @@
                 (load-params (cdr ps) rd (fx+ ru 1)))
           (let ((reg (rg "rd" rd)))
             (append (list (ins (cat "ld.param.u64 " reg ", [p_" n "]"))
-                          (ins (cat "cvta.to.global.u64 " reg ", " reg)))
+                          (ins (cat "cvta.to.global.u64 " reg ", " reg))
+                          (ins (cat "ld.param.u64 " (rg "rd" (fx+ rd 19)) ", [p_" n "_len]")))
                     (load-params (cdr ps) (fx+ rd 1) ru)))))))
+
+  ;; Or-s %p28 when the partial product %rd24 reaches 2^32 (every kernel indexes with 32-bit math).
+  (def- ovf-lines () -> (list str)
+    (list (ins "setp.gt.u64 %p29, %rd24, 4294967295") (ins "or.pred %p28, %p28, %p29")))
+
+  ;; Multiplies %rd24 by each remaining u32 factor register (exact: %rd24 < 2^32 unless already flagged).
+  (def- factor-lines ((fs (list str))) -> (list str)
+    (if (null fs) nil
+      (append (list (ins (cat "cvt.u64.u32 %rd25, " (car fs))) (ins "mul.lo.u64 %rd24, %rd24, %rd25"))
+              (ovf-lines)
+              (factor-lines (cdr fs)))))
+
+  ;; Emits %rd24 = product of fs: one u32 register or integer immediate, else u32 registers whose first two multiply
+  ;; exactly through mul.wide.u32.
+  (def- product-lines ((fs (list str))) -> (list str)
+    (cond
+      ((not (null (cdr fs)))
+       (append (list (ins (cat "mul.wide.u32 %rd24, " (car fs) ", " (car (cdr fs))))) (ovf-lines)
+               (factor-lines (cdr (cdr fs)))))
+      ((equal (sub (car fs) 0 1) "%") (list (ins (cat "cvt.u64.u32 %rd24, " (car fs)))))
+      (t (list (ins (cat "mov.u64 %rd24, " (car fs)))))))
+
+  ;; Or-s %p28 for every (length-register . factors) need whose factor list is fs and whose slice is shorter.
+  (def- cmp-lines ((fs (list str)) (needs (list any))) -> (list str)
+    (cond ((null needs) nil)
+          ((equal (cdr (car needs)) fs)
+           (append (list (ins (cat "setp.lt.u64 %p29, " (car (car needs)) ", %rd24")) (ins "or.pred %p28, %p28, %p29"))
+                   (cmp-lines fs (cdr needs))))
+          (t (cmp-lines fs (cdr needs)))))
+
+  ;; True when factor list fs is structurally equal to a member of done.
+  (def- seen-p ((fs (list str)) (done (list (list str)))) -> bool
+    (cond ((null done) nil) ((equal fs (car done)) t) (t (seen-p fs (cdr done)))))
+
+  ;; Emits each distinct factor product once, comparing every slice length that needs it (done: products emitted).
+  (def- need-lines ((needs (list any)) (done (list (list str)))) -> (list str)
+    (cond ((null needs) nil)
+          ((seen-p (cdr (car needs)) done) (need-lines (cdr needs) done))
+          (t (let ((fs (cdr (car needs))))
+               (append (product-lines fs) (cmp-lines fs needs) (need-lines (cdr needs) (cons fs done)))))))
+
+  ;; Emits each extra bound check (lines whose last one sets %p29) or-ed into %p28.
+  (def- extra-lines ((xs (list (list str)))) -> (list str)
+    (if (null xs) nil
+      (append (map-ins (car xs)) (list (ins "or.pred %p28, %p28, %p29")) (extra-lines (cdr xs)))))
+
+  ;; Formats each raw instruction text of xs as a PTX line.
+  (def- map-ins ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons (ins (car xs)) (map-ins (cdr xs)))))
+
+  ;; Fail-closed launch guard (the pk-guard contract of ml.cuda_split_row_vec8): traps unless blockDim.x is 256 (the
+  ;; strides every kernel hard-codes), every slice holds its needed elements, every count and partial product stays
+  ;; below 2^32 and each extra bound holds, so a launch bound to undersized buffers or inconsistent scalars never
+  ;; reads or writes out of bounds. The predicate depends only on parameters and %ntid.x, so the trap is CTA-uniform.
+  (def- guard ((needs (list any)) (extra (list (list str)))) -> (list str)
+    (append (list (ins "mov.u32 %r92, %ntid.x") (ins "setp.ne.u32 %p28, %r92, 256"))
+            (need-lines needs nil)
+            (extra-lines extra)
+            (list (ins "@%p28 trap"))))
+
+  ;; Byte mask of one 4-element vector access of dt (v4.f32 needs 16-byte, v2.u32 of 16-bit pairs 8-byte alignment).
+  (def- vmask ((dt sym)) -> str
+    (if (eq dt 'f32) "15" "7"))
+
+  ;; Or-s predicate p (take the scalar path) when any (pointer-register . byte-mask) is misaligned for its vector
+  ;; width: element-aligned caller buffers (DLPack views) stay correct instead of faulting.
+  (def- misaligned-or ((p str) (ptrs (list any))) -> (list str)
+    (if (null ptrs) nil
+      (append (list (ins (cat "and.b64 %rd26, " (car (car ptrs)) ", " (cdr (car ptrs))))
+                    (ins "setp.ne.u64 %p30, %rd26, 0") (ins (cat "or.pred " p ", " p ", %p30")))
+              (misaligned-or p (cdr ptrs)))))
 
   ;; Byte address out = base + idx32 * esz.
   (def- addr ((out str) (base str) (idx str) (esz i64)) -> (list str)
@@ -331,6 +412,20 @@
                     (ins (cat "cvt.rn." (str dt) "x2.f32 %r91, " f3 ", " f2))
                     (ins "st.global.v2.u32 [%rd29], {%r90, %r91}")))))
 
+  ;; Four scalar loads of elements idx..idx+3 (the vector path's coverage for element-aligned bases; clobbers %r11).
+  (def- ld4s ((dt sym) (f0 str) (f1 str) (f2 str) (f3 str) (base str) (idx str) (nc bool)) -> (list str)
+    (append (ld-elem-opt dt f0 base idx nc)
+            (list (ins (cat "add.u32 %r11, " idx ", 1"))) (ld-elem-opt dt f1 base "%r11" nc)
+            (list (ins (cat "add.u32 %r11, " idx ", 2"))) (ld-elem-opt dt f2 base "%r11" nc)
+            (list (ins (cat "add.u32 %r11, " idx ", 3"))) (ld-elem-opt dt f3 base "%r11" nc)))
+
+  ;; Four scalar stores of f0..f3 to elements idx..idx+3 (clobbers %r11).
+  (def- st4s ((dt sym) (base str) (idx str) (f0 str) (f1 str) (f2 str) (f3 str)) -> (list str)
+    (append (st-elem dt base idx f0)
+            (list (ins (cat "add.u32 %r11, " idx ", 1"))) (st-elem dt base "%r11" f1)
+            (list (ins (cat "add.u32 %r11, " idx ", 2"))) (st-elem dt base "%r11" f2)
+            (list (ins (cat "add.u32 %r11, " idx ", 3"))) (st-elem dt base "%r11" f3)))
+
   ;; Full-warp butterfly reduction of f32 register reg across 32 lanes (offsets 16..1).
   (def- shfl-reduce32 ((reg str)) -> (list str)
     (list (ins (cat "shfl.sync.bfly.b32 %f30, " reg ", 16, 31, 0xffffffff"))
@@ -381,6 +476,8 @@
 
   ;; PTX entry lines for dlrm-bias-relu-inplace (dt in {f32, bf16, f16}).
   ;; Uses 2D grid (zero div/rem), packs 2/4/8 rows per CTA for N=512/256/128, 128-bit v4.f32 / 64-bit v2.u32 when N%4==0.
+  ;; Element-aligned y or bias takes 4 scalar accesses per thread (same coverage); a packed launch's extra x CTAs exit,
+  ;; so an oversized grid never applies the in-place update twice.
   (def dlrm-bias-relu-inplace-entry ((dt sym)) -> (list str)
     (let* ((_c (check-dt! "dlrm-bias-relu-inplace-entry" dt))
            (ps (dlrm-bias-relu-inplace-params))
@@ -389,7 +486,9 @@
         (list
           (head nm (decl-params ps) 256 0)
           (load-params ps 1 80)
-          ;; %rd1 = y, %rd2 = bias, %r80 = M, %r81 = N
+          ;; %rd1 = y, %rd2 = bias (counts %rd20, %rd21), %r80 = M, %r81 = N
+          (guard (list (list "%rd20" "%r80" "%r81") (list "%rd21" "%r81"))
+                 (list (list "setp.gt.u32 %p29, %r80, 2147483647") (list "setp.gt.u32 %p29, %r81, 2147483647")))
           (list (ins "mov.u32 %r0, %ctaid.x")
                 (ins "mov.u32 %r1, %tid.x")
                 (ins "mov.u32 %r3, %ctaid.y")
@@ -415,9 +514,20 @@
                 "L_V4_GO:"
                 (ins "mad.lo.u32 %r3, %r3, %r9, %r10")
                 (ins "mul.lo.u32 %r4, %r4, %r9")
+                ;; A packed CTA covers whole rows from ctaid.x == 0: other x CTAs would redo the same columns in place.
+                (ins "setp.ne.u32 %p6, %r9, 1")
+                (ins "setp.ne.u32 %p7, %r0, 0")
+                (ins "and.pred %p6, %p6, %p7")
+                (ins "@%p6 bra L_DONE")
+                ;; ctaid.x >= 2^22 has no columns (4 * col >= 2^32 > N); exiting keeps col4 from wrapping onto live ones.
+                (ins "setp.gt.u32 %p9, %r0, 4194303")
+                (ins "@%p9 bra L_DONE")
                 (ins "shl.b32 %r6, %r2, 2")
                 (ins "setp.ge.u32 %p1, %r6, %r81")
-                (ins "@%p1 bra L_DONE"))
+                (ins "@%p1 bra L_DONE")
+                (ins "setp.ne.u32 %p8, 0, 0"))
+          (misaligned-or "%p8" (list (cons "%rd1" (vmask dt)) (cons "%rd2" (vmask dt))))
+          (list (ins "@%p8 bra L_V4S"))
           (ld-elem4 dt "%f4" "%f5" "%f6" "%f7" "%rd2" "%r6")
           (list (ins "mov.f32 %f8, 0.0")
                 "L_V4_ROW:"
@@ -425,15 +535,34 @@
                 (ins "@%p2 bra L_DONE")
                 (ins "mad.lo.u32 %r7, %r3, %r81, %r6"))
           (ld-elem4-rw dt "%f0" "%f1" "%f2" "%f3" "%rd1" "%r7")
-          (list (ins "add.rn.f32 %f0, %f0, %f4") (ins "max.f32 %f0, %f0, %f8")
-                (ins "add.rn.f32 %f1, %f1, %f5") (ins "max.f32 %f1, %f1, %f8")
-                (ins "add.rn.f32 %f2, %f2, %f6") (ins "max.f32 %f2, %f2, %f8")
-                (ins "add.rn.f32 %f3, %f3, %f7") (ins "max.f32 %f3, %f3, %f8"))
+          (list (ins "add.rn.f32 %f0, %f0, %f4") (ins "max.NaN.f32 %f0, %f0, %f8")
+                (ins "add.rn.f32 %f1, %f1, %f5") (ins "max.NaN.f32 %f1, %f1, %f8")
+                (ins "add.rn.f32 %f2, %f2, %f6") (ins "max.NaN.f32 %f2, %f2, %f8")
+                (ins "add.rn.f32 %f3, %f3, %f7") (ins "max.NaN.f32 %f3, %f3, %f8"))
           (st-elem4 dt "%rd1" "%r7" "%f0" "%f1" "%f2" "%f3")
           (list (ins "add.u32 %r3, %r3, %r4")
                 (ins "bra L_V4_ROW")
+                ;; Element-aligned y or bias: the vector path's mapping with 4 scalar accesses per thread
+                "L_V4S:")
+          (ld4s dt "%f4" "%f5" "%f6" "%f7" "%rd2" "%r6" t)
+          (list (ins "mov.f32 %f8, 0.0")
+                "L_V4S_ROW:"
+                (ins "setp.ge.u32 %p2, %r3, %r80")
+                (ins "@%p2 bra L_DONE")
+                (ins "mad.lo.u32 %r7, %r3, %r81, %r6"))
+          (ld4s dt "%f0" "%f1" "%f2" "%f3" "%rd1" "%r7" nil)
+          (list (ins "add.rn.f32 %f0, %f0, %f4") (ins "max.NaN.f32 %f0, %f0, %f8")
+                (ins "add.rn.f32 %f1, %f1, %f5") (ins "max.NaN.f32 %f1, %f1, %f8")
+                (ins "add.rn.f32 %f2, %f2, %f6") (ins "max.NaN.f32 %f2, %f2, %f8")
+                (ins "add.rn.f32 %f3, %f3, %f7") (ins "max.NaN.f32 %f3, %f3, %f8"))
+          (st4s dt "%rd1" "%r7" "%f0" "%f1" "%f2" "%f3")
+          (list (ins "add.u32 %r3, %r3, %r4")
+                (ins "bra L_V4S_ROW")
                 ;; Scalar path for odd N
                 "L_SCALAR:"
+                ;; ctaid.x >= 2^24 has no columns (col >= 2^32 > N); exiting keeps col from wrapping onto live ones.
+                (ins "setp.gt.u32 %p9, %r0, 16777215")
+                (ins "@%p9 bra L_DONE")
                 (ins "mad.lo.u32 %r2, %r0, 256, %r1")
                 (ins "setp.ge.u32 %p1, %r2, %r81")
                 (ins "@%p1 bra L_DONE"))
@@ -445,7 +574,7 @@
                 (ins "mad.lo.u32 %r7, %r3, %r81, %r2"))
           (ld-elem-rw dt "%f0" "%rd1" "%r7")
           (list (ins "add.rn.f32 %f0, %f0, %f4")
-                (ins "max.f32 %f0, %f0, %f8"))
+                (ins "max.NaN.f32 %f0, %f0, %f8"))
           (st-elem dt "%rd1" "%r7" "%f0")
           (list (ins "add.u32 %r3, %r3, %r4")
                 (ins "bra L_SC_ROW")
@@ -488,8 +617,10 @@
         (list
           (head nm (decl-params ps) 256 0)
           (load-params ps 1 80)
-          ;; %rd1 = x, %rd2 = w, %rd3 = bias (dtype out-dt), %rd4 = out
+          ;; %rd1 = x, %rd2 = w, %rd3 = bias (dtype out-dt), %rd4 = out (counts %rd20..%rd23)
           ;; %r80 = B, %r81 = K
+          (guard (list (list "%rd20" "%r80" "%r81") (list "%rd21" "%r81") (list "%rd22" "1") (list "%rd23" "%r80"))
+                 (list (list "setp.gt.u32 %p29, %r80, 2147483647") (list "setp.gt.u32 %p29, %r81, 2147483647")))
           (list (ins "mov.u32 %r0, %ctaid.x")
                 (ins "mov.u32 %r1, %tid.x")
                 (ins "shr.u32 %r2, %r1, 5")
@@ -501,8 +632,10 @@
                 (ins "mul.lo.u32 %r5, %r4, %r81")
                 (ins "mov.f32 %f0, 0.0")
                 (ins "and.b32 %r6, %r81, 3")
-                (ins "setp.ne.u32 %p1, %r6, 0")
-                (ins "@%p1 bra L_SCALAR_LOOP")
+                (ins "setp.ne.u32 %p1, %r6, 0"))
+          ;; Element-aligned x or w reads through the coalesced scalar loop (its coverage does not depend on K % 4).
+          (misaligned-or "%p1" (list (cons "%rd1" (vmask in-dt)) (cons "%rd2" (vmask in-dt))))
+          (list (ins "@%p1 bra L_SCALAR_LOOP")
                 ;; Vectorized 4-wide loop (K % 4 == 0)
                 (ins "shl.b32 %r7, %r3, 2")
                 "L_VEC_LOOP:"
@@ -607,8 +740,10 @@
             (cat-lines
               (list
                 (list (ins "and.b32 %r10, %r82, 3")
-                      (ins "setp.ne.u32 %p2, %r10, 0")
-                      (ins "@%p2 bra L_STAGE_SCALAR")
+                      (ins "setp.ne.u32 %p2, %r10, 0"))
+                ;; Element-aligned dense or sparse stages through the scalar loop (same coverage, any D).
+                (misaligned-or "%p2" (list (cons "%rd1" (vmask d-dt)) (cons "%rd2" "15")))
+                (list (ins "@%p2 bra L_STAGE_SCALAR")
                       ;; Warp-per-row v4 staging: row = warp, warp+8, ...; col4 = lane*4, lane*4+128, ...
                       (ins "mov.u32 %r14, %r11")
                       "L_V4_ROW:"
@@ -846,8 +981,16 @@
         (list
           (head nm (decl-params ps) 256 16384)
           (load-params ps 1 80)
-          ;; %rd1 = dense, %rd2 = sparse, %rd3 = out
+          ;; %rd1 = dense, %rd2 = sparse, %rd3 = out (counts %rd20..%rd22)
           ;; %r80 = B, %r81 = T, %r82 = D, %r83 = out_stride, %r39 = &dlrm_smem[0]
+          ;; The guard also enforces T, D <= 4096 and out_stride in [D + T * (T + 1) / 2, 2^31): pairs never cross a
+          ;; row and the padding loop cannot wrap.
+          (guard (list (list "%rd20" "%r80" "%r82") (list "%rd21" "%r80" "%r81" "%r82") (list "%rd22" "%r80" "%r83"))
+                 (list (list "setp.gt.u32 %p29, %r80, 2147483647") (list "setp.gt.u32 %p29, %r81, 4096")
+                       (list "setp.gt.u32 %p29, %r82, 4096") (list "setp.gt.u32 %p29, %r83, 2147483647")
+                       (list "add.u32 %r93, %r81, 1" "mul.wide.u32 %rd27, %r81, %r93" "shr.u64 %rd27, %rd27, 1"
+                             "cvt.u64.u32 %rd25, %r82" "add.u64 %rd27, %rd27, %rd25" "cvt.u64.u32 %rd25, %r83"
+                             "setp.lt.u64 %p29, %rd25, %rd27")))
           (list (ins "mov.u32 %r39, dlrm_smem")
                 (ins "mov.u32 %r0, %ctaid.x")
                 (ins "mov.u32 %r1, %tid.x")
