@@ -6,7 +6,7 @@
 
 (module mvc.auth_mfa_core
   (export
-    TOTP-PERIOD totp-enroll-uri totp-match-step totp-accept-p
+    TOTP-PERIOD totp-enroll-uri totp-code-shape-p totp-match-step totp-accept-p
     LockOutcome LkDeny LkCharge auth-mfa-params lockout-charge lockout-refund
     rc-code-from-bytes rc-display rc-normalize rc-digest RcRow make-rcrow rcrow-pk rcrow-gen rcrow-kid rcrow-salt
     rcrow-digest rcrow-ver rc-match rc-rows-of
@@ -72,6 +72,15 @@
                  ((res/Ok pa)
                   (res/Ok (cons b32 (cat "otpauth://totp/" pi ":" pa "?secret=" b32 "&issuer=" pi
                                          "&algorithm=SHA256&digits=6&period=30"))))))))))))
+
+  ;; True iff code[i..] consists solely of ASCII decimal digits '0'..'9'.
+  (def- ascii-digits-p ((code str) (i i64)) -> bool
+    (or (fx>= i (len code))
+        (let ((b (byte code i))) (and (fx>= b 48) (fx<= b 57) (ascii-digits-p code (fx+ i 1))))))
+
+  ;; True iff code is exactly 6 ASCII decimal digits (reject malformed user input as 401 before TOTP verification).
+  (def totp-code-shape-p ((code str)) -> bool
+    (and (fx= (len code) 6) (ascii-digits-p code 0)))
 
   ;; Greatest matching step of {s-1, s, s+1} (s = floor(now/30)), all three evaluated, -1 when none; Err when the
   ;; verifier reports malformed input (never a match).
@@ -517,7 +526,7 @@
     (let* ((b (rotin-base r)) (s1 (rotin-s1-slot r)) (st (fx+ b (T-SESS))))
       (cond
         ((or (not (null (rotin-s2-slot r))) (fx= (rotin-s1-pk r) (rotin-s2-pk r))) (res/Err "collision"))
-        ((and (not (null s1)) (or (slotobs-revoked s1) (not (equal (slotobs-owner s1) (rotin-s1-owner r))))) (res/Err "revoked"))
+        ((and (not (null s1)) (or (slotobs-revoked s1) (not (crypto/ct-eq (slotobs-owner s1) (rotin-s1-owner r))))) (res/Err "revoked"))
         ((and (not (null s1)) (fx>= (slotobs-ver s1) (dbt/DB-I61-MAX))) (res/Err "full"))
         (t
          (let* ((p0 (plan-slot-pin (plan-empty) b (rotin-s1-pk r) s1))

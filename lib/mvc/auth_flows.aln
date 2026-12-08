@@ -496,10 +496,10 @@
                 ((res/Err _) (if (fx< tries 2) (charge a uid now-ms (fx+ tries 1)) (res/Err 429)))))))))))
 
   ;; Evaluate a TOTP code after the charge: Ok the success row (refund, last step, re-seal under current when the
-  ;; envelope was opened with prev); Err 401 (no match or replay), 500 (malformed input, never a match) or 503 (a
-  ;; re-seal whose CSPRNG draw failed: totp-gen is never bumped over the old ciphertext, D21).
+  ;; envelope was opened with prev); Err 401 (malformed code, no match or replay), 500 (envelope/clock error) or 503
+  ;; (a re-seal whose CSPRNG draw failed: totp-gen is never bumped over the old ciphertext, D21).
   (def- totp-eval ((a AuthRt) (u mf/UserRow) (x i64) (code str) (now i64) (now-ms i64)) -> (res/Result mf/UserRow i64) (!fs-ro !try)
-    (if (not (mf/userrow-ton u)) (res/Err 401)
+    (if (or (not (mf/userrow-ton u)) (not (mf/totp-code-shape-p code))) (res/Err 401)
       (match (ac/auth-totp-open (authrt-keys a) (mf/userrow-uid u) (mf/userrow-tgen u) (mf/userrow-totp u))
         ((res/Err _) (res/Err 500))
         ((res/Ok op)
@@ -1025,9 +1025,11 @@
                    (match (charge a uid (now-ms-of ctx) 0)
                      ((res/Err e) (serr e))
                      ((res/Ok cu)
-                      (match (mf/totp-match-step secret (now-of ctx) (param ctx "code"))
-                        ((res/Err _) (serr 500))
-                        ((res/Ok m) (if (fx< m 0) (serr 401) (totp-commit a ctx (car cu) (cdr cu) secret m))))))))))))))))
+                      (let ((code (param ctx "code")))
+                        (if (not (mf/totp-code-shape-p code)) (serr 401)
+                          (match (mf/totp-match-step secret (now-of ctx) code)
+                            ((res/Err _) (serr 500))
+                            ((res/Ok m) (if (fx< m 0) (serr 401) (totp-commit a ctx (car cu) (cdr cu) secret m))))))))))))))))))
 
   ;; Batch A of a TOTP confirmation: a refused Batch A shows no code (nothing was stored); a failure after it
   ;; committed answers with the committed codes and repair_pending.

@@ -54,11 +54,15 @@
   (def u64be-at ((s str) (off i64)) -> i64
     (fxor (fxshl (bytes-u32be-at s off) 32) (bytes-u32be-at s (fx+ off 4))))
 
-  ;; u8(len s) || s (callers bound s to 255 bytes).
-  (def lp8 ((s str)) -> str (cat (u8be (len s)) s))
+  ;; u8(n) || s[0..n) with n clamped to 255 so oversized inputs never wrap modulo 256 across field boundaries.
+  (def lp8 ((s str)) -> str
+    (let ((n (if (fx> (len s) 255) 255 (len s))))
+      (cat (u8be n) (if (fx= n (len s)) s (sub s 0 n)))))
 
-  ;; u16be(len s) || s (callers bound s to 65,535 bytes).
-  (def lp16 ((s str)) -> str (cat (u16be (len s)) s))
+  ;; u16be(n) || s[0..n) with n clamped to 65,535 so oversized inputs never wrap modulo 65,536 across field boundaries.
+  (def lp16 ((s str)) -> str
+    (let ((n (if (fx> (len s) 65535) 65535 (len s))))
+      (cat (u16be n) (if (fx= n (len s)) s (sub s 0 n)))))
 
   ;; Read a u16be-prefixed field at off: (field . next-off), or nil when truncated.
   (def lp-read ((s str) (off i64)) -> (? (pair str i64))
@@ -207,7 +211,7 @@
   ;; 4. Challenge slots, binding tags and index keys (D2, D3, D4, D11)
   ;; ---------------------------------------------------------------------------
 
-  ;; len-prefixed purpose and sid (purpose <= 255 bytes, sid <= 65,535 bytes).
+  ;; Length-prefixed purpose and sid (purpose clamped at 255 bytes, sid clamped at 65,535 bytes by lp8/lp16).
   (def- slot-input ((p str) (sid str)) -> str (cat (lp8 p) (lp16 sid)))
 
   ;; Slot primary key 1 + u56(HMAC(k_pk, "aw8/chal-pk/v1" || lp8 p || lp16 sid)), in [1, 2^56].
