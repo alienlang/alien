@@ -24,6 +24,8 @@ static const env_case k_cases[] = {
     /* Round toward minus infinity, FZ16, IOE and IXE trap enables (RAZ/WI on most cores); IOC, DZC. */
     {"toward minus, traps", (2u << 22) | (1u << 19) | (1u << 8) | (1u << 12), (1u << 0) | (1u << 1)},
     {"toward plus, every flag", (1u << 22), 0x1Fu},
+    /* FEAT_AFP: FIZ, AH and NEP (RES0 where unimplemented; the test compares what the CPU kept). */
+    {"alternate FP behavior", (1u << 0) | (1u << 1) | (1u << 2) | (1u << 24), 0},
 };
 #elif defined(__x86_64__)
 static const env_case k_cases[] = {
@@ -41,12 +43,13 @@ static const env_case k_cases[] = {
 static volatile float v_tiny[2] = {0x1p-126f, 0.5f};
 static volatile float v_sub[2] = {0x1p-127f, 2.0f};
 static volatile float v_round[4] = {1.0f, 0x1.8p-24f, 1.0f, 1.0f};
+static volatile float v_tie[4] = {1.0f, 0x1p-24f, 1.0f, 0.5f};
 static volatile float v_nan;
 static volatile float v_big = 1e38f;
 
 typedef struct {
     uint64_t control_in;
-    uint32_t tiny, sub, round;
+    uint32_t tiny, sub, round, tie;
     int nonfinite, range;
 } probe_out;
 
@@ -66,6 +69,11 @@ static void run_probes(const ampk_tier *t, probe_out *o) {
     b[0] = v_round[2];
     b[1] = v_round[3];
     o->round = ampk_f32_bits(t->dot_f32(a, b, 2));
+    a[0] = v_tie[0];
+    a[1] = v_tie[1];
+    b[0] = v_tie[2];
+    b[1] = v_tie[3];
+    o->tie = ampk_f32_bits(t->dot_f32(a, b, 2));
     for (int i = 0; i < 32; i++) x[i] = (float)i;
     x[7] = v_nan;
     o->nonfinite = t->quant_a8_32(x, 32, blk);
@@ -104,6 +112,7 @@ static int run_case(const ampk_tier *t, const env_case *c) {
     bad += expect(c->label, "2^-126 * 0.5 (no flush)", o.tiny, 0x00400000u);
     bad += expect(c->label, "2^-127 * 2 (no denormals-are-zero)", o.sub, 0x00800000u);
     bad += expect(c->label, "1 + 1.5 * 2^-24 (nearest even)", o.round, 0x3F800001u);
+    bad += expect(c->label, "1 + 0.5 * 2^-24 (ties to even, not up)", o.tie, 0x3F800000u);
     bad += expect(c->label, "NaN input status", (uint64_t)o.nonfinite, AMPK_ERR_NONFINITE);
     bad += expect(c->label, "scale overflow status", (uint64_t)o.range, AMPK_ERR_RANGE);
     bad += expect(c->label, "control after", c2, c0);
@@ -122,7 +131,7 @@ int hx_main(int argc, char **argv) {
     int bad = 0;
     for (size_t i = 0; i < sizeof k_cases / sizeof k_cases[0]; i++) bad += run_case(t, &k_cases[i]);
     if (bad != 0) return 1;
-    hx_puts(1, "[PASS] fenv: 4 caller environments restored exactly, contract results inside (tier ");
+    hx_puts(1, "[PASS] fenv: every caller environment restored exactly, contract results inside (tier ");
     hx_puts(1, t->name);
     hx_puts(1, ")\n");
     return 0;

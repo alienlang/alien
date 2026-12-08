@@ -14,4 +14,6 @@ tests/ml_mobile/fenv_hostile.h kernels,builds,size
 tests/ml_mobile/harness_io.h kernels,builds,size
 tests/ml_mobile/harness_hosted.c kernels,builds,size
 tests/ml_mobile/nolibc_start.c kernels,builds,size
+tests/ml_mobile/harness_wasm.c kernels,size
+tests/ml_mobile/wasm_harness.js kernels
 lib/ml_mobile/ref_numerics.aln pure,kernels,fmt
