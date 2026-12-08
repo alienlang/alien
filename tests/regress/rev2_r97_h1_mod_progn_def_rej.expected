@@ -1,1 +1,1 @@
-COMPILE-ERROR: Module error: identifier cannot contain '/': mb/pub
+COMPILE-ERROR: Unbound variable: def
