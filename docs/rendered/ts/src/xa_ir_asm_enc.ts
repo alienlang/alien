@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 246 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 247 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -641,6 +641,14 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 163n:
     {
       if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
+        return 3n;
+      } else {
+        return 2n;
+      }
+    }
+    case 238n:
+    {
+      if ((nth(1n, ins) >= 8n)) {
         return 3n;
       } else {
         return 2n;
@@ -1797,6 +1805,10 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     {
       return cons(xaPk1(244n), acc);
     }
+    case 238n:
+    {
+      return xaEncDiv32Raw(nth(1n, ins), acc);
+    }
     case 189n:
     {
       return xaEncTzcntRaw(nth(1n, ins), nth(2n, ins), acc);
@@ -2882,6 +2894,16 @@ export function xaEncUnaryRaw(op: unknown, dst: unknown, acc: unknown): unknown 
   const rex = xaRex(1n, 0n, 0n, xaRegHi(dst));
   const mrm = xaModrm(3n, xaUnaryExt(op), xaRegLo(dst));
   return cons(xaPk3(rex, 247n, mrm), acc);
+}
+
+/** Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX. */
+export function xaEncDiv32Raw(dst: unknown, acc: unknown): unknown {
+  const mrm = xaModrm(3n, 6n, xaRegLo(dst));
+  if ((dst >= 8n)) {
+    return cons(xaPk3(65n, 247n, mrm), acc);
+  } else {
+    return cons(xaPk2(247n, mrm), acc);
+  }
 }
 
 /** Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise. */
@@ -5324,6 +5346,7 @@ export function xaObjX64UnwPreOkP(ins: unknown): unknown {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 67n:
     case 69n:
     case 70n:

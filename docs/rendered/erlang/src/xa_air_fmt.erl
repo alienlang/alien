@@ -484,9 +484,11 @@ xa_air_reserved_clause_p(Hd) ->
         (Hd =:= "abi") orelse
         (Hd =:= "fma3") orelse
         (Hd =:= "f16c") orelse
-        (Hd =:= "fpre")).
+        (Hd =:= "fpre") orelse
+        (Hd =:= "nz") orelse
+        (Hd =:= "u32")).
 
-%% Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`), rejected in parsed input
+%% Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`), rejected in parsed input
 %% as atoms and as list heads since `xa-air-v-has-tag-p` matches both shapes.
 % -spec xa_air_reserved_fn_attr_p(any()) -> boolean().
 xa_air_reserved_fn_attr_p(X) ->
@@ -500,7 +502,8 @@ xa_air_reserved_fn_attr_p(X) ->
     ((K =:= "h-final") orelse
         (K =:= "wproof-body") orelse
         (K =:= "wproof-calls") orelse
-        (K =:= "fpre")).
+        (K =:= "fpre") orelse
+        (K =:= "mod-local")).
 
 %% Rejects (attr k v) keys that have dedicated first-class clause syntax.
 xa_air_reserved_attr_key_p(K) ->

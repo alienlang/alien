@@ -1918,6 +1918,15 @@ private func xaAcrRtSchedWorkerIdle() -> Any? {
                                             ["and", [">", "td", 0], ["or", ["==", "min_dl", 0], ["<", "td", "min_dl"]]],
                                             ["set!", "min_dl", "td"]
                                         ]
+                                    ],
+                                    [
+                                        "let",
+                                        [["tdo", "i64", ["call", "rt_acr_old_trim_due"]]],
+                                        [
+                                            "if",
+                                            ["and", [">", "tdo", 0], ["or", ["==", "min_dl", 0], ["<", "tdo", "min_dl"]]],
+                                            ["set!", "min_dl", "tdo"]
+                                        ]
                                     ]
                                 ]
                             ],
@@ -3176,6 +3185,7 @@ private func xaAcrRtSchedStartup() -> Any? {
                             ]
                         ],
                         ["nw", "i64", ["if", ["!=", "sim_seed", 0], 1, "nw_env"]],
+                        ["nur_budget", "i64", ["if", ["<", "nw", 8], 33554432, ["*", "nw", 4194304]]],
                         [
                             "budget",
                             "i64",
@@ -3411,6 +3421,7 @@ private func xaAcrRtSchedStartup() -> Any? {
                     ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_pool_cap"]], 0, "pool_cap"],
                     ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_steal_enabled"]], 0, "steal_en"],
                     ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0, "nw"],
+                    ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_nur_budget"]], 0, "nur_budget"],
                     ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slice_budget"]], 0, "budget"],
                     ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_stack_bytes"]], 0, "stk_bytes"],
                     ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_guard_bytes"]], 0, "guard_bytes"],
@@ -3932,7 +3943,19 @@ private func xaAcrRtSchedActorExit() -> Any? {
                                 [
                                     "progn",
                                     ["store", "i64", ["i64->ptr", ["+", "tc1", 122968]], 0, 0],
-                                    ["if", ["and", ["!=", "ns", 0], [">", "nsz", 0]], ["sys-void", "munmap", "ns", "nsz"]]
+                                    [
+                                        "if",
+                                        ["and", ["!=", "ns", 0], [">", "nsz", 0]],
+                                        [
+                                            "progn",
+                                            ["sys-void", "munmap", "ns", "nsz"],
+                                            [
+                                                "if",
+                                                ["!=", "slab1", 0],
+                                                ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_nur_grown"]], 0, ["-", 0, "nsz"]]
+                                            ]
+                                        ]
+                                    ]
                                 ]
                             ],
                             [

@@ -5486,7 +5486,7 @@ fun xaAirLLowerModCmodOpts(cmod: Any?, topFn: Any?, opts: Any?): Any? {
         } else {
             val fns0 = lr.second.first
             val data = lr.second.second
-            val fns = xaAirLFixEffectsOpts(fns0, hasExt)
+            val fns = xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, hasExt), cmod, tfn, cbMap)
             val mattrs = if (hasExt != null) listOf("target-independent", "privileged") else listOf("target-independent")
             return xaAirOk(xaAirMkMod(mn, data, fns, mattrs))
         }

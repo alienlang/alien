@@ -3774,6 +3774,7 @@ function xaBeX64ExtDefMask(ins: unknown): unknown {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     {
       return 5n;
     }

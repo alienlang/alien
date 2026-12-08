@@ -656,7 +656,7 @@ func xaBeX64RcsDefMask(_ ins: Any?, _ lblToBid: Any?) -> Any? {
         return 194
     case 57, 58, 67:
         return 2 | (1 << nth(1, ins))
-    case 63, 64, 65, 66, 68:
+    case 63, 64, 65, 66, 238, 68:
         return 5
     default:
         return 65535
@@ -773,7 +773,7 @@ func xaBeX64RcsSubstIns(_ ins: Any?, _ remapM: Any?) -> Any? {
         } else {
             return [1, d, s]
         }
-    case 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 138, 207, 141:
+    case 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 238, 67, 138, 207, 141:
         return [op, xaBeX64RcsR(nth(1, ins), remapM)]
     case 4, 10, 11, 12, 13, 15, 16, 31, 32, 33, 34, 35, 36, 70, 80, 84, 93, 132, 137, 183:
         return [op, xaBeX64RcsR(nth(1, ins), remapM), nth(2, ins)]
@@ -3656,7 +3656,7 @@ private func xaBeX64CrfAnySpbpP(_ args: Any?, _ op: Any?, _ p: Any?) -> Any? {
                     return (p == 1 || p == 2)
                 case 3, 39, 136, 144, 72, 73, 74:
                     return (p == 1 || p == 3)
-                case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 67, 137, 138, 207, 141, 142, 183:
+                case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 137, 138, 207, 141, 142, 183:
                     return p == 1
                 case 15, 16, 17:
                     if op == 17 {
@@ -3748,7 +3748,7 @@ private func xaBeX64CrfArgsCsMask(_ args: Any?, _ op: Any?, _ p: Any?, _ mask: A
                 } else {
                     return 0
                 }
-            case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 67, 137, 138, 207, 141, 142, 183:
+            case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 137, 138, 207, 141, 142, 183:
                 if p == 1 {
                     return 1
                 } else {

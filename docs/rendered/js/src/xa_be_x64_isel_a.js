@@ -1116,52 +1116,48 @@ function xaBeX64WrapRegWidth(reg, wty, signedP, st) {
 /**
  * Lower signed/unsigned division and remainder with explicit zero-divisor trap (rt_div_zero)
  * and signed INT64_MIN / -1 overflow guard so x86-64 idiv never raises #DE.
+ * Signed/unsigned div/rem (`l.sdiv`/`l.udiv`/`l.srem`/`l.urem`) with div-by-zero trap (skipped when `(attr nz t)`),
+ * 32-bit `div r32` fast path when `(attr u32 t)` proves operands in `[0, 2^32-1]`, and INT64_MIN/-1 guard
+ * (skipped when numerator is a known non-INT64_MIN immediate).
  */
-function xaBeX64EmitDivrem(opstr, d0Ty, dstXloc, opA, opB, locMap, vmap, fr, dataMap, st) {
+function xaBeX64EmitDivrem(opstr, d0Ty, dstXloc, opA, opB, attrs, locMap, vmap, fr, dataMap, st) {
   const signedP = (al_equal(opstr, "l.sdiv") || al_equal(opstr, "l.srem"));
   const remP = (al_equal(opstr, "l.srem") || al_equal(opstr, "l.urem"));
+  const nzP = xaBeX64AttrFlagP(attrs, "nz");
   const wty = al_str(d0Ty);
-  const lzR = xaBeX64NewLbl(".Ldivz_", st);
-  const ldivz = head(lzR);
-  const st1 = (() => {
-    const __th_1 = tail(lzR);
+  const u32P = (
+    (!al_truthy(signedP))
+      ? ((!al_truthy(remP)) ? (al_equal(wty, "i64") ? xaBeX64AttrFlagP(attrs, "u32") : null) : null)
+      : null
+  );
+  const st0 = (() => {
+    const __th_1 = st;
     const __th_2 = xaBeX64LoadOpGpr(opB, 11n, locMap, vmap, fr, null, dataMap, __th_1);
     const __th_3 = xaBeX64LoadOpGpr(opA, 0n, locMap, vmap, fr, null, dataMap, __th_2);
     const __th_4 = xaBeX64WrapRegWidth(11n, wty, signedP, __th_3);
-    const __th_5 = xaBeX64WrapRegWidth(0n, wty, signedP, __th_4);
-    const __th_6 = xaBeX64Emit([28n, 11n, 11n], __th_5);
-    const __th_7 = xaBeX64Emit([5n, "e", ldivz], __th_6);
-    const __th_8 = xaBeX64EmitCold([0n, ldivz], __th_7);
-    return xaBeX64EmitTrapCallCold("rt_div_zero", fr, __th_8);
+    return xaBeX64WrapRegWidth(0n, wty, signedP, __th_4);
   })();
+  const st1 = (
+    al_truthy(nzP)
+      ? st0
+      : (() => {
+        const lzR = xaBeX64NewLbl(".Ldivz_", st0);
+        const ldivz = head(lzR);
+        const __th_1 = tail(lzR);
+        const __th_2 = xaBeX64Emit([28n, 11n, 11n], __th_1);
+        const __th_3 = xaBeX64Emit([5n, "e", ldivz], __th_2);
+        const __th_4 = xaBeX64EmitCold([0n, ldivz], __th_3);
+        return xaBeX64EmitTrapCallCold("rt_div_zero", fr, __th_4);
+      })()
+  );
   if (al_truthy(signedP)) {
-    const l1 = xaBeX64NewLbl(".Ldivok_", st1);
-    const lok = head(l1);
-    const l2 = xaBeX64NewLbl(".Ldivdn_", tail(l1));
-    const ldn = head(l2);
-    const resR = (al_truthy(remP) ? 2n : 0n);
-    const st2 = (() => {
-      const __th_1 = tail(l2);
-      const __th_2 = xaBeX64Emit([10n, 11n, -1n], __th_1);
-      const __th_3 = xaBeX64Emit([5n, "ne", lok], __th_2);
-      const __th_4 = xaBeX64Emit([4n, 2n, -9223372036854775808n], __th_3);
-      const __th_5 = xaBeX64Emit([22n, 0n, 2n], __th_4);
-      const __th_6 = xaBeX64Emit([5n, "ne", lok], __th_5);
-      const __th_7 = xaBeX64Emit([4n, resR, (al_truthy(remP) ? 0n : -9223372036854775808n)], __th_6);
-      const __th_8 = xaBeX64Emit([7n, ldn], __th_7);
-      const __th_9 = xaBeX64Emit([0n, lok], __th_8);
-      const __th_10 = xaBeX64Emit([52n], __th_9);
-      const __th_11 = xaBeX64Emit([66n, 11n], __th_10);
-      const __th_12 = xaBeX64Emit([0n, ldn], __th_11);
-      return xaBeX64WrapRegWidth(resR, wty, signedP, __th_12);
-    })();
-    return xaBeX64StoreGpr(dstXloc, resR, st2);
+    return xaBeX64EmitDivremSigned(remP, wty, dstXloc, opA, st1);
   } else {
     const resR = (al_truthy(remP) ? 2n : 0n);
     const st2 = (() => {
       const __th_1 = st1;
-      const __th_2 = xaBeX64Emit([27n, 2n, 2n], __th_1);
-      const __th_3 = xaBeX64Emit([65n, 11n], __th_2);
+      const __th_2 = xaBeX64Emit([163n, 2n, 2n], __th_1);
+      const __th_3 = xaBeX64Emit([(al_truthy(u32P) ? 238n : 65n), 11n], __th_2);
       return xaBeX64WrapRegWidth(resR, wty, true, __th_3);
     })();
     return xaBeX64StoreGpr(dstXloc, resR, st2);
