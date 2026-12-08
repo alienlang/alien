@@ -1118,9 +1118,10 @@
 (def- xav-amir-clob-range-p ((rslots xai-rslots-map) (roff i64) (w i64)) -> bool
   (xav-amir-clob-slots-p rslots (fxand roff -8) (fx+ roff w)))
 
-;; While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` may touch it: a
-;; reload (`2`, which marks its destination dead) or a full overwrite (`3`, `142`). A partial, vector, atomic, SIB, `pop`
-;; or `rep movs` access, or a load through a frame address of unknown offset, could rebuild the dead value unmarked.
+;; While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` or `movsd` store
+;; may touch it: a reload (`2`, which marks its destination dead) or a full 8-byte overwrite (`3`, `142`, `96`). A partial,
+;; vector load, wider SIMD, atomic, SIB, `pop` or `rep movs` access, or a load through a frame address of unknown offset,
+;; could rebuild the dead value unmarked.
 (def xav-amir-clob-slot-err ((ins list) (mkind i64) (base i64) (disp i64) (width i64) (rsp i64) (framed bool)
                              (fpm xai-fp-map) (rslots xai-rslots-map)) -> str
   (let ((op (car ins)))
@@ -1145,7 +1146,7 @@
             (let ((roff (fx+ (fx+ be disp) 8)))
               (cond
                 ((not (xav-amir-clob-range-p rslots roff width)) "")
-                ((and (or (fx= op 2) (fx= op 3) (fx= op 142)) (fx= width 8) (fx= (fxand roff 7) 0)) "")
+                ((and (or (fx= op 2) (fx= op 3) (fx= op 142) (fx= op 96)) (fx= width 8) (fx= (fxand roff 7) 0)) "")
                 (t "partial, vector or atomic access to a call-clobbered spill slot")))))))
       (t ""))))
 
