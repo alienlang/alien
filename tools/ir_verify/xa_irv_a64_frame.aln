@@ -92,7 +92,8 @@
                 (let* ((lo (fx+ boff off))
                        (hi (fx+ lo w)))
                   (if (or (and (fx> hi 0) (or (fx< lo 0) (fx> hi t2-in-b))) (fx< lo (at st 0))
-                          (and (at st 2) (fx< lo (fx+ (at st 3) 8)) (fx> hi (at st 3)))
+                          (and (at st 2) (fx< lo (fx+ (at st 3) 16)) (fx> hi (at st 3)))
+                          (and (fx< (at st 21) 0) (fx< lo (fx+ (at st 21) 16)) (fx> hi (at st 21)))
                           (xav-a64-word-bit-overlap-p (at st 23) lo hi 4))
                     1 0)))
                (is-tc (if (xav-a64-tc-plain-load-p ins toff) 0 2))
@@ -172,19 +173,320 @@
            "" (cat fn-name "@" (str idx) ": invalid " (str op) " register operand")))
         (else (cat fn-name "@" (str idx) ": unknown D4a privileged opcode: " (str op)))))))
 
-;; Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
-;; load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
+;; Advance the AArch64 unwritten stack byte set (state slot 32, entry-SP-relative ascending disjoint ranges via `xav-us-*`):
+;; lowering sp adds newly allocated bytes as unwritten, raising sp drops freed bytes, `stp-pre` writes `[nsp, nsp+16)`
+;; (except the frame-record and catch-top spills, which stay protected separately) and any own-frame store cuts its span.
+(def xav-a64-step-us ((ins list) (st vec) (nsp i64))
+  (let ((op (car ins))
+        (old-sp (at st 0))
+        (u0 (at st 32)))
+    (cond
+      ((and (eq op 'stp-pre) (fx= (xav-i3 ins) 31))
+       (let ((u1 (if (fx< (fx+ nsp 16) old-sp) (xav-us-add u0 (fx+ nsp 16) old-sp nil) u0)))
+         (if (or (equal ins '(stp-pre 29 30 31 -2)) (equal ins '(stp-pre 9 30 31 -2)))
+           u1
+           (xav-us-cut u1 nsp (fx+ nsp 16)))))
+      ((fx< nsp old-sp) (xav-us-add u0 nsp old-sp nil))
+      ((fx> nsp old-sp) (xav-us-drop-below u0 nsp))
+      ((null u0) nil)
+      (t
+       (case op
+         ((stur-x str-x stur-d str-d stur-w str-w stur-s str-s stur-h str-h stur-b str-b stur-q str-q
+                  stp-off stp-d-off stp-q-off)
+          (bind (_s base lo hi) (xav-a64-store-span ins)
+            (bind (is-stk boff) (xav-a64-stk-base-off base st)
+              (if is-stk (xav-us-cut u0 (fx+ boff lo) (fx+ boff hi)) u0))))
+         (else u0))))))
+
+;; Reject any own-frame stack load (GPR or FP/SIMD, single or pair, other than the verified epilogue/catch-spill
+;; `ldp-post`) that reads stack bytes allocated in this frame and never written since (state slot 32). "" or why.
+(def- xav-a64-unwritten-read-err ((ins list) (st vec) (fn-name str) (idx i64)) -> str
+  (let ((u (at st 32)))
+    (if (null u)
+      ""
+      (let ((op (car ins)))
+        (case op
+          ((ldur-x ldr-x ldur-w ldr-w ldursw-x ldrsw-x ldur-h ldr-h ldursh-x ldrsh-x ldur-b ldr-b ldursb-x ldrsb-x
+                   ldur-d ldr-d ldur-s ldr-s ldur-q ldr-q ldp-off ldp-post ldp-d-off ldp-q-off
+                   ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
+           (if (or (equal ins '(ldp-post 29 30 31 2)) (equal ins '(ldp-post 9 30 31 2)))
+             ""
+             (let ((b (if (or (eq op 'ldp-off) (eq op 'ldp-post) (eq op 'ldp-d-off) (eq op 'ldp-q-off)) (xav-i3 ins) (xav-i2 ins)))
+                   (off (xav-a64-load-off ins))
+                   (w (xav-a64-load-width op)))
+               (bind (is-stk boff) (xav-a64-stk-base-off b st)
+                 (if (not is-stk)
+                   ""
+                   (let* ((lo (fx+ boff off))
+                          (hi (fx+ lo w)))
+                     (if (xav-us-hit-p u lo hi)
+                       (cat fn-name "@" (str idx) ": read of unwritten stack bytes [" (str lo) ".." (str hi) ")")
+                       "")))))))
+          (else ""))))))
+
+;; Proven upper bound `N >= 0` of staged-array count GPR `r` (from `ubnds`/`um` and non-negative `consts <= 65536`),
+;; or `-1` when `r` has no proven bound.
+(def- xav-a64-staged-max-cnt ((st vec) (r i64)) -> i64
+  (let* ((has-u (not (fx= (fxand (at st 7) (xav-bit r)) 0)))
+         (u1 (if has-u (fx- (get (at st 6) r) 1) -1))
+         (has-c (and (has (at st 13) r) (fx>= (get (at st 13) r) 0) (fx<= (get (at st 13) r) 65536)))
+         (u2 (if has-c (get (at st 13) r) -1)))
+    (cond
+      ((and has-u has-c) (if (fx< u1 u2) u1 u2))
+      (has-u u1)
+      (has-c u2)
+      (t -1))))
+
+;; Check the AArch64 staged-argument array `(cnt-reg = argc, base-reg = argv)` for variadic `rt_b_*` (`x0, x1`) and
+;; `rt_call_clo` (`x1, x2`): `cnt-reg` must be non-pointer with a proven upper bound `N`; when `N == 0`, `base-reg` may
+;; not be a frame/stack/TC pointer; when `N > 0`, `base-reg` must be an aligned own-frame stack pointer whose entire
+;; `[boff, boff + 8*N)` footprint lies within `[sp, lim)`, avoids saved `x9`/`x30`, holds only written bytes (`us`) and
+;; contains no dead scratch spill (`eslots` bit 4). "" or why.
+(def xav-a64-staged-window-err ((st vec) (cnt-reg i64) (base-reg i64) (tgt str) (fn-name str) (idx i64)) -> str
+  (let ((pm (xav-a64-all-ptr-mask st))
+        (max-cnt (xav-a64-staged-max-cnt st cnt-reg)))
+    (cond
+      ((not (fx= (fxand pm (xav-bit cnt-reg)) 0))
+       (cat fn-name "@" (str idx) ": frame/stack/TC pointer passed as staged-array count in x" (str cnt-reg) " to " tgt))
+      ((fx< max-cnt 0)
+       (cat fn-name "@" (str idx) ": staged-array count in x" (str cnt-reg) " has no proven upper bound for " tgt))
+      ((fx<= max-cnt 0) "")
+      (t
+       (bind (is-stk boff) (xav-a64-stk-base-off base-reg st)
+         (if (not is-stk)
+           (cat fn-name "@" (str idx) ": staged-array base in x" (str base-reg) " is not a tracked own-stack pointer for " tgt)
+           (let* ((end (fx+ boff (fx* 8 max-cnt)))
+                  (lim (if (or (at st 1) (at st 2)) (at st 3) 0))
+                  (x9s (at st 21)))
+             (cond
+               ((not (fx= (fxand boff 7) 0))
+                (cat fn-name "@" (str idx) ": staged-array base [" (str boff) "] is not 8-byte aligned for " tgt))
+               ((fx< boff (at st 0))
+                (cat fn-name "@" (str idx) ": staged-array base [" (str boff) "] below allocated stack sp for " tgt))
+               ((fx> end lim)
+                (cat fn-name "@" (str idx) ": staged-array footprint [" (str boff) ".." (str end)
+                     ") overlaps saved x29/x30 or caller frame for " tgt))
+               ((and (fx< x9s 0) (fx< boff (fx+ x9s 16)) (fx> end x9s))
+                (cat fn-name "@" (str idx) ": staged-array footprint [" (str boff) ".." (str end)
+                     ") overlaps saved x9/x30 spill for " tgt))
+               ((xav-us-hit-p (at st 32) boff end)
+                (cat fn-name "@" (str idx) ": staged-array footprint [" (str boff) ".." (str end)
+                     ") contains unwritten stack bytes for " tgt))
+               ((xav-a64-word-bit-overlap-p (at st 23) boff end 4)
+                (cat fn-name "@" (str idx) ": staged-array footprint [" (str boff) ".." (str end)
+                     ") contains dead scratch spill for " tgt))
+               (t "")))))))))
+
+;; Bitmask of `x0..x7` arguments read by a non-local call or tail branch to target `tgt`.
+(def- xav-a64-tgt-use8 (tgt (arg-m xai-str-int-map)) -> i64
+  (cond
+    ((not (stringp tgt)) 0)
+    ((xav-a64-local-lbl-p tgt) 0)
+    ((has arg-m tgt) (get arg-m tgt))
+    ((equal tgt "rt_call_clo") 7)
+    ((xav-rt-variadic-name-p tgt) 3)
+    ((equal tgt "rt_arena_unwind_to") 3)
+    ((equal tgt "rt_unwind_return") 1)
+    ((equal tgt "rt_err_i64_val") 1)
+    ((xav-a64-trap-lbl-p tgt) 0)
+    ((xav-str-starts-with-p tgt "rt_")
+     (let ((ar (xav-amir-rt-arity tgt)))
+       (if (fx<= ar 0) 0 (fx- (fxshl 1 (if (fx> ar 8) 8 ar)) 1))))
+    (t 255)))
+
+;; Bitmask of `x0..x7` registers read by AArch64 instruction `ins` (value operands, memory bases/indices, branch/call args).
+(def- xav-a64-inst-use8 ((ins list) (arg-m xai-str-int-map)) -> i64
+  (let* ((op (car ins))
+         (v (fxand (xav-a64-gpr-val-read-mask ins) 255))
+         (lm (xav-a64-load-addr-mask ins))
+         (m1 (if (fx>= lm 0) (fxor v (fxand lm 255)) v))
+         (db (xav-a64-dyn-store-base ins))
+         (di (xav-a64-dyn-index ins))
+         (m2 (fxor m1 (fxor (if (and (fx>= db 0) (fx< db 8)) (xav-bit db) 0)
+                        (if (and (fx>= di 0) (fx< di 8)) (xav-bit di) 0)))))
+    (bind (is-st sb _lo _hi) (xav-a64-store-span ins)
+      (let ((m3 (if (and is-st (fx>= sb 0) (fx< sb 8)) (fxor m2 (xav-bit sb)) m2)))
+        (case op
+          ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq)
+           (fxor m3 (if (and (fixnump (xav-i2 ins)) (fx< (xav-i2 ins) 8)) (xav-bit (xav-i2 ins)) 0)))
+          ((ldp-d-off ldp-q-off)
+           (fxor m3 (if (and (fixnump (xav-i3 ins)) (fx< (xav-i3 ins) 8)) (xav-bit (xav-i3 ins)) 0)))
+          (bcond (fxor m3 (xav-a64-tgt-use8 (xav-i2 ins) arg-m)))
+          ((cbz cbnz)
+           (fxor (fxor m3 (if (and (fixnump (xav-i1 ins)) (fx< (xav-i1 ins) 8)) (xav-bit (xav-i1 ins)) 0))
+                 (xav-a64-tgt-use8 (xav-i2 ins) arg-m)))
+          ((tbz tbnz)
+           (fxor (fxor m3 (if (and (fixnump (xav-i1 ins)) (fx< (xav-i1 ins) 8)) (xav-bit (xav-i1 ins)) 0))
+                 (xav-a64-tgt-use8 (xav-i3 ins) arg-m)))
+          (ret (fxor m3 1))
+          (blr 255)
+          (br (fxor m3 (if (and (fixnump (xav-i1 ins)) (fx< (xav-i1 ins) 8)) (xav-bit (xav-i1 ins)) 0)))
+          ((bl b) (fxor m3 (xav-a64-tgt-use8 (xav-i1 ins) arg-m)))
+          (else m3))))))
+
+;; Backward transfer of `x0..x7` live-in bitmask `live` through instructions `imap[s..i)` (exclusive of `i`).
+(def- xav-a64-blk-use8-loop ((imap vec) (s i64) (i i64) (live i64) (arg-m xai-str-int-map)) -> i64
+  (if (fx<= i s)
+    live
+    (let* ((ins (at imap (fx- i 1)))
+           (d (fxand (xav-a64-gpr-write-mask ins) 255))
+           (u (xav-a64-inst-use8 ins arg-m))
+           (nl (fxor u (fxand live (fxxor d 255)))))
+      (xav-a64-blk-use8-loop imap s (fx- i 1) nl arg-m))))
+
+;; Union of `x0..x7` live-in masks over successor block indices `succs` from `lin` vector.
+(def- xav-a64-succ-live8 ((succs list) (lin vec) (acc i64)) -> i64
+  (if (null succs)
+    acc
+    (xav-a64-succ-live8 (cdr succs) lin (fxor acc (at lin (car succs))))))
+
+;; One backward pass over blocks `b` down to `0` of liveness CFG `cfg` updating `lin` (`x0..x7` live-in per block).
+(def- xav-a64-arg-live-pass ((cfg list) (b i64) (lin vec) (arg-m xai-str-int-map) (ch bool)) -> (values vec bool)
+  (if (fx< b 0)
+    (values lin ch)
+    (let* ((imap (nth 0 cfg))
+           (bmap (nth 1 cfg))
+           (rng (at bmap b))
+           (s (car rng))
+           (e (cdr rng))
+           (succs (xav-a64-x9-succs imap bmap b (nth 2 cfg) (nth 3 cfg) (nth 4 cfg) (nth 5 cfg)))
+           (out (xav-a64-succ-live8 succs lin 0))
+           (nlin (xav-a64-blk-use8-loop imap s e out arg-m))
+           (old (at lin b)))
+      (if (fx= nlin old)
+        (xav-a64-arg-live-pass cfg (fx- b 1) lin arg-m ch)
+        (xav-a64-arg-live-pass cfg (fx- b 1) (put lin b nlin) arg-m t)))))
+
+;; Compute the entry `x0..x7` live-in bitmask for one function's liveness CFG `cfg` (bounded fixpoint; 255 on overflow).
+(def- xav-a64-fn-arg-live8 ((cfg list) (arg-m xai-str-int-map)) -> i64
+  (let* ((nb (nth 2 cfg))
+         (lin (vec-make nb 0)))
+    (xav-a64-fn-arg-live8-loop cfg lin arg-m (fx+ nb 4))))
+
+;; Fixed-point iteration loop of `xav-a64-fn-arg-live8`.
+(def- xav-a64-fn-arg-live8-loop ((cfg list) (lin vec) (arg-m xai-str-int-map) (k i64)) -> i64
+  (bind (nlin ch) (xav-a64-arg-live-pass cfg (fx- (nth 2 cfg) 1) lin arg-m nil)
+    (cond
+      ((not ch) (at nlin 0))
+      ((fx> k 0) (xav-a64-fn-arg-live8-loop cfg nlin arg-m (fx- k 1)))
+      (t 255))))
+
+;; Remove unused eager inter-procedural map builder; `xav-a64-fn-arg-live8` runs lazily per callee on pointer-arg calls.
+
+;; Check argument pointer provenance for direct `rt_*` and user calls/tail branches on AArch64: enforces staged-array
+;; windows on variadic `rt_b_*` and `rt_call_clo`, verified catch-top on `rt_arena_unwind_to`, and rejects
+;; frame/stack/TC/catch pointers in active argument GPRs of fixed-arity `rt_*` helpers and user callees (`cfgm`
+;; computes the callee's exact `x0..x7` live-in mask lazily, only on the rare call carrying a pointer in `x0..x7`).
+(def- xav-a64-rt-arg-err ((tgt str) (st vec) (cfgm map) (fn-name str) (idx i64)) -> str
+  (let* ((pm (xav-a64-all-ptr-mask st))
+         (pm8 (fxand pm 255)))
+    (cond
+      ((not (xav-str-starts-with-p tgt "rt_"))
+       (if (fx= pm8 0)
+         ""
+         (let* ((cfg (get-or cfgm tgt nil))
+                (need (if (pairp cfg)
+                        (xav-a64-fn-arg-live8 cfg (map))
+                        (fxand 255 (fxxor (fxand (at st 31) 254) -1))))
+                (bad (fxand pm8 need)))
+           (if (fx= bad 0)
+             "" (cat fn-name "@" (str idx) ": frame/stack/TC pointer passed in x" (str (xav-first-bit-loop bad 0)) " to " tgt)))))
+      ((equal tgt "rt_call_clo")
+       (let ((we (xav-a64-staged-window-err st 1 2 tgt fn-name idx)))
+         (cond
+           ((not (equal we "")) we)
+           ((not (fx= (fxand pm8 1) 0)) (cat fn-name "@" (str idx) ": frame/stack/TC pointer passed in x0 to " tgt))
+           (t ""))))
+      ((xav-rt-variadic-name-p tgt) (xav-a64-staged-window-err st 0 1 tgt fn-name idx))
+      ((equal tgt "rt_arena_unwind_to")
+       (if (and (not (fx= (fxand (at st 20) 2) 0)) (not (fx= (fxand (at st 17) 2) 0)))
+         "" (cat fn-name "@" (str idx) ": rt_arena_unwind_to called without verified non-null catch top in x1")))
+      ((equal tgt "rt_tail_guard_chk")
+       (let ((bad (fxand pm 2049)))
+         (if (fx= bad 0)
+           "" (cat fn-name "@" (str idx) ": frame/stack/TC pointer passed in x" (str (xav-first-bit-loop bad 0)) " to " tgt))))
+      ((fx= pm8 0) "")
+      ((equal tgt "rt_err_i64_val")
+       (if (fx= (fxand pm8 1) 0) "" (cat fn-name "@" (str idx) ": frame/stack/TC pointer passed in x0 to " tgt)))
+      ((or (equal tgt "rt_tail_guard") (equal tgt "rt_unwind_return") (xav-a64-trap-lbl-p tgt)) "")
+      (t
+       (let* ((ar (xav-amir-rt-arity tgt))
+              (bad (if (fx<= ar 0) 0 (fxand pm8 (fx- (fxshl 1 ar) 1)))))
+         (if (fx= bad 0)
+           "" (cat fn-name "@" (str idx) ": frame/stack/TC pointer passed in x" (str (xav-first-bit-loop bad 0)) " to " tgt)))))))
+
+;; True when a closure dispatcher of kind `k` (xav-a64-clo-disp-kind) receives a closure-eligible target: x0 eligible
+;; (kind 1), or for the variadic kind 2 either argc x0 = 0 or `argv[0]` (x1 an exact stack pointer) an eligible word.
+(def- xav-a64-clo-elig-ok-p ((k i64) (st vec)) -> bool
+  (if (fx= k 1)
+    (xav-a64-elig-reg-p 0 (at st 22))
+    (or (and (has (at st 13) 0) (fx= (get (at st 13) 0) 0))
+        (and (has (at st 15) 1) (fx= (fxand (get-or (at st 23) (get (at st 15) 1) 0) 1) 1)))))
+
+;; True when a closure dispatcher of kind `k` (xav-a64-clo-disp-kind) receives both a verified closure and a valid
+;; staged-array window (used for `rt_tail_guard` targets).
+(def xav-a64-clo-disp-ok-p ((k i64) (st vec)) -> bool
+  (and (xav-a64-clo-elig-ok-p k st)
+       (if (fx= k 1)
+         (and (fx= (fxand (xav-a64-all-ptr-mask st) 1) 0)
+              (equal (xav-a64-staged-window-err st 1 2 "rt_call_clo" "" 0) ""))
+         (equal (xav-a64-staged-window-err st 0 1 "rt_b_funcall" "" 0) ""))))
+
+;; Check a direct call or tail branch to a runtime routine or closure/environment sink (A7 + staged-array + pointer args).
+(def xav-a64-sink-err (tgt (st vec) (fn-entries xai-str-set) (cfgm map) (fn-name str) (idx i64)) -> str
+  (let ((consts (at st 13)))
+    (cond
+      ((not (stringp tgt)) "")
+      ((and (xav-a64-env-fn-p tgt fn-entries) (not (and (equal tgt fn-name) (xav-a64-env-en-p st))))
+       (cat fn-name "@" (str idx) ": function " tgt " reads x9 as its closure environment but is entered "
+            (xav-a64-env-entry-why st (equal tgt fn-name))))
+      ((and (equal tgt "rt_tail_guard") (fx= (get-or consts 10 0) (xav-a64-env-entry-mark)) (xav-a64-env-x9-ok-p st))
+       (cat fn-name "@" (str idx) ": rt_tail_guard target x10 is the entry of another function that reads x9 as its closure"
+            " environment, entered directly, not through the code word of its own closure"))
+      ((fx> (xav-a64-clo-disp-kind tgt) 0)
+       (if (not (xav-a64-clo-elig-ok-p (xav-a64-clo-disp-kind tgt) st))
+         (cat fn-name "@" (str idx) ": closure dispatcher " tgt " called with an unverified closure value in "
+              (if (fx= (xav-a64-clo-disp-kind tgt) 1) "x0" "argv[0]"))
+         (xav-a64-rt-arg-err tgt st cfgm fn-name idx)))
+      ((equal tgt "rt_alloc_clo")
+       (let ((ae (xav-a64-rt-arg-err tgt st cfgm fn-name idx)))
+         (cond
+           ((not (equal ae "")) ae)
+           ((and (has consts 0) (or (fx= (get consts 0) (xav-a64-fn-entry-mark)) (fx= (get consts 0) (xav-a64-env-entry-mark))
+                                    (fx= (get consts 0) (xav-a64-self-entry-mark))))
+            "")
+           (t (cat fn-name "@" (str idx) ": rt_alloc_clo code pointer x0 is not a verified function entry")))))
+      ((and (equal tgt "rt_tail_guard") (not (fx= (fxand (at st 12) (xav-bit 10)) 0))
+            (not (fx= (fxand (at st 11) (xav-bit 9)) 0)) (not (xav-a64-env-wr-p st 10)))
+       (cat fn-name "@" (str idx) ": rt_tail_guard through x10 with the code word of a guarded closure other than the"
+            " closure environment x9 (mixed closure code word and environment)"))
+      ((equal tgt "rt_tail_guard")
+       (let ((m10 (get-or consts 10 0)))
+         (if (or (and (not (fx= (fxand (at st 12) (xav-bit 10)) 0)) (not (fx= (fxand (at st 11) (xav-bit 9)) 0))
+                      (xav-a64-env-wr-p st 10))
+                 (fx= m10 (xav-a64-fn-entry-mark))
+                 (and (fx= m10 (xav-a64-self-entry-mark)) (xav-a64-env-en-p st))
+                 (and (fx= m10 (xav-a64-disp-mark 1)) (xav-a64-clo-disp-ok-p 1 st))
+                 (and (fx= m10 (xav-a64-disp-mark 2)) (xav-a64-clo-disp-ok-p 2 st)))
+           "" (cat fn-name "@" (str idx) ": rt_tail_guard target x10 is not a verified closure code word or function entry"))))
+      (t (xav-a64-rt-arg-err tgt st cfgm fn-name idx)))))
+
+;; Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any read of
+;; unwritten stack bytes and any FP/SIMD load that may read a saved frame link or a private TC word, then run
+;; `xav-a64-check-inst-policy`. "" or why.
 (def xav-a64-inst-policy-err ((ins list) (st vec) (fn-entries xai-str-set) (local-lbls xai-str-set) (strict-p bool)
-                              (fn-name str) (idx i64) (t2-in-b i64)) -> str
-  (let ((k (if (xav-a64-fp-load-op-p (car ins)) (xav-a64-link-load-kind ins st t2-in-b) 0)))
+                              (fn-name str) (idx i64) (t2-in-b i64) (cfgm map)) -> str
+  (let ((ue (xav-a64-unwritten-read-err ins st fn-name idx))
+        (k (if (xav-a64-fp-load-op-p (car ins)) (xav-a64-link-load-kind ins st t2-in-b) 0)))
     (cond
       ((and strict-p (xav-a64-d4a-priv-op-p (car ins)))
        (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv: " (str (car ins))))
+      ((not (equal ue "")) ue)
       ((fx= k 1) (cat fn-name "@" (str idx) ": saved frame link escapes into an FP/SIMD register"))
       ((fx= k 2) (cat fn-name "@" (str idx) ": private thread-context word escapes into an FP/SIMD register"))
       ((and (eq (car ins) 'bl) (not (equal (xav-a64-unwind-deliver-err (xav-i1 ins) st) "")))
        (cat fn-name "@" (str idx) ": " (xav-a64-unwind-deliver-err (xav-i1 ins) st)))
-      (t (xav-a64-check-inst-policy ins st fn-entries local-lbls strict-p fn-name idx)))))
+      (t (xav-a64-check-inst-policy ins st fn-entries local-lbls strict-p fn-name idx cfgm)))))
 
 ;; Result check at a function exit `what`: at `ret` the result x0 may not hold a frame, stack, TC or catch-record pointer,
 ;; which its caller would take as a plain value and could write through (its own frame record and saved x30 included).

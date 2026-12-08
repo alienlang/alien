@@ -609,7 +609,7 @@
       "unrestored callee-saved register")
     ;; callee-saved x19 restored from a different slot than it was saved to
     (list "a64-neg-b4-cs-wrong-slot" nil
-      (xav-a64-dump "xfn_b4n22" '((lbl "xfn_b4n22") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 19 29 -16) (movz 19 1 0) (ldur-x 19 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      (xav-a64-dump "xfn_b4n22" '((lbl "xfn_b4n22") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 19 29 -16) (stur-x 0 29 -8) (movz 19 1 0) (ldur-x 19 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
       "unrestored callee-saved register")
     ;; validated closure call in a frameless function clobbers x30
     (list "a64-neg-b4-blr-frameless" nil
@@ -833,9 +833,9 @@
     (list "a64-neg-w6-a7-stack-launder" t
       (xav-a64-w6-clo-call "xfn_w6a8" '((movz 0 4 0) (movk 0 4096 1) (stur-x 0 29 -16) (ldur-x 0 29 -16)))
       "unvalidated indirect call blr x16")
-    ;; A7: a never-written stack slot holds stale bytes
+    ;; A7: a never-written stack slot holds stale bytes (rejected immediately as an unwritten stack read)
     (list "a64-neg-w6-a7-stack-uninit" t (xav-a64-w6-clo-call "xfn_w6a9" '((ldur-x 0 29 -16)))
-      "unvalidated indirect call blr x16")
+      "read of unwritten stack bytes")
     ;; A7: a partial store over an eligible spill slot makes it forged
     (list "a64-neg-w6-a7-stack-partial" t
       (xav-a64-w6-clo-call "xfn_w6a10" '((stur-x 0 29 -16) (stur-w 1 29 -12) (ldur-x 0 29 -16)))
@@ -1008,14 +1008,14 @@
     ;; a pair load into d10/d11 from slots that never saved them
     (list "a64-neg-w6-a6-ldp-d-unsaved" t
       (xav-a64-dump "xfn_w6c9"
-        '((lbl "xfn_w6c9") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (ldp-d-off 10 11 29 -2)
+        '((lbl "xfn_w6c9") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stp-off 0 1 29 -2) (ldp-d-off 10 11 29 -2)
           (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
       "unrestored callee-saved register(s) mask=1536")
     ;; d8 restored from a different slot than it was saved to
     (list "a64-neg-w6-a6-wrong-slot" t
       (xav-a64-dump "xfn_w6c10"
-        '((lbl "xfn_w6c10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-d 8 29 -16) (fmov-dx 8 0)
-          (ldur-d 8 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+        '((lbl "xfn_w6c10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-d 8 29 -16) (stur-x 0 29 -8)
+          (fmov-dx 8 0) (ldur-d 8 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
       "unrestored callee-saved register(s) mask=128")
     ;; a 32-bit ldr-s restore zeroes the upper half of d8
     (list "a64-neg-w6-a6-partial-restore" t
@@ -2858,7 +2858,7 @@
                                                           (append (xav-a64-isr-x9-neg-cases)
                                                             (append (xav-a64-neg-frame-link-cases)
                                                               (append (xav-a64-neg-tc-link-cases)
-                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (xav-a64-neg-r181b-cases))))))))))))))))))))))))))))))))))))
+                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-neg-r191-staged-cases) (xav-a64-neg-r191-unwritten-cases))))))))))))))))))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)
@@ -2869,7 +2869,7 @@
                             (append (xav-a64-w93-pos-cases)
                               (append (xav-a64-isr-x9-pos-cases)
                                 (append (xav-a64-frame-link-pos-cases)
-                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (xav-a64-r181b-pos-cases))))))))))))))))))
+                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (xav-a64-r191-pos-cases)))))))))))))))))))
     (bind (okp np errp) (xav-a64-run-pos-loop poss rt-a rt-b 0)
       (if (null okp)
         (vec nil 0 np nil errp)

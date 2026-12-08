@@ -442,3 +442,178 @@
           '((ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (str-x 31 28 224) (mov-rr 0 1) (movz 1 0 0) (bl "rt_call_clo")))))
     (list "a64-pos-r159-sa-overwritten" t
       (xav-a64-w6-catch-fn "xfn_r159p6" '((adr-lbl 11 ".Lj") (bl "rt_b_car")) '((movz 11 0 0) (str-x 0 31 0))))))
+
+;;; ---- AArch64 R191: staged-array windows, call-arg pointer provenance, unwritten stack reads & x64 LOW-4 ----
+
+;; Negative AArch64 fixtures (R191): staged-array window bounds/provenance/unwritten/dead-spill checks for variadic
+;; `rt_b_vec`/`rt_b_list`/`rt_b_funcall` and `rt_call_clo`, `rt_tail_guard` variadic rejection, and frame/stack/TC
+;; pointer argument checks on `rt_*`, user calls and indirect closure calls (`blr`).
+(def- xav-a64-neg-r191-staged-cases () -> list
+  (list
+    (list "a64-neg-r191-vec-saved-fp" t
+      (xav-a64-dump "xfn_r191_01"
+        '((lbl "xfn_r191_01") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 2 0) (mov-rr 1 29) (bl "rt_b_vec")
+          (ldp-post 29 30 31 2) (ret)))
+      "staged-array footprint [-16..0) overlaps saved x29/x30 or caller frame for rt_b_vec")
+    (list "a64-neg-r191-vec-tc-base" t
+      (xav-a64-dump "xfn_r191_02"
+        '((lbl "xfn_r191_02") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 2 0) (mov-rr 1 28) (bl "rt_b_vec")
+          (ldp-post 29 30 31 2) (ret)))
+      "staged-array base in x1 is not a tracked own-stack pointer for rt_b_vec")
+    (list "a64-neg-r191-list-dead-spill" t
+      (xav-a64-dump "xfn_r191_03"
+        '((lbl "xfn_r191_03") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (bl "rt_b_null") (str-x 17 31 0)
+          (movz 0 1 0) (mov-rr 1 31) (bl "rt_b_list") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "staged-array footprint [-32..-24) contains dead scratch spill for rt_b_list")
+    (list "a64-neg-r191-vec-oob-cnt" t
+      (xav-a64-dump "xfn_r191_04"
+        '((lbl "xfn_r191_04") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 10 7 0) (str-x 10 31 0)
+          (movz 0 100 0) (mov-rr 1 31) (bl "rt_b_vec") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "staged-array footprint [-32..768) overlaps saved x29/x30 or caller frame for rt_b_vec")
+    (list "a64-neg-r191-vec-unbounded-cnt" t
+      (xav-a64-dump "xfn_r191_05"
+        '((lbl "xfn_r191_05") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 10 7 0) (str-x 10 31 0)
+          (mov-rr 1 31) (bl "rt_b_vec") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "staged-array count in x0 has no proven upper bound for rt_b_vec")
+    (list "a64-neg-r191-vec-unwritten-slot" t
+      (xav-a64-dump "xfn_r191_06"
+        '((lbl "xfn_r191_06") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 10 7 0) (str-x 10 31 0)
+          (movz 0 2 0) (mov-rr 1 31) (bl "rt_b_vec") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "staged-array footprint [-32..-16) contains unwritten stack bytes for rt_b_vec")
+    (list "a64-neg-r191-vec-forged-base" t
+      (xav-a64-dump "xfn_r191_07"
+        '((lbl "xfn_r191_07") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 2 0) (movz 1 64 1) (bl "rt_b_vec")
+          (ldp-post 29 30 31 2) (ret)))
+      "staged-array base in x1 is not a tracked own-stack pointer for rt_b_vec")
+    (list "a64-neg-r191-vec-tail-guard" t
+      (xav-a64-dump "xfn_r191_08"
+        '((lbl "xfn_r191_08") (adr-lbl 10 "rt_b_vec") (movz 11 1 0) (movz 0 2 0) (mov-rr 1 31) (b "rt_tail_guard")))
+      "rt_tail_guard target x10 is not a verified closure code word or function entry")
+    (list "a64-neg-r191-call-clo-bad-argv" t
+      (xav-a64-dump "xfn_r191_09"
+        '((lbl "xfn_r191_09") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 2 0) (mov-rr 2 29) (bl "rt_call_clo")
+          (ldp-post 29 30 31 2) (ret)))
+      "staged-array footprint [-16..0) overlaps saved x29/x30 or caller frame for rt_call_clo")
+    (list "a64-neg-r191-funcall-oob-argc" t
+      (xav-a64-dump "xfn_r191_10"
+        '((lbl "xfn_r191_10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (str-x 0 31 0)
+          (movz 0 10 0) (mov-rr 1 31) (bl "rt_b_funcall") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "staged-array footprint [-32..48) overlaps saved x29/x30 or caller frame for rt_b_funcall")
+    (list "a64-neg-r191-cons-x29-arg" t
+      (xav-a64-dump "xfn_r191_11"
+        '((lbl "xfn_r191_11") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 0 29) (movz 1 7 0) (bl "rt_b_cons")
+          (ldp-post 29 30 31 2) (ret)))
+      "frame/stack/TC pointer passed in x0 to rt_b_cons")
+    (list "a64-neg-r191-user-call-x29" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_r191_12a" 0 16 nil
+                '((lbl "xfn_r191_12a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 0 29) (bl "xfn_r191_12b")
+                  (str-x 1 0 8) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_r191_12b" 0 0 nil '((lbl "xfn_r191_12b") (ret)))))
+      "frame/stack/TC pointer passed in x0 to xfn_r191_12b")
+    (list "a64-neg-r191-blr-x29-arg" t
+      (xav-a64-dump "xfn_r191_13"
+        '((lbl "xfn_r191_13") (stp-pre 29 30 31 -2) (mov-rr 29 31) (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx")
+          (mov-rr 9 0) (ldur-x 16 0 4) (mov-rr 0 29) (blr 16) (lbl ".Lx") (ldp-post 29 30 31 2) (ret)))
+      "frame/stack/TC pointer passed in x0 to closure call blr")))
+
+;; Negative AArch64 fixtures (R191): unwritten stack byte reads (`sub-i`, stale re-lower, partial write over-read,
+;; one-arm CFG join, FP/SIMD unwritten load, `tbz` oracle) and saved `x30` return-address leak.
+(def- xav-a64-neg-r191-unwritten-cases () -> list
+  (list
+    (list "a64-neg-r191-unwritten-u01" t
+      (xav-a64-dump "xfn_r191_21"
+        '((lbl "xfn_r191_21") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (ldr-x 0 31 0) (add-i 31 31 16)
+          (ldp-post 29 30 31 2) (ret)))
+      "read of unwritten stack bytes [-32..-24)")
+    (list "a64-neg-r191-unwritten-tbz" t
+      (xav-a64-dump "xfn_r191_22"
+        '((lbl "xfn_r191_22") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (ldr-x 10 31 0) (tbz 10 12 ".L0")
+          (movz 0 8 0) (b ".L1") (lbl ".L0") (movz 0 0 0) (lbl ".L1") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "read of unwritten stack bytes [-32..-24)")
+    (list "a64-neg-r191-stale-relower" t
+      (xav-a64-dump "xfn_r191_23"
+        '((lbl "xfn_r191_23") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 0 7 0) (str-x 0 31 0)
+          (add-i 31 31 16) (bl "rt_b_null") (sub-i 31 31 16) (ldr-x 0 31 0) (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "read of unwritten stack bytes [-32..-24)")
+    (list "a64-neg-r191-partial-overread" t
+      (xav-a64-dump "xfn_r191_24"
+        '((lbl "xfn_r191_24") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 0 0 0) (str-b 0 31 0)
+          (ldr-x 0 31 0) (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "read of unwritten stack bytes [-32..-24)")
+    (list "a64-neg-r191-join-unwritten" t
+      (xav-a64-dump "xfn_r191_25"
+        '((lbl "xfn_r191_25") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (cbz 0 ".Lm") (movz 1 8 0)
+          (str-x 1 31 0) (lbl ".Lm") (ldr-x 0 31 0) (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "read of unwritten stack bytes [-32..-24)")
+    (list "a64-neg-r191-saved-x30-return" t
+      (xav-a64-dump "xfn_r191_26"
+        '((lbl "xfn_r191_26") (stp-pre 29 30 31 -2) (mov-rr 29 31) (ldr-x 0 29 8) (ldp-post 29 30 31 2) (ret)))
+      "ret returns a frame/stack/TC pointer in x0")
+    (list "a64-neg-r191-fp-unwritten-load" t
+      (xav-a64-dump "xfn_r191_27"
+        '((lbl "xfn_r191_27") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (ldr-d 0 31 0) (add-i 31 31 16)
+          (ldp-post 29 30 31 2) (ret)))
+      "read of unwritten stack bytes [-32..-24)")))
+
+;; Positive AArch64 fixtures (R191): valid staged `rt_b_vec`, zero-arg `rt_b_list`, exact partial write+read of the same
+;; byte, and a 1-arg user call whose unused `x1` holds a dead pointer.
+(def- xav-a64-r191-pos-cases () -> list
+  (list
+    (list "a64-pos-r191-vec-staged-valid" t
+      (xav-a64-dump "xfn_r191p1"
+        '((lbl "xfn_r191p1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 10 7 0) (stp-off 10 10 31 0)
+          (movz 0 2 0) (mov-rr 1 31) (bl "rt_b_vec") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret))))
+    (list "a64-pos-r191-list-zero-cnt" t
+      (xav-a64-dump "xfn_r191p2"
+        '((lbl "xfn_r191p2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 0 0) (movz 1 0 0) (bl "rt_b_list")
+          (ldp-post 29 30 31 2) (ret))))
+    (list "a64-pos-r191-partial-write-read" t
+      (xav-a64-dump "xfn_r191p3"
+        '((lbl "xfn_r191p3") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 10 42 0) (str-b 10 31 0)
+          (ldr-b 0 31 0) (add-i 31 31 16) (ldp-post 29 30 31 2) (ret))))
+    (list "a64-pos-r191-user-call-dead-x1" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_r191p4a" 0 16 nil
+                '((lbl "xfn_r191p4a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0) (mov-rr 1 29)
+                  (bl "xfn_r191p4b") (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_r191p4b" 0 0 nil '((lbl "xfn_r191p4b") (ret))))))))
+
+;; Negative x86-64 policy fixtures (R191 LOW-4): forged raw immediates to `rt_fatal_str`, `rt_b_format_sexp`, `rt_b_car`,
+;; `rt_err_expects`, `rt_err_arity_clo` and `rt_err_i64_val` (both `call` and tail `jmp`).
+(def xav-pol-neg-r191-low4-cases () -> list
+  (list
+    (list "v2-neg-r191-tail-fatal-str" t
+      (xav-pol-dump "xfn_r191_31" 0
+        (list (list 0 "xfn_r191_31") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194306) (list 1 4 5) (list 19 5)
+              (list 7 "rt_fatal_str")))
+      "non-user-callable runtime routine: rt_fatal_str")
+    (list "v2-neg-r191-tail-format-sexp" t
+      (xav-pol-dump "xfn_r191_32" 0
+        (list (list 0 "xfn_r191_32") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194306) (list 1 4 5) (list 19 5)
+              (list 7 "rt_b_format_sexp")))
+      "raw/unboxed value passed in rdi to rt_b_format_sexp")
+    (list "v2-neg-r191-tail-car-raw" t
+      (xav-pol-dump "xfn_r191_33" 0
+        (list (list 0 "xfn_r191_33") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194306) (list 1 4 5) (list 19 5)
+              (list 7 "rt_b_car")))
+      "raw/unboxed value passed in rdi to rt_b_car")
+    (list "v2-neg-r191-call-car-raw" t
+      (xav-pol-dump "xfn_r191_34" 0
+        (list (list 0 "xfn_r191_34") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194306) (list 9 "rt_b_car")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "raw/unboxed value passed in rdi to rt_b_car")
+    (list "v2-neg-r191-err-expects-forged" t
+      (xav-pol-dump "xfn_r191_35" 0
+        (list (list 0 "xfn_r191_35") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194306) (list 4 6 4194306)
+              (list 9 "rt_err_expects")))
+      "non-user-callable runtime routine: rt_err_expects")
+    (list "v2-neg-r191-err-arity-clo-rsp" t
+      (xav-pol-dump "xfn_r191_36" 0
+        (list (list 0 "xfn_r191_36") (list 18 5) (list 1 5 4) (list 20 0) (list 1 7 4) (list 4 6 0)
+              (list 9 "rt_err_arity_clo")))
+      "non-user-callable runtime routine: rt_err_arity_clo")
+    (list "v2-neg-r191-err-i64-val-raw" t
+      (xav-pol-dump "xfn_r191_37" 0
+        (list (list 0 "xfn_r191_37") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194309) (list 9 "rt_err_i64_val")))
+      "raw/unboxed value passed in rdi to rt_err_i64_val")))
