@@ -67,6 +67,8 @@
         (cons "dispatch-hosted" (list "tests/ml_mobile/dispatch_test.c" "tests/ml_mobile/harness_hosted.c"))
         (cons "fenv-main" (list "tests/ml_mobile/fenv_test.c"))
         (cons "dispatch-main" (list "tests/ml_mobile/dispatch_test.c"))
+        (cons "guard-hosted" (list "tests/ml_mobile/guard_test.c" "tests/ml_mobile/harness_hosted.c"))
+        (cons "guard-main" (list "tests/ml_mobile/guard_test.c"))
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))))
 
 ;; The files of one input group; an unknown group is an error.
@@ -170,6 +172,31 @@
     ((or (equal w (car mnems)) (s/starts-with w (cat (car mnems) "."))) t)
     (t (has-prefix-in w (cdr mnems)))))
 
+;; True when an assembler directive line switches to an executable section (.text, .text.*, __TEXT,__text).
+(def- exec-section-p ((ln str)) -> bool
+  (let ((t1 (s/trim ln)))
+    (or (equal t1 ".text") (s/starts-with t1 ".section .text") (s/starts-with t1 ".section\t.text")
+        (s/starts-with t1 ".section __TEXT,__text") (s/starts-with t1 ".section\t__TEXT,__text"))))
+
+;; True when a line switches to any section (an executable one or data such as .rodata or __TEXT,__const).
+(def- section-switch-p ((ln str)) -> bool
+  (let ((t1 (s/trim ln)))
+    (or (equal t1 ".text") (equal t1 ".data") (equal t1 ".bss") (s/starts-with t1 ".section") (s/starts-with t1 ".cstring")
+        (s/starts-with t1 ".const"))))
+
+;; Count raw encodings in executable sections: data directives (.word, .inst, .long and the like) emitted where
+;; code runs, which no assembler audit can vet. Data sections may hold them.
+(def- count-raw-in-text ((lines (list str)) (in-text bool)) -> i64
+  (if (null lines)
+    0
+    (let ((ln (car lines)))
+      (cond
+        ((section-switch-p ln) (count-raw-in-text (cdr lines) (exec-section-p ln)))
+        ((and in-text (insn-in-p ln (list ".word" ".inst" ".long" ".4byte" ".hword" ".2byte" ".short" ".byte" ".quad" ".8byte"
+                                           ".xword")))
+         (fx+ 1 (count-raw-in-text (cdr lines) in-text)))
+        (t (count-raw-in-text (cdr lines) in-text))))))
+
 ;; Count the lines whose instruction is one of the mnemonics.
 (def- count-insns ((lines (list str)) (mnems (list str))) -> i64
   (cond
@@ -221,10 +248,10 @@
       (let* ((r (reassemble cl (audit-flags tgt (cdr u)) s-path dir))
              (lines (s/split-lines (read-file s-path)))
              (banned (count-insns lines (a64-banned)))
-             (raw (count-insns lines (list ".inst"))))
+             (raw (count-raw-in-text lines t)))
         (cond
           ((fx> raw 0)
-           (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str raw) " raw .inst encodings the reassembly cannot vet")))))
+           (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str raw) " raw encodings in executable code the reassembly cannot vet")))))
            1)
           ((not (fx= (at r 0) 0))
            (print-err (cat "[FAIL] ISA audit " (cat label (cat ": instructions outside the allowed features: " (at r 2)))))
@@ -342,6 +369,7 @@
          (ops (if (pairp words) (s/split-char (s/trim (sub insn (len m) (len insn))) ",") nil)))
     (if arm
       (or (has-prefix-in m (a64-banned))
+          (has-word (list ".word" ".inst" ".long") m)
           (and (not dotprod-unit) (has-prefix-in m (list "sdot" "udot")))
           (has-prefix-in m (list "smmla" "ummla" "usmmla" "usdot" "sudot"))
           (starts-with-any m (list "ldadd" "ldclr" "ldeor" "ldset" "ldsmax" "ldsmin" "ldumax" "ldumin" "swp" "cas"
@@ -358,17 +386,61 @@
     ((shipped-bad-p (car lines) dotprod-unit arm) (fx+ 1 (count-shipped (cdr lines) dotprod-unit arm)))
     (t (count-shipped (cdr lines) dotprod-unit arm))))
 
-;; Build the host library with make into dir (extra make arguments appended) and count the forbidden decoded
-;; instructions across its objects: (count . error message or ""). Every unit must yield one object, and a
-;; failed disassembly is an error, never a clean scan.
-(def- scan-shipped ((mk str) (od str) (dir str) (extra (list str))) -> (pair i64 str) (!io !fs-ro !exec)
+;; The member names of an archive (ar t), sorted, or nil when ar fails.
+(def- archive-members ((ar str) (lib str)) -> (? (list str)) (!io !exec)
+  (let ((r (sh/exec-cmd (list ar "t" lib) "")))
+    (if (fx= (at r 0) 0) (s/sort-strings (nonblank (s/split-lines (at r 1)))) nil)))
+
+;; The non-blank lines.
+(def- nonblank ((ls (list str))) -> (list str)
+  (cond ((null ls) nil) ((equal (s/trim (car ls)) "") (nonblank (cdr ls))) (t (cons (s/trim (car ls)) (nonblank (cdr ls))))))
+
+;; The object names the archive must hold, one per unit, sorted.
+(def- expected-members () -> (list str)
+  (s/sort-strings (member-names (units))))
+
+;; Each unit's object name (ampk_x.c -> ampk_x.o).
+(def- member-names ((us (list (pair str str)))) -> (list str)
+  (if (null us)
+    nil
+    (let ((b (sh/basename (car (car us))))) (cons (cat (sub b 0 (fx- (len b) 2)) ".o") (member-names (cdr us))))))
+
+;; Build the host library with make into dir (extra make arguments appended), check that libampk.a holds exactly
+;; one member per unit, extract those members and count their forbidden decoded instructions: (count . error
+;; message or ""). A failed disassembly is an error, never a clean scan.
+(def- scan-shipped ((mk str) (od str) (ar str) (dir str) (extra (list str))) -> (pair i64 str) (!io !fs !fs-ro !exec)
   (let ((b (sh/exec-cmd (append (list mk "-s" (cat "MLM_BUILD=" dir)) (append extra (list "ml-mobile-runtime"))) "")))
     (if (not (fx= (at b 0) 0))
       (cons 0 (cat "make ml-mobile-runtime failed: " (cat (at b 1) (at b 2))))
-      (let ((objs (with-o (sys-readdir dir))))
-        (if (not (fx= (len objs) (len (units))))
-          (cons 0 (cat "expected " (cat (str (len (units))) (cat " objects, found " (str (len objs))))))
-          (scan-objs od dir objs (host-arm-p) 0))))))
+      (let* ((lib (cat dir "/libampk.a"))
+             (members (archive-members ar lib))
+             (xdir (cat dir "/members"))
+             (_ (sh/mkdir-p xdir)))
+        (cond
+          ((null members) (cons 0 "ar t failed on libampk.a"))
+          ((not (equal members (expected-members)))
+           (cons 0 (cat "libampk.a holds " (cat (string-join members " ") (cat "; expected " (string-join (expected-members) " "))))))
+          (t (let ((x (sh/exec-cmd (list "sh" "-c" "cd \"$1\" && \"$2\" x \"$3\"" "sh" xdir ar lib) "")))
+               (if (not (fx= (at x 0) 0))
+                 (cons 0 (cat "ar x failed: " (at x 2)))
+                 (scan-objs od xdir members (host-arm-p) 0)))))))))
+
+;; Link the native FP-environment and dispatch tests against the shipped archive itself and run them, so an
+;; archive missing a member fails to link. Returns the failure count.
+(def- archive-link-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (or (sh/sys-which "clang") (sh/sys-which "gcc"))) (lib (cat dir "/shipped/libampk.a")))
+    (if (null cc)
+      (skip "archive link test: no C compiler (clang, gcc) found")
+      (let* ((fbin (cat dir "/fenv-test-archive"))
+             (dbin (cat dir "/dispatch-test-archive"))
+             (fc (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (host-isa nil) (append (inputs-of "fenv-hosted")
+                                                                                                    (list lib "-o" fbin)))))) ""))
+             (dc (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (host-isa nil) (append (inputs-of "dispatch-hosted")
+                                                                                                    (list lib "-o" dbin)))))) "")))
+        (fx+ (fenv-report "FP environment test linked against libampk.a" fc (list fbin "scalar"))
+             (if (equal (native-expected-tier) "")
+               (skip "dispatch test linked against libampk.a: the host DotProd probe is unavailable")
+               (fenv-report "dispatch test linked against libampk.a" dc (list dbin (native-expected-tier)))))))))
 
 ;; True on an AArch64 host (uname -m reports aarch64 or arm64).
 (def- host-arm-p () -> bool (!io !fs-ro !exec)
@@ -466,15 +538,16 @@
 ;; Audit the objects make ml-mobile-runtime ships on this host, then rebuild them with -ffp-contract=fast
 ;; (and FMA allowed, under clang) to prove the decoded scan sees fused instructions. Returns the failure count.
 (def- run-shipped-audit ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((mk (sh/which "make")) (od (sh/sys-which "objdump")) (cl (sh/sys-which "clang")))
+  (let ((mk (sh/which "make")) (od (sh/sys-which "objdump")) (cl (sh/sys-which "clang")) (ar (sh/sys-which "ar")))
     (cond
       ((null mk) (skip "shipped-object audit: make not found"))
       ((null od) (skip "shipped-object audit: objdump not found"))
+      ((null ar) (skip "shipped-object audit: ar not found"))
       (t (let* ((arm (host-arm-p))
-                (real (scan-shipped mk od (cat dir "/shipped") nil))
+                (real (scan-shipped mk od ar (cat dir "/shipped") nil))
                 (fast (if (null cl)
                         (cons 0 "clang not found")
-                        (scan-shipped mk od (cat dir "/shipped-canary")
+                        (scan-shipped mk od ar (cat dir "/shipped-canary")
                                       (list (cat "CC=" cl)
                                             (cat "MLM_CFLAGS=" (cat (string-join (mk-flags "" "MLM_CFLAGS") " ")
                                                                     (if arm " -ffp-contract=fast" " -ffp-contract=fast -march=x86-64-v3"))))))))
@@ -483,7 +556,8 @@
                   ((fx> (car real) 0)
                    (print-err (cat "[FAIL] shipped-object audit: " (cat (str (car real)) " forbidden instructions in libampk.a objects")))
                    1)
-                  (t (print "[PASS] shipped-object audit: make ml-mobile-runtime objects hold no forbidden instruction") 0))
+                  (t (print "[PASS] shipped-object audit: libampk.a holds one member per unit and no forbidden instruction")
+                     (archive-link-tests dir)))
                 (fx+ (fx+ (layout-fixtures) (if (null cl) 0 (decoded-canaries cl od dir)))
                 (cond
                   ((null cl) (skip "shipped-object audit canary: clang not found"))
@@ -492,21 +566,37 @@
                    0)
                   (t (print-err (cat "[FAIL] shipped-object audit canary: no fused instruction found " (cdr fast))) 1)))))))))
 
-;; A raw .inst encoding of fmadd must fail the audit even though the assembler accepts it at baseline.
-(def- inst-canary ((dir str)) -> i64 (!io !fs)
+;; Raw encodings of fmadd (.inst, and .word as a compiler emits it for inline assembly) in executable code must
+;; fail the audit even though the assembler accepts them at baseline, while a .word table in .rodata passes; the
+;; decoded scan must flag the compiled .word too. Returns the failure count.
+(def- inst-canary ((cl str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((path (cat dir "/canary-inst.s"))
-         (_ (write-file path "    .text\n    .globl f\nf:\n    .inst 0x1f000000\n    ret\n"))
-         (raw (count-insns (s/split-lines (read-file path)) (list ".inst"))))
-    (if (fx> raw 0)
-      (progn (print "[PASS] ISA audit canary: a raw .inst encoding is flagged") 0)
-      (progn (print-err "[FAIL] ISA audit canary: a raw .inst encoding passed") 1))))
+         (_ (write-file path "    .text\n    .globl f\nf:\n    .inst 0x1f000000\n    ret\n    .section .rodata\n    .word 7\n"))
+         (inst-n (count-raw-in-text (s/split-lines (read-file path)) t))
+         (src (cat dir "/canary-word.c"))
+         (_ (write-file src "float f(float a) { __asm__ volatile(\".word 0x1f000000\"); return a; }\n"))
+         (s-path (cat src ".s"))
+         (c (to-asm cl (list "--target=aarch64-linux-gnu" "-O2" "-nostdlibinc") src s-path))
+         (word-n (if (fx= (at c 0) 0) (count-raw-in-text (s/split-lines (read-file s-path)) t) 0))
+         (od (find-a64-objdump (or (sh/sys-which "objdump") "objdump")))
+         (obj (cat src ".o"))
+         (b (if (null od) (vec 1 "" "") (sh/exec-cmd (list cl "--target=aarch64-linux-gnu" "-O2" "-nostdlibinc" "-c" src "-o" obj) "")))
+         (dec (if (fx= (at b 0) 0) (scan-objs (or od "") dir (list (sh/basename obj)) t 0) (cons 0 "")))
+         (ok (and (fx= inst-n 1) (fx> word-n 0) (or (null od) (fx> (car dec) 0)))))
+    (if ok
+      (progn (print (cat "[PASS] ISA audit canary: raw .inst and compiled .word encodings in code are flagged"
+                         (if (null od) " (decoded part skipped: no AArch64 disassembler)" ", in assembly and decoded")))
+             0)
+      (progn (print-err (cat "[FAIL] ISA audit canary: raw encodings passed (" (cat (str inst-n) (cat " " (cat (str word-n) (cat " "
+                             (str (car dec))))))))
+             1))))
 
 ;; The AArch64 ISA audit with clang (every target) and, when available, an AArch64 GCC (Linux).
 (def- run-a64-audit ((opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")))
     (if (null cl)
       (skip "AArch64 ISA audit: clang not found")
-      (let* ((fails (fx+ (fx+ (fx+ (a64-canaries cl dir) (inst-canary dir)) (audit-all cl (a64-targets) opts dir))
+      (let* ((fails (fx+ (fx+ (fx+ (a64-canaries cl dir) (inst-canary cl dir)) (audit-all cl (a64-targets) opts dir))
                          (cross-decoded-scan cl opts dir)))
              (gcc-fails (run-a64-gcc-audit cl opts dir)))
         (if (fx= (fails-of fails) 0)
@@ -549,7 +639,7 @@
            (c (to-asm gcc (append (base-flags) (append (unit-isa "aarch64" (cdr u)) (cons (car opts) extra))) (car u) s-path))
            (r (if (fx= (at c 0) 0) (reassemble cl (audit-flags (cons "linux" (list "--target=aarch64-linux-gnu")) (cdr u))
                                                s-path dir) c))
-           (banned (if (fx= (at c 0) 0) (count-insns (s/split-lines (read-file s-path)) (cons ".inst" (a64-banned))) 0))
+           (banned (if (fx= (at c 0) 0) (let ((ls (s/split-lines (read-file s-path)))) (fx+ (count-insns ls (a64-banned)) (count-raw-in-text ls t))) 0))
            (bad (or (not (fx= (at r 0) 0)) (fx> banned 0))))
       (if bad
         (print-err (cat "[FAIL] AArch64 GCC ISA audit " (cat (car u) (cat (car opts) (cat ": " (if (fx> banned 0)
@@ -695,6 +785,13 @@
       ((fx= (host-dotprod) 1) (list "scalar" "neon" "dotprod"))
       (t (list "scalar" "neon")))))
 
+;; One guard_test run per tier (argv prefix pre, the tier appended).
+(def- guard-tiers ((label str) (c (vec any)) (pre (list str)) (tiers (list str))) -> i64 (!io !exec)
+  (if (null tiers)
+    0
+    (fx+ (fenv-report (cat label (cat " " (car tiers))) c (append pre (list (car tiers))))
+         (guard-tiers label c pre (cdr tiers)))))
+
 ;; One native fenv_test run per tier.
 (def- fenv-native-tiers ((name str) (c (vec any)) (bin str) (tiers (list str))) -> i64 (!io !exec)
   (if (null tiers)
@@ -734,12 +831,20 @@
                    (sh/exec-cmd (cons cc (append base (append (native-units)
                                                  (append (inputs-of "fenv-hosted") (list dp obj "-o" bin))))) "")
                    c1))
+             (gbin (cat dir (cat "/guard-test-" name)))
+             (c4 (if (fx= (at c1 0) 0)
+                   (sh/exec-cmd (cons cc (append base (append (native-units)
+                                                 (append (inputs-of "guard-hosted") (list dp obj "-o" gbin))))) "")
+                   c1))
              (dbin (cat dir (cat "/dispatch-test-" name)))
              (c3 (if (fx= (at c1 0) 0)
                    (sh/exec-cmd (cons cc (append base (append (native-units)
                                                  (append (inputs-of "dispatch-hosted") (list dp obj "-o" dbin))))) "")
                    c1)))
-        (fx+ (fenv-native-tiers name c2 bin (native-tiers))
+        (fx+ (fx+ (fx+ (fenv-native-tiers name c2 bin (native-tiers)) (guard-tiers (cat "guard test " name) c4 (list gbin) (native-tiers)))
+                  (if (fx= (host-dotprod) -1)
+                    (skip (cat "FP environment and guard tests " (cat name ", dotprod tier: the host DotProd probe is unavailable")))
+                    0))
              (if (equal (native-expected-tier) "")
                (skip (cat "dispatch test " (cat name ": the host DotProd probe is unavailable")))
                (fenv-report (cat "dispatch test " name) c3 (list dbin (native-expected-tier)))))))))
@@ -755,7 +860,7 @@
   (if (not (fx= (at c 0) 0))
     (progn (print-err (cat "[FAIL] " (cat label (cat " compile: " (at c 2))))) 1)
     (let* ((r (sh/exec-cmd argv ""))
-           (want (if (s/contains label "dispatch") "[PASS] dispatch" "[PASS] fenv")))
+           (want (cond ((s/contains label "dispatch") "[PASS] dispatch") ((s/contains label "guard") "[PASS] guard") (t "[PASS] fenv"))))
       (if (and (fx= (at r 0) 0) (s/contains (at r 1) want) (not (s/contains (at r 1) "[FAIL]")) (not (s/contains (at r 2) "[FAIL]")))
         (progn (print (cat "[PASS] " (cat label (cat ": " (s/trim (at r 1)))))) 0)
         (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2)))))))) 1)))))
@@ -796,8 +901,11 @@
       (t (let* ((fbin (cat dir "/fenv-test-a64"))
                 (fc (build-a64-test cl lld (input-of "fenv-main") fbin))
                 (dbin (cat dir "/dispatch-test-a64"))
-                (dc (build-a64-test cl lld (input-of "dispatch-main") dbin)))
-           (fx+ (fx+ (fenv-report "FP environment test aarch64 scalar" fc (list qemu "-cpu" "max" fbin "scalar"))
+                (dc (build-a64-test cl lld (input-of "dispatch-main") dbin))
+                (gbin (cat dir "/guard-test-a64"))
+                (gc (build-a64-test cl lld (input-of "guard-main") gbin)))
+           (fx+ (fx+ (fx+ (guard-tiers "guard test aarch64" gc (list qemu "-cpu" "max" gbin) (list "scalar" "neon" "dotprod"))
+                          (fenv-report "FP environment test aarch64 scalar" fc (list qemu "-cpu" "max" fbin "scalar")))
                      (fx+ (fenv-report "FP environment test aarch64 neon" fc (list qemu "-cpu" "max" fbin "neon"))
                           (fenv-report "FP environment test aarch64 dotprod" fc (list qemu "-cpu" "max" fbin "dotprod"))))
                 (fx+ (fenv-report "dispatch test aarch64 cortex-a53" dc (list qemu "-cpu" "cortex-a53" dbin "neon" "0" "0"))
