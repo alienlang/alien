@@ -407,58 +407,55 @@ xa_be_wasm_rt_sys_routines() ->
                 [
                     [sz, i64, ['and', ['+', len, 4095], -4096]],
                     [prev, i64, ['sym-addr', "rt_wasm_mm_free"]],
-                    [cur, i64, [load, i64, ['i64->ptr', prev], 0]]
+                    [cur, i64, [load, i64, ['i64->ptr', prev], 0]],
+                    [bc, i64, ['sym-addr', "rt_wasm_mm_brk"]],
+                    [top, i64, [shl, [call, "rt_wasm_memory_size"], 16]],
+                    [zl, i64, sz]
                 ],
                 [
                     while,
-                    ['!=', cur, 0],
+                    ['and', ['!=', cur, 0], ['u<', [load, i64, ['i64->ptr', cur], 8], sz]],
+                    ['set!', prev, cur],
+                    ['set!', cur, [load, i64, ['i64->ptr', cur], 0]]
+                ],
+                [
+                    'if',
+                    ['==', cur, 0],
+                    [
+                        'let*',
+                        [[brk, i64, [load, i64, ['i64->ptr', bc], 0]], [need, i64, ['+', brk, sz]]],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['u>', need, top],
+                                ['<', [call, "rt_wasm_memory_grow", [shr, ['-', ['+', need, 65535], top], 16]], 0]
+                            ],
+                            [ret, -12]
+                        ],
+                        [store, i64, ['i64->ptr', bc], 0, need],
+                        ['set!', zl, [select, ['u<', need, top], sz, ['-', top, brk]]],
+                        ['set!', cur, brk]
+                    ],
                     [
                         'let',
                         [[csz, i64, [load, i64, ['i64->ptr', cur], 8]], [nxt, i64, [load, i64, ['i64->ptr', cur], 0]]],
                         [
                             'if',
-                            ['u>=', csz, sz],
+                            ['u>', csz, sz],
                             [
-                                progn,
-                                [
-                                    'if',
-                                    ['u>', csz, sz],
-                                    [
-                                        'let',
-                                        [['rem', i64, ['+', cur, sz]]],
-                                        [store, i64, ['i64->ptr', 'rem'], 0, nxt],
-                                        [store, i64, ['i64->ptr', 'rem'], 8, ['-', csz, sz]],
-                                        [store, i64, ['i64->ptr', prev], 0, 'rem']
-                                    ],
-                                    [store, i64, ['i64->ptr', prev], 0, nxt]
-                                ],
-                                [memset, ['i64->ptr', cur], 0, sz],
-                                [ret, cur]
+                                'let',
+                                [['rem', i64, ['+', cur, sz]]],
+                                [store, i64, ['i64->ptr', 'rem'], 0, nxt],
+                                [store, i64, ['i64->ptr', 'rem'], 8, ['-', csz, sz]],
+                                ['set!', nxt, 'rem']
                             ]
                         ],
-                        ['set!', prev, cur],
-                        ['set!', cur, nxt]
+                        [store, i64, ['i64->ptr', prev], 0, nxt]
                     ]
                 ],
-                [
-                    'let*',
-                    [
-                        [brk, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_wasm_mm_brk"]], 0]],
-                        [top, i64, [shl, [call, "rt_wasm_memory_size"], 16]],
-                        [need, i64, ['+', brk, sz]]
-                    ],
-                    [
-                        'if',
-                        ['u>', need, top],
-                        [
-                            'let',
-                            [[pages, i64, [shr, ['-', ['+', need, 65535], top], 16]]],
-                            ['if', ['<', [call, "rt_wasm_memory_grow", pages], 0], [ret, -12]]
-                        ]
-                    ],
-                    [store, i64, ['i64->ptr', ['sym-addr', "rt_wasm_mm_brk"]], 0, need],
-                    [ret, brk]
-                ]
+                [memset, ['i64->ptr', cur], 0, zl],
+                [ret, cur]
             ]
         ],
         [
@@ -468,14 +465,71 @@ xa_be_wasm_rt_sys_routines() ->
             '->',
             [i64],
             [attrs, noguard],
-            ['if', ['or', ['<=', len, 0], ['!=', ['and', addr, 4095], 0]], [ret, -22]],
             [
                 'let',
-                [[sz, i64, ['and', ['+', len, 4095], -4096]], [head, i64, ['sym-addr', "rt_wasm_mm_free"]]],
-                [store, i64, ['i64->ptr', addr], 0, [load, i64, ['i64->ptr', head], 0]],
-                [store, i64, ['i64->ptr', addr], 8, sz],
-                [store, i64, ['i64->ptr', head], 0, addr],
-                [ret, 0]
+                [
+                    [bc, i64, ['sym-addr', "rt_wasm_mm_brk"]],
+                    ['end', i64, ['+', addr, ['and', ['+', len, 4095], -4096]]]
+                ],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['<=', len, 0],
+                        ['!=', ['and', addr, 4095], 0],
+                        ['<', addr, ['sym-addr', "rt_wasm_mmap_base"]],
+                        ['u>', 'end', [load, i64, ['i64->ptr', bc], 0]]
+                    ],
+                    [ret, -22]
+                ],
+                [tailcall, "rt_wasm_fl_put", ['sym-addr', "rt_wasm_mm_free"], addr, 'end', bc]
+            ]
+        ],
+        [
+            routine,
+            "rt_wasm_fl_put",
+            [[head, i64], [h, i64], ['end', i64], [bc, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [[pp, i64, head], [p, i64, head], [c, i64, [load, i64, ['i64->ptr', head], 0]], [a, i64, h]],
+                [
+                    while,
+                    ['u<', ['-', c, 1], ['-', h, 1]],
+                    ['set!', pp, p],
+                    ['set!', p, c],
+                    ['set!', c, [load, i64, ['i64->ptr', c], 0]]
+                ],
+                [
+                    'let',
+                    [[pe, i64, [select, ['==', p, head], 0, ['+', p, [load, i64, ['i64->ptr', p], 8]]]]],
+                    ['if', ['or', ['u>', pe, h], ['u<', ['-', c, 1], ['-', 'end', 1]]], [ret, 0]],
+                    [
+                        'if',
+                        ['==', c, 'end'],
+                        [
+                            progn,
+                            ['set!', 'end', ['+', c, [load, i64, ['i64->ptr', c], 8]]],
+                            ['set!', c, [load, i64, ['i64->ptr', c], 0]]
+                        ]
+                    ],
+                    ['if', ['==', pe, h], [progn, [store, i64, ['i64->ptr', h], 8, 0], ['set!', a, p], ['set!', p, pp]]],
+                    [
+                        'if',
+                        ['and', ['!=', bc, 0], ['==', 'end', [load, i64, ['i64->ptr', bc], 0]]],
+                        [store, i64, ['i64->ptr', bc], 0, a],
+                        [
+                            progn,
+                            [store, i64, ['i64->ptr', a], 0, c],
+                            [store, i64, ['i64->ptr', a], 8, ['-', 'end', a]],
+                            ['set!', c, a]
+                        ]
+                    ],
+                    [store, i64, ['i64->ptr', p], 0, c],
+                    [ret, 0]
+                ]
             ]
         ],
         [
@@ -2403,11 +2457,7 @@ xa_be_wasm_rt_ffi_routines() ->
                         [h, i64, ['-', p, 16]],
                         [sz, i64, ['+', ['and', ['+', n, 15], -16], 16]],
                         ['end', i64, ['+', h, sz]],
-                        [extent, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_wasm_ffi_extent"]], 0]],
-                        [head, i64, ['sym-addr', "rt_wasm_ffi_free_head"]],
-                        [prev, i64, head],
-                        [cur, i64, [load, i64, ['i64->ptr', head], 0]],
-                        ['left-sz', i64, 0]
+                        [extent, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_wasm_ffi_extent"]], 0]]
                     ],
                     [
                         while,
@@ -2418,47 +2468,10 @@ xa_be_wasm_rt_ffi_routines() ->
                     ['if', ['u>', 'end', [load, i64, ['i64->ptr', extent], 8]], [ret]],
                     ['if', ['!=', [load, i64, ['i64->ptr', h], 8], ['or', sz, 1]], [ret]],
                     [
-                        while,
-                        ['and', ['!=', cur, 0], ['u<', cur, h]],
-                        ['set!', prev, cur],
-                        ['set!', cur, [load, i64, ['i64->ptr', cur], 0]]
-                    ],
-                    ['if', ['and', ['!=', cur, 0], ['u>', 'end', cur]], [ret]],
-                    [
-                        'if',
-                        ['!=', prev, head],
-                        [
-                            progn,
-                            ['set!', 'left-sz', [load, i64, ['i64->ptr', prev], 8]],
-                            ['if', ['u>', ['+', prev, 'left-sz'], h], [ret]]
-                        ]
-                    ],
-                    [
-                        'if',
-                        ['==', 'end', cur],
-                        [
-                            progn,
-                            ['set!', sz, ['+', sz, [load, i64, ['i64->ptr', cur], 8]]],
-                            ['set!', cur, [load, i64, ['i64->ptr', cur], 0]]
-                        ]
-                    ],
-                    [
-                        'if',
-                        ['and', ['!=', prev, head], ['==', ['+', prev, 'left-sz'], h]],
-                        [
-                            progn,
-                            [store, i64, ['i64->ptr', h], 8, 0],
-                            [store, i64, ['i64->ptr', prev], 8, ['+', 'left-sz', sz]],
-                            [store, i64, ['i64->ptr', prev], 0, cur]
-                        ],
-                        [
-                            progn,
-                            [store, i64, ['i64->ptr', h], 8, sz],
-                            [store, i64, ['i64->ptr', h], 0, cur],
-                            [store, i64, ['i64->ptr', prev], 0, h]
-                        ]
-                    ],
-                    [ret]
+                        'let',
+                        [[r, i64, [call, "rt_wasm_fl_put", ['sym-addr', "rt_wasm_ffi_free_head"], h, 'end', 0]]],
+                        [ret]
+                    ]
                 ]
             ]
         ]
