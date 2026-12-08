@@ -21,7 +21,9 @@
           gzip-decompress gzip-decompress-limit gzip-compress gzip-compress-level
           GzipOpts make-gzipopts gzipopts-name gzipopts-comment gzipopts-extra gzipopts-mtime gzipopts-hcrc
           gzip-compress-opts gzip-decompress-single zlib-decompress-budget
-          DeflateErr DeflateOutputLimit DeflateWorkBudget DeflateCorrupt DeflateTrailing)
+          DeflateErr DeflateOutputLimit DeflateWorkBudget DeflateCorrupt DeflateTrailing
+          DeflateChunk make-deflatechunk deflatechunk-bytes deflatechunk-pending-bits deflatechunk-pending-cnt
+          deflate-compress-chunk)
 
   (import result :as res)
   (import archive_crc :as crc)
@@ -1390,14 +1392,14 @@
 
   ;; Greedy levels commit a token immediately; they need neither pending state nor the lazy parser's short heads.
   (def- enc-greedy ((s str) (n i64) (i i64) (dict !i32-vec) (syms !i32-vec) (ns i64) (bs i64)
-                    (w BitW) (cfg i64) (base i64) (mask i64)) -> str
+                    (w BitW) (cfg i64) (base i64) (mask i64) (fin bool)) -> BitW
     (cond
       ((fx>= ns 16384)
        (let ((w2 (compact-block s syms ns bs i w)))
-         (enc-greedy s n i dict (i32-vec-make 16384 0) 0 i w2 cfg base mask)))
-      ((fx>= i n) (bw-finish (flush-block s syms ns bs n w t)))
+         (enc-greedy s n i dict (i32-vec-make 16384 0) 0 i w2 cfg base mask fin)))
+      ((fx>= i n) (if (and (fx= ns 0) (not fin)) w (flush-block s syms ns bs n w fin)))
       ((fx< (fx- n i) 3)
-       (enc-greedy s n (fx+ i 1) dict (i32-vec-set syms ns (byte s i)) (fx+ ns 1) bs w cfg base mask))
+       (enc-greedy s n (fx+ i 1) dict (i32-vec-set syms ns (byte s i)) (fx+ ns 1) bs w cfg base mask fin))
       (t (let* ((left (fx- n i))
                 (key (prefix-word s i left)) (tag (fxand (fxshl key 7) 2013265920))
                 (h (hash3 key base mask)) (old (i32-vec-ref dict h))
@@ -1413,10 +1415,10 @@
                 (bd (fxand b 65535)) (bl (fxshr b 16))
                 ((d2 !i32-vec) (push-chain d1 i h old (chain-link i key))))
            (if (or (fx= bd 0) (and (fx= bl 3) (fx> bd 4096)))
-             (enc-greedy s n (fx+ i 1) d2 (i32-vec-set syms ns (fxand key 255)) (fx+ ns 1) bs w cfg base mask)
+             (enc-greedy s n (fx+ i 1) d2 (i32-vec-set syms ns (fxand key 255)) (fx+ ns 1) bs w cfg base mask fin)
              (let* ((nx (fx+ i bl))
                     ((d3 !i32-vec) (if (fx<= bl (fxand cfg 511)) (enc-ins-single s n (fx+ i 1) nx d2 base mask) d2)))
-               (enc-greedy s n nx d3 (i32-vec-set syms ns (near-match-symbol bl bd)) (fx+ ns 1) bs w cfg base mask)))))))
+               (enc-greedy s n nx d3 (i32-vec-set syms ns (near-match-symbol bl bd)) (fx+ ns 1) bs w cfg base mask fin)))))))
 
   ;; Inspect the head once, then (only if necessary) continue its chain. The head can win equal-length ties
   ;; against a farther short-head match; deeper links only win by finding a longer substring.
@@ -1442,29 +1444,29 @@
 
   ;; Flushes a full 16 KiB symbol block out-of-line so enc-pos-single stays free of block-flush calls.
   (def- enc-single-flush ((s str) (n i64) (i i64) (dict !i32-vec) (syms i32-vec) (ns i64) (bs i64)
-                          (w BitW) (pending i64) (cfg i64) (base i64) (mask i64)) -> str
+                          (w BitW) (pending i64) (cfg i64) (base i64) (mask i64) (fin bool)) -> BitW
     (let* ((be (if (fx> (fxshr pending 16) 0) (fx- i 1) i))
            (w2 (compact-block s syms ns bs be w)))
-      (enc-pos-single s n i dict (i32-vec-make 16384 0) 0 be w2 pending cfg base mask)))
+      (enc-pos-single s n i dict (i32-vec-make 16384 0) 0 be w2 pending cfg base mask fin)))
 
   ;; Flushes a full 16 KiB symbol block out-of-line so enc-pos-multi stays free of block-flush calls.
   (def- enc-multi-flush ((s str) (n i64) (i i64) (dict !i32-vec) (syms i32-vec) (ns i64) (bs i64)
-                         (w BitW) (pending i64) (cfg i64) (base i64)) -> str
+                         (w BitW) (pending i64) (cfg i64) (base i64) (fin bool)) -> BitW
     (let* ((be (if (fx> (fxshr pending 16) 0) (fx- i 1) i))
            (w2 (compact-block s syms ns bs be w)))
-      (enc-pos-multi s n i dict (i32-vec-make 16384 0) 0 be w2 pending cfg base)))
+      (enc-pos-multi s n i dict (i32-vec-make 16384 0) 0 be w2 pending cfg base fin)))
 
   ;; Lazy parser specialized for single-chain dense inputs (zero multi-head overhead or spills).
   (def- enc-pos-single ((s str) (n i64) (i i64) (dict !i32-vec) (syms !i32-vec) (ns i64) (bs i64)
-                        (w BitW) (pending i64) (cfg i64) (base i64) (mask i64)) -> str
+                        (w BitW) (pending i64) (cfg i64) (base i64) (mask i64) (fin bool)) -> BitW
     (let ((left (fx- n i)) (pl (fxshr pending 16)))
       (cond
-        ((fx>= ns 16384) (enc-single-flush s n i dict syms ns bs w pending cfg base mask))
-        ((fx>= i n) (bw-finish (flush-block s syms ns bs n w t)))
+        ((fx>= ns 16384) (enc-single-flush s n i dict syms ns bs w pending cfg base mask fin))
+        ((fx>= i n) (if (and (fx= ns 0) (not fin)) w (flush-block s syms ns bs n w fin)))
         ((fx< left 3)
          (if (fx>= pl 3)
-           (enc-pos-single s n (fx+ i (fx- pl 1)) dict (i32-vec-set syms ns (near-match-symbol pl (fxand pending 65535))) (fx+ ns 1) bs w 0 cfg base mask)
-           (enc-pos-single s n (fx+ i 1) dict (i32-vec-set syms ns (byte s i)) (fx+ ns 1) bs w 0 cfg base mask)))
+           (enc-pos-single s n (fx+ i (fx- pl 1)) dict (i32-vec-set syms ns (near-match-symbol pl (fxand pending 65535))) (fx+ ns 1) bs w 0 cfg base mask fin)
+           (enc-pos-single s n (fx+ i 1) dict (i32-vec-set syms ns (byte s i)) (fx+ ns 1) bs w 0 cfg base mask fin)))
         (t (let* ((key (prefix-word s i left)) (h3 (hash3 key base mask)) (old3 (i32-vec-ref dict h3))
                   (do-search (and (fx> old3 0) (fx< pl (fxand cfg 511))
                                   (fx<= (fx- i (fx- (fxand old3 134217727) 1)) 32768)))
@@ -1477,33 +1479,34 @@
                ((and (fx>= pl 3) (or (fx<= bl pl) (and (fx= pl 3) (fx= bl 4) (prefer-short pending b))))
                 (let* ((nx (fx+ i (fx- pl 1)))
                        ((d3 !i32-vec) (enc-ins-single-span s n i nx pl cfg d2 base mask)))
-                  (enc-pos-single s n nx d3 (i32-vec-set syms ns (near-match-symbol pl (fxand pending 65535))) (fx+ ns 1) bs w 0 cfg base mask)))
-               ((fx>= pl 3) (enc-pos-single s n (fx+ i 1) d2 (i32-vec-set syms ns (byte s (fx- i 1))) (fx+ ns 1) bs w b cfg base mask))
-               ((fx>= bl 3) (enc-pos-single s n (fx+ i 1) d2 syms ns bs w b cfg base mask))
-               (t (enc-pos-single s n (fx+ i 1) d2 (i32-vec-set syms ns (fxand key 255)) (fx+ ns 1) bs w 0 cfg base mask))))))))
+                  (enc-pos-single s n nx d3 (i32-vec-set syms ns (near-match-symbol pl (fxand pending 65535))) (fx+ ns 1) bs w 0 cfg base mask fin)))
+               ((fx>= pl 3) (enc-pos-single s n (fx+ i 1) d2 (i32-vec-set syms ns (byte s (fx- i 1))) (fx+ ns 1) bs w b cfg base mask fin))
+               ((fx>= bl 3) (enc-pos-single s n (fx+ i 1) d2 syms ns bs w b cfg base mask fin))
+               (t (enc-pos-single s n (fx+ i 1) d2 (i32-vec-set syms ns (fxand key 255)) (fx+ ns 1) bs w 0 cfg base mask fin))))))))
 
   ;; Tail finalizer for the last 0..6 bytes of a multi-head stream (no hash updates needed at the end).
-  (def- enc-multi-tail ((s str) (n i64) (i i64) (syms !i32-vec) (ns i64) (bs i64) (w BitW) (pending i64)) -> str
+  (def- enc-multi-tail ((s str) (n i64) (i i64) (syms !i32-vec) (ns i64) (bs i64) (w BitW) (pending i64) (fin bool)) -> BitW
     (let ((pl (fxshr pending 16)))
       (cond
         ((fx>= ns 16384)
          (let* ((be (if (fx> pl 0) (fx- i 1) i))
                 (w2 (compact-block s syms ns bs be w)))
-           (enc-multi-tail s n i (i32-vec-make 16384 0) 0 be w2 pending)))
-        ((fx>= i n) (bw-finish (flush-block s syms ns bs n w t)))
+           (enc-multi-tail s n i (i32-vec-make 16384 0) 0 be w2 pending fin)))
+        ((fx>= i n) (if (and (fx= ns 0) (not fin)) w (flush-block s syms ns bs n w fin)))
         ((fx>= pl 3)
-         (enc-multi-tail s n (fx+ i (fx- pl 1)) (i32-vec-set syms ns (near-match-symbol pl (fxand pending 65535))) (fx+ ns 1) bs w 0))
-        (t (enc-multi-tail s n (fx+ i 1) (i32-vec-set syms ns (byte s i)) (fx+ ns 1) bs w 0)))))
+         (enc-multi-tail s n (fx+ i (fx- pl 1)) (i32-vec-set syms ns (near-match-symbol pl (fxand pending 65535))) (fx+ ns 1) bs w 0 fin))
+        (t (enc-multi-tail s n (fx+ i 1) (i32-vec-set syms ns (byte s i)) (fx+ ns 1) bs w 0 fin)))))
 
   ;; Lazy parser specialized for multi-head sparse binary inputs: L1-sized h3 (8K) + L2-sized h4 (32K) + h5 (64K),
   ;; single bytes-u56-at load, inline tag+next chain filter, and #403-fused link updates.
   (def- enc-pos-multi ((s str) (n i64) (i i64) (dict !i32-vec) (syms !i32-vec) (ns i64) (bs i64)
-                       (w BitW) (pending i64) (cfg i64) (base i64)) -> str
+                       (w BitW) (pending i64) (cfg i64) (base i64) (fin bool)) -> BitW
     (let ((left (fx- n i))
           (pl (fxshr pending 16)))
       (cond
-        ((fx>= ns 16384) (enc-multi-flush s n i dict syms ns bs w pending cfg base))
-        ((fx< left 7) (enc-multi-tail s n i syms ns bs w pending))
+        ((fx>= ns 16384) (enc-multi-flush s n i dict syms ns bs w pending cfg base fin))
+        ((fx>= i n) (if (and (fx= ns 0) (not fin)) w (flush-block s syms ns bs n w fin)))
+        ((fx< left 7) (enc-multi-tail s n i syms ns bs w pending fin))
         (t
          (let* ((w56 (bytes-u56-at s i))
                 (key (fxand w56 4294967295))
@@ -1535,10 +1538,10 @@
              ((and (fx>= pl 3) (or (fx<= bl pl) (and (fx= pl 3) (fx= bl 4) (prefer-short pending b))))
               (let* ((nx (fx+ i (fx- pl 1)))
                      ((d3 !i32-vec) (enc-ins-lazy-span s n i nx pl cfg d2 base)))
-                (enc-pos-multi s n nx d3 (i32-vec-set syms ns (near-match-symbol pl (fxand pending 65535))) (fx+ ns 1) bs w 0 cfg base)))
-             ((fx>= pl 3) (enc-pos-multi s n (fx+ i 1) d2 (i32-vec-set syms ns (byte s (fx- i 1))) (fx+ ns 1) bs w b cfg base))
-             ((fx>= bl 3) (enc-pos-multi s n (fx+ i 1) d2 syms ns bs w b cfg base))
-             (t (enc-pos-multi s n (fx+ i 1) d2 (i32-vec-set syms ns (fxand key 255)) (fx+ ns 1) bs w 0 cfg base))))))))
+                (enc-pos-multi s n nx d3 (i32-vec-set syms ns (near-match-symbol pl (fxand pending 65535))) (fx+ ns 1) bs w 0 cfg base fin)))
+             ((fx>= pl 3) (enc-pos-multi s n (fx+ i 1) d2 (i32-vec-set syms ns (byte s (fx- i 1))) (fx+ ns 1) bs w b cfg base fin))
+             ((fx>= bl 3) (enc-pos-multi s n (fx+ i 1) d2 syms ns bs w b cfg base fin))
+             (t (enc-pos-multi s n (fx+ i 1) d2 (i32-vec-set syms ns (fxand key 255)) (fx+ ns 1) bs w 0 cfg base fin))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public encoders
@@ -1572,23 +1575,58 @@
       ((> level 9) 9)
       (t level)))
 
+  ;; Encode data into a BitW starting from w0 with stream-final flag fin.
+  (def- encode-raw-bitw ((data str) (lv i64) (w0 BitW) (fin bool)) -> BitW
+    (if (fx= lv 0)
+      (emit-stored data 0 (len data) w0 fin)
+      (let* ((n (len data)) (greedy (fx< lv 4))
+             (single (or greedy (single-chain data n)))
+             (base (fx+ 1 (imin n 32768)))
+             ((syms !i32-vec) (i32-vec-make (imin n 16384) 0)) (cfg (level-cfg lv)))
+        (if single
+          (let* ((mask (head-mask n))
+                 ((dict !i32-vec) (i32-vec-make (fx+ base (fx+ mask 1)) 0)))
+            (if greedy
+              (enc-greedy data n 0 dict syms 0 0 w0 cfg base mask fin)
+              (enc-pos-single data n 0 dict syms 0 0 w0 0 cfg base mask fin)))
+          (enc-pos-multi data n 0 (i32-vec-make (fx+ base 106496) 0) syms 0 0 w0 0 cfg base fin)))))
+
+  ;; Sum byte lengths of all finished pieces in a BitW accumulator.
+  (def- acc-byte-len ((xs (list str)) (tot i64)) -> i64
+    (if (null xs) tot (acc-byte-len (cdr xs) (fx+ tot (len (car xs))))))
+
+  ;; Output of one streaming DEFLATE chunk: complete bytes plus 0..7 carried trailing bits.
+  (struct DeflateChunk (bytes str) (pending-bits i64) (pending-cnt i64))
+
+  ;; Compresses one chunk carrying 0..7 pending bits between calls, with stored fallback at the true bit offset.
+  (def deflate-compress-chunk ((data str) (level i64) (final bool) (pending-bits i64) (pending-cnt i64)) -> DeflateChunk
+    (let* ((pcnt (imax 0 (imin 7 pending-cnt)))
+           (pbits (fxand pending-bits (fx- (fxshl 1 pcnt) 1)))
+           (w0 (make-bitw nil pbits pcnt))
+           (n (len data))
+           (lv (norm-level level)))
+      (cond
+        ((and (fx= n 0) (not final)) (make-deflatechunk "" pbits pcnt))
+        ((fx= n 0) (make-deflatechunk (bw-finish (bw-put w0 3 10)) 0 0))
+        (t
+         (let* ((wc (encode-raw-bitw data lv w0 final))
+                (cbits (fx+ (fxshl (acc-byte-len (bitw-acc wc) 0) 3) (bitw-cnt wc)))
+                (nb (imax 1 (fx/ (fx+ n 65534) 65535)))
+                (fpad (fxand (fx- 8 (fxand (fx+ pcnt 3) 7)) 7))
+                (sbits (fx+ pcnt (fx+ (fx+ 3 (fx+ fpad 32)) (fx+ (fx* (fx- nb 1) 40) (fxshl n 3)))))
+                (w (if (and (not (fx= lv 0)) (fx<= sbits cbits)) (emit-stored data 0 n w0 final) wc)))
+           (if final
+             (make-deflatechunk (bw-finish w) 0 0)
+             (let* ((whole (fxshr (bitw-cnt w) 3))
+                    (rcnt (fxand (bitw-cnt w) 7))
+                    (rbits (fxand (fxshr (bitw-bits w) (fxshl whole 3)) (fx- (fxshl 1 rcnt) 1)))
+                    (acc (bytes-out (bitw-acc w) (bitw-bits w) whole)))
+               (make-deflatechunk (bytes-concat (reverse acc)) rbits rcnt))))))))
+
   ;; Compresses data to a raw DEFLATE stream (RFC 1951) at level 0 (stored blocks only) to 9 (best). Each 16 KiB
   ;; block adds at most 42 bits to the input, so inputs up to 64 MiB minus 24 KiB always fit one string.
   (def deflate-compress-level ((data str) (level i64)) -> str
-    (let ((lv (norm-level level)))
-      (if (fx= lv 0)
-        (bw-finish (emit-stored data 0 (len data) (make-bitw nil 0 0) t))
-        (let* ((n (len data)) (greedy (fx< lv 4))
-               (single (or greedy (single-chain data n)))
-               (base (fx+ 1 (imin n 32768)))
-               ((syms !i32-vec) (i32-vec-make (imin n 16384) 0)) (w (make-bitw nil 0 0)) (cfg (level-cfg lv)))
-          (if single
-            (let* ((mask (head-mask n))
-                   ((dict !i32-vec) (i32-vec-make (fx+ base (fx+ mask 1)) 0)))
-              (if greedy
-                (enc-greedy data n 0 dict syms 0 0 w cfg base mask)
-                (enc-pos-single data n 0 dict syms 0 0 w 0 cfg base mask)))
-            (enc-pos-multi data n 0 (i32-vec-make (fx+ base 106496) 0) syms 0 0 w 0 cfg base))))))
+    (bw-finish (encode-raw-bitw data (norm-level level) (make-bitw nil 0 0) t)))
 
   ;; Compresses data to a raw DEFLATE stream at the default level 6.
   (def deflate-compress ((data str)) -> str
