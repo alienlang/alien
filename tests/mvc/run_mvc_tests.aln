@@ -66,7 +66,13 @@
       (vec "defadmin mutable console without :step-up" (cat admin "(:table Entry (:list title) (:edit title) (:global)))")
            "defadmin: a console with :edit columns needs (:step-up fn accessor ...) or the explicit (:step-up :none)")
       (vec "defadmin :step-up :none with arguments" (cat admin "(:step-up :none x) (:table Entry (:edit title) (:global)))")
-           "defadmin: :step-up takes a function and static accessors"))))
+           "defadmin: :step-up takes a function and static accessors")
+      (vec "defadmin empty :scope (never a TenantGlobal fallback)" (cat admin "(:scope) (:table Entry (:list title) (:global)))")
+           "defadmin: (:scope fn) and (:tenant fn) take one function")
+      (vec "defadmin :role with two roles" (cat admin "(:role a b) (:table Entry (:list title) (:global)))")
+           "defadmin: (:role r) takes one role symbol")
+      (vec "defadmin repeated :table" (cat admin "(:table Entry (:list title) (:global)) (:table Entry (:global)))")
+           "defadmin: duplicate (:table entry)"))))
 
 ;; Exercise aliased imports, all four public macro families, and local names that could capture expansions.
 (def- smoke-source () -> str
