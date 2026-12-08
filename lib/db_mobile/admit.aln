@@ -1,0 +1,730 @@
+;;; Admission control, single-ledger storage reserve, heap budget, and normal-mode loss-window rules for AlienDB Mobile
+;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 6.4, 6.6, 6.8, 6.9, 6.11). Pure (--caps none --strict-types).
+;;; Uses overflow-checked 61-bit arithmetic throughout: tracks every recoverable prefix so shrinking deletes above
+;;; the durable frontier never under-reserve crash recovery; tracks active-checkpoint and abandoned-checkpoint
+;;; in-flight writes separately without double-counting; evaluates ordered reclamation sequences (obsolete deletion,
+;;; active checkpoint continuation or abandonment followed by a fresh net-gain checkpoint); preserves staged-frame
+;;; accounting across log rotation; and enforces normal-mode loss-window and flush-barrier ordering.
+(module db_mobile.admit
+  (export ADMIT-MAX-FRAME-BYTES ADMIT-MAX-STAGED-TXNS ADMIT-MAX-STAGED-BYTES ADMIT-NORMAL-MAX-FRAME
+    ADMIT-NORMAL-WINDOW-BYTES ADMIT-NORMAL-WINDOW-TXNS ADMIT-LOG-ROTATE-BYTES ADMIT-LOG-HARD-BYTES
+    ADMIT-MAX-OP-LOGS ADMIT-MAX-TOTAL-LOGS ADMIT-MAX-SEGS ADMIT-MAX-TABLE-ROWS ADMIT-SEARCH-DELTA-DOCS
+    ADMIT-SEARCH-DELTA-BYTES ADMIT-ROTATION-OVERHEAD ADMIT-MANIFEST-SLOT-BYTES
+    AdmitErr AdmitPersistBacklog AdmitMaintenanceRequired AdmitStorageFull AdmitCapacityExceeded AdmitBadInput
+    admit-err-msg admit-err-code
+    StorageLedger make-storageledger storageledger-staged-unappended storageledger-writes-in-flight
+    storageledger-ckpt-in-flight storageledger-abandoned-in-flight storageledger-ckpt-active
+    storageledger-ckpt-unwritten storageledger-ckpt-written-partial storageledger-max-recoverable-ckpt
+    storageledger-active-log-bytes storageledger-listed-logs storageledger-listed-segs
+    storageledger-known-obsolete-bytes storageledger-has-more-obsolete storageledger-reclaimable-log-bytes
+    storageledger-replaceable-seg-bytes storage-ledger-empty
+    HeapLedger make-heapledger heapledger-budget heapledger-gc-headroom heapledger-live-bytes
+    heapledger-retained-snap-bytes heapledger-shard-peak-bytes heapledger-query-transient-bytes
+    heapledger-sync-bytes heapledger-exchange-bytes
+    StageState make-stagestate stagestate-staged-txns stagestate-staged-bytes stagestate-unflushed-txns
+    stagestate-unflushed-bytes stagestate-flush-barrier-pending
+    NormalDecision make-normaldecision normaldecision-flush-before-publish normaldecision-next-state
+    available-space storage-deficit storage-reserve can-reclaim-p needs-rotation-p
+    admit-frame-storage admit-start-ckpt admit-continue-ckpt
+    ledger-stage-frame ledger-frame-appended ledger-rotate ledger-dispatch-ckpt-step ledger-ckpt-step-done
+    ledger-abandoned-step-done ledger-abandon-ckpt ledger-complete-ckpt ledger-delete-obsolete
+    ledger-advance-durable-frontier
+    heap-used heap-admit-delta admit-rebuild-migration admit-open-mandatory-peak
+    admit-stage-txn stage-published stage-flushed admit-normal-frame admit-table-rows admit-search-delta)
+
+  (import result :as res)
+  (import db.types :as dbt)
+
+  ;; Maximum ADML log frame size (3.5 MiB, section 5.5).
+  (def ADMIT-MAX-FRAME-BYTES () -> i64 3670016)
+
+  ;; Staging queue limits beyond one transaction (section 6.4).
+  (def ADMIT-MAX-STAGED-TXNS () -> i64 64)
+  (def ADMIT-MAX-STAGED-BYTES () -> i64 4194304)
+
+  ;; Normal-mode publish-before-flush limits (section 6.4).
+  (def ADMIT-NORMAL-MAX-FRAME () -> i64 262144)
+  (def ADMIT-NORMAL-WINDOW-BYTES () -> i64 1048576)
+  (def ADMIT-NORMAL-WINDOW-TXNS () -> i64 256)
+
+  ;; Log rotation target (8 MiB), hard active-log cap (16 MiB), and operating/total log counts (section 6.6).
+  (def ADMIT-LOG-ROTATE-BYTES () -> i64 8388608)
+  (def ADMIT-LOG-HARD-BYTES () -> i64 16777216)
+  (def ADMIT-MAX-OP-LOGS () -> i64 12)
+  (def ADMIT-MAX-TOTAL-LOGS () -> i64 16)
+  (def ADMIT-MAX-SEGS () -> i64 448)
+
+  ;; Maximum rows per table (2^31 - 1, sections 6.1 and 6.11).
+  (def ADMIT-MAX-TABLE-ROWS () -> i64 2147483647)
+
+  ;; Search delta fixed thresholds (sections 6.11 and 7.5).
+  (def ADMIT-SEARCH-DELTA-DOCS () -> i64 4096)
+  (def ADMIT-SEARCH-DELTA-BYTES () -> i64 4194304)
+
+  ;; Conservative storage overhead reserved for one log rotation (64 KiB manifest slot + 4 KiB log header).
+  (def ADMIT-MANIFEST-SLOT-BYTES () -> i64 65536)
+  (def ADMIT-ROTATION-OVERHEAD () -> i64 69632)
+
+  ;; Typed admission errors with constant messages and stable integer codes (1..5).
+  (data AdmitErr
+    (AdmitPersistBacklog)
+    (AdmitMaintenanceRequired)
+    (AdmitStorageFull)
+    (AdmitCapacityExceeded)
+    (AdmitBadInput))
+
+  ;; Constant error text (no value is formatted).
+  (def admit-err-msg ((e AdmitErr)) -> str
+    (match e
+      ((AdmitPersistBacklog) "adma: persist-backlog")
+      ((AdmitMaintenanceRequired) "adma: maintenance-required")
+      ((AdmitStorageFull) "adma: storage-full")
+      ((AdmitCapacityExceeded) "adma: capacity-exceeded")
+      ((AdmitBadInput) "adma: invalid negative or out-of-range admission input")))
+
+  ;; Stable integer code (1..5) for an admission error.
+  (def admit-err-code ((e AdmitErr)) -> i64
+    (match e
+      ((AdmitPersistBacklog) 1)
+      ((AdmitMaintenanceRequired) 2)
+      ((AdmitStorageFull) 3)
+      ((AdmitCapacityExceeded) 4)
+      ((AdmitBadInput) 5)))
+
+  ;; Single storage-reserve ledger (section 6.11):
+  ;; - staged-unappended: bytes of staged frames not yet appended to disk;
+  ;; - writes-in-flight: bytes of non-checkpoint disk writes currently in flight;
+  ;; - ckpt-in-flight: bytes of dispatched steps belonging to the active checkpoint attempt (0 when inactive);
+  ;; - abandoned-in-flight: bytes of dispatched steps from earlier abandoned checkpoint attempts still settling;
+  ;; - ckpt-active: whether a checkpoint attempt is currently in progress;
+  ;; - ckpt-unwritten: unwritten remainder of the active checkpoint attempt (0 when inactive);
+  ;; - ckpt-written-partial: bytes already settled on disk by the active checkpoint attempt (0 when inactive);
+  ;; - max-recoverable-ckpt: max estimated full-checkpoint bytes over every recoverable prefix;
+  ;; - active-log-bytes, listed-logs, listed-segs: operating log/segment counters;
+  ;; - known-obsolete-bytes: sum of eligible obsolete files in the retained batch;
+  ;; - has-more-obsolete: true when inspect saw additional obsolete files beyond its retained batch cap;
+  ;; - reclaimable-log-bytes: bytes of older listed logs that a checkpoint can drop;
+  ;; - replaceable-seg-bytes: bytes of existing listed segments that a checkpoint replaces and makes deletable.
+  (struct StorageLedger
+    (staged-unappended i64)
+    (writes-in-flight i64)
+    (ckpt-in-flight i64)
+    (abandoned-in-flight i64)
+    (ckpt-active bool)
+    (ckpt-unwritten i64)
+    (ckpt-written-partial i64)
+    (max-recoverable-ckpt i64)
+    (active-log-bytes i64)
+    (listed-logs i64)
+    (listed-segs i64)
+    (known-obsolete-bytes i64)
+    (has-more-obsolete bool)
+    (reclaimable-log-bytes i64)
+    (replaceable-seg-bytes i64))
+
+  ;; Initial storage ledger for a fresh database (36-byte ADML log header, 1 log, 1 genesis segment).
+  (def storage-ledger-empty ((init-ckpt-bytes i64)) -> StorageLedger
+    (make-storageledger 0 0 0 0 nil 0 0 init-ckpt-bytes 36 1 1 0 nil 0 0))
+
+  ;; Heap budget ledger (section 6.11): every component is counted additively against `budget - gc-headroom`.
+  (struct HeapLedger
+    (budget i64)
+    (gc-headroom i64)
+    (live-bytes i64)
+    (retained-snap-bytes i64)
+    (shard-peak-bytes i64)
+    (query-transient-bytes i64)
+    (sync-bytes i64)
+    (exchange-bytes i64))
+
+  ;; Staging and normal-mode unflushed window state (section 6.4).
+  (struct StageState
+    (staged-txns i64)
+    (staged-bytes i64)
+    (unflushed-txns i64)
+    (unflushed-bytes i64)
+    (flush-barrier-pending bool))
+
+  ;; Outcome of admitting one frame under normal mode: whether it must flush before publishing plus updated state.
+  (struct NormalDecision (flush-before-publish bool) (next-state StageState))
+
+  ;; Checked non-negative 61-bit addition; returns -1 on negative operand or overflow.
+  (def- add-u60 ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0) (fx> b (fx- (dbt/DB-U60-MAX) a))) -1 (fx+ a b)))
+
+  ;; Checked non-negative 61-bit addition of three values; returns -1 on negative operand or overflow.
+  (def- add3-u60 ((a i64) (b i64) (c i64)) -> i64
+    (let ((s (add-u60 a b))) (if (fx< s 0) -1 (add-u60 s c))))
+
+  ;; Maximum of two i64 values.
+  (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx>= a b) a b))
+
+  ;; Total bytes committed to staged appends and in-flight writes (active, abandoned, or ordinary), or -1 on overflow.
+  (def- committed-bytes ((sl StorageLedger)) -> i64
+    (let ((a (add-u60 (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl)))
+          (b (add-u60 (storageledger-ckpt-in-flight sl) (storageledger-abandoned-in-flight sl))))
+      (if (or (fx< a 0) (fx< b 0)) -1 (add-u60 a b))))
+
+  ;; True iff every numeric field of sl is non-negative and consistent.
+  (def- storage-ledger-valid-p ((sl StorageLedger)) -> bool
+    (and (fx>= (storageledger-staged-unappended sl) 0)
+         (fx>= (storageledger-writes-in-flight sl) 0)
+         (fx>= (storageledger-ckpt-in-flight sl) 0)
+         (fx>= (storageledger-abandoned-in-flight sl) 0)
+         (fx>= (storageledger-ckpt-unwritten sl) 0)
+         (fx>= (storageledger-ckpt-written-partial sl) 0)
+         (or (storageledger-ckpt-active sl)
+             (and (fx= (storageledger-ckpt-in-flight sl) 0)
+                  (fx= (storageledger-ckpt-unwritten sl) 0)
+                  (fx= (storageledger-ckpt-written-partial sl) 0)))
+         (fx>= (storageledger-max-recoverable-ckpt sl) 0)
+         (fx>= (storageledger-active-log-bytes sl) 0)
+         (fx>= (storageledger-listed-logs sl) 1)
+         (fx<= (storageledger-listed-logs sl) (ADMIT-MAX-TOTAL-LOGS))
+         (fx>= (storageledger-listed-segs sl) 1)
+         (fx<= (storageledger-listed-segs sl) (ADMIT-MAX-SEGS))
+         (fx>= (storageledger-known-obsolete-bytes sl) 0)
+         (fx>= (storageledger-reclaimable-log-bytes sl) 0)
+         (fx>= (storageledger-replaceable-seg-bytes sl) 0)))
+
+  ;; Available free space after deducting staged frames and all in-flight writes, floored at 0; -1 on invalid/overflow.
+  (def available-space ((sl StorageLedger) (free-bytes i64)) -> i64
+    (if (or (not (storage-ledger-valid-p sl)) (fx< free-bytes 0))
+      -1
+      (let ((committed (committed-bytes sl)))
+        (cond
+          ((fx< committed 0) -1)
+          ((fx>= committed free-bytes) 0)
+          (t (fx- free-bytes committed))))))
+
+  ;; Uncovered deficit `max(0, committed - free-bytes)`, or -1 on invalid/overflow.
+  (def storage-deficit ((sl StorageLedger) (free-bytes i64)) -> i64
+    (if (or (not (storage-ledger-valid-p sl)) (fx< free-bytes 0))
+      -1
+      (let ((committed (committed-bytes sl)))
+        (cond
+          ((fx< committed 0) -1)
+          ((fx> committed free-bytes) (fx- committed free-bytes))
+          (t 0)))))
+
+  ;; Conservative storage reserve for the mandatory sequence following a frame producing resulting-ckpt-bytes:
+  ;; unwritten remainder of any active checkpoint attempt + max(resulting-ckpt-bytes, max-recoverable-ckpt)
+  ;; + one log rotation overhead (no credit for space the attempt may later free). Returns -1 on invalid/overflow.
+  (def storage-reserve ((sl StorageLedger) (resulting-ckpt-bytes i64)) -> i64
+    (if (or (not (storage-ledger-valid-p sl)) (fx< resulting-ckpt-bytes 0))
+      -1
+      (let* ((rem (if (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl) 0))
+             (worst-ckpt (max-i64 resulting-ckpt-bytes (storageledger-max-recoverable-ckpt sl))))
+        (add3-u60 rem worst-ckpt (ADMIT-ROTATION-OVERHEAD)))))
+
+  ;; True iff the active log has reached the 8 MiB rotation target and an operating log slot (< 12) is available.
+  (def needs-rotation-p ((sl StorageLedger)) -> bool
+    (and (storage-ledger-valid-p sl)
+         (fx>= (storageledger-active-log-bytes sl) (ADMIT-LOG-ROTATE-BYTES))
+         (fx< (storageledger-listed-logs sl) (ADMIT-MAX-OP-LOGS))))
+
+  ;; Net space gained by starting and completing a fresh checkpoint given available space avail-post and gross
+  ;; droppable bytes (reclaimable logs + replaceable segments). Returns 0 when the checkpoint does not fit or has
+  ;; non-positive net gain.
+  (def- fresh-ckpt-net-gain ((ckpt-sz i64) (avail-post i64) (gross-drop i64)) -> i64
+    (if (and (fx<= ckpt-sz avail-post) (fx> gross-drop ckpt-sz))
+      (fx- gross-drop ckpt-sz)
+      0))
+
+  ;; Evaluate whether deleting `obs-del` bytes (plus any reserve drop `rsv-drop`) and optionally running a fresh
+  ;; checkpoint afterward closes `shortfall`. Overflow fails closed (nil).
+  (def- closes-via-delete-and-fresh-ckpt-p ((obs-del i64) (rsv-drop i64) (avail i64) (deficit i64) (shortfall i64)
+                                            (ckpt-sz i64) (gross-drop i64)) -> bool
+    (let ((base-gain (add-u60 obs-del rsv-drop)))
+      (cond
+        ((fx< base-gain 0) nil)
+        ((and (fx>= obs-del deficit) (fx>= base-gain shortfall)) t)
+        ((fx< obs-del deficit) nil)
+        (t (let ((avail-post (add-u60 avail (fx- obs-del deficit))))
+             (if (fx< avail-post 0)
+               nil
+               (let* ((net (fresh-ckpt-net-gain ckpt-sz avail-post gross-drop))
+                      (tot (add-u60 base-gain net)))
+                 (and (fx>= tot 0) (fx>= tot shortfall)))))))))
+
+  ;; True iff a dispatchable reclamation sequence closes `shortfall > 0` given `avail` and `deficit` (section 6.11):
+  ;; (1) extra obsolete files exist beyond inspect's retained batch (has-more-obsolete), OR
+  ;; (2) deleting known obsolete + settling abandoned-checkpoint bytes (obs0) and, when no checkpoint is active,
+  ;;     optionally running a positive-net fresh checkpoint closes shortfall, OR
+  ;; (3) when a checkpoint is active:
+  ;;     (a) if obs0 clears deficit and ckpt-unwritten fits avail1, maintain continues the active attempt (never
+  ;;         abandoning a continuable attempt per sections 6.6 and 6.11), freeing obs0 + reclaimable-log-bytes
+  ;;         + replaceable-seg-bytes (unwritten remainder is already in reserve);
+  ;;     (b) otherwise (obs0 < deficit or ckpt-unwritten > avail1), maintain abandons the active attempt (zero
+  ;;         allocation required), dropping ckpt-unwritten from reserve, turning ckpt-written-partial + ckpt-in-flight
+  ;;         into deletable obsolete bytes (obs-ab), and once obs-ab clears deficit, optionally running a positive-net
+  ;;         fresh checkpoint.
+  ;; Overflow in gain calculation fails closed (nil).
+  (def can-reclaim-p ((sl StorageLedger) (avail i64) (deficit i64) (shortfall i64)) -> bool
+    (cond
+      ((or (not (storage-ledger-valid-p sl)) (fx< avail 0) (fx< deficit 0) (fx<= shortfall 0)) nil)
+      ((storageledger-has-more-obsolete sl) t)
+      (t
+       (let ((obs0 (add-u60 (storageledger-known-obsolete-bytes sl) (storageledger-abandoned-in-flight sl)))
+             (gross-drop (add-u60 (storageledger-reclaimable-log-bytes sl)
+                                  (storageledger-replaceable-seg-bytes sl)))
+             (ckpt-sz (storageledger-max-recoverable-ckpt sl)))
+         (cond
+           ((or (fx< obs0 0) (fx< gross-drop 0)) nil)
+           ((not (storageledger-ckpt-active sl))
+            (closes-via-delete-and-fresh-ckpt-p obs0 0 avail deficit shortfall ckpt-sz gross-drop))
+           (t
+            (let* ((has-avail1 (fx>= obs0 deficit))
+                   (avail1 (if has-avail1 (add-u60 avail (fx- obs0 deficit)) -1)))
+              (cond
+                ((and has-avail1 (fx< avail1 0)) nil)
+                ((and has-avail1 (fx<= (storageledger-ckpt-unwritten sl) avail1))
+                 (or (fx>= obs0 shortfall)
+                     (let ((tot (add-u60 obs0 gross-drop))) (and (fx>= tot 0) (fx>= tot shortfall)))))
+                (t
+                 (let ((obs-ab (add3-u60 obs0 (storageledger-ckpt-written-partial sl)
+                                         (storageledger-ckpt-in-flight sl))))
+                   (if (fx< obs-ab 0)
+                     nil
+                     (closes-via-delete-and-fresh-ckpt-p obs-ab (storageledger-ckpt-unwritten sl) avail deficit
+                                                         shortfall ckpt-sz gross-drop))))))))))))
+
+  ;; Admit a frame producer (write, sync-merge, sync-create-group, sync-join) of frame-bytes (<= 3.5 MiB) producing
+  ;; resulting-ckpt-bytes against reported free-bytes (sections 5.5, 6.6 and 6.11). Rejects ordinary writes while
+  ;; listed-logs exceeds the 12-log operating limit (entries 13..16 are reserved for opening) or when active-log-bytes
+  ;; would exceed the 16 MiB hard cap.
+  (def admit-frame-storage ((sl StorageLedger) (free-bytes i64) (frame-bytes i64) (resulting-ckpt-bytes i64))
+      -> (res/Result i64 AdmitErr)
+    (if (or (not (storage-ledger-valid-p sl)) (fx< free-bytes 0) (fx< frame-bytes 0)
+            (fx> frame-bytes (ADMIT-MAX-FRAME-BYTES)) (fx< resulting-ckpt-bytes 0))
+      (res/Err (AdmitBadInput))
+      (let ((next-log (add-u60 (storageledger-active-log-bytes sl) frame-bytes))
+            (avail (available-space sl free-bytes))
+            (def (storage-deficit sl free-bytes))
+            (rsv (storage-reserve sl resulting-ckpt-bytes)))
+        (cond
+          ((or (fx< next-log 0) (fx< avail 0) (fx< def 0) (fx< rsv 0)) (res/Err (AdmitStorageFull)))
+          ((fx> (storageledger-listed-logs sl) (ADMIT-MAX-OP-LOGS)) (res/Err (AdmitMaintenanceRequired)))
+          ((fx> next-log (ADMIT-LOG-HARD-BYTES)) (res/Err (AdmitMaintenanceRequired)))
+          (t (let ((need (add-u60 frame-bytes rsv)))
+               (cond
+                 ((fx< need 0) (res/Err (AdmitStorageFull)))
+                 ((and (fx= def 0) (fx<= need avail)) (res/Ok (fx- avail need)))
+                 (t (let ((sf (add-u60 (if (fx> need avail) (fx- need avail) 0) def)))
+                      (cond
+                        ((and (fx< sf 0) (storageledger-has-more-obsolete sl)) (res/Err (AdmitMaintenanceRequired)))
+                        ((fx< sf 0) (res/Err (AdmitStorageFull)))
+                        ((can-reclaim-p sl avail def sf) (res/Err (AdmitMaintenanceRequired)))
+                        (t (res/Err (AdmitStorageFull)))))))))))))
+
+  ;; Admit starting a new checkpoint attempt of est-ckpt-bytes producing new-listed-segs (1..448) against free-bytes
+  ;; (sections 6.6 and 6.11).
+  (def admit-start-ckpt ((sl StorageLedger) (free-bytes i64) (est-ckpt-bytes i64) (new-listed-segs i64))
+      -> (res/Result StorageLedger AdmitErr)
+    (if (or (not (storage-ledger-valid-p sl)) (storageledger-ckpt-active sl) (fx< free-bytes 0) (fx< est-ckpt-bytes 0)
+            (fx< new-listed-segs 1) (fx> new-listed-segs (ADMIT-MAX-SEGS)))
+      (res/Err (AdmitBadInput))
+      (let ((avail (available-space sl free-bytes))
+            (def (storage-deficit sl free-bytes)))
+        (cond
+          ((or (fx< avail 0) (fx< def 0) (fx> def 0)) (res/Err (AdmitStorageFull)))
+          ((fx> est-ckpt-bytes avail) (res/Err (AdmitStorageFull)))
+          (t (res/Ok (make-storageledger (storageledger-staged-unappended sl)
+                                         (storageledger-writes-in-flight sl)
+                                         0 (storageledger-abandoned-in-flight sl) t est-ckpt-bytes 0
+                                         (max-i64 (storageledger-max-recoverable-ckpt sl) est-ckpt-bytes)
+                                         (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
+                                         (storageledger-listed-segs sl) (storageledger-known-obsolete-bytes sl)
+                                         (storageledger-has-more-obsolete sl)
+                                         (storageledger-reclaimable-log-bytes sl)
+                                         (storageledger-replaceable-seg-bytes sl))))))))
+
+  ;; Admit continuing the active checkpoint attempt (checks available space covers the unwritten remainder; sec 6.11).
+  (def admit-continue-ckpt ((sl StorageLedger) (free-bytes i64)) -> (res/Result i64 AdmitErr)
+    (if (or (not (storage-ledger-valid-p sl)) (not (storageledger-ckpt-active sl)) (fx< free-bytes 0))
+      (res/Err (AdmitBadInput))
+      (let ((avail (available-space sl free-bytes))
+            (def (storage-deficit sl free-bytes)))
+        (cond
+          ((or (fx< avail 0) (fx< def 0) (fx> def 0)) (res/Err (AdmitStorageFull)))
+          ((fx> (storageledger-ckpt-unwritten sl) avail) (res/Err (AdmitStorageFull)))
+          (t (res/Ok (fx- avail (storageledger-ckpt-unwritten sl))))))))
+
+  ;; Ledger transition: stage a frame (adds to staged-unappended and active-log-bytes; raises max-recoverable-ckpt
+  ;; if resulting-ckpt-bytes is larger; never lowers max-recoverable-ckpt until durable frontier advances).
+  (def ledger-stage-frame ((sl StorageLedger) (frame-bytes i64) (resulting-ckpt-bytes i64))
+      -> (res/Result StorageLedger AdmitErr)
+    (if (or (not (storage-ledger-valid-p sl)) (fx< frame-bytes 0) (fx> frame-bytes (ADMIT-MAX-FRAME-BYTES))
+            (fx< resulting-ckpt-bytes 0))
+      (res/Err (AdmitBadInput))
+      (let ((su (add-u60 (storageledger-staged-unappended sl) frame-bytes))
+            (al (add-u60 (storageledger-active-log-bytes sl) frame-bytes)))
+        (if (or (fx< su 0) (fx< al 0))
+          (res/Err (AdmitStorageFull))
+          (res/Ok (make-storageledger su (storageledger-writes-in-flight sl) (storageledger-ckpt-in-flight sl)
+                                      (storageledger-abandoned-in-flight sl) (storageledger-ckpt-active sl)
+                                      (storageledger-ckpt-unwritten sl) (storageledger-ckpt-written-partial sl)
+                                      (max-i64 (storageledger-max-recoverable-ckpt sl) resulting-ckpt-bytes)
+                                      al (storageledger-listed-logs sl) (storageledger-listed-segs sl)
+                                      (storageledger-known-obsolete-bytes sl) (storageledger-has-more-obsolete sl)
+                                      (storageledger-reclaimable-log-bytes sl)
+                                      (storageledger-replaceable-seg-bytes sl)))))))
+
+  ;; Ledger transition: staged frame bytes finished appending on disk (removes from staged-unappended; disk free-bytes
+  ;; now reflects them directly).
+  (def ledger-frame-appended ((sl StorageLedger) (frame-bytes i64)) -> (res/Result StorageLedger AdmitErr)
+    (if (or (not (storage-ledger-valid-p sl))
+            (fx< frame-bytes 0)
+            (fx> frame-bytes (storageledger-staged-unappended sl)))
+      (res/Err (AdmitBadInput))
+      (res/Ok (make-storageledger (fx- (storageledger-staged-unappended sl) frame-bytes)
+                                  (storageledger-writes-in-flight sl) (storageledger-ckpt-in-flight sl)
+                                  (storageledger-abandoned-in-flight sl) (storageledger-ckpt-active sl)
+                                  (storageledger-ckpt-unwritten sl) (storageledger-ckpt-written-partial sl)
+                                  (storageledger-max-recoverable-ckpt sl) (storageledger-active-log-bytes sl)
+                                  (storageledger-listed-logs sl) (storageledger-listed-segs sl)
+                                  (storageledger-known-obsolete-bytes sl) (storageledger-has-more-obsolete sl)
+                                  (storageledger-reclaimable-log-bytes sl)
+                                  (storageledger-replaceable-seg-bytes sl)))))
+
+  ;; Ledger transition: rotate to a fresh active log (section 6.6: refused when already at 12 operating logs; sets
+  ;; active-log-bytes to hdr-bytes + staged-unappended so waiting staged frames are charged to the new log,
+  ;; increments listed-logs, and adds closed durable log bytes to reclaimable-log-bytes).
+  (def ledger-rotate ((sl StorageLedger) (hdr-bytes i64) (add-logs i64)) -> (res/Result StorageLedger AdmitErr)
+    (cond
+      ((or (not (storage-ledger-valid-p sl)) (fx< hdr-bytes 0) (fx< add-logs 0))
+       (res/Err (AdmitBadInput)))
+      ((fx>= (storageledger-listed-logs sl) (ADMIT-MAX-OP-LOGS))
+       (res/Err (AdmitMaintenanceRequired)))
+      (t
+       (let ((rl (add-u60 (storageledger-reclaimable-log-bytes sl) add-logs))
+             (al (add-u60 hdr-bytes (storageledger-staged-unappended sl))))
+         (if (or (fx< rl 0) (fx< al 0))
+           (res/Err (AdmitStorageFull))
+           (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl)
+                                       (storageledger-ckpt-in-flight sl) (storageledger-abandoned-in-flight sl)
+                                       (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
+                                       (storageledger-ckpt-written-partial sl)
+                                       (storageledger-max-recoverable-ckpt sl) al
+                                       (fx+ (storageledger-listed-logs sl) 1) (storageledger-listed-segs sl)
+                                       (storageledger-known-obsolete-bytes sl) (storageledger-has-more-obsolete sl)
+                                       rl (storageledger-replaceable-seg-bytes sl))))))))
+
+  ;; Ledger transition: dispatch a checkpoint write step of step-bytes (moves bytes atomically from ckpt-unwritten
+  ;; reserve into ckpt-in-flight so each byte is counted once, never double-counted).
+  (def ledger-dispatch-ckpt-step ((sl StorageLedger) (step-bytes i64)) -> (res/Result StorageLedger AdmitErr)
+    (if (or (not (storage-ledger-valid-p sl)) (not (storageledger-ckpt-active sl)) (fx< step-bytes 0)
+            (fx> step-bytes (storageledger-ckpt-unwritten sl)))
+      (res/Err (AdmitBadInput))
+      (let ((cif (add-u60 (storageledger-ckpt-in-flight sl) step-bytes)))
+        (if (fx< cif 0)
+          (res/Err (AdmitStorageFull))
+          (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl) cif
+                                      (storageledger-abandoned-in-flight sl) t
+                                      (fx- (storageledger-ckpt-unwritten sl) step-bytes)
+                                      (storageledger-ckpt-written-partial sl)
+                                      (storageledger-max-recoverable-ckpt sl)
+                                      (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
+                                      (storageledger-listed-segs sl) (storageledger-known-obsolete-bytes sl)
+                                      (storageledger-has-more-obsolete sl)
+                                      (storageledger-reclaimable-log-bytes sl)
+                                      (storageledger-replaceable-seg-bytes sl)))))))
+
+  ;; Ledger transition: dispatched write step of the active checkpoint settled on disk (moves bytes from
+  ;; ckpt-in-flight into ckpt-written-partial).
+  (def ledger-ckpt-step-done ((sl StorageLedger) (step-bytes i64)) -> (res/Result StorageLedger AdmitErr)
+    (if (or (not (storage-ledger-valid-p sl)) (not (storageledger-ckpt-active sl))
+            (fx< step-bytes 0) (fx> step-bytes (storageledger-ckpt-in-flight sl)))
+      (res/Err (AdmitBadInput))
+      (let ((wp (add-u60 (storageledger-ckpt-written-partial sl) step-bytes)))
+        (if (fx< wp 0)
+          (res/Err (AdmitStorageFull))
+          (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl)
+                                      (fx- (storageledger-ckpt-in-flight sl) step-bytes)
+                                      (storageledger-abandoned-in-flight sl) t
+                                      (storageledger-ckpt-unwritten sl) wp
+                                      (storageledger-max-recoverable-ckpt sl) (storageledger-active-log-bytes sl)
+                                      (storageledger-listed-logs sl) (storageledger-listed-segs sl)
+                                      (storageledger-known-obsolete-bytes sl) (storageledger-has-more-obsolete sl)
+                                      (storageledger-reclaimable-log-bytes sl)
+                                      (storageledger-replaceable-seg-bytes sl)))))))
+
+  ;; Ledger transition: late in-flight write step from an earlier abandoned checkpoint settled on disk (moves bytes
+  ;; from abandoned-in-flight directly into known-obsolete-bytes, even if a newer checkpoint attempt is now active).
+  (def ledger-abandoned-step-done ((sl StorageLedger) (step-bytes i64)) -> (res/Result StorageLedger AdmitErr)
+    (if (or (not (storage-ledger-valid-p sl)) (fx< step-bytes 0)
+            (fx> step-bytes (storageledger-abandoned-in-flight sl)))
+      (res/Err (AdmitBadInput))
+      (let ((obs (add-u60 (storageledger-known-obsolete-bytes sl) step-bytes)))
+        (if (fx< obs 0)
+          (res/Err (AdmitStorageFull))
+          (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl)
+                                      (storageledger-ckpt-in-flight sl)
+                                      (fx- (storageledger-abandoned-in-flight sl) step-bytes)
+                                      (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
+                                      (storageledger-ckpt-written-partial sl) (storageledger-max-recoverable-ckpt sl)
+                                      (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
+                                      (storageledger-listed-segs sl) obs (storageledger-has-more-obsolete sl)
+                                      (storageledger-reclaimable-log-bytes sl)
+                                      (storageledger-replaceable-seg-bytes sl)))))))
+
+  ;; Ledger transition: abandon an active checkpoint attempt; its ckpt-written-partial bytes immediately join
+  ;; known-obsolete-bytes and its ckpt-in-flight bytes move to abandoned-in-flight until they settle.
+  (def ledger-abandon-ckpt ((sl StorageLedger)) -> (res/Result StorageLedger AdmitErr)
+    (if (or (not (storage-ledger-valid-p sl)) (not (storageledger-ckpt-active sl)))
+      (res/Err (AdmitBadInput))
+      (let ((obs (add-u60 (storageledger-known-obsolete-bytes sl) (storageledger-ckpt-written-partial sl)))
+            (ab (add-u60 (storageledger-abandoned-in-flight sl) (storageledger-ckpt-in-flight sl))))
+        (if (or (fx< obs 0) (fx< ab 0))
+          (res/Err (AdmitStorageFull))
+          (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl) 0 ab
+                                      nil 0 0 (storageledger-max-recoverable-ckpt sl)
+                                      (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
+                                      (storageledger-listed-segs sl) obs (storageledger-has-more-obsolete sl)
+                                      (storageledger-reclaimable-log-bytes sl)
+                                      (storageledger-replaceable-seg-bytes sl)))))))
+
+  ;; Ledger transition: publish a completed checkpoint into an operating ledger (requires ckpt-unwritten == 0 AND
+  ;; ckpt-in-flight == 0 so every chunk settled before manifest publication per section 6.6; enforces
+  ;; 1..12 logs and 1..448 segments; credits obsolete space only once deletion completes).
+  (def ledger-complete-ckpt ((sl StorageLedger) (new-listed-logs i64) (new-listed-segs i64)
+                             (newly-obsolete-bytes i64) (new-reclaimable-logs i64) (new-replaceable-segs i64))
+      -> (res/Result StorageLedger AdmitErr)
+    (if (or (not (storage-ledger-valid-p sl)) (not (storageledger-ckpt-active sl))
+            (not (fx= (storageledger-ckpt-unwritten sl) 0)) (not (fx= (storageledger-ckpt-in-flight sl) 0))
+            (fx< new-listed-logs 1) (fx> new-listed-logs (ADMIT-MAX-OP-LOGS))
+            (fx< new-listed-segs 1) (fx> new-listed-segs (ADMIT-MAX-SEGS))
+            (fx< newly-obsolete-bytes 0) (fx< new-reclaimable-logs 0) (fx< new-replaceable-segs 0))
+      (res/Err (AdmitBadInput))
+      (let ((obs (add-u60 (storageledger-known-obsolete-bytes sl) newly-obsolete-bytes)))
+        (if (fx< obs 0)
+          (res/Err (AdmitStorageFull))
+          (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl) 0
+                                      (storageledger-abandoned-in-flight sl) nil 0 0
+                                      (storageledger-max-recoverable-ckpt sl) (storageledger-active-log-bytes sl)
+                                      new-listed-logs new-listed-segs obs (storageledger-has-more-obsolete sl)
+                                      new-reclaimable-logs new-replaceable-segs))))))
+
+  ;; Ledger transition: obsolete files finished deleting on disk (reduces known-obsolete-bytes; clears
+  ;; has-more-obsolete only when the caller confirms the directory listing found no further obsolete files).
+  (def ledger-delete-obsolete ((sl StorageLedger) (deleted-bytes i64) (still-more bool))
+      -> (res/Result StorageLedger AdmitErr)
+    (if (or (not (storage-ledger-valid-p sl)) (fx< deleted-bytes 0))
+      (res/Err (AdmitBadInput))
+      (let ((rem (if (fx>= deleted-bytes (storageledger-known-obsolete-bytes sl))
+                   0
+                   (fx- (storageledger-known-obsolete-bytes sl) deleted-bytes))))
+        (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl)
+                                    (storageledger-ckpt-in-flight sl) (storageledger-abandoned-in-flight sl)
+                                    (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
+                                    (storageledger-ckpt-written-partial sl) (storageledger-max-recoverable-ckpt sl)
+                                    (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
+                                    (storageledger-listed-segs sl) rem still-more
+                                    (storageledger-reclaimable-log-bytes sl)
+                                    (storageledger-replaceable-seg-bytes sl))))))
+
+  ;; Ledger transition: durable frontier advanced; caller provides the recomputed maximum checkpoint size across
+  ;; the new durable frontier and all remaining recoverable prefixes above it (allowing max-recoverable-ckpt to
+  ;; shrink only once shrinking deletes are durable).
+  (def ledger-advance-durable-frontier ((sl StorageLedger) (new-max-recoverable-ckpt i64))
+      -> (res/Result StorageLedger AdmitErr)
+    (if (or (not (storage-ledger-valid-p sl)) (fx< new-max-recoverable-ckpt 0))
+      (res/Err (AdmitBadInput))
+      (res/Ok (make-storageledger (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl)
+                                  (storageledger-ckpt-in-flight sl) (storageledger-abandoned-in-flight sl)
+                                  (storageledger-ckpt-active sl) (storageledger-ckpt-unwritten sl)
+                                  (storageledger-ckpt-written-partial sl) new-max-recoverable-ckpt
+                                  (storageledger-active-log-bytes sl) (storageledger-listed-logs sl)
+                                  (storageledger-listed-segs sl) (storageledger-known-obsolete-bytes sl)
+                                  (storageledger-has-more-obsolete sl) (storageledger-reclaimable-log-bytes sl)
+                                  (storageledger-replaceable-seg-bytes sl)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Heap Admission & Rebuild Migration Fit Check (sections 6.9, 6.11)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff every field of hl is non-negative and gc-headroom <= budget.
+  (def- heap-ledger-valid-p ((hl HeapLedger)) -> bool
+    (and (fx>= (heapledger-budget hl) 0)
+         (fx>= (heapledger-gc-headroom hl) 0)
+         (fx<= (heapledger-gc-headroom hl) (heapledger-budget hl))
+         (fx>= (heapledger-live-bytes hl) 0)
+         (fx>= (heapledger-retained-snap-bytes hl) 0)
+         (fx>= (heapledger-shard-peak-bytes hl) 0)
+         (fx>= (heapledger-query-transient-bytes hl) 0)
+         (fx>= (heapledger-sync-bytes hl) 0)
+         (fx>= (heapledger-exchange-bytes hl) 0)))
+
+  ;; Total estimated heap bytes currently charged in hl, or -1 on invalid/overflow.
+  (def heap-used ((hl HeapLedger)) -> i64
+    (if (not (heap-ledger-valid-p hl))
+      -1
+      (let ((a (add3-u60 (heapledger-live-bytes hl) (heapledger-retained-snap-bytes hl)
+                         (heapledger-shard-peak-bytes hl)))
+            (b (add3-u60 (heapledger-query-transient-bytes hl) (heapledger-sync-bytes hl)
+                         (heapledger-exchange-bytes hl))))
+        (if (or (fx< a 0) (fx< b 0)) -1 (add-u60 a b)))))
+
+  ;; Check whether adding delta-bytes fits `budget - gc-headroom`; when exceeded, returns AdmitMaintenanceRequired
+  ;; iff maintenance-freeable-bytes (<= used) can close the shortfall, else AdmitCapacityExceeded (section 6.11).
+  (def heap-admit-delta ((hl HeapLedger) (delta-bytes i64) (maintenance-freeable-bytes i64))
+      -> (res/Result i64 AdmitErr)
+    (if (or (not (heap-ledger-valid-p hl)) (fx< delta-bytes 0) (fx< maintenance-freeable-bytes 0))
+      (res/Err (AdmitBadInput))
+      (let ((used (heap-used hl))
+            (usable (fx- (heapledger-budget hl) (heapledger-gc-headroom hl))))
+        (cond
+          ((fx< used 0) (res/Err (AdmitCapacityExceeded)))
+          ((fx> maintenance-freeable-bytes used) (res/Err (AdmitBadInput)))
+          (t (let ((total (add-u60 used delta-bytes)))
+               (cond
+                 ((fx< total 0) (res/Err (AdmitCapacityExceeded)))
+                 ((fx<= total usable) (res/Ok (fx- usable total)))
+                 ((fx<= (fx- total usable) maintenance-freeable-bytes) (res/Err (AdmitMaintenanceRequired)))
+                 (t (res/Err (AdmitCapacityExceeded))))))))))
+
+  ;; Pre-commit fit check for a rebuild migration (such as adding a nullable column to a non-empty table or adding a
+  ;; local index, section 6.9): checks both heap peak (old + new table structures and rebuild scratch live at once)
+  ;; and storage fit (`migrate-frame-bytes + storage-reserve(sl, post-migrate-ckpt-bytes) <= available`) before
+  ;; staging the migrate frame.
+  (def admit-rebuild-migration ((hl HeapLedger) (sl StorageLedger) (free-bytes i64) (rebuild-peak-heap-delta i64)
+                                (migrate-frame-bytes i64) (post-migrate-ckpt-bytes i64))
+      -> (res/Result i64 AdmitErr)
+    (if (or (not (heap-ledger-valid-p hl)) (not (storage-ledger-valid-p sl)) (fx< free-bytes 0)
+            (fx< rebuild-peak-heap-delta 0) (fx< migrate-frame-bytes 0)
+            (fx> migrate-frame-bytes (ADMIT-MAX-FRAME-BYTES)) (fx< post-migrate-ckpt-bytes 0))
+      (res/Err (AdmitBadInput))
+      (match (heap-admit-delta hl rebuild-peak-heap-delta 0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (admit-frame-storage sl free-bytes migrate-frame-bytes post-migrate-ckpt-bytes)))))
+
+  ;; Check open-time mandatory transition peak (open-end fresh log + manifest + optional fence checkpoint + migrations
+  ;; + reserve) against free-bytes (section 6.8 low-storage read-only decision).
+  (def admit-open-mandatory-peak ((sl StorageLedger) (free-bytes i64) (mandatory-writes-bytes i64)
+                                  (post-open-ckpt-bytes i64)) -> (res/Result i64 AdmitErr)
+    (if (or (not (storage-ledger-valid-p sl)) (fx< free-bytes 0) (fx< mandatory-writes-bytes 0)
+            (fx< post-open-ckpt-bytes 0))
+      (res/Err (AdmitBadInput))
+      (let ((avail (available-space sl free-bytes))
+            (def (storage-deficit sl free-bytes))
+            (rsv (storage-reserve sl post-open-ckpt-bytes)))
+        (if (or (fx< avail 0) (fx< def 0) (fx> def 0) (fx< rsv 0))
+          (res/Err (AdmitStorageFull))
+          (let ((need (add-u60 mandatory-writes-bytes rsv)))
+            (if (or (fx< need 0) (fx> need avail))
+              (res/Err (AdmitStorageFull))
+              (res/Ok (fx- avail need))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Staging Queue, Normal-Mode Loss Window, Row Count, and Search Delta Limits
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff every counter in st is non-negative and zero-count implies zero-bytes.
+  (def- stage-state-valid-p ((st StageState)) -> bool
+    (and (fx>= (stagestate-staged-txns st) 0)
+         (fx>= (stagestate-staged-bytes st) 0)
+         (or (fx> (stagestate-staged-txns st) 0) (fx= (stagestate-staged-bytes st) 0))
+         (fx>= (stagestate-unflushed-txns st) 0)
+         (fx>= (stagestate-unflushed-bytes st) 0)
+         (or (fx> (stagestate-unflushed-txns st) 0) (fx= (stagestate-unflushed-bytes st) 0))))
+
+  ;; Admit staging one transaction of frame-bytes (<= 3.5 MiB): beyond one transaction, staging is capped at 64
+  ;; transactions or 4 MiB of frames (else AdmitPersistBacklog, section 6.4).
+  (def admit-stage-txn ((st StageState) (frame-bytes i64)) -> (res/Result StageState AdmitErr)
+    (if (or (not (stage-state-valid-p st)) (fx< frame-bytes 0) (fx> frame-bytes (ADMIT-MAX-FRAME-BYTES)))
+      (res/Err (AdmitBadInput))
+      (let ((nt (add-u60 (stagestate-staged-txns st) 1))
+            (nb (add-u60 (stagestate-staged-bytes st) frame-bytes)))
+        (cond
+          ((or (fx< nt 0) (fx< nb 0)) (res/Err (AdmitPersistBacklog)))
+          ((and (fx> (stagestate-staged-txns st) 0)
+                (or (fx> nt (ADMIT-MAX-STAGED-TXNS)) (fx> nb (ADMIT-MAX-STAGED-BYTES))))
+           (res/Err (AdmitPersistBacklog)))
+          (t (res/Ok (make-stagestate nt nb (stagestate-unflushed-txns st) (stagestate-unflushed-bytes st)
+                                      (stagestate-flush-barrier-pending st))))))))
+
+  ;; Stage transition: published frames leave the staging queue (unflushed counters still hold them until flushed).
+  (def stage-published ((st StageState) (pub-txns i64) (pub-bytes i64)) -> (res/Result StageState AdmitErr)
+    (if (or (not (stage-state-valid-p st)) (fx< pub-txns 0) (fx< pub-bytes 0)
+            (and (fx= pub-txns 0) (fx> pub-bytes 0))
+            (fx> pub-txns (stagestate-staged-txns st)) (fx> pub-bytes (stagestate-staged-bytes st))
+            (and (fx= pub-txns (stagestate-staged-txns st)) (not (fx= pub-bytes (stagestate-staged-bytes st)))))
+      (res/Err (AdmitBadInput))
+      (res/Ok (make-stagestate (fx- (stagestate-staged-txns st) pub-txns)
+                               (fx- (stagestate-staged-bytes st) pub-bytes)
+                               (stagestate-unflushed-txns st) (stagestate-unflushed-bytes st)
+                               (stagestate-flush-barrier-pending st)))))
+
+  ;; Stage transition: a flush completed covering flushed-txns / flushed-bytes. Because normal mode marks every frame
+  ;; after a barrier as flush-before-publish, clearing flush-barrier-pending is only valid when the flush drains the
+  ;; unflushed tail (`ut == 0`), rejecting premature barrier clears with AdmitBadInput (section 6.4).
+  (def stage-flushed ((st StageState) (flushed-txns i64) (flushed-bytes i64) (clears-barrier bool))
+      -> (res/Result StageState AdmitErr)
+    (if (or (not (stage-state-valid-p st)) (fx< flushed-txns 0) (fx< flushed-bytes 0)
+            (and (fx= flushed-txns 0) (fx> flushed-bytes 0))
+            (fx> flushed-txns (stagestate-unflushed-txns st)) (fx> flushed-bytes (stagestate-unflushed-bytes st))
+            (and (fx= flushed-txns (stagestate-unflushed-txns st))
+                 (not (fx= flushed-bytes (stagestate-unflushed-bytes st)))))
+      (res/Err (AdmitBadInput))
+      (let ((ut (fx- (stagestate-unflushed-txns st) flushed-txns))
+            (ub (fx- (stagestate-unflushed-bytes st) flushed-bytes)))
+        (if (or (fx< ut (stagestate-staged-txns st)) (fx< ub (stagestate-staged-bytes st))
+                (and (fx= ut (stagestate-staged-txns st)) (not (fx= ub (stagestate-staged-bytes st))))
+                (and clears-barrier (stagestate-flush-barrier-pending st) (fx> ut 0)))
+          (res/Err (AdmitBadInput))
+          (res/Ok (make-stagestate (stagestate-staged-txns st) (stagestate-staged-bytes st) ut ub
+                                   (if clears-barrier nil (stagestate-flush-barrier-pending st))))))))
+
+  ;; Normal-mode publish-before-flush decision (section 6.4): requires unflushed >= staged (every staged frame is
+  ;; above the durable frontier, with equal counts implying equal bytes); a frame may publish before its flush only
+  ;; if no earlier flush-before-publish barrier is pending, frame-bytes <= 256 KiB, and unflushed frames before it
+  ;; total < 1 MiB and < 256 transactions.
+  (def admit-normal-frame ((st StageState) (frame-bytes i64)) -> (res/Result NormalDecision AdmitErr)
+    (if (or (not (stage-state-valid-p st)) (fx< frame-bytes 0) (fx> frame-bytes (ADMIT-MAX-FRAME-BYTES))
+            (fx< (stagestate-unflushed-txns st) (stagestate-staged-txns st))
+            (fx< (stagestate-unflushed-bytes st) (stagestate-staged-bytes st))
+            (and (fx= (stagestate-unflushed-txns st) (stagestate-staged-txns st))
+                 (not (fx= (stagestate-unflushed-bytes st) (stagestate-staged-bytes st)))))
+      (res/Err (AdmitBadInput))
+      (match (admit-stage-txn st frame-bytes)
+        ((res/Err e) (res/Err e))
+        ((res/Ok st1)
+         (let ((ut (add-u60 (stagestate-unflushed-txns st) 1))
+               (ub (add-u60 (stagestate-unflushed-bytes st) frame-bytes)))
+           (if (or (fx< ut 0) (fx< ub 0))
+             (res/Err (AdmitPersistBacklog))
+             (let ((can-fast (and (not (stagestate-flush-barrier-pending st))
+                                  (fx<= frame-bytes (ADMIT-NORMAL-MAX-FRAME))
+                                  (fx< (stagestate-unflushed-bytes st) (ADMIT-NORMAL-WINDOW-BYTES))
+                                  (fx< (stagestate-unflushed-txns st) (ADMIT-NORMAL-WINDOW-TXNS)))))
+               (res/Ok (make-normaldecision (not can-fast)
+                         (make-stagestate (stagestate-staged-txns st1) (stagestate-staged-bytes st1) ut ub
+                                          (or (stagestate-flush-barrier-pending st) (not can-fast))))))))))))
+
+  ;; Admit a table row count transition (sections 6.1 and 6.11: capped at 2^31 - 1 rows).
+  (def admit-table-rows ((current-rows i64) (added-rows i64)) -> (res/Result i64 AdmitErr)
+    (if (or (fx< current-rows 0) (fx< added-rows 0))
+      (res/Err (AdmitBadInput))
+      (let ((tot (add-u60 current-rows added-rows)))
+        (if (or (fx< tot 0) (fx> tot (ADMIT-MAX-TABLE-ROWS)))
+          (res/Err (AdmitCapacityExceeded))
+          (res/Ok tot)))))
+
+  ;; Admit a search-delta addition against the fixed threshold plus one max write batch headroom (section 6.11):
+  ;; returns AdmitCapacityExceeded if the addition itself cannot fit even an empty delta, else
+  ;; AdmitMaintenanceRequired when flushing the current delta would make room.
+  (def admit-search-delta ((cur-docs i64) (cur-bytes i64) (add-docs i64) (add-bytes i64) (max-batch-docs i64)
+                           (max-batch-bytes i64)) -> (res/Result i64 AdmitErr)
+    (if (or (fx< cur-docs 0) (fx< cur-bytes 0) (fx< add-docs 0) (fx< add-bytes 0)
+            (fx< max-batch-docs 0) (fx< max-batch-bytes 0))
+      (res/Err (AdmitBadInput))
+      (let ((nd (add-u60 cur-docs add-docs))
+            (nb (add-u60 cur-bytes add-bytes))
+            (lim-d (add-u60 (ADMIT-SEARCH-DELTA-DOCS) max-batch-docs))
+            (lim-b (add-u60 (ADMIT-SEARCH-DELTA-BYTES) max-batch-bytes)))
+        (cond
+          ((or (fx< lim-d 0) (fx< lim-b 0) (fx> add-docs lim-d) (fx> add-bytes lim-b))
+           (res/Err (AdmitCapacityExceeded)))
+          ((or (fx< nd 0) (fx< nb 0) (fx> nd lim-d) (fx> nb lim-b)) (res/Err (AdmitMaintenanceRequired)))
+          (t (res/Ok nd)))))))

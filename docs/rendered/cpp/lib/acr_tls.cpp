@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 163 fns, 3 structs | 70 effectful]
+// [Alien pure view (cpp) | 164 fns, 3 structs | 71 effectful]
 // effects: spawn=3
 
 #include <any>
@@ -542,7 +542,7 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
 
 namespace acr_tls {
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-write-deadline, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // using namespace acr_net  (import acr_net)
 // using namespace acr_tls_crypto  (import acr_tls_crypto)
@@ -3339,15 +3339,28 @@ template <typename R = AlVal>
   }
 }
 
-/// Flush the already sealed pending batch. ACR resumes short sends from the exact offset in this string;
-/// nil means the offset is no longer available to TLS and this batch must never be retried.
+/// Flush the already sealed pending batch before deadline (absolute monotonic ns, or < 0 for the default
+/// 10 s per-batch budget). ACR resumes short sends from the exact offset in this string; nil means the
+/// offset is no longer available to TLS and this batch must never be retried.
 // local
 // effects: !io
-[[nodiscard]] bool tls_flush(TLSConnection c, std::vector<std::string> acc) {
+[[nodiscard]] bool tls_flush(TLSConnection c, std::vector<std::string> acc, int64_t deadline) {
   return (al_list_empty(acc) ||
     al_truthy([&]() -> AlVal {
-      const auto pending = al_bytes_concat(al_reverse(acc));
-      return al_equal(acr_tcp_write_opt(c.fd, pending, int64_t{10000}), al_len(pending));
+      const auto left = tls_ms_left(deadline);
+      return al_and(
+        (!(left == int64_t{0})),
+        [&]() -> AlVal {
+          return [&]() -> AlVal {
+            const auto pending = al_bytes_concat(al_reverse(acc));
+            return al_equal(acr_tcp_write_opt(
+              c.fd,
+              pending,
+              al_if((left < int64_t{0}), [&]() { return int64_t{10000}; }, [&]() { return left; })
+            ), al_len(pending));
+          }();
+        }
+      );
     }()));
 }
 
@@ -3394,14 +3407,14 @@ template <typename R = AlVal>
 /// these sequence numbers; a failed write is terminal (the socket closes), so a sealed sequence is never resealed.
 // local
 // effects: !io
-[[nodiscard]] std::optional<TLSConnection> tls_write_loop(TLSConnection c, std::string data, int64_t off) {
+[[nodiscard]] std::optional<TLSConnection> tls_write_loop(TLSConnection c, std::string data, int64_t off, int64_t deadline) {
   const auto b = tls_seal_batch(c, data, off, {}, int64_t{0});
-  if (al_is_null(b) || (!(tls_flush(c, al_at_c<2>(b))))) {
+  if (al_is_null(b) || (!(tls_flush(c, al_at_c<2>(b), deadline)))) {
     return tls_abort(c.fd);
   } else if (al_at_c<1>(b) >= al_len(data)) {
     return al_at_c<0>(b);
   } else {
-    return tls_write_loop(al_at_c<0>(b), data, al_at_c<1>(b));
+    return tls_write_loop(al_at_c<0>(b), data, al_at_c<1>(b), deadline);
   }
 }
 
@@ -3414,7 +3427,22 @@ template <typename R = AlVal>
   if (al_is_null(c)) {
     return std::nullopt;
   } else {
-    return tls_write_loop((*c), data, int64_t{0});
+    return tls_write_loop((*c), data, int64_t{0}, int64_t{-1});
+  }
+}
+
+/// Write application data bounded by one absolute monotonic deadline (sys-time-ns / acr-monotonic-ns); a
+/// deadline <= 0 or already reached fails closed instead of waiting indefinitely. Use only the returned state:
+/// nil for a stale or handed-off state leaves the socket alone, otherwise nil is terminal and closes the socket.
+// effects: !io
+[[nodiscard]] std::optional<TLSConnection> acr_tls_write_deadline(TLSConnection conn, std::string data, int64_t deadline_ns) {
+  const auto c = tls_claim(conn, int64_t{1}, false);
+  if (al_is_null(c)) {
+    return std::nullopt;
+  } else if ((deadline_ns <= int64_t{0}) || (tls_ms_left(deadline_ns) == int64_t{0})) {
+    return tls_abort(c.fd);
+  } else {
+    return tls_write_loop((*c), data, int64_t{0}, deadline_ns);
   }
 }
 
@@ -3427,7 +3455,7 @@ template <typename R = AlVal>
     return std::nullopt;
   } else {
     const auto ku = tls_seal_ku((*c), request_peer);
-    if ((!al_is_null(ku)) && tls_flush((*c), std::vector<std::string>{al_tail(ku)})) {
+    if ((!al_is_null(ku)) && tls_flush((*c), std::vector<std::string>{al_tail(ku)}, int64_t{-1})) {
       return al_head(ku);
     } else {
       return tls_abort(conn.fd);
@@ -4061,7 +4089,7 @@ template <typename R = AlVal>
 // effects: !io
 [[nodiscard]] bool tls_send_close(TLSConnection c) {
   const auto rec = tls_seal_tx(c, int64_t{21}, bytes_u16_be(int64_t{256}));
-  return ((!al_is_null(rec)) && tls_flush(c, std::vector<std::string>{rec}));
+  return ((!al_is_null(rec)) && tls_flush(c, std::vector<std::string>{rec}, int64_t{-1}));
 }
 
 /// Consume TLS state and send close_notify. On success the socket owner must drain/close the raw fd;

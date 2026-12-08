@@ -1607,9 +1607,9 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-- **Graph compile (AMD EPYC-Genoa Processor, 8 threads, 0 leaked handles):** Compiles graph plans **635x–20,867x faster** than PyTorch `2.15.0+cpu` (**0.032–0.118 ms** vs 58.8–2,462 ms).
-- **GEMM & fused blocks:** Runs `256x256` GEMM **3.58x faster** (**989 GF/s** vs 276 GF/s) and fused RMSNorm+GELU **2.47x faster** (**0.013 ms** vs 0.032 ms).
-- **Training & KV decode:** Runs MiniGPT training step **3.12x faster** (**1.58 ms** vs 4.94 ms) and GPT-2 KV decode **2.59x faster** (**0.105 ms/tok** vs 0.272 ms/tok).
+- **Graph compile (AMD EPYC-Genoa Processor, 8 threads, 0 leaked handles):** Compiles graph plans **695x–14,590x faster** than PyTorch `2.15.0+cpu` (**0.031–0.117 ms** vs 52.8–1,711 ms).
+- **GEMM & fused blocks:** Runs `256x256` GEMM **2.45x faster** (**1,024 GF/s** vs 417 GF/s) and fused RMSNorm+GELU **2.19x faster** (**0.014 ms** vs 0.030 ms).
+- **Training & KV decode:** Runs MiniGPT training step **3.01x faster** (**1.45 ms** vs 4.37 ms) and GPT-2 KV decode **2.79x faster** (**0.098 ms/tok** vs 0.275 ms/tok).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 <details>
@@ -1620,15 +1620,15 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 
 | Workload | **Alien-ML** | PyTorch (`2.15.0+cpu`) | Comparison | Alien-ML tensor-pool peak | PyTorch process RSS |
 |---|---:|---:|---:|---:|---:|
-| `gemm_f32_256` (single) | **0.034 ms (989 GF/s)** | 0.121 ms (276 GF/s) | **3.58x faster single** | 6.00 MiB | 233.5 MiB |
-| `gemm_f32_256` (batch-8) | **0.207 ms (1299 GF/s)** | 0.770 ms (349 GF/s) | **3.73x faster batch-8** | 6.00 MiB | 233.5 MiB |
-| `fused_rmsnorm_gelu_block` (eager, unfused) | **0.060 ms** | 0.117 ms | **1.96x faster eager** | 0.44 MiB | 394.6 MiB |
-| `fused_rmsnorm_gelu_block` (fused) | **0.013 ms** (29 -> 1 launches) | 0.032 ms | **2.47x faster fused** | 0.44 MiB | 394.6 MiB |
-| `fused_rmsnorm_gelu_block` (graph compile) | **0.118 ms** | 2,462 ms | **20,867x faster** | 0.44 MiB | 394.6 MiB |
-| `cold_compile_plan` (1st) | **0.101 ms** | 64.2 ms | **635x faster** | 0 B | 400.1 MiB |
-| `cold_compile_plan` (median) | **0.032 ms** | 58.8 ms | **1,834x faster** | 0 B | 400.1 MiB |
-| `gpt2_kv_decode` (16 tok) | **0.105 ms/tok (9,500 tok/s)** | 0.272 ms/tok (3,672 tok/s) | **2.59x faster** (1.56x vs recompute) | 0.51 MiB | 394.6 MiB |
-| `minigpt_step_small` (64 tok/step) | **1.58 ms (40,404 tok/s)** | 4.94 ms (12,951 tok/s) | **3.12x faster** | 2.63 MiB | 310.6 MiB |
+| `gemm_f32_256` (single) | **0.033 ms (1024 GF/s)** | 0.080 ms (417 GF/s) | **2.45x faster single** | 6.00 MiB | 240.9 MiB |
+| `gemm_f32_256` (batch-8) | **0.201 ms (1338 GF/s)** | 0.464 ms (578 GF/s) | **2.31x faster batch-8** | 6.00 MiB | 240.9 MiB |
+| `fused_rmsnorm_gelu_block` (eager, unfused) | **0.054 ms** | 0.110 ms | **2.05x faster eager** | 0.44 MiB | 409.0 MiB |
+| `fused_rmsnorm_gelu_block` (fused) | **0.014 ms** (29 -> 1 launches) | 0.030 ms | **2.19x faster fused** | 0.44 MiB | 409.0 MiB |
+| `fused_rmsnorm_gelu_block` (graph compile) | **0.117 ms** | 1,711 ms | **14,590x faster** | 0.44 MiB | 409.0 MiB |
+| `cold_compile_plan` (1st) | **0.086 ms** | 59.6 ms | **695x faster** | 0 B | 414.3 MiB |
+| `cold_compile_plan` (median) | **0.031 ms** | 52.8 ms | **1,686x faster** | 0 B | 414.3 MiB |
+| `gpt2_kv_decode` (16 tok) | **0.098 ms/tok (10,154 tok/s)** | 0.275 ms/tok (3,634 tok/s) | **2.79x faster** (1.57x vs recompute) | 0.51 MiB | 409.0 MiB |
+| `minigpt_step_small` (64 tok/step) | **1.45 ms (44,078 tok/s)** | 4.37 ms (14,635 tok/s) | **3.01x faster** | 2.63 MiB | 320.4 MiB |
 
 *Memory note: `Alien-ML tensor-pool peak` measures the daemon tensor-pool allocator peak, while `PyTorch process RSS` measures full-process `ru_maxrss`; they measure different quantities and are not a like-for-like comparison.*
 
@@ -1636,15 +1636,15 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 
 | Inference Mode / Feature | Metric | Storage / Speedup | Notes |
 |---|---|---:|---|
-| FP32 | 0.15 ms TTFT / 0.04 ms TPOT (27,302 tok/s) | 1,152 KiB (1.00x) | Baseline weights |
-| Q8_0 | 0.16 ms TTFT / 0.03 ms TPOT (**36,333 tok/s**) | 296 KiB (3.89x) | 74% smaller linear weights |
-| Q8_VNNI | 0.16 ms TTFT / 0.03 ms TPOT (31,978 tok/s) | 296 KiB (3.89x) | AVX-512 VNNI int8 path |
-| **Q4_G32** | 0.16 ms TTFT / 0.03 ms TPOT (32,106 tok/s) | **180 KiB (6.40x)** | 84% smaller linear weights |
-| **Radix Prefix Cache** (32-tok prefix) | 0.63 ms cold -> **0.08 ms** warm TTFT | **8.30x faster** | 88% lower warm TTFT |
-| **CoW Fork Rollouts** (4x8 tok, 23 shared) | 1.50 ms indep -> **1.13 ms** fork | **1.32x faster** | Copy-on-write KV sharing |
-| Speculative Decode (Q4 draft `k=4` -> FP32) | 1.39 ms vs **0.96 ms** FP32 ref (12 tok) | 0.69x | Exact speculative-decode parity verified |
+| FP32 | 0.14 ms TTFT / 0.03 ms TPOT (29,215 tok/s) | 1,152 KiB (1.00x) | Baseline weights |
+| Q8_0 | 0.16 ms TTFT / 0.03 ms TPOT (36,326 tok/s) | 296 KiB (3.89x) | 74% smaller linear weights |
+| Q8_VNNI | 0.11 ms TTFT / 0.02 ms TPOT (**45,320 tok/s**) | 296 KiB (3.89x) | AVX-512 VNNI int8 path |
+| **Q4_G32** | 0.15 ms TTFT / 0.03 ms TPOT (33,845 tok/s) | **180 KiB (6.40x)** | 84% smaller linear weights |
+| **Radix Prefix Cache** (32-tok prefix) | 0.62 ms cold -> **0.08 ms** warm TTFT | **8.12x faster** | 88% lower warm TTFT |
+| **CoW Fork Rollouts** (4x8 tok, 23 shared) | 1.51 ms indep -> **1.08 ms** fork | **1.39x faster** | Copy-on-write KV sharing |
+| Speculative Decode (Q4 draft `k=4` -> FP32) | 1.27 ms vs **0.76 ms** FP32 ref (12 tok) | 0.60x | Exact speculative-decode parity verified |
 
-*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `e215cd38d`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
+*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `6c67009c2`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
 <!-- BENCH:ML_BENCH_TABLE:END -->
 
 </details>
@@ -1655,7 +1655,7 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 </p>
 
 <!-- BENCH:ML_INFER_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **8.30x** with radix prefix caching (`0.08` vs `0.63 ms`), and speeds up CoW fork rollouts by **1.32x** (`1.13` vs `1.50 ms`).
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **8.12x** with radix prefix caching (`0.08` vs `0.62 ms`), and speeds up CoW fork rollouts by **1.39x** (`1.08` vs `1.51 ms`).
 <!-- BENCH:ML_INFER_SUMMARY:END -->
 
 ### Scale CPU LLM Inference Scorecard (192-vCPU AMD EPYC-Genoa, GAP-4/4b)
@@ -1983,16 +1983,16 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 216 `.aln` modules total; 141 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 221 `.aln` modules total; 146 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
     - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 143 hand-modeled in `bench/verify/ml/*.lean` = 352 total, `0 sorry`).
   - **Alien-S-GPU, certifying tile DSL & codegen backends (19)**:
     - IR & DSL: `gpu_ir.aln`, `gpu_fe.aln`, `gpu_verify.aln`, `gpu_bank_check.aln`, `defkernel.aln`, `air_ptx.aln`, `flash_attn.aln`, `triton.aln`, `triton_autotune.aln`, `triton_emit.aln`, `triton_pat.aln`.
     - Simulators & codegen: `simt_sim.aln`, `ptx_emit.aln`, `ptx_parse.aln`, `ptx_interp.aln`, `cpu_emit.aln`, `cpu_lower.aln`, `kernels.aln`, `tensor_kernels.aln`.
-  - **CUDA, Apple Metal & Vulkan accelerators (23)**:
+  - **CUDA, Apple Metal & Vulkan accelerators (26)**:
     - CUDA ops & quant: `cuda_ops.aln`, `cuda_cublaslt.aln`, `cuda_flash_attn.aln`, `cuda_xform_ops.aln`, `cuda_paged_attn.aln`, `cuda_quant.aln`, `cuda_quant_w4_turbo.aln`, `cuda_kv_quant.aln` (Wave 3.1/4 FP8/INT8 KV-quant), `cuda_lora.aln` (Wave 3.1/4 LoRA/QLoRA).
-    - CUDA runtime & Metal/Vulkan: `cuda_sampling.aln`, `cuda_optim.aln`, `cuda_graph.aln`, `cuda_streams.aln`, `cuda_mem_plan.aln`, `cuda_checkpoint.aln`, `cuda_fuse_lower.aln`, `cuda_fuse_recsys.aln`, `cuda_dcn_tc_gemm.aln`, `cuda_dlrm_fused.aln`, `cuda_mmoe_fused.aln`, `cuda_optim_guard_fused.aln`, `cuda_recsys_v2.aln`, `metal_rt.aln` (Apple Silicon Metal & Vulkan `MTL_*` compute sessions).
+    - CUDA runtime & Metal/Vulkan: `cuda_sampling.aln`, `cuda_optim.aln`, `cuda_optim_ffi.aln`, `cuda_graph.aln`, `cuda_streams.aln`, `cuda_mem_plan.aln`, `cuda_mem_slots.aln`, `cuda_checkpoint.aln`, `cuda_fuse_lower.aln`, `cuda_fuse_recsys.aln`, `cuda_dcn_tc_gemm.aln`, `cuda_dcn_tc_dyn.aln`, `cuda_dlrm_fused.aln`, `cuda_mmoe_fused.aln`, `cuda_optim_guard_fused.aln`, `cuda_recsys_v2.aln`, `metal_rt.aln` (Apple Silicon Metal & Vulkan `MTL_*` compute sessions).
   - **Runtime bridge, execution & static planning (17)**:
     - Daemon & exec: `runtime.aln`, `runtime_build.aln`, `runtime_bulk.aln`, `runtime_ffi.aln`, `exec_rt.aln`, `exec_rt_cuda.aln`, `exec_rt_lower.aln`, `exec_wire.aln`, plus C11 daemon [`ext/ml/alien_ml_rt.c`](../ext/ml/alien_ml_rt.c).
     - Fusion & planning: `fuse_rt.aln`, `fuse_rt_cpu.aln`, `fuse_rt_preload.aln`, `fuse_rt_util.aln`, `fuse_rt_wire.aln`, `static_gen.aln`, `static_plan.aln`, `plan_opt_rt.aln`, `plan_dcn_fuse.aln`.
@@ -2000,9 +2000,9 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - **Models, mixed precision, GGUF (`Q4_0`/`Q8_0` beating `llama.cpp`), trainers & checkpoints (14)**: `nn.aln`, `optim.aln`, `mixed_precision.aln`, `fp8.aln`, `bpe.aln`, `hf_gpt2.aln`, `hf_llama.aln`, `lora.aln`, `quant.aln`, `gguf.aln`, `ckpt.aln`, `safetensors.aln`, `trainer.aln`, `trainer_core.aln`.
   - **LLM serving, PagedAttention & Wave 3.1/4 scale serving (15)**:
     - `kv_pager.aln`, `sampling.aln`, `spec_decode.aln`, `infer_engine.aln`, `infer_engine_publish.aln`, `infer_model.aln`, `infer_openai.aln`, `llama3_70b_tp4.aln`, `llama3_scheduler.aln`, `llama3_serve.aln`, `serve_gpu.aln`, `serve_gpu_pack.aln`, `serve_plan_fuse.aln`, `serve_pool.aln`, `serve_quant.aln`.
-  - **Data pipelines, FeatPrep, ANN retrieval, RecSys & HSTU (23)**:
-    - Data & ANN: `data.aln`, `parquet.aln`, `parquet_rt.aln`, `featprep.aln`, `featprep_rt.aln`, `ann.aln`, `ann_rt.aln`.
-    - RecSys serving: `recsys.aln`, `recsys_models.aln`, `recsys_serve.aln`, `recsys_serve_bundle.aln`, `recsys_serve_codec.aln`, `recsys_serve_plan.aln`, `recsys_serve_recommend.aln`, `recsys_serve_util.aln`, `recsys_sharded_4gpu.aln`.
+  - **Data pipelines, FeatPrep, ANN retrieval, RecSys & HSTU (25)**:
+    - Data & ANN: `data.aln`, `data_ffi.aln`, `parquet.aln`, `parquet_rt.aln`, `featprep.aln`, `featprep_rt.aln`, `ann.aln`, `ann_rt.aln`.
+    - RecSys serving: `recsys.aln`, `recsys_layers.aln`, `recsys_models.aln`, `recsys_serve.aln`, `recsys_serve_bundle.aln`, `recsys_serve_codec.aln`, `recsys_serve_plan.aln`, `recsys_serve_recommend.aln`, `recsys_serve_util.aln`, `recsys_sharded_4gpu.aln`.
     - TBE & HSTU: `tbe.aln`, `tbe_rt.aln`, `dyn_emb.aln`, `dyn_emb_rt.aln`, `hybrid_tbe.aln`, `hybrid_tbe_rt.aln`, `flash_hstu.aln`.
   - **Distributed training & collectives (4)**: `dist.aln`, `dist_comm.aln`, `dist_train.aln`, `dist_4gpu.aln`.
 

@@ -1252,7 +1252,7 @@ xcb_movzx8(St, D) ->
         false -> xct_zext(xcb_reg(St, D), 8)
     end.
 
-%% Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+%% Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, div-r32, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
 %% neg and not keep their operand's region set (a double negation is the pointer again).
 % -spec xcb_step_unary(xai_cfg_map(), any(), any(), integer()) -> any().
 xcb_step_unary(C, St, Ins, Idx) ->
@@ -1284,18 +1284,22 @@ xcb_step_unary(C, St, Ins, Idx) ->
     end,
     nil
 ), 0, nil};
-                false -> case ((Op =:= 65) orelse (Op =:= 66)) of
+                false -> case ((Op =:= 65) orelse (Op =:= 66) orelse (Op =:= 238)) of
                     true -> Avs = [xcb_reg(St, 0), xcb_reg(St, 2), xcb_reg(St, al_nth(1, Ins))],
-                    R = xct_data(Avs),
+                    R0 = xct_data(Avs),
+                    R = case (Op =:= 238) of
+                        true -> xct_zext(R0, 32);
+                        false -> R0
+                    end,
+                    Nm = case (Op =:= 65) of
+                        true -> "div";
+                        false -> case (Op =:= 66) of
+                            true -> "idiv";
+                            false -> "div-r32"
+                        end
+                    end,
                     C1 = case al_truthy(xct_s(R)) of
-                        true ->
-                            xct_viol(
-                                C,
-                                (xcb_where(C, Idx) ++ ": secret operand to variable-latency " ++ case (Op =:= 65) of
-                                    true -> "div";
-                                    false -> "idiv"
-                                end)
-                            );
+                        true -> xct_viol(C, (xcb_where(C, Idx) ++ ": secret operand to variable-latency " ++ Nm));
                         false -> C
                     end,
                     {values, C1, xcb_set_flags(
@@ -2709,7 +2713,7 @@ xcb_step(C, St, Ins, Idx) ->
                                         true -> xcb_step_mov(C, St, Ins, Idx);
                                         false -> case al_truthy(xav_list_any_p(
                                             fun(X_2) -> (X_2 =:= Op) end,
-                                            [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 207, 139]
+                                            [52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139]
                                         )) of
                                             true -> xcb_step_unary(C, St, Ins, Idx);
                                             false -> case al_truthy(xav_list_any_p(

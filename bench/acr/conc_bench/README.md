@@ -43,25 +43,25 @@ All six implementations build and run with **zero external packages** (language 
 | `http_ka` | `64` clients x `200` keep-alive reqs = `12,800` reqs | `39129600` | `req/sec`, `p50_us`, `p99_us` |
 | `http_ka_varied` | as `http_ka`, each request with a unique `X-Request-Id` | `39129600` | `req/sec`, `p50_us`, `p99_us` |
 
-## Current results (median of 5, `W=4`, `e215cd38d`)
+## Current results (median of 5, `W=4`, `6c67009c2`)
 
 Linux x86-64, AMD EPYC Genoa, 192 logical CPUs (quiet window). The runner used normal system scheduling without fixed CPU affinity, with four Alien server workers and `GOMAXPROCS=8` for the shared HTTP client. Node.js ran directly via its resolved `process.execPath` binary. All **180 samples** across **36 cells** matched their expected checksums with zero failures or skips. [Results JSON](results.json) retains the elapsed-time median sample for each cell.
 
-- **Actors:** Alien leads the primary metric on all four workloads at matched actor counts (`pingpong` **70.51 ns/hop**, `ring` **121.24 ns/hop**, `fanout` **88.62 ms**, `churn` **0.45 µs/actor**).
-- **Fan-out memory:** Alien uses **0.89 KiB/actor** at 50,000 actors (vs Go `2.80`, Node.js `3.58`, Erlang `4.06 KiB/actor`). C and Rust run the configured 1,000-thread workload and are not ranked against the 50,000-actor arms.
-- **HTTP/1.1:** Alien leads both repeated-request `http_ka` at **642,810.4 req/s** (**1.14x** C `epoll` `562,972.2`, **1.16x** Rust `552,915.0`, **3.11x** Go `206,794.8`) and unique-request-ID `http_ka_varied` at **592,411.9 req/s** (**1.13x** C `epoll` `526,362.4`, **1.30x** Rust `455,596.7`, **2.77x-4.64x** Erlang/Go/Node). Overall Alien leads **6/6** workloads by the primary metric.
+- **Actors:** Alien leads the primary metric on all four workloads at matched actor counts (`pingpong` **70.70 ns/hop**, `ring` **117.67 ns/hop**, `fanout` **91.70 ms**, `churn` **0.46 µs/actor**).
+- **Fan-out memory:** Alien uses **0.92 KiB/actor** at 50,000 actors (vs Go `2.77`, Node.js `3.61`, Erlang `3.95 KiB/actor`). C and Rust run the configured 1,000-thread workload and are not ranked against the 50,000-actor arms.
+- **HTTP/1.1:** On repeated-request `http_ka`, Alien records **667,584.4 req/s**, a statistical near-tie edging C `epoll` (`665,126.0`, **1.004x**) while leading Rust (**1.23x** `542,062.4`), Erlang (**2.86x** `233,790.2`), Go (**3.23x** `206,971.3`), and Node.js (**4.79x** `139,238.2`). On unique-request-ID `http_ka_varied`, Alien records **597,943.4 req/s** (**1.01x** Rust `594,119.0`, **2.70x-4.64x** Erlang/Go/Node, **0.95x** C `epoll` `629,409.0`).
 
 <details>
-<summary>Six-language medians (`e215cd38d`, 192-CPU Genoa)</summary>
+<summary>Six-language medians (`6c67009c2`, 192-CPU Genoa)</summary>
 
 | Workload | Metric | Alien ACR | Go (`go1.27.3`) | Erlang (`OTP-26`) | Node.js (`v24.19.0`) | C (`pthreads`/`epoll`) | Rust (`std`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pingpong` | ns/hop (wall ms) | **70.51** (14.10) | 183.46 (36.69) | 372.48 (74.50) | 159.92 (31.98) | 6,105.26 (1,221.05) | 6,791.88 (1,358.38) |
-| `ring` | ns/hop (wall ms) | **121.24** (12.12) | 194.35 (19.44) | 570.58 (57.06) | 230.30 (23.03) | 14,314.08 (1,431.41) | 14,885.68 (1,488.57) |
-| `fanout` | wall ms / VmHWM KiB (KiB/actor) | **88.62** / 44,544 (0.89) | 108.94 / 139,872 (2.80) | 247.53 / 202,888 (4.06) | 93.30 / 178,876 (3.58) | 44.67 / 3,072 (3.07), N=1k | 58.28 / 6,192 (6.19), N=1k |
-| `churn` | µs/actor (wall ms) | **0.45** (4.57) | 0.96 (9.63) | 3.45 (34.47) | 0.55 (5.53) | 21.47 (214.69) | 23.29 (232.92) |
-| `http_ka` | req/s (p50 / p99 µs) | **642,810.4** (87.7 / 194.4) | 206,794.8 (225.0 / 1,236.1) | 243,767.0 (246.3 / 436.7) | 120,198.4 (332.4 / 2,475.3) | 562,972.2 (82.0 / 218.7) | 552,915.0 (63.3 / 222.6) |
-| `http_ka_varied` | req/s (p50 / p99 µs) | **592,411.9** (92.1 / 259.9) | 204,153.2 (232.5 / 1,187.2) | 214,024.8 (248.7 / 540.1) | 127,712.7 (308.7 / 2,114.3) | 526,362.4 (86.5 / 241.1) | 455,596.7 (65.6 / 253.1) |
+| `pingpong` | ns/hop (wall ms) | **70.70** (14.14) | 161.79 (32.36) | 373.16 (74.63) | 155.55 (31.11) | 5,879.11 (1,175.82) | 6,476.72 (1,295.34) |
+| `ring` | ns/hop (wall ms) | **117.67** (11.76) | 189.88 (18.99) | 583.43 (58.34) | 264.87 (26.49) | 13,873.02 (1,387.30) | 14,110.02 (1,411.00) |
+| `fanout` | wall ms / VmHWM KiB (KiB/actor) | **91.70** / 46,080 (0.92) | 114.08 / 138,336 (2.77) | 246.67 / 197,296 (3.95) | 101.37 / 180,468 (3.61) | 39.04 / 3,072 (3.07), N=1k | 52.65 / 6,172 (6.17), N=1k |
+| `churn` | µs/actor (wall ms) | **0.46** (4.64) | 0.92 (9.22) | 3.43 (34.30) | 0.54 (5.38) | 23.27 (232.68) | 22.80 (227.99) |
+| `http_ka` | req/s (p50 / p99 µs) | **667,584.4** (86.2 / 207.9) | 206,971.3 (232.3 / 1,154.9) | 233,790.2 (255.5 / 480.2) | 139,238.2 (283.0 / 1,613.5) | 665,126.0 (73.6 / 192.3) | 542,062.4 (61.9 / 219.1) |
+| `http_ka_varied` | req/s (p50 / p99 µs) | 597,943.4 (92.1 / 229.3) | 202,712.0 (235.7 / 1,087.9) | 221,333.4 (264.4 / 484.0) | 128,834.0 (316.1 / 2,020.2) | **629,409.0** (74.9 / 208.1) | 594,119.0 (63.4 / 280.3) |
 
 </details>
 

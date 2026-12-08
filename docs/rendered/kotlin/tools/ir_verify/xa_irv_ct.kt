@@ -1168,7 +1168,7 @@ fun xcbMovzx8(st: Any?, d: Long): Any? {
     }
 }
 
-// Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+// Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, div-r32, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
 // neg and not keep their operand's region set (a double negation is the pointer again).
 fun xcbStepUnary(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val op = nth(0L, ins)
@@ -1209,19 +1209,24 @@ fun xcbStepUnary(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                 null
             )
         }
-        (op == 65L || op == 66L) -> {
+        (op == 65L || op == 66L || op == 238L) -> {
             val avs = listOf(xcbReg(st, 0L), xcbReg(st, 2L), xcbReg(st, nth(1L, ins)))
-            val r = xctData(avs)
-            val c1 = run {
-                if (xctS(r) != null) {
-                    xctViol(
-                        c,
-                        xcbWhere(c, idx) + ": secret operand to variable-latency " + (if (op == 65L) "div" else "idiv")
-                    )
-                } else {
-                    c
+            val r0 = xctData(avs)
+            val r = if (op == 238L) xctZext(r0, 32L) else r0
+            val nm = run {
+                when {
+                    op == 65L -> {
+                        "div"
+                    }
+                    op == 66L -> {
+                        "idiv"
+                    }
+                    else -> {
+                        "div-r32"
+                    }
                 }
             }
+            val c1 = if (xctS(r) != null) xctViol(c, xcbWhere(c, idx) + ": secret operand to variable-latency " + nm) else c
             return listOf(
                 c1,
                 xcbSetFlags(
@@ -2583,7 +2588,7 @@ fun xcbStep(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         }
         xavListAnyP(
             { x: Long -> x == op },
-            listOf(52L, 61L, 62L, 63L, 64L, 65L, 66L, 69L, 77L, 78L, 189L, 137L, 138L, 207L, 139L)
+            listOf(52L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 69L, 77L, 78L, 189L, 137L, 138L, 207L, 139L)
         ) != null -> {
             return xcbStepUnary(c, st, ins, idx)
         }

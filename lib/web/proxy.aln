@@ -595,19 +595,20 @@
                (has-more (or (fx>= c 0) (not (null prev-lines)))))
           (bind ((raw-for (? str)) (raw-proto (? str)) (raw-host (? str)))
             (fwd-parse-elem s elem-start end)
-            (let ((p1 (if (null proto-acc) raw-proto proto-acc))
-                  (h1 (if (null host-acc) raw-host host-acc))
-                  (ip (if (null raw-for) nil (extract-peer-ip raw-for))))
+            (let ((ip (if (null raw-for) nil (extract-peer-ip raw-for))))
               (if (null ip)
-                (values last-valid nil p1 h1)
+                (values last-valid nil proto-acc host-acc)
                 (let ((addr (ip-parse ip)))
-                  (cond
-                    ((null addr) (values last-valid nil p1 h1))
-                    ((not (addr-trusted-p addr cfg)) (values ip (not has-more) p1 h1))
-                    ((fx>= c 0)
-                     (walk-fwd-line-rtl s c prev-lines cfg (fx+ hops-used 1) ip p1 h1))
-                    (t
-                     (walk-fwd-lines-rtl prev-lines cfg (fx+ hops-used 1) ip p1 h1)))))))))))
+                  (if (null addr)
+                    (values last-valid nil proto-acc host-acc)
+                    (let ((p1 (if (null proto-acc) raw-proto proto-acc))
+                          (h1 (if (null host-acc) raw-host host-acc)))
+                      (cond
+                        ((not (addr-trusted-p addr cfg)) (values ip (not has-more) p1 h1))
+                        ((fx>= c 0)
+                         (walk-fwd-line-rtl s c prev-lines cfg (fx+ hops-used 1) ip p1 h1))
+                        (t
+                         (walk-fwd-lines-rtl prev-lines cfg (fx+ hops-used 1) ip p1 h1)))))))))))))
 
   ;; Walk reversed Forwarded header lines right-to-left across trusted proxy hops in one lazy pass.
   (def- walk-fwd-lines-rtl ((lines-rtl (list str)) (cfg TrustedProxyCfg) (hops-used i64)
@@ -618,7 +619,7 @@
       (let ((h (car lines-rtl)))
         (walk-fwd-line-rtl h (len h) (cdr lines-rtl) cfg hops-used last-valid proto-acc host-acc))))
 
-  ;; Validate X-Forwarded-Proto (when every walked hop is trusted) or Forwarded proto=: accepts "http"/"https".
+  ;; Validate X-Forwarded-Proto or Forwarded proto= (only when every walked hop is trusted): accepts "http"/"https".
   (def- resolve-forwarded-proto ((xfps (list str)) (fwd-proto (? str)) (xf-trust bool) (fallback str)) -> str
     (cond
       ((not (null xfps))
@@ -626,12 +627,12 @@
          (let ((v (wt/ascii-lower (wt/trim-ows (car xfps)))))
            (if (or (equal v "http") (equal v "https")) v fallback))
          fallback))
-      ((not (null fwd-proto))
+      ((and xf-trust (not (null fwd-proto)))
        (let ((lv (wt/ascii-lower fwd-proto)))
          (if (or (equal lv "http") (equal lv "https")) lv fallback)))
       (t fallback)))
 
-  ;; Validate X-Forwarded-Host (when every walked hop is trusted) or Forwarded host= against strict RFC 9110 authority.
+  ;; Validate X-Forwarded-Host or Forwarded host= (only when every walked hop is trusted) against strict RFC 9110 authority.
   (def- resolve-forwarded-host ((xfhs (list str)) (fwd-host (? str)) (xf-trust bool) (fallback str)) -> str
     (cond
       ((not (null xfhs))
@@ -639,11 +640,11 @@
          (let ((v (wt/trim-ows (car xfhs))))
            (if (proxy-valid-authority-p v) v fallback))
          fallback))
-      ((and (not (null fwd-host)) (proxy-valid-authority-p fwd-host)) fwd-host)
+      ((and xf-trust (not (null fwd-host)) (proxy-valid-authority-p fwd-host)) fwd-host)
       (t fallback)))
 
   ;; Extract client IP, scheme, and host fail-closed: ignores ALL forwarded headers unless peer-addr is trusted,
-  ;; and honors X-Forwarded-Proto/Host only when every walked proxy hop up to the client is trusted.
+  ;; keeps X-Forwarded-For and RFC 7239 Forwarded mutually exclusive, and honors proto/host only when every walked hop is trusted.
   (def proxy-extract-client ((req wt/WebReq) (cfg TrustedProxyCfg)) -> ClientInfo
     (let* ((raw-peer (wt/webreq-peer-addr req))
            (peer-ip (extract-peer-ip raw-peer))
@@ -663,17 +664,10 @@
               (let* ((walk-res (walk-xff-rtl (collect-xff-rtl xffs nil) cfg 0 peer-ip))
                      (client-ip (car walk-res))
                      (xf-trust (cdr walk-res)))
-                (if (and (not (null fwds)) (or (null xfps) (null xfhs)))
-                  (bind ((_fip str) (_ft bool) (fwd-p (? str)) (fwd-h (? str)))
-                    (walk-fwd-lines-rtl (if (null (cdr fwds)) fwds (reverse fwds)) cfg 0 peer-ip nil nil)
-                    (make-clientinfo client-ip
-                      (resolve-forwarded-proto xfps fwd-p xf-trust def-proto)
-                      (resolve-forwarded-host xfhs fwd-h xf-trust def-host)
-                      t))
-                  (make-clientinfo client-ip
-                    (resolve-forwarded-proto xfps nil xf-trust def-proto)
-                    (resolve-forwarded-host xfhs nil xf-trust def-host)
-                    t))))
+                (make-clientinfo client-ip
+                  (resolve-forwarded-proto xfps nil xf-trust def-proto)
+                  (resolve-forwarded-host xfhs nil xf-trust def-host)
+                  t)))
              ((not (null fwds))
               (bind ((client-ip str) (xf-trust bool) (fwd-p (? str)) (fwd-h (? str)))
                 (walk-fwd-lines-rtl (if (null (cdr fwds)) fwds (reverse fwds)) cfg 0 peer-ip nil nil)

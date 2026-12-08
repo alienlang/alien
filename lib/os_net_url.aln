@@ -737,7 +737,8 @@
                  (parse-after-scheme nofrag (fx+ col 3) nf scheme sbit)))))))))
 
   ;; Parse authority and path/query after "scheme://" at astart. wss and alnr are parsed fully (so a
-  ;; malformed or special-use URL keeps its ERR_ARG / ERR_RIGHTS) and only then refused with ERR_NOSYS.
+  ;; malformed, oversized-canonical, or special-use URL keeps its ERR_ARG / ERR_RIGHTS) and only then
+  ;; refused with ERR_NOSYS. Canonical serialization must also fit 8,192 B so parse is idempotent.
   (def- parse-after-scheme ((nofrag str) (astart i64) (nf i64) (scheme str) (sbit i64))
     -> (res/Result ParsedUrl str)
     (let* ((aend (find-auth-end nofrag astart nf))
@@ -745,10 +746,14 @@
       (if (res/err-p ar)
         (res/Err (res/err-err ar))
         (let ((pqr (parse-path-query (sub nofrag aend nf))))
-          (cond
-            ((res/err-p pqr) (res/Err (res/err-err pqr)))
-            ((or (fx= sbit 2) (fx= sbit 4)) (res/Err "ERR_NOSYS: scheme deferred in v1"))
-            (t (let* ((av (res/ok-val ar))
-                      (pqv (res/ok-val pqr)))
-                 (res/Ok (build-parsed-url scheme sbit (car av) (car (cdr av))
-                                           (cdr (cdr av)) (car pqv) (cdr pqv)))))))))))
+          (if (res/err-p pqr)
+            (res/Err (res/err-err pqr))
+            (let* ((av (res/ok-val ar))
+                   (pqv (res/ok-val pqr))
+                   (pu (build-parsed-url scheme sbit (car av) (car (cdr av))
+                                         (cdr (cdr av)) (car pqv) (cdr pqv))))
+              (cond
+                ((fx> (len (parsedurl-canonical pu)) 8192)
+                 (res/Err "ERR_ARG: canonical url exceeds 8192 B"))
+                ((or (fx= sbit 2) (fx= sbit 4)) (res/Err "ERR_NOSYS: scheme deferred in v1"))
+                (t (res/Ok pu))))))))))
