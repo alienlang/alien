@@ -2687,4 +2687,86 @@ theorem rtl_mirror_list_length_preserved (W : Int) (rs : List (Int × Int)) :
 #print axioms rtl_insets_sum_conserved
 #print axioms rtl_mirror_list_length_preserved
 
+/-! ### Section 13: Wave 12C AMBS v2 Multi-Chunk Streaming (CONTINUES) & AOT Line Map -/
+
+/-- AMBS v2 `CONTINUES` flag model (`chunkIdx + 1 < totalChunks`). -/
+def ambsContinues (chunkIdx totalChunks : Nat) : Bool :=
+  decide (chunkIdx + 1 < totalChunks)
+
+/-- Theorem 128: `CONTINUES` is set if and only if `chunkIdx + 1 < totalChunks`. -/
+theorem ambs_continues_biconditional (chunkIdx totalChunks : Nat) :
+    ambsContinues chunkIdx totalChunks = true ↔ chunkIdx + 1 < totalChunks := by
+  simp [ambsContinues]
+
+/-- Theorem 129: The final chunk (`chunkIdx + 1 = totalChunks`) strictly clears `CONTINUES`. -/
+theorem ambs_final_chunk_clears_continues (chunkIdx totalChunks : Nat)
+    (hfinal : chunkIdx + 1 = totalChunks) :
+    ambsContinues chunkIdx totalChunks = false := by
+  simp [ambsContinues, hfinal]
+
+/-- Model of AMBS v2 `FULL_RESET` admission predicate (`fullReset -> chunkIdx = 0`). -/
+def ambsFullResetValid (fullReset : Bool) (chunkIdx : Nat) : Bool :=
+  (!fullReset) || decide (chunkIdx = 0)
+
+/-- Theorem 130: `FULL_RESET` is admitted if and only if `chunkIdx = 0`. -/
+theorem ambs_full_reset_chunk0_only (chunkIdx : Nat) :
+    ambsFullResetValid true chunkIdx = true ↔ chunkIdx = 0 := by
+  simp [ambsFullResetValid]
+
+/-- Abstract AMBS v2 reassembler state (expected chunk index, total chunks, aborted flag). -/
+structure AmbsState where
+  expected : Nat
+  total    : Nat
+  aborted  : Bool
+  deriving DecidableEq
+
+/-- Transition on feeding chunk `idx` into `st`. -/
+def ambsStep (st : AmbsState) (idx : Nat) : AmbsState :=
+  if st.aborted || decide (st.expected ≥ st.total) || !decide (idx = st.expected) then
+    { st with aborted := true }
+  else
+    { st with expected := st.expected + 1 }
+
+/-- Completion predicate (`expected = total` and never aborted). -/
+def ambsComplete (st : AmbsState) : Bool :=
+  (!st.aborted) && decide (st.expected = st.total)
+
+/-- Theorem 131: Valid sequential chunk admission strictly advances `expected` by 1 without aborting. -/
+theorem ambs_seq_monotone_advances_by_one (st : AmbsState)
+    (hok : st.aborted = false) (hlt : st.expected < st.total) :
+    (ambsStep st st.expected).expected = st.expected + 1 ∧
+    (ambsStep st st.expected).aborted = false := by
+  simp [ambsStep, hok, Nat.not_le.mpr hlt]
+
+/-- Theorem 132: Completion holds iff not aborted and `expected = total`. -/
+theorem ambs_complete_iff_all_chunks_received (st : AmbsState) :
+    ambsComplete st = true ↔ st.aborted = false ∧ st.expected = st.total := by
+  simp [ambsComplete]
+
+/-- Theorem 133: Sticky abort — once aborted, no subsequent chunk can restore completion. -/
+theorem ambs_abort_sticky (st : AmbsState) (idx : Nat) (hab : st.aborted = true) :
+    (ambsStep st idx).aborted = true ∧ ambsComplete (ambsStep st idx) = false := by
+  simp [ambsStep, ambsComplete, hab]
+
+/-- Theorem 134: Splitting `totalBytes` into `cap`-byte chunks conserves exact total byte count. -/
+theorem ambs_split_conserves_bytes (totalBytes cap : Nat) :
+    (totalBytes / cap) * cap + totalBytes % cap = totalBytes := by
+  have h := Nat.div_add_mod totalBytes cap
+  rw [Nat.mul_comm] at h
+  exact h
+
+/-- Theorem 135: Upper-bound index `lo` in `[1..n]` yields a valid in-bounds lookup slot `lo - 1 < n`. -/
+theorem aot_line_map_sorted_lookup_bounds (lo n : Nat) (hlo : 0 < lo) (hle : lo ≤ n) :
+    lo - 1 < n := by
+  omega
+
+#print axioms ambs_continues_biconditional
+#print axioms ambs_final_chunk_clears_continues
+#print axioms ambs_full_reset_chunk0_only
+#print axioms ambs_seq_monotone_advances_by_one
+#print axioms ambs_complete_iff_all_chunks_received
+#print axioms ambs_abort_sticky
+#print axioms ambs_split_conserves_bytes
+#print axioms aot_line_map_sorted_lookup_bounds
+
 end AlienTouch
