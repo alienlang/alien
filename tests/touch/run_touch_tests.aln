@@ -40,8 +40,9 @@
 (def- pure-touch-modules () -> (list str)
   (list "proto_ids" "ui" "dsl" "layout" "reconcile_wire" "reconcile_dryrun"
         "reconcile_props" "reconcile" "codec" "app" "fe_sexpr" "fe_builtins"
-        "fe" "bc_emit" "aot_c11" "aot_arm64" "mvc" "verify_touch"
-        "dev_server" "offline_sync"))
+        "fe" "bc_emit" "aot_c11" "aot_arm64" "aot_wasm32_enc" "aot_wasm32_opt"
+        "aot_wasm32_eq" "aot_wasm32_link" "aot_wasm32_stubs" "aot_wasm32"
+        "mvc" "verify_touch" "dev_server" "offline_sync"))
 
 ;; Surface complete child diagnostics and normalize each gate to zero or one failure.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)
