@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 151 fns, 15 structs | 56 effectful]
+// [Alien pure view (ts) | 153 fns, 15 structs | 57 effectful]
 // effects: spawn=8
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -80,7 +80,7 @@ import * as qp from "./acr_h3_qpack";
 import * as res from "./result";
 
 export namespace acr_h3 {
-  // export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+  // export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
   /** Encode v with an n-bit prefix; flags supplies the bits above the prefix in the first byte. */
   export function qpackEncodeInt(flags: bigint, n: bigint, v: bigint): string {
@@ -844,12 +844,11 @@ export namespace acr_h3 {
   }
 
   /**
-   * True when a trailer section decodes and is well formed: valid names, no pseudo-headers and no
+   * True when a decoded trailer section is well formed: valid names, no pseudo-headers and no
    * connection-specific fields (RFC 9114 Section 4.1).
    */
   // local
-  function trailersOk(blk: string): boolean {
-    const fs = qpackDecodeFieldSection(blk);
+  function trailersFieldsOk(fs: readonly [string, string][] | null): boolean {
     return (
       (!(fs === null))
         ? (al_truthy(fieldsValid(fs, null)) ? fieldsAllowed(fs, null, null) : null)
@@ -944,6 +943,12 @@ export namespace acr_h3 {
     return 8192n;
   }
 
+  /** Maximum interim 1xx HEADERS frames accepted on one response stream (matches HTTP/1.1). */
+  // local
+  function interimLimit(): bigint {
+    return 8n;
+  }
+
   /** Charge empty DATA and extensions only, after checking for forbidden frame types. */
   // local
   function ignorableFrame(ft: bigint, n: bigint): boolean {
@@ -1005,7 +1010,7 @@ export namespace acr_h3 {
    */
   // local
   /** @caps !e @unique body: !strbuf */
-  function messageLoop(wire: string, off: bigint, left: bigint, response: boolean, decode: ((a0: string) => readonly [string, string][] | null), fs: readonly [string, string][], st: bigint, body: Strbuf, trailers: boolean): H3Parsed {
+  function messageLoop(wire: string, off: bigint, left: bigint, interim: bigint, response: boolean, decode: ((a0: string) => readonly [string, string][] | null), fs: readonly [string, string][], st: bigint, body: Strbuf, trailers: boolean): H3Parsed {
     if ((off === al_len(wire))) {
       return makeH3parsed(0n, fs, st, ((st < 0n) ? "" : strbufToStr(body)));
     } else {
@@ -1024,27 +1029,31 @@ export namespace acr_h3 {
       } else if ((rem < 0n)) {
         return makeH3parsed(0n, null, -1n, "");
       } else if ((st < 0n)) {
-        return messageLoop(wire, end, rem, response, decode, null, -1n, body, null);
+        return messageLoop(wire, end, rem, interim, response, decode, null, -1n, body, null);
       } else if ((ft === 0n)) {
         if (((fs === null) || al_truthy(trailers))) {
-          return messageLoop(wire, end, rem, response, decode, null, -1n, body, null);
+          return messageLoop(wire, end, rem, interim, response, decode, null, -1n, body, null);
         } else if ((n === 0n)) {
-          return messageLoop(wire, end, rem, response, decode, fs, st, body, null);
+          return messageLoop(wire, end, rem, interim, response, decode, fs, st, body, null);
         } else {
-          return messageLoop(wire, end, rem, response, decode, fs, st, strbufPushSliceBang(body, wire, p, end), null);
+          return messageLoop(wire, end, rem, interim, response, decode, fs, st, strbufPushSliceBang(body, wire, p, end), null);
         }
       } else if ((ft === 1n)) {
         if ((fs === null)) {
           const fields = decode(al_sub(wire, p, end));
           const status = messageStatus(fields, response);
-          return messageLoop(wire, end, rem, response, decode, (((status < 0n) || (status === 1n)) ? null : fields), status, body, null);
-        } else if (((!al_truthy(trailers)) && al_truthy(trailersOk(al_sub(wire, p, end))))) {
-          return messageLoop(wire, end, rem, response, decode, fs, st, body, true);
+          if (((status === 1n) && (interim >= interimLimit()))) {
+            return makeH3parsed(0n, null, -1n, "");
+          } else {
+            return messageLoop(wire, end, rem, ((status === 1n) ? al_wrap((interim + 1n)) : interim), response, decode, (((status < 0n) || (status === 1n)) ? null : fields), status, body, null);
+          }
+        } else if (((!al_truthy(trailers)) && al_truthy(trailersFieldsOk(decode(al_sub(wire, p, end)))))) {
+          return messageLoop(wire, end, rem, interim, response, decode, fs, st, body, true);
         } else {
-          return messageLoop(wire, end, rem, response, decode, null, -1n, body, null);
+          return messageLoop(wire, end, rem, interim, response, decode, null, -1n, body, null);
         }
       } else {
-        return messageLoop(wire, end, rem, response, decode, fs, st, body, trailers);
+        return messageLoop(wire, end, rem, interim, response, decode, fs, st, body, trailers);
       }
     }
   }
@@ -1085,12 +1094,18 @@ export namespace acr_h3 {
 
   /** Parse a complete request with static QPACK, or nil on malformed or excessive framing. */
   export function h3ParseRequest(wire: string): H3Request | null {
-    return parsedRequest(messageLoop(wire, 0n, ignorableFrameLimit(), null, qpackDecodeFieldSection, null, 0n, strbufNew(0n), null));
+    return parsedRequest(messageLoop(wire, 0n, ignorableFrameLimit(), 0n, null, qpackDecodeFieldSection, null, 0n, strbufNew(0n), null));
   }
 
   /** Parse a complete response with static QPACK, skipping valid interim responses. */
   export function h3ParseResponse(wire: string, head_2: boolean): H3Response | null {
-    return parsedResponse(messageLoop(wire, 0n, ignorableFrameLimit(), true, qpackDecodeFieldSection, null, 0n, strbufNew(0n), null), head_2);
+    return parsedResponse(messageLoop(wire, 0n, ignorableFrameLimit(), 0n, true, qpackDecodeFieldSection, null, 0n, strbufNew(0n), null), head_2);
+  }
+
+  /** Parse a complete response with a caller-provided QPACK decoder for both headers and trailers. */
+  /** @caps !e */
+  export function h3ParseResponseWith(wire: string, head_2: boolean, decode: ((a0: string) => readonly [string, string][] | null)): H3Response | null {
+    return parsedResponse(messageLoop(wire, 0n, ignorableFrameLimit(), 0n, true, decode, null, 0n, strbufNew(0n), null), head_2);
   }
 
   /**
@@ -1202,7 +1217,8 @@ export namespace acr_h3 {
 
   /**
    * Incremental response scan for the wire/body caps. Negative ft marks start (-1), a framing error (-2),
-   * or an exhausted frame budget (-3). hb holds a split header; left counts available empty/ignorable frame slots.
+   * or an exhausted frame budget (-3). hb holds a split header; left counts ignorable frame slots; hdrs
+   * counts HEADERS frames and phase tracks DATA/trailers (0 before DATA, 1 after DATA, 2 after trailers).
    */
   export interface H3Scan {
     readonly ft: bigint;
@@ -1210,16 +1226,18 @@ export namespace acr_h3 {
     readonly data: bigint;
     readonly hb: string;
     readonly left: bigint;
+    readonly hdrs: bigint;
+    readonly phase: bigint;
   }
 
   /** Advance the response byte counter without per-frame allocations. Only a split header needs copying. */
   // local
-  function scanChunkLoop(s: string, i: bigint, ft: bigint, rem: bigint, n: bigint, hb: string, left: bigint): H3Scan {
+  function scanChunkLoop(s: string, i: bigint, ft: bigint, rem: bigint, n: bigint, hb: string, left: bigint, hdrs: bigint, phase: bigint): H3Scan {
     if (((i >= al_len(s)) || (ft <= -2n))) {
-      return makeH3scan(ft, rem, n, hb, left);
+      return makeH3scan(ft, rem, n, hb, left, hdrs, phase);
     } else if ((rem > 0n)) {
       const k = ((rem < al_wrap((al_len(s) - i))) ? rem : al_wrap((al_len(s) - i)));
-      return scanChunkLoop(s, al_wrap((i + k)), ft, al_wrap((rem - k)), ((ft === 0n) ? al_wrap((n + k)) : n), "", left);
+      return scanChunkLoop(s, al_wrap((i + k)), ft, al_wrap((rem - k)), ((ft === 0n) ? al_wrap((n + k)) : n), "", left, hdrs, phase);
     } else {
       const carry = al_len(hb);
       const start = ((carry === 0n) ? i : 0n);
@@ -1230,18 +1248,21 @@ export namespace acr_h3 {
       const lo = (al_truthy(typeOk) ? al_wrap((start + qw.vlqSizeAt(b, start))) : start);
       const lenOk = (al_truthy(typeOk) ? qw.vlqOk(b, lo, al_len(b)) : null);
       if ((al_truthy(reqForbidden(ty)) || ((!al_truthy(lenOk)) && (al_wrap((al_len(b) - lo)) >= 8n)))) {
-        return makeH3scan(-2n, 0n, n, "", left);
+        return makeH3scan(-2n, 0n, n, "", left, hdrs, phase);
       } else if (al_truthy(lenOk)) {
         const next = al_wrap((lo + qw.vlqSizeAt(b, lo)));
         const size = qw.vlqAt(b, lo);
         const slots = (al_truthy(ignorableFrame(ty, size)) ? al_wrap((left - 1n)) : left);
-        if ((slots < 0n)) {
-          return makeH3scan(-3n, 0n, n, "", 0n);
+        const hdrOver = ((ty === 1n) ? ((phase === 0n) ? al_bool((hdrs >= al_wrap((interimLimit() + 2n)))) : ((phase === 1n) ? null : true)) : (((ty === 0n) && (phase === 0n)) ? al_bool((hdrs > al_wrap((interimLimit() + 1n)))) : null));
+        const nhdrs = ((ty === 1n) ? al_wrap((hdrs + 1n)) : hdrs);
+        const nphase = (((ty === 1n) && (phase === 1n)) ? 2n : (((ty === 0n) && (phase === 0n) && (hdrs > 0n)) ? 1n : phase));
+        if (((slots < 0n) || al_truthy(hdrOver))) {
+          return makeH3scan(-3n, 0n, n, "", 0n, nhdrs, nphase);
         } else {
-          return scanChunkLoop(s, ((carry === 0n) ? next : al_wrap((i + al_wrap((next - carry))))), ty, size, n, "", slots);
+          return scanChunkLoop(s, ((carry === 0n) ? next : al_wrap((i + al_wrap((next - carry))))), ty, size, n, "", slots, nhdrs, nphase);
         }
       } else {
-        return makeH3scan(ft, 0n, n, (hb + al_sub(s, i, al_len(s))), left);
+        return makeH3scan(ft, 0n, n, (hb + al_sub(s, i, al_len(s))), left, hdrs, phase);
       }
     }
   }
@@ -1249,12 +1270,12 @@ export namespace acr_h3 {
   /** Count DATA while receiving, so over-cap responses can be refused before FIN. */
   // local
   function scanChunk(sc: H3Scan, s: string, i: bigint): H3Scan {
-    return scanChunkLoop(s, i, h3scanFt(sc), h3scanRem(sc), h3scanData(sc), h3scanHb(sc), h3scanLeft(sc));
+    return scanChunkLoop(s, i, h3scanFt(sc), h3scanRem(sc), h3scanData(sc), h3scanHb(sc), h3scanLeft(sc), h3scanHdrs(sc), h3scanPhase(sc));
   }
 
   /** Test hook: DATA bytes counted across chunks, -1 for a bad header, or -2 for frame-budget exhaustion. */
   export function h3ScanDataBytes(chunks: readonly string[]): bigint {
-    const sc = scanAll(makeH3scan(-1n, 0n, 0n, "", ignorableFrameLimit()), chunks);
+    const sc = scanAll(makeH3scan(-1n, 0n, 0n, "", ignorableFrameLimit(), 0n, 0n), chunks);
     const ft = h3scanFt(sc);
     if ((ft === -3n)) {
       return -2n;
@@ -1329,7 +1350,7 @@ export namespace acr_h3 {
   }
 
   /**
-   * Outcome of examining the start of a control stream buffer: code 0 means more data is needed, 1
+   * Outcome of examining a frame at off in a control stream buffer: code 0 means more data is needed, 1
    * means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag, peer QPACK cap & blocked),
    * and any code >= 256 is the H3 error to close the connection with.
    */
@@ -1349,13 +1370,13 @@ export namespace acr_h3 {
   }
 
   /**
-   * H3 error for a complete control frame that failed to decode: malformed SETTINGS is
+   * H3 error for a complete control frame at off that failed to decode: malformed SETTINGS is
    * H3_SETTINGS_ERROR, other malformed known frames H3_FRAME_ERROR and reserved HTTP/2 or
    * PUSH_PROMISE types H3_FRAME_UNEXPECTED, all preceded by the SETTINGS-first rule.
    */
   // local
-  function badCtlCode(buf: string, got: boolean): bigint {
-    const t1 = q.quicVlqDecode(buf, 0n);
+  function badCtlCode(buf: string, off: bigint, got: boolean): bigint {
+    const t1 = q.quicVlqDecode(buf, off);
     const ft = ((t1 === null) ? -1n : head(t1));
     if ((ft === 4n)) {
       if (al_truthy(got)) {
@@ -1372,30 +1393,30 @@ export namespace acr_h3 {
     }
   }
 
-  /** Declared payload length of the frame at the start of buf, or -1 while its header is incomplete. */
+  /** Declared payload length of the frame at off in buf, or -1 while its header is incomplete. */
   // local
-  function declaredLen(buf: string): bigint {
-    return withVlqPair(t1(l1), buf, 0n, ((l1 === null) ? -1n : head(l1)));
+  function declaredLen(buf: string, off: bigint): bigint {
+    return withVlqPair(t1(l1), buf, off, ((l1 === null) ? -1n : head(l1)));
   }
 
-  /** Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf. */
+  /** Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2, 9) to the frame at off in buf. */
   // local
-  function controlNext(buf: string, got: boolean, client: boolean, last: bigint): H3CtlStep {
-    const st = frameStatus(buf, 0n);
+  function controlNext(buf: string, off: bigint, got: boolean, client: boolean, last: bigint): H3CtlStep {
+    const st = frameStatus(buf, off);
     if ((st < 0n)) {
       return makeH3ctlstep(262n, 0n, -1n, null, 0n, 0n);
-    } else if ((declaredLen(buf) > ctlBufMax())) {
+    } else if ((declaredLen(buf, off) > ctlBufMax())) {
       return makeH3ctlstep(263n, 0n, -1n, null, 0n, 0n);
     } else if ((st === 0n)) {
-      if ((al_len(buf) > al_wrap((ctlBufMax() + 16n)))) {
+      if ((al_wrap((al_len(buf) - off)) > al_wrap((ctlBufMax() + 16n)))) {
         return makeH3ctlstep(263n, 0n, -1n, null, 0n, 0n);
       } else {
         return makeH3ctlstep(0n, 0n, -1n, null, 0n, 0n);
       }
     } else {
-      const r = frameAt(buf, 0n);
+      const r = frameAt(buf, off);
       if ((r === null)) {
-        return makeH3ctlstep(badCtlCode(buf, got), 0n, -1n, null, 0n, 0n);
+        return makeH3ctlstep(badCtlCode(buf, off, got), 0n, -1n, null, 0n, 0n);
       } else {
         const nx = tail(r);
         const __xar_m = head(r);
@@ -1445,12 +1466,12 @@ export namespace acr_h3 {
     }
   }
 
-  /** Fold control-next over a whole buffer, returning the first H3 error code or 0. */
+  /** Fold control-next over buf by offset (zero per-frame copies), returning the first H3 error code or 0. */
   // local
-  function ctlCheck(buf: string, got: boolean, client: boolean, last: bigint): bigint {
-    const s = controlNext(buf, got, client, last);
+  function ctlCheck(buf: string, off: bigint, got: boolean, client: boolean, last: bigint): bigint {
+    const s = controlNext(buf, off, got, client, last);
     if ((h3ctlstepCode(s) === 1n)) {
-      return ctlCheck(al_sub(buf, h3ctlstepNext(s), al_len(buf)), (al_truthy(got) ? got : h3ctlstepSettings(s)), client, ((h3ctlstepGoaway(s) >= 0n) ? h3ctlstepGoaway(s) : last));
+      return ctlCheck(buf, h3ctlstepNext(s), (al_truthy(got) ? got : h3ctlstepSettings(s)), client, ((h3ctlstepGoaway(s) >= 0n) ? h3ctlstepGoaway(s) : last));
     } else {
       return h3ctlstepCode(s);
     }
@@ -1461,12 +1482,12 @@ export namespace acr_h3 {
    * (after the stream type); returns the H3 error code the connection would close with, or 0.
    */
   export function h3ControlCheck(buf: string): bigint {
-    return ctlCheck(buf, null, null, -1n);
+    return ctlCheck(buf, 0n, null, null, -1n);
   }
 
   /** Test hook: the control stream rules a client applies to a server's control stream bytes. */
   export function h3ControlCheckClient(buf: string): bigint {
-    return ctlCheck(buf, null, true, -1n);
+    return ctlCheck(buf, 0n, null, true, -1n);
   }
 
   /**
@@ -1504,13 +1525,13 @@ export namespace acr_h3 {
   }
 
   /**
-   * Read and act on a peer control stream: SETTINGS first, GOAWAY reported to owner; violations close
-   * the connection with the H3 error from control-next, and the stream ending closes it with 260.
+   * Read and act on a peer control stream: SETTINGS first, GOAWAY reported to owner; walks buf by offset
+   * and slices at most once per receive. Violations close with the H3 error; stream EOF closes with 260.
    */
   // local
   /** @caps (!io !actors) */
-  function controlLoop(c: q.Quicconn, sid: bigint, buf: string, gotSettings: boolean, owner: Pid<H3Ctl>, client: boolean, last: bigint): string {
-    const s = controlNext(buf, gotSettings, client, last);
+  function controlLoop(c: q.Quicconn, sid: bigint, buf: string, off: bigint, gotSettings: boolean, owner: Pid<H3Ctl>, client: boolean, last: bigint): string {
+    const s = controlNext(buf, off, gotSettings, client, last);
     const code = h3ctlstepCode(s);
     if ((code >= 256n)) {
       q.quicClose(c, code, "control stream error");
@@ -1522,15 +1543,16 @@ export namespace acr_h3 {
       if ((h3ctlstepGoaway(s) >= 0n)) {
         send(owner, H3GoawaySeen(h3ctlstepGoaway(s)));
       }
-      return controlLoop(c, sid, al_sub(buf, h3ctlstepNext(s), al_len(buf)), (al_truthy(gotSettings) ? gotSettings : h3ctlstepSettings(s)), owner, client, ((h3ctlstepGoaway(s) >= 0n) ? h3ctlstepGoaway(s) : last));
+      return controlLoop(c, sid, buf, h3ctlstepNext(s), (al_truthy(gotSettings) ? gotSettings : h3ctlstepSettings(s)), owner, client, ((h3ctlstepGoaway(s) >= 0n) ? h3ctlstepGoaway(s) : last));
     } else {
+      const rem = ((off === 0n) ? buf : ((off >= al_len(buf)) ? "" : al_sub(buf, off, al_len(buf))));
       const r = q.quicStreamRecv(c, sid, 30000n);
       if ((r === null)) {
         return criticalClosed(c);
       } else if (al_truthy(tail(r))) {
         return criticalClosed(c);
       } else {
-        return controlLoop(c, sid, (buf + head(r)), gotSettings, owner, client, last);
+        return controlLoop(c, sid, ((al_len(rem) === 0n) ? head(r) : (rem + head(r))), 0n, gotSettings, owner, client, last);
       }
     }
   }
@@ -1615,7 +1637,7 @@ export namespace acr_h3 {
         q.quicClose(c, code, "unidirectional stream not allowed");
         return sym("error");
       } else if ((head(ty) === 0n)) {
-        return controlLoop(c, sid, rest, null, owner, client, -1n);
+        return controlLoop(c, sid, rest, 0n, null, owner, client, -1n);
       } else if ((head(ty) === 2n)) {
         return qpackUniLoop(c, sid, owner, true, rest);
       } else {
@@ -2082,7 +2104,7 @@ export namespace acr_h3 {
   // local
   /** @caps (!io !actors) */
   function parseMessageOpt(wire: string, sid: bigint, owner: Pid<H3Ctl>, response: boolean, qpackOn: boolean): H3Parsed {
-    return messageLoop(wire, 0n, ignorableFrameLimit(), response, ((blk: string) => {
+    return messageLoop(wire, 0n, ignorableFrameLimit(), 0n, response, ((blk: string) => {
       if (al_truthy(qpackOn)) {
         return qpackRpcDec(owner, sid, blk);
       } else {
@@ -3205,7 +3227,7 @@ export namespace acr_h3 {
         : append(base, userHeaders(lowerHeaders(headers, null), null), tail_2)
     );
     const deadline = al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n))));
-    const sc0 = makeH3scan(-1n, 0n, 0n, "", ignorableFrameLimit());
+    const sc0 = makeH3scan(-1n, 0n, 0n, "", ignorableFrameLimit(), 0n, 0n);
     if ((!al_truthy(qon))) {
       const wire = h3EncodeFrames(cons(H3Headers(qpackEncodeFieldSection(fields)), dataFrames(body, 0n, null)));
       const r0 = q.quicStreamRpc(c, wire, tmo);

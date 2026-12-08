@@ -3019,6 +3019,8 @@ template <typename V = AlVal>
       case int64_t{67}:
       case int64_t{138}:
       case int64_t{207}:
+      case int64_t{235}:
+      case int64_t{236}:
       {
         if ((alen == int64_t{2}) && xav_reg_ok_p(xav_i1(ins))) {
           return nullptr;
@@ -3046,6 +3048,15 @@ template <typename V = AlVal>
       case int64_t{103}:
       case int64_t{104}:
       case int64_t{105}:
+      case int64_t{227}:
+      case int64_t{228}:
+      case int64_t{229}:
+      case int64_t{230}:
+      case int64_t{231}:
+      case int64_t{232}:
+      case int64_t{233}:
+      case int64_t{234}:
+      case int64_t{237}:
       {
         if (alen == int64_t{1}) {
           return nullptr;

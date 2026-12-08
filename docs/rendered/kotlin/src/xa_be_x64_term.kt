@@ -3916,8 +3916,8 @@ fun xaBeX64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
             !numberp(op) -> {
                 return Pair("non-integer opcode at #" + idx.toString(), errs)
             }
-            (op < 0L || op > 226L || op == 146L || op == 147L || op == 149L || op == 182L) -> {
-                return Pair("opcode out of range 0..226 at #" + idx.toString(), errs)
+            (op < 0L || op > 237L || op == 146L || op == 147L || op == 149L || op == 182L) -> {
+                return Pair("opcode out of range 0..237 at #" + idx.toString(), errs)
             }
             op == 191L -> {
                 if (ins.second == null ||
@@ -4151,6 +4151,20 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
                 return errs
             } else {
                 return Pair("invalid reg operand at #" + idx.toString(), errs)
+            }
+        }
+        (op == 235L || op == 236L) -> {
+            if (xaProperListP(ins) != null && xaListLen(ins) == 2L && xaBeX64ChkRegP(nth(1L, ins)) != null) {
+                return errs
+            } else {
+                return Pair("invalid rdrand/rdseed operand at #" + idx.toString(), errs)
+            }
+        }
+        ((op >= 227L && op <= 234L) || op == 237L) -> {
+            if (xaProperListP(ins) != null && xaListLen(ins) == 1L) {
+                return errs
+            } else {
+                return Pair("unexpected operand on 0-arg ISA op at #" + idx.toString(), errs)
             }
         }
         (op >= 215L && op <= 226L) -> {

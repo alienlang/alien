@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 155 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2478,10 +2478,14 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
 /// Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
-/// offset only needs to test `base & mask`.
+/// offset only needs to test `base & mask`. 1-byte MMIO needs no alignment check.
 [[nodiscard]] AlVal xa_air_rt_s_mmio_checked(auto w, auto mode, auto len, auto base, auto idx, auto val, auto st) {
   const auto mask = [&]() -> AlVal {
-    if (w == int64_t{4}) {
+    if (w == int64_t{1}) {
+      return int64_t{0};
+    } else if (w == int64_t{2}) {
+      return int64_t{1};
+    } else if (w == int64_t{4}) {
       return int64_t{3};
     } else if (w == int64_t{8}) {
       return int64_t{7};
@@ -2496,42 +2500,98 @@ inline std::string al_string_downcase(std::string s) {
       return true;
     }
   }();
-  const auto idx_al = (al_eq(xa_air_v_op_tag(idx), al_sym("imm-i")) &&
-    (al_mod(xa_air_v_op_arg1(idx), w) == int64_t{0}));
-  const auto low = [&]() -> AlVal {
-    if (al_truthy(idx_al)) {
-      return xa_air_rt_emit1(
-        "ma_",
-        "i64",
-        "l.and",
-        al_list(base, al_list(al_sym("imm-i"), mask)),
-        st
-      );
+  const auto vmax = [&]() -> AlVal {
+    if (w == int64_t{1}) {
+      return int64_t{255};
+    } else if (w == int64_t{2}) {
+      return int64_t{65535};
+    } else if (w == int64_t{4}) {
+      return int64_t{4294967295LL};
     } else {
-      const auto bits = xa_air_rt_emit1("mo_", "i64", "l.or", al_list(base, idx), st);
-      return xa_air_rt_emit1(
-        "ma_",
-        "i64",
-        "l.and",
-        al_list(al_head(al_head(bits)), al_list(al_sym("imm-i"), mask)),
-        al_tail(bits)
-      );
+      return int64_t{-1};
     }
   }();
-  const auto checks = al_cons(al_list("l.ne", al_head(al_head(low)), al_list(al_sym("imm-i"), int64_t{0})), xa_air_rt_s_idx_specs(mode, len, idx, w));
-  const auto checks_2 = [&]() -> AlVal {
+  const auto bchecks = xa_air_rt_s_idx_specs(mode, len, idx, w);
+  const auto vchecks = [&]() -> AlVal {
     if (al_truthy(val) &&
-      (w == int64_t{4}) &&
-      (!(al_truthy(xa_air_rt_s_imm_fits_p(val, int64_t{4294967295LL}))))) {
-      return xa_append_fast(
-        checks,
-        al_list(al_list("l.ugt", val, al_list(al_sym("imm-i"), int64_t{4294967295LL})))
-      );
+      (vmax >= int64_t{0}) &&
+      (!(al_truthy(xa_air_rt_s_imm_fits_p(val, vmax))))) {
+      return xa_append_fast(bchecks, al_list(al_list("l.ugt", val, al_list(al_sym("imm-i"), vmax))));
     } else {
-      return checks;
+      return bchecks;
     }
   }();
-  return xa_air_rt_s_guarded(checks_2, al_tail(low));
+  if (mask == int64_t{0}) {
+    if (al_is_null(vchecks)) {
+      return st;
+    } else {
+      return xa_air_rt_s_guarded(vchecks, st);
+    }
+  } else {
+    const auto idx_al = (al_eq(xa_air_v_op_tag(idx), al_sym("imm-i")) &&
+      (al_mod(xa_air_v_op_arg1(idx), w) == int64_t{0}));
+    const auto low = [&]() -> AlVal {
+      if (al_truthy(idx_al)) {
+        return xa_air_rt_emit1(
+          "ma_",
+          "i64",
+          "l.and",
+          al_list(base, al_list(al_sym("imm-i"), mask)),
+          st
+        );
+      } else {
+        const auto bits = xa_air_rt_emit1("mo_", "i64", "l.or", al_list(base, idx), st);
+        return xa_air_rt_emit1(
+          "ma_",
+          "i64",
+          "l.and",
+          al_list(al_head(al_head(bits)), al_list(al_sym("imm-i"), mask)),
+          al_tail(bits)
+        );
+      }
+    }();
+    return xa_air_rt_s_guarded(
+      al_cons(al_list("l.ne", al_head(al_head(low)), al_list(al_sym("imm-i"), int64_t{0})), vchecks),
+      al_tail(low)
+    );
+  }
+}
+
+/// Verifies target architecture compatibility for an `l.isa` intrinsic and returns its attribute list.
+// local
+[[nodiscard]] AlVal xa_air_rt_isa_attrs(auto kind, auto sysreg, auto st) {
+  const auto info = xa_air_isa_info(kind);
+  [[maybe_unused]] const auto _ok = [&]() -> AlVal {
+    if (al_is_null(info)) {
+      throw std::runtime_error(al_str(al_cat("xa-air-rt: unknown ISA intrinsic ", kind)));
+    } else {
+      return true;
+    }
+  }();
+  const auto arch = al_nth(int64_t{0}, info);
+  const auto chain = xa_air_rt_target_chain(xa_air_rt_st_target(st));
+  [[maybe_unused]] const auto _tgt = [&]() -> AlVal {
+    if (al_equal(arch, "x64")) {
+      if (al_truthy(xa_air_rt_in_list_p("x86-64", chain))) {
+        return true;
+      } else {
+        throw std::runtime_error(al_str(al_cat("Alien-S: x86-64 ISA intrinsic ", kind, " is not supported on this target")));
+      }
+    } else if (al_equal(arch, "a64")) {
+      if (al_truthy(xa_air_rt_in_list_p("aarch64", chain))) {
+        return true;
+      } else {
+        throw std::runtime_error(al_str(al_cat("Alien-S: AArch64 ISA intrinsic ", kind, " is not supported on this target")));
+      }
+    } else {
+      throw std::runtime_error(al_str(al_cat("Alien-S: unsupported ISA arch for ", kind)));
+    }
+  }();
+  if (al_is_null(sysreg)) {
+    return al_list(al_list("isa", kind));
+  } else {
+    return al_list(al_list("isa", kind), al_list("sysreg", sysreg));
+  }
 }
 
 /// Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
@@ -2787,6 +2847,29 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
+/// Emits a volatile load after rejecting wasm32 targets.
+// local
+[[nodiscard]] AlVal xa_air_rt_emit_load_vol(auto mty, auto vals, auto st) {
+  [[maybe_unused]] const auto _chk = [&]() -> AlVal {
+    if (al_truthy(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))) {
+      throw std::runtime_error(al_str("Alien-S: MMIO is not supported on wasm32"));
+    } else {
+      return true;
+    }
+  }();
+  return xa_air_rt_emit1(
+    "lv_",
+    mty,
+    "l.load.vol",
+    al_list(
+      al_list(al_sym("imm-type"), mty),
+      al_head(al_nth(int64_t{0}, vals)),
+      al_head(al_nth(int64_t{1}, vals))
+    ),
+    st
+  );
+}
+
 /// Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 [[nodiscard]] AlVal xa_air_rt_finish_expr_call(auto kind, auto extra, auto vals, auto st) {
   if (al_equal(kind, al_sym("unop"))) {
@@ -2950,15 +3033,14 @@ inline std::string al_string_downcase(std::string s) {
       st
     );
   } else if (al_equal(kind, al_sym("load-vol"))) {
-    return xa_air_rt_emit1(
-      "lv_",
+    return xa_air_rt_emit_load_vol(extra, vals, st);
+  } else if (al_equal(kind, al_sym("isa-expr"))) {
+    return xa_air_rt_emit1_attrs(
+      "is_",
+      "i64",
+      "l.isa",
+      xa_air_rt_collect_ops(vals, nullptr),
       extra,
-      "l.load.vol",
-      al_list(
-        al_list(al_sym("imm-type"), extra),
-        al_head(al_nth(int64_t{0}, vals)),
-        al_head(al_nth(int64_t{1}, vals))
-      ),
       st
     );
   } else if (al_equal(kind, al_sym("xadd"))) {
@@ -3310,6 +3392,8 @@ inline std::string al_string_downcase(std::string s) {
     return xa_air_rt_emit0("l.memset", xa_air_rt_collect_ops(vals, nullptr), st);
   } else if (al_equal(kind, al_sym("icache-flush"))) {
     return xa_air_rt_emit0("l.icache.flush", xa_air_rt_collect_ops(vals, nullptr), st);
+  } else if (al_equal(kind, al_sym("isa-void"))) {
+    return xa_air_rt_emit0_attrs("l.isa", xa_air_rt_collect_ops(vals, nullptr), extra, st);
   } else if (al_equal(kind, al_sym("let-mv"))) {
     const auto bs = al_nth(int64_t{0}, extra);
     const auto aop = al_nth(int64_t{1}, extra);
@@ -4625,6 +4709,13 @@ inline std::string al_string_downcase(std::string s) {
       kstk,
       st
     );
+  } else if (al_equal(hd, "isa")) {
+    const auto kind = al_nth(int64_t{1}, form);
+    const auto has_sr = al_equal(kind, "a64-mrs");
+    const auto sr = al_if(al_truthy(has_sr), [&]() { return al_nth(int64_t{2}, form); }, [&]() { return nullptr; });
+    const auto aforms = al_if(al_truthy(has_sr), [&]() { return al_tail(al_tail(al_tail(form))); }, [&]() { return al_tail(al_tail(form)); });
+    const auto attrs = xa_air_rt_isa_attrs(kind, sr, st);
+    return xa_air_rt_eval_args(al_sym("isa-expr"), attrs, aforms, nullptr, kstk, st);
   } else if (al_equal(hd, "xadd")) {
     const auto mty = xa_air_rt_parse_ty(al_nth(int64_t{1}, form));
     return xa_air_rt_eval_args(
@@ -4970,6 +5061,17 @@ inline std::string al_string_downcase(std::string s) {
         );
       } else if (al_equal(ehd, "call-clo")) {
         return xa_air_rt_eval_args(al_sym("let-mv-clo"), al_list(bs), al_tail(expr), true, kstk1, st);
+      } else if (al_equal(ehd, "isa")) {
+        const auto kind = al_nth(int64_t{1}, expr);
+        const auto attrs = xa_air_rt_isa_attrs(kind, nullptr, st);
+        return xa_air_rt_eval_args(
+          al_sym("let-mv"),
+          al_list(bs, "l.isa", nullptr, attrs),
+          al_tail(al_tail(expr)),
+          true,
+          kstk1,
+          st
+        );
       } else {
         throw std::runtime_error(al_str(al_cat("xa-air-rt: unsupported let-mv expr ", al_if(al_is_str(ehd), [&]() { return ehd; }, [&]() { return al_format_sexp(expr); }))));
       }
@@ -5307,6 +5409,13 @@ inline std::string al_string_downcase(std::string s) {
     );
   } else if (al_equal(hd, "spin-hint")) {
     return xa_air_rt_apply_k_unit(kstk, xa_air_rt_emit0("l.spin-hint", nullptr, st));
+  } else if (al_equal(hd, "isa-void")) {
+    const auto kind = al_nth(int64_t{1}, form);
+    const auto has_sr = al_equal(kind, "a64-msr");
+    const auto sr = al_if(al_truthy(has_sr), [&]() { return al_nth(int64_t{2}, form); }, [&]() { return nullptr; });
+    const auto aforms = al_if(al_truthy(has_sr), [&]() { return al_tail(al_tail(al_tail(form))); }, [&]() { return al_tail(al_tail(form)); });
+    const auto attrs = xa_air_rt_isa_attrs(kind, sr, st);
+    return xa_air_rt_eval_args(al_sym("isa-void"), attrs, aforms, true, kstk, st);
   } else if (al_equal(hd, "storex")) {
     const auto mty = xa_air_rt_parse_ty(al_nth(int64_t{1}, form));
     const auto sc = al_nth(int64_t{4}, form);

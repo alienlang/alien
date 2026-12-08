@@ -1543,6 +1543,7 @@ fun xavAirOpRows(): List<Any?> {
         listOf("l.hl.set", 1L, 1L, true),
         listOf("l.i64.to.ptr", 1L, 1L, true),
         listOf("l.icache.flush", 2L, 2L, true),
+        listOf("l.isa", 0L, 4L, true),
         listOf("l.le", 2L, 2L, null),
         listOf("l.lt", 2L, 2L, null),
         listOf("l.load", 3L, 3L, null),

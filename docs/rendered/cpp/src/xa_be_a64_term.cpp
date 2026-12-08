@@ -5019,15 +5019,24 @@ inline std::string al_string_downcase(std::string s) {
     } else {
       return al_cons(al_cat("invalid adr-str-x operand at #", al_str(idx)), errs);
     }
-  } else if (al_equal(xar_case_k, al_sym("br")) || al_equal(xar_case_k, al_sym("blr")) || al_equal(xar_case_k, al_sym("msr-tpidr")) || al_equal(xar_case_k, al_sym("mrs-tpidr")) || al_equal(xar_case_k, al_sym("mrs-cntvct")) || al_equal(xar_case_k, al_sym("dc-cvau")) || al_equal(xar_case_k, al_sym("ic-ivau")) || al_equal(xar_case_k, al_sym("mrs-ctr-el0"))) {
+  } else if (al_equal(xar_case_k, al_sym("br")) || al_equal(xar_case_k, al_sym("blr")) || al_equal(xar_case_k, al_sym("msr-tpidr")) || al_equal(xar_case_k, al_sym("mrs-tpidr")) || al_equal(xar_case_k, al_sym("mrs-cntvct")) || al_equal(xar_case_k, al_sym("dc-cvau")) || al_equal(xar_case_k, al_sym("dc-cvac")) || al_equal(xar_case_k, al_sym("dc-civac")) || al_equal(xar_case_k, al_sym("dc-ivac")) || al_equal(xar_case_k, al_sym("ic-ivau")) || al_equal(xar_case_k, al_sym("mrs-ctr-el0"))) {
     if (al_truthy(xa_be_a64_chk_reg31_p(al_nth(int64_t{1}, ins)))) {
       return errs;
     } else {
       return al_cons(al_cat("invalid single-reg operand at #", al_str(idx)), errs);
     }
-  } else if (al_equal(xar_case_k, al_sym("ret")) || al_equal(xar_case_k, al_sym("nop")) || al_equal(xar_case_k, al_sym("align8")) || al_equal(xar_case_k, al_sym("align16")) || al_equal(xar_case_k, al_sym("align32")) || al_equal(xar_case_k, al_sym("dmb-oshld")) || al_equal(xar_case_k, al_sym("dmb-osh")) || al_equal(xar_case_k, al_sym("dmb-ishld")) || al_equal(xar_case_k, al_sym("dmb-ish")) || al_equal(xar_case_k, al_sym("dsb-ish")) || al_equal(xar_case_k, al_sym("dsb-sy")) || al_equal(xar_case_k, al_sym("isb")) || al_equal(xar_case_k, al_sym("yield")) || al_equal(xar_case_k, al_sym("clrex"))) {
+  } else if (al_equal(xar_case_k, al_sym("mrs-sysreg")) || al_equal(xar_case_k, al_sym("msr-sysreg"))) {
+    if (al_truthy(xa_be_a64_chk_reg31_p(al_nth(int64_t{1}, ins))) &&
+      al_truthy(xa_be_a64_chk_fx_p(al_nth(int64_t{2}, ins))) &&
+      (al_nth(int64_t{2}, ins) >= int64_t{0}) &&
+      (al_nth(int64_t{2}, ins) <= int64_t{32767})) {
+      return errs;
+    } else {
+      return al_cons(al_cat("invalid sysreg operand at #", al_str(idx)), errs);
+    }
+  } else if (al_equal(xar_case_k, al_sym("ret")) || al_equal(xar_case_k, al_sym("nop")) || al_equal(xar_case_k, al_sym("align8")) || al_equal(xar_case_k, al_sym("align16")) || al_equal(xar_case_k, al_sym("align32")) || al_equal(xar_case_k, al_sym("dmb-oshld")) || al_equal(xar_case_k, al_sym("dmb-osh")) || al_equal(xar_case_k, al_sym("dmb-ishld")) || al_equal(xar_case_k, al_sym("dmb-ish")) || al_equal(xar_case_k, al_sym("dsb-ish")) || al_equal(xar_case_k, al_sym("dsb-ishst")) || al_equal(xar_case_k, al_sym("dsb-sy")) || al_equal(xar_case_k, al_sym("isb")) || al_equal(xar_case_k, al_sym("wfi")) || al_equal(xar_case_k, al_sym("yield")) || al_equal(xar_case_k, al_sym("clrex"))) {
     return errs;
-  } else if (al_equal(xar_case_k, al_sym("svc")) || al_equal(xar_case_k, al_sym("brk"))) {
+  } else if (al_equal(xar_case_k, al_sym("svc")) || al_equal(xar_case_k, al_sym("hvc")) || al_equal(xar_case_k, al_sym("smc")) || al_equal(xar_case_k, al_sym("brk"))) {
     if (al_truthy(xa_be_a64_chk_fx_p(al_nth(int64_t{1}, ins))) &&
       (al_nth(int64_t{1}, ins) >= int64_t{0}) &&
       (al_nth(int64_t{1}, ins) <= int64_t{65535})) {

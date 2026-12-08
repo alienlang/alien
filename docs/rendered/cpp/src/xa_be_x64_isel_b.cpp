@@ -4563,6 +4563,8 @@ inline std::string al_string_downcase(std::string s) {
             );
           } else if (al_equal(opstr, "l.icache.flush")) {
             return st;
+          } else if (al_equal(opstr, "l.isa")) {
+            return xa_be_x64_lower_isa(ins, dsts, args, loc_map, vmap, fr, data_map, st);
           } else {
             throw std::runtime_error(al_str(al_cat("Unsupported AIR-L instruction in xa_be_x64: ", opstr)));
           }

@@ -638,7 +638,7 @@ fun xaBeX64RcsCheck(xs: Any?, csOffM: Any?, hasCall: Any?): Any? {
         val ins = xs.first
         val op = ins.first
         when (op) {
-            53L, 60L, 103L, 104L -> {
+            53L, 60L, 103L, 104L, 227L, 228L, 229L, 230L, 231L, 232L, 233L, 234L, 235L, 236L, 237L -> {
                 return Pair(null, null)
             }
             9L, 59L -> {

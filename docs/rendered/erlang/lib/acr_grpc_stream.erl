@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 112 fns, 21 structs | 67 effectful]
+% [Alien pure view (erlang) | 115 fns, 21 structs | 67 effectful]
 % effects: spawn=4
 -module(acr_grpc_stream).
--export([grpc_status_name_impl/1, grpc_code_impl/1, gs_decode_frame_impl/1, gs_write_loop_impl/4, tls_opts_ok_impl/3, gs_hs_ms_impl/2, grpc_msgs_bytes/2, mq_empty/0, mq_empty_p/1, mq_push_one/2, mq_push_list/2, mq_pop/1, mq_peek/1, mq_to_list/1, mq_pressure_bytes/1, mq_max_queued_msgs/0, grpc_input_empty/0, grpc_input_pending_p/1, grpc_feed_frames/4, grpc_h2_tls_transport/1, grpc_tls_link/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_call_raw_impl/5, grpc_connect_impl/2, grpc_connect_tls_impl/4, grpc_call_stream_impl/6, grpc_call_impl/6, grpc_rekey_impl/2, grpc_close_impl/1, grpc_stream_connect_opts/4, grpc_stream_connect/2, grpc_stream_connect_tls_opts/6, grpc_stream_connect_tls/4, grpc_open_bidi/5, grpc_open_client_stream/5, grpc_client_send/2, grpc_client_close_send/1, grpc_client_recv_timeout/2, grpc_client_recv/1, grpc_client_cancel/1, grpc_client_finish/1, grpc_stream_rekey/2, grpc_stream_close/1, gs_tls_accept_loop/5, gs_tcp_accept_loop/2]).
+-export([grpc_status_name_impl/1, grpc_code_impl/1, gs_decode_frame_impl/1, gs_write_loop_impl/4, tls_opts_ok_impl/3, gs_hs_ms_impl/2, grpc_msgs_bytes/2, mq_empty/0, mq_empty_p/1, mq_push_one/2, mq_push_list/2, mq_pop/1, mq_peek/1, mq_to_list/1, mq_pressure_bytes/1, mq_max_queued_msgs/0, grpc_max_conn_buf/0, grpc_in_buffered/2, grpc_buf_sub/2, grpc_input_empty/0, grpc_input_pending_p/1, grpc_feed_frames/4, grpc_h2_tls_transport/1, grpc_tls_link/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_call_raw_impl/5, grpc_connect_impl/2, grpc_connect_tls_impl/4, grpc_call_stream_impl/6, grpc_call_impl/6, grpc_rekey_impl/2, grpc_close_impl/1, grpc_stream_connect_opts/4, grpc_stream_connect/2, grpc_stream_connect_tls_opts/6, grpc_stream_connect_tls/4, grpc_open_bidi/5, grpc_open_client_stream/5, grpc_client_send/2, grpc_client_close_send/1, grpc_client_recv_timeout/2, grpc_client_recv/1, grpc_client_cancel/1, grpc_client_finish/1, grpc_stream_rekey/2, grpc_stream_close/1, gs_tls_accept_loop/5, gs_tcp_accept_loop/2]).
 -export_type([gshs/0]).
 
 %% An established TLS 1.3 ALPN h2 link: actor-backed H2 transport, writer control handle,
@@ -380,6 +380,25 @@ mq_pressure_bytes(Q) ->
 % -spec mq_max_queued_msgs() -> integer().
 mq_max_queued_msgs() ->
     4096.
+
+%% Per-connection buffered request-body byte cap across all open server streams (16 MiB, matching acr_h2).
+% -spec grpc_max_conn_buf() -> integer().
+grpc_max_conn_buf() ->
+    16777216.
+
+%% Total unread request bytes held in a streaming input buffer and its decoded message queue.
+% -spec grpc_in_buffered(grpcinput(), msgqueue()) -> integer().
+grpc_in_buffered(Buf, Mq) ->
+    al_wrap((al_wrap((al_len(grpcinput_prefix(Buf)) + grpcinput_buffered(Buf))) + msgqueue_bytes(Mq))).
+
+%% Subtract released bytes from a connection buffer counter, clamping at zero.
+% -spec grpc_buf_sub(integer(), integer()) -> integer().
+grpc_buf_sub(Cur, Delta) ->
+    N = al_wrap((Cur - Delta)),
+    case (N > 0) of
+        true -> N;
+        false -> 0
+    end.
 
 %% Start at a message boundary with no retained bytes.
 % -spec grpc_input_empty() -> grpcinput().
@@ -1823,7 +1842,10 @@ gc_on_frame(St, Frame) ->
                             true -> 1;
                             false -> case (Ecode =:= 7) of
                                 true -> 14;
-                                false -> 13
+                                false -> case (Ecode =:= 11) of
+                                    true -> 8;
+                                    false -> 13
+                                end
                             end
                         end,
                         ("stream reset (HTTP/2 error " ++ al_str(Ecode) ++ ")"),

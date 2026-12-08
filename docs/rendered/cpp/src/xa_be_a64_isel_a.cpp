@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 128 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5724,5 +5724,275 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto cs = al_if((ob > int64_t{0}), [&]() { return xa_be_a64_t2_scan_calls(ir_list, int64_t{0}, nullptr, nullptr); }, [&]() { return nullptr; });
   const auto afn_sec = al_cat("(air-fn ", al_cat(xa_ir_sexp_esc(xa_air_fn_name(afn)), ") "));
   return al_cat(afn_sec, xa_be_t2_fmt_section(afn, tgt, ob, ec, cs));
+}
+
+/// Resolves the `i`-th destination `xloc` of a multi-dst AArch64 `l.isa` instruction.
+// local
+[[nodiscard]] AlVal xa_be_a64_isa_dst_xloc(auto dsts, auto i, auto loc_map, auto vmap, auto fr) {
+  return xa_be_a64_vreg_loc(xa_air_v_dst_name(al_nth(i, dsts)), loc_map, vmap, fr);
+}
+
+/// Lowers AArch64 `hvc #0` / `smc #0` (SMCCC `x0..x3` -> `x0..x3`) using frame temp slots to avoid overlaps.
+// local
+[[nodiscard]] AlVal xa_be_a64_lower_isa_smccc(auto op, auto dsts, auto args, auto loc_map, auto vmap, auto fr, auto data_map, auto st) {
+  const auto d0 = xa_be_a64_isa_dst_xloc(dsts, int64_t{0}, loc_map, vmap, fr);
+  const auto d1 = xa_be_a64_isa_dst_xloc(dsts, int64_t{1}, loc_map, vmap, fr);
+  const auto d2 = xa_be_a64_isa_dst_xloc(dsts, int64_t{2}, loc_map, vmap, fr);
+  const auto d3 = xa_be_a64_isa_dst_xloc(dsts, int64_t{3}, loc_map, vmap, fr);
+  const auto t0 = xa_be_a64_fr_tmp0(fr);
+  const auto t1 = xa_be_a64_fr_tmp1(fr);
+  const auto t2 = xa_be_a64_fr_tmp2(fr);
+  const auto t3 = xa_be_a64_fr_tmp3(fr);
+  [[maybe_unused]] const auto _x_th_1 = st;
+  [[maybe_unused]] const auto _x_th_2 = xa_be_a64_load_op_gpr(
+    al_nth(int64_t{0}, args),
+    int64_t{16},
+    loc_map,
+    vmap,
+    fr,
+    nullptr,
+    data_map,
+    _x_th_1
+  );
+  [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit_store_off(
+    al_sym("x"),
+    int64_t{16},
+    int64_t{29},
+    t0,
+    int64_t{17},
+    _x_th_2
+  );
+  [[maybe_unused]] const auto _x_th_4 = xa_be_a64_load_op_gpr(
+    al_nth(int64_t{1}, args),
+    int64_t{16},
+    loc_map,
+    vmap,
+    fr,
+    nullptr,
+    data_map,
+    _x_th_3
+  );
+  [[maybe_unused]] const auto _x_th_5 = xa_be_a64_emit_store_off(
+    al_sym("x"),
+    int64_t{16},
+    int64_t{29},
+    t1,
+    int64_t{17},
+    _x_th_4
+  );
+  [[maybe_unused]] const auto _x_th_6 = xa_be_a64_load_op_gpr(
+    al_nth(int64_t{2}, args),
+    int64_t{16},
+    loc_map,
+    vmap,
+    fr,
+    nullptr,
+    data_map,
+    _x_th_5
+  );
+  [[maybe_unused]] const auto _x_th_7 = xa_be_a64_emit_store_off(
+    al_sym("x"),
+    int64_t{16},
+    int64_t{29},
+    t2,
+    int64_t{17},
+    _x_th_6
+  );
+  [[maybe_unused]] const auto _x_th_8 = xa_be_a64_load_op_gpr(
+    al_nth(int64_t{3}, args),
+    int64_t{16},
+    loc_map,
+    vmap,
+    fr,
+    nullptr,
+    data_map,
+    _x_th_7
+  );
+  [[maybe_unused]] const auto _x_th_9 = xa_be_a64_emit_store_off(
+    al_sym("x"),
+    int64_t{16},
+    int64_t{29},
+    t3,
+    int64_t{17},
+    _x_th_8
+  );
+  [[maybe_unused]] const auto _x_th_10 = xa_be_a64_emit_load_off(al_sym("x"), int64_t{0}, int64_t{29}, t0, int64_t{17}, _x_th_9);
+  [[maybe_unused]] const auto _x_th_11 = xa_be_a64_emit_load_off(al_sym("x"), int64_t{1}, int64_t{29}, t1, int64_t{17}, _x_th_10);
+  [[maybe_unused]] const auto _x_th_12 = xa_be_a64_emit_load_off(al_sym("x"), int64_t{2}, int64_t{29}, t2, int64_t{17}, _x_th_11);
+  [[maybe_unused]] const auto _x_th_13 = xa_be_a64_emit_load_off(al_sym("x"), int64_t{3}, int64_t{29}, t3, int64_t{17}, _x_th_12);
+  [[maybe_unused]] const auto _x_th_14 = xa_be_a64_emit(al_list(op, int64_t{0}), _x_th_13);
+  [[maybe_unused]] const auto _x_th_15 = xa_be_a64_emit_store_off(
+    al_sym("x"),
+    int64_t{0},
+    int64_t{29},
+    t0,
+    int64_t{17},
+    _x_th_14
+  );
+  [[maybe_unused]] const auto _x_th_16 = xa_be_a64_emit_store_off(
+    al_sym("x"),
+    int64_t{1},
+    int64_t{29},
+    t1,
+    int64_t{17},
+    _x_th_15
+  );
+  [[maybe_unused]] const auto _x_th_17 = xa_be_a64_emit_store_off(
+    al_sym("x"),
+    int64_t{2},
+    int64_t{29},
+    t2,
+    int64_t{17},
+    _x_th_16
+  );
+  [[maybe_unused]] const auto _x_th_18 = xa_be_a64_emit_store_off(
+    al_sym("x"),
+    int64_t{3},
+    int64_t{29},
+    t3,
+    int64_t{17},
+    _x_th_17
+  );
+  [[maybe_unused]] const auto _x_th_19 = xa_be_a64_emit_load_off(
+    al_sym("x"),
+    int64_t{16},
+    int64_t{29},
+    t0,
+    int64_t{17},
+    _x_th_18
+  );
+  [[maybe_unused]] const auto _x_th_20 = xa_be_a64_store_gpr(d0, int64_t{16}, _x_th_19);
+  [[maybe_unused]] const auto _x_th_21 = xa_be_a64_emit_load_off(
+    al_sym("x"),
+    int64_t{16},
+    int64_t{29},
+    t1,
+    int64_t{17},
+    _x_th_20
+  );
+  [[maybe_unused]] const auto _x_th_22 = xa_be_a64_store_gpr(d1, int64_t{16}, _x_th_21);
+  [[maybe_unused]] const auto _x_th_23 = xa_be_a64_emit_load_off(
+    al_sym("x"),
+    int64_t{16},
+    int64_t{29},
+    t2,
+    int64_t{17},
+    _x_th_22
+  );
+  [[maybe_unused]] const auto _x_th_24 = xa_be_a64_store_gpr(d2, int64_t{16}, _x_th_23);
+  [[maybe_unused]] const auto _x_th_25 = xa_be_a64_emit_load_off(
+    al_sym("x"),
+    int64_t{16},
+    int64_t{29},
+    t3,
+    int64_t{17},
+    _x_th_24
+  );
+  return xa_be_a64_store_gpr(d3, int64_t{16}, _x_th_25);
+}
+
+/// Lowers privileged & ISA AArch64 `l.isa` instructions (`mrs`/`msr`, `rndr`/`rndrrs`, `hvc0`/`smc0`, `wfi`,
+/// cache maintenance by VA, and explicit barriers); fails closed on non-AArch64 or disallowed sysregs.
+[[nodiscard]] AlVal xa_be_a64_lower_isa(auto ins, auto dsts, auto args, auto loc_map, auto vmap, auto fr, auto data_map, auto st) {
+  const auto attrs = xa_air_inst_attrs(ins);
+  const auto ka = xa_air_v_get_attr(attrs, "isa");
+  const auto kind = al_if(((!al_is_null(ka)) && al_is_str(al_tail(ka))), [&]() { return al_tail(ka); }, [&]() { return ""; });
+  if (al_equal(kind, "a64-mrs")) {
+    const auto sa = xa_air_v_get_attr(attrs, "sysreg");
+    const auto sname = al_if(((!al_is_null(sa)) && al_is_str(al_tail(sa))), [&]() { return al_tail(sa); }, [&]() { return ""; });
+    const auto sinfo = xa_air_a64_sysreg_info(sname);
+    [[maybe_unused]] const auto _ok = [&]() -> AlVal {
+      if ((!al_is_null(sinfo)) && (!(al_equal(al_nth(int64_t{1}, sinfo), "wo")))) {
+        return true;
+      } else {
+        throw std::runtime_error(al_str(al_cat("xa_be_a64: disallowed mrs sysreg ", sname)));
+      }
+    }();
+    const auto d0 = xa_be_a64_isa_dst_xloc(dsts, int64_t{0}, loc_map, vmap, fr);
+    [[maybe_unused]] const auto _x_th_1 = st;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(
+      al_list(al_sym("mrs-sysreg"), int64_t{16}, al_nth(int64_t{0}, sinfo)),
+      _x_th_1
+    );
+    return xa_be_a64_store_gpr(d0, int64_t{16}, _x_th_2);
+  } else if (al_equal(kind, "a64-msr")) {
+    const auto sa = xa_air_v_get_attr(attrs, "sysreg");
+    const auto sname = al_if(((!al_is_null(sa)) && al_is_str(al_tail(sa))), [&]() { return al_tail(sa); }, [&]() { return ""; });
+    const auto sinfo = xa_air_a64_sysreg_info(sname);
+    [[maybe_unused]] const auto _ok = [&]() -> AlVal {
+      if ((!al_is_null(sinfo)) && (!(al_equal(al_nth(int64_t{1}, sinfo), "ro")))) {
+        return true;
+      } else {
+        throw std::runtime_error(al_str(al_cat("xa_be_a64: disallowed msr sysreg ", sname)));
+      }
+    }();
+    [[maybe_unused]] const auto _x_th_1 = st;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_load_op_gpr(
+      al_nth(int64_t{0}, args),
+      int64_t{16},
+      loc_map,
+      vmap,
+      fr,
+      nullptr,
+      data_map,
+      _x_th_1
+    );
+    return xa_be_a64_emit(
+      al_list(al_sym("msr-sysreg"), int64_t{16}, al_nth(int64_t{0}, sinfo)),
+      _x_th_2
+    );
+  } else if (al_equal(kind, "a64-rndr") || al_equal(kind, "a64-rndrrs")) {
+    const auto d0 = xa_be_a64_isa_dst_xloc(dsts, int64_t{0}, loc_map, vmap, fr);
+    const auto d1 = xa_be_a64_isa_dst_xloc(dsts, int64_t{1}, loc_map, vmap, fr);
+    const auto enc = (al_equal(kind, "a64-rndr") ? int64_t{22816} : int64_t{22817});
+    [[maybe_unused]] const auto _x_th_1 = st;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("mrs-sysreg"), int64_t{16}, enc), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(al_list(al_sym("cset"), int64_t{17}, "ne"), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_be_a64_store_gpr(d0, int64_t{16}, _x_th_3);
+    return xa_be_a64_store_gpr(d1, int64_t{17}, _x_th_4);
+  } else if (al_equal(kind, "a64-hvc0")) {
+    return xa_be_a64_lower_isa_smccc(al_sym("hvc"), dsts, args, loc_map, vmap, fr, data_map, st);
+  } else if (al_equal(kind, "a64-smc0")) {
+    return xa_be_a64_lower_isa_smccc(al_sym("smc"), dsts, args, loc_map, vmap, fr, data_map, st);
+  } else if (al_equal(kind, "a64-wfi")) {
+    return xa_be_a64_emit(al_list(al_sym("wfi")), st);
+  } else if (al_equal(kind, "a64-dsb-sy")) {
+    return xa_be_a64_emit(al_list(al_sym("dsb-sy")), st);
+  } else if (al_equal(kind, "a64-dsb-ish")) {
+    return xa_be_a64_emit(al_list(al_sym("dsb-ish")), st);
+  } else if (al_equal(kind, "a64-dsb-ishst")) {
+    return xa_be_a64_emit(al_list(al_sym("dsb-ishst")), st);
+  } else if (al_equal(kind, "a64-isb")) {
+    return xa_be_a64_emit(al_list(al_sym("isb")), st);
+  } else if (al_equal(kind, "a64-dc-cvac") ||
+    al_equal(kind, "a64-dc-civac") ||
+    al_equal(kind, "a64-dc-ivac") ||
+    al_equal(kind, "a64-ic-ivau")) {
+    const auto mop = [&]() -> AlVal {
+      if (al_equal(kind, "a64-dc-cvac")) {
+        return al_sym("dc-cvac");
+      } else if (al_equal(kind, "a64-dc-civac")) {
+        return al_sym("dc-civac");
+      } else if (al_equal(kind, "a64-dc-ivac")) {
+        return al_sym("dc-ivac");
+      } else {
+        return al_sym("ic-ivau");
+      }
+    }();
+    [[maybe_unused]] const auto _x_th_1 = st;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_load_op_gpr(
+      al_nth(int64_t{0}, args),
+      int64_t{16},
+      loc_map,
+      vmap,
+      fr,
+      nullptr,
+      data_map,
+      _x_th_1
+    );
+    return xa_be_a64_emit(al_list(mop, int64_t{16}), _x_th_2);
+  } else {
+    throw std::runtime_error(al_str(al_cat("xa_be_a64: unsupported or wrong-arch l.isa kind: ", kind)));
+  }
 }
 
