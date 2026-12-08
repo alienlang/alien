@@ -19,6 +19,10 @@
 ;;;      entrypoint reads r10"), and a `vec-len` that may see a raw struct (a newtype over a vector) kept in a
 ;;;      callee-saved register across an allocating call is a provable fixnum, not an R1 violation
 ;;;      (tests/regress/t24_papercuts_borrow_plain_ok.aln in lane 3).
+;;;   6. --ct-check Level B thread control block (x86-64 and AArch64 MIR): a secret fixnum in an extra-argument slot
+;;;      stays secret when it is read back through a TCB pointer (gs:[0] plus an offset, x28 with an index register)
+;;;      after a public store created the "tcb" region, and an unaligned or partial load straddling the slot joins its
+;;;      taint instead of reading an unrecorded offset as public; a public slot still round-trips as public.
 ;;; Usage: ./tests/multi_target/irv_regress_test.aln (from the repository root, after make)
 
 (import sh :as sh)
@@ -92,6 +96,31 @@
           "xfn_t:0" "")
     (list "Level B x86-64 bumped object keeps a public slot"
           (irvr-x64 "(1 0 12) (14 12 12 32) (3 0 8 7) (3 0 16 6) (2 1 0 16) (10 1 0) (5 \"e\" 1) (0 1) (21)")
+          "xfn_t:0" "")
+    (list "Level B x86-64 TCB-pointer reload of a value slot after a public TCB store"
+          (irvr-x64 "(34 7 3) (71 512 7) (70 0 0) (4 1 8) (3 0 1024 1) (2 2 0 512) (28 2 2) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B x86-64 indexed TCB-pointer load after a public TCB store"
+          (irvr-x64 "(34 7 3) (71 512 7) (70 0 0) (4 3 0) (3 0 600 3) (4 1 512) (44 2 0 1 0) (28 2 2) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B x86-64 unaligned gs load straddling a value slot"
+          (irvr-x64 "(34 7 3) (71 512 7) (70 2 516) (28 2 2) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+          "xfn_t:0" "jcc e on secret RFLAGS")
+    (list "Level B x86-64 public value slot round trip through a TCB pointer"
+          (irvr-x64 "(4 1 8) (71 512 1) (70 0 0) (2 2 0 512) (28 2 2) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+          "xfn_t:0" "")
+    (list "Level B AArch64 indexed x28 load after a public indexed store"
+          (irvr-a64 (cat "(ubfm 1 0 61 60) (str-x 1 28 520) (movz 3 600 0) (str-rx 31 28 3 0) (movz 2 520 0) (ldr-rx 4 28 2 0) "
+                         "(cbz 4 1) (lbl 1) (ret)"))
+          "xfn_t:0" "cbz on secret register x4")
+    (list "Level B AArch64 unaligned x28 load straddling a value slot"
+          (irvr-a64 "(ubfm 1 0 61 60) (str-x 1 28 512) (ldur-x 4 28 516) (cbz 4 1) (lbl 1) (ret)")
+          "xfn_t:0" "cbz on secret register x4")
+    (list "Level B AArch64 upper-half x28 load of a value slot"
+          (irvr-a64 "(ubfm 1 0 61 60) (str-x 1 28 512) (ldur-w 4 28 516) (cbz 4 1) (lbl 1) (ret)")
+          "xfn_t:0" "cbz on secret register x4")
+    (list "Level B AArch64 public value slot low-half reload"
+          (irvr-a64 "(movz 1 8 0) (str-x 1 28 520) (ldr-w 4 28 520) (cbz 4 1) (lbl 1) (ret)")
           "xfn_t:0" "")))
 
 ;; Run every CT case through `--air-file` in `tmp`; true when each verdict and reason matches.

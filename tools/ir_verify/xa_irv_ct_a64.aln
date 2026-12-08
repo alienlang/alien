@@ -496,7 +496,7 @@
   (let ((tco (if (fx< ix 0) (xca-tc-off (xcb-reg st b) disp) nil)))
     (cond
       ((not (null tco))
-       (bind (c1 v0) (xcb-tc-path-load c st tco (xcb-where c idx))
+       (bind (c1 v0) (xcb-tc-span-load c st tco w signed-p (xcb-where c idx))
          (let ((v (xca-tc-region-join c1 v0)))
            (values (xcb-addr-check c1 st b ix idx) (if (fx= dst 31) st (xcb-set-vn st dst v vn)) 0 nil))))
       (t (bind (c2 av) (xcb-load c st b ix disp w signed-p idx)
@@ -513,6 +513,14 @@
 ;; True when base value b may point into the thread control block.
 (def xca-tc-p (b) -> bool
   (let ((rs (xct-rs b))) (and (not (null rs)) (has rs "tcb"))))
+
+;; v joined with secret taint when any thread-control-block word an exact store wrote (the "gs" map) is secret: an
+;; indexed or computed access through a TCB pointer may read any of those words, and exact stores update only the
+;; "gs" map and the path-tracked slots, never the "tcb" region its region read consults.
+(def xca-tc-gs-join ((c xai-cfg-map) v)
+  (if (xav-list-any-p (lambda ((k i64)) -> bool (not (null (xct-s (get (get c "gs") k))))) (map-keys (get c "gs")))
+    (xct-join v (xct-mk t 0 0 nil nil nil nil))
+    v))
 
 ;; Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
 ;; block is a sink (exact, indexed via either base or index reg, computed or joined) unless it is an exact 8-byte write

@@ -215,22 +215,30 @@
     (signed-p (xct-mk (xct-s v) 0 0 nil t nil nil))
     (t (xct-zext v (fx* w 8)))))
 
-;; Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av).
+;; Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av). An exact thread-control-block word (a TCB
+;; pointer such as gs:[0] plus disp) reads the tracked slot like `mov r, gs:[off]` and AArch64 xca-ld; any other access
+;; through a TCB pointer may read any slot an exact store wrote, which the region read alone never sees.
 (def xcb-load ((c xai-cfg-map) st (b i64) (ix i64) (disp i64) (w i64) (signed-p bool) (idx i64))
   (let* ((c1 (xcb-addr-check c st b ix idx))
          (base (xcb-reg st b))
-         (so (xct-so base)))
+         (so (xct-so base))
+         (tco (if (fx< ix 0) (xca-tc-off base disp) nil)))
     (cond
       ((and (not (null so)) (fx< ix 0)) (values c1 (xcb-stack-load st (fx+ so disp) w signed-p)))
       ((not (null so)) (values c1 (xct-top)))
+      ((not (null tco))
+       (bind (c2 v) (xcb-tc-span-load c1 st tco w signed-p (xcb-where c idx))
+         (values c2 (xca-tc-region-join c2 v))))
       (t
-       (let ((orel (xct-orel-w (xct-objrel base disp (fx>= ix 0) (xcb-idx-nn-p st ix)) w)))
+       (let ((orel (xct-orel-w (xct-objrel base disp (fx>= ix 0) (xcb-idx-nn-p st ix)) w))
+             (tc-p (or (xca-tc-p base) (and (fx>= ix 0) (xca-tc-p (xcb-reg st ix))))))
          (bind (s fx) (xct-rg-read-word c1 (xct-base-ids base) orel (if (fx< ix 0) w 0))
-           (let ((v (xcb-loaded-av s fx w signed-p (xcb-raw-regions-p c1 base)))
-                 (fv (if (fx< ix 0) (xct-fld-load c1 (xct-base-ids base) orel w) nil)))
-             (values c1 (cond ((not (null fv)) fv)
-                              ((and (fx< ix 0) (xct-meta-load-p c1 base orel)) (xct-meta-av v orel))
-                              (t v))))))))))
+           (let* ((v (xcb-loaded-av s fx w signed-p (xcb-raw-regions-p c1 base)))
+                  (fv (if (fx< ix 0) (xct-fld-load c1 (xct-base-ids base) orel w) nil))
+                  (r (cond ((not (null fv)) fv)
+                           ((and (fx< ix 0) (xct-meta-load-p c1 base orel)) (xct-meta-av v orel))
+                           (t v))))
+             (values c1 (if tc-p (xca-tc-gs-join c1 r) r)))))))))
 
 ;; The 8-byte aligned stack slot offsets overlapping [off, off + w), in increasing order.
 (def xcb-span ((off i64) (w i64)) -> list
@@ -709,6 +717,22 @@
       ((null k) (xct-tc-load c off where))
       (t (bind (c1 gv) (xct-tc-load c off where) (values c1 (xct-tc-widen gv (xct-tc-val-slot-p off))))))))
 
+;; Load w bytes of thread-control-block memory at exact byte offset off: (values c av). Exact stores record whole
+;; aligned words, so an access within one aligned word narrows that word's tracked value (xcb-tc-path-load), while an
+;; unaligned or wider access joins the taint of every aligned word it overlaps (each read through xcb-tc-path-load, so
+;; an unwritten value slot still fails closed) instead of reading an unrecorded offset as public.
+(def xcb-tc-span-load ((c xai-cfg-map) st (off i64) (w i64) (signed-p bool) (where str))
+  (if (and (fx= (fxand off 7) 0) (fx<= w 8))
+    (bind (c1 v) (xcb-tc-path-load c st off where) (values c1 (xcb-narrow v w signed-p)))
+    (xcb-tc-span-loop c st (fx- off (fxand off 7)) (fx+ off w) nil where)))
+
+;; Taint join of the aligned thread-control-block words from a below end: (values c av) with no known bits.
+(def xcb-tc-span-loop ((c xai-cfg-map) st (a i64) (end i64) s (where str))
+  (if (fx>= a end)
+    (values c (xct-mk s 0 0 nil nil nil nil))
+    (bind (c1 v) (xcb-tc-path-load c st a where)
+      (xcb-tc-span-loop c1 st (fx+ a 8) end (or s (not (null (xct-s v)))) where))))
+
 ;; Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
 ;; value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
 ;; Every other known bit, non-negativity and object position is dropped.
@@ -746,7 +770,7 @@
       ((fx= op 70)
        (if (fx= (nth 2 ins) 0)
          (values c (xcb-set-vn st (nth 1 ins) (if (get c "unkst") (xca-tc-region-join c (xca-tc-av)) (xca-tc-av)) (xcb-fresh idx)) 0 nil)
-         (bind (c1 v) (xcb-tc-path-load c st (nth 2 ins) (xcb-where c idx))
+         (bind (c1 v) (xcb-tc-span-load c st (nth 2 ins) 8 nil (xcb-where c idx))
            (values c1 (xcb-set-vn st (nth 1 ins) (xca-tc-region-join c1 v) (xcb-fresh idx)) 0 nil))))
       ((fx= op 71)
        (let* ((v (xcb-reg st (nth 2 ins)))
