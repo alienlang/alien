@@ -94,6 +94,7 @@
              ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
         (join-sep-go (cdr xs) sep nil s2))))
 
+  ;; Join a list of strings with a separator using linear-time !strbuf accumulation.
   (def- join-sep ((xs (list str)) (sep str)) -> str
     (join-sep-go xs sep t (strbuf-new 64)))
 
@@ -138,6 +139,7 @@
           ((or (< b 32) (= b 127)) (aln-esc-loop txt (+ i 1) n (strbuf-push-byte! sb 32)))
           (t (aln-esc-loop txt (+ i 1) n (strbuf-push-byte! sb b)))))))
 
+  ;; Clamp widget nesting depth into [0, 64] to bound JSON and HTML indentation.
   (def- clamp-depth ((d i64)) -> i64
     (cond
       ((< d 0) 0)
