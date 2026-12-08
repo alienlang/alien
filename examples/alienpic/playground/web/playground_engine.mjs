@@ -520,9 +520,49 @@ export async function createPlaygroundEngine({
     };
   }
 
+  let lastCompiledUiBytes = null;
+
   function compileUi(src) {
     const t0 = nowFn();
     const srcBytes = TE.encode(src);
+    if (typeof cExp.ambc_inc_diff === "function") {
+      const prev = lastCompiledUiBytes || new Uint8Array(0);
+      const req = new Uint8Array(4 + prev.length + srcBytes.length);
+      new DataView(req.buffer).setUint32(0, prev.length, true);
+      if (prev.length > 0) req.set(prev, 4);
+      req.set(srcBytes, 4 + prev.length);
+      const inc = callWasmBytes(cExp, cExp.ambc_inc_diff, req, 98304, true);
+      const ms = nowFn() - t0;
+      if (!inc.ok) {
+        let msg = `compile error (rc=${inc.rc})`;
+        if (inc.bytes.length > 0) {
+          try {
+            const j = JSON.parse(TD.decode(inc.bytes));
+            msg = `[${j.code}] ${j.msg}`;
+          } catch {
+            msg = TD.decode(inc.bytes);
+          }
+        }
+        return { ok: false, error: msg, ms };
+      }
+      if (inc.bytes.length >= 12) {
+        const dv = new DataView(inc.bytes.buffer, inc.bytes.byteOffset, inc.bytes.byteLength);
+        const mode = dv.getUint8(0);
+        const recompiledFns = dv.getUint16(1, true);
+        const amdpLen = dv.getUint32(4, true);
+        const ambcLen = dv.getUint32(8, true);
+        if (12 + amdpLen + ambcLen === inc.bytes.length) {
+          const amdp = inc.bytes.slice(12, 12 + amdpLen);
+          const ambc = inc.bytes.slice(12 + amdpLen, 12 + amdpLen + ambcLen);
+          const modeNames = ["noop", "fast", "full", "schema"];
+          const modeName = modeNames[mode] || "full";
+          lastCompiledUiBytes = srcBytes;
+          const h = mode === 0 ? { ok: false, bytes: new Uint8Array(0) } : callWasmBytes(cExp, cExp.ambc_schema_hash, srcBytes, 256, true);
+          const schemaHash = h.ok ? TD.decode(h.bytes) : "";
+          return { ok: true, ambc, amdp, mode, modeName, recompiledFns, schemaHash, ms };
+        }
+      }
+    }
     const comp = callWasmBytes(cExp, cExp.ambc_compile, srcBytes, 65536, true);
     const ms = nowFn() - t0;
     if (!comp.ok) {
@@ -539,7 +579,7 @@ export async function createPlaygroundEngine({
     }
     const h = callWasmBytes(cExp, cExp.ambc_schema_hash, srcBytes, 256, true);
     const schemaHash = h.ok ? TD.decode(h.bytes) : "";
-    return { ok: true, ambc: comp.bytes, schemaHash, ms };
+    return { ok: true, ambc: comp.bytes, amdp: new Uint8Array(0), mode: 2, modeName: "full", recompiledFns: 0, schemaHash, ms };
   }
 
   function checkBackend(src) {
