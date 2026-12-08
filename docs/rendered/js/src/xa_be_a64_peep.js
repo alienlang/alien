@@ -1544,7 +1544,16 @@ function xaBeA64HcCountInsts(insts, i, n, valtbl, cntM, ks) {
         al_equal(al_str(xaAirVDstType(head(dsts))), "i64") ||
         (
           al_equal(al_str(xaAirVDstType(head(dsts))), "b1") &&
-          (pairp(args) && al_equal(al_str(xaAirVOpType(nth(0n, args), valtbl)), "i64"))
+          (
+            pairp(args) &&
+            (
+              pairp(tail(args)) &&
+              (
+                al_equal(al_str(xaAirVOpType(nth(0n, args), valtbl)), "i64") &&
+                al_equal(al_str(xaAirVOpType(nth(1n, args), valtbl)), "i64")
+              )
+            )
+          )
         )
       )
     );
@@ -1636,7 +1645,16 @@ function xaBeA64HcRwInsts(insts, i, n, valtbl, km, acc, chg) {
         al_equal(al_str(xaAirVDstType(head(dsts))), "i64") ||
         (
           al_equal(al_str(xaAirVDstType(head(dsts))), "b1") &&
-          (pairp(args) && al_equal(al_str(xaAirVOpType(nth(0n, args), valtbl)), "i64"))
+          (
+            pairp(args) &&
+            (
+              pairp(tail(args)) &&
+              (
+                al_equal(al_str(xaAirVOpType(nth(0n, args), valtbl)), "i64") &&
+                al_equal(al_str(xaAirVOpType(nth(1n, args), valtbl)), "i64")
+              )
+            )
+          )
         )
       )
     );
