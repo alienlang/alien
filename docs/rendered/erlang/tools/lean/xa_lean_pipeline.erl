@@ -909,9 +909,12 @@ xal_translate_emit_opts(ModName, Defuns, TdeclsOrd, Laws, DefMap, Tenv, UsePre, 
     WrapfOrd = xal_topo_sort(Wrapf, Cg),
     CgNoself = xal_build_noself_cg_loop(Mutf, Cg, #{}),
     MutfOrd = xal_topo_sort(Mutf, CgNoself),
-    SPre = case al_truthy(UsePre) of
-        true -> xal_emit_prelude_import(ModName);
-        false -> xal_emit_prelude(ModName)
+    SPre = case (UsePre =:= open) of
+        true -> xal_emit_prelude_open(ModName);
+        false -> case al_truthy(UsePre) of
+            true -> xal_emit_prelude_import(ModName);
+            false -> xal_emit_prelude(ModName)
+        end
     end,
     STypes = xal_emit_type_decls_loop(TdeclsOrd, xal_tenv_smap(Tenv), xal_tenv_dmap(Tenv), nil),
     NonfRes = xal_emit_nonfuel_defuns_loop(NonfOrd, Nf, #{}, Tenv, Cg, nil),

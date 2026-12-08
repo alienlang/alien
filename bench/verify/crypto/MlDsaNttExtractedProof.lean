@@ -34,6 +34,7 @@ import MlDsaNttExtracted
 
 namespace MlDsaNttExtractedProof
 
+open AlienPrelude
 open MlDsaNttExtracted
 
 abbrev Q : Int := 8380417

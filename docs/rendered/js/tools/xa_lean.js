@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 14 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 15 fns, 0 structs | 7 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -160,6 +160,8 @@ function xalPrintHelp() {
   print("  --out <out.lean>     Output Lean 4 file path (default: stdout)");
   print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)");
   print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)");
+  print("  --emit-prelude       Emit standalone shared AlienPrelude.lean module");
+  print("  --import-prelude     Import shared AlienPrelude instead of inlining the prelude");
   print("  --lean <path>        Explicit lean4 binary path for --self-test");
   print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)");
   print("  --stats              Print LEAN stats line");
@@ -233,6 +235,10 @@ function xalParseArgsLoop(args, opts) {
       return xalTakeStr(a, rest, opts, "module");
     } else if (al_equal(a, "--roots")) {
       return xalTakeStr(a, rest, opts, "roots");
+    } else if (al_equal(a, "--emit-prelude")) {
+      return xalParseArgsLoop(rest, mapPut(opts, "emit-prelude", true));
+    } else if (al_equal(a, "--import-prelude")) {
+      return xalParseArgsLoop(rest, mapPut(opts, "import-prelude", true));
     } else if (al_equal(a, "--lean")) {
       return xalTakeStr(a, rest, opts, "lean");
     } else if (al_equal(a, "--jobs")) {
@@ -304,7 +310,12 @@ function xalRunExtractFile(opts) {
       const modName = al_map_get_or(opts, "module", "AlienExtracted");
       const outPath = al_map_get_or(opts, "out", null);
       const wantStats = al_map_get_or(opts, "stats", null);
-      const [ok, res, dcnt, lcnt] = xalTranslateProgramRoots(xalT18cLeanEraseForms(tail(pres), null), modName, null, roots);
+      const [ok, res, dcnt, lcnt] = xalTranslateProgramRoots(
+  xalT18cLeanEraseForms(tail(pres), null),
+  modName,
+  (al_truthy((opts.get("import-prelude") ?? null)) ? sym("open") : null),
+  roots
+);
       if ((ok === null)) {
         return xalErr(res);
       } else {
@@ -327,7 +338,21 @@ function xalRunExtractFile(opts) {
   }
 }
 
-/** Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, and single-file Lean 4 extraction. */
+/** Emits the standalone shared AlienPrelude.lean module to `--out` or stdout. */
+// local
+/** @param {ReadonlyMap<string, unknown>} opts @caps (!io !fs) @returns {bigint} */
+function xalRunEmitPrelude(opts) {
+  const outPath = al_map_get_or(opts, "out", null);
+  const res = xalEmitPreludeStandalone();
+  if ((!(outPath === null))) {
+    writeFile(outPath, res);
+  } else {
+    xalWriteStdout(res);
+  }
+  return 0n;
+}
+
+/** Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--emit-prelude`, and single-file Lean 4 extraction. */
 /** @caps (!io !fs !exec !actors !try) */
 function xaCliMain() {
   const argv = sysArgv();
@@ -348,6 +373,8 @@ function xaCliMain() {
         return xalPrintHelp();
       } else if (al_truthy((opts.get("self-test") ?? null))) {
         return xalRunSelfTest(opts);
+      } else if (al_truthy((opts.get("emit-prelude") ?? null))) {
+        return xalRunEmitPrelude(opts);
       } else {
         return xalRunExtractFile(opts);
       }

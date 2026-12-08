@@ -155,17 +155,17 @@
 (def- step-into ((label str) (argv (list str)) (marker str) (g Gate)) -> Gate (!io !exec)
   (step g label argv marker))
 
-;; Theorem count N from a gate line "[OK] F.lean: N public theorem(s), ...", or 0.
+;; Theorem count N from a gate line "[OK] F.lean: N public theorem(s), ...", or -1 when missing.
 (def- ok-theorems ((lines (list str))) -> i64
   (cond
-    ((null lines) 0)
+    ((null lines) -1)
     ((and (s/starts-with (car lines) "[OK] ") (s/contains (car lines) " public theorem"))
      (let* ((ln (car lines))
             (c (s/index-of ln ": "))
             (rest (if (fx< c 0) "" (sub ln (fx+ c 2) (len ln))))
             (sp (s/index-of rest " "))
             (v (if (fx< sp 0) nil (s/parse-uint (sub rest 0 sp)))))
-       (if (null v) 0 v)))
+       (if (null v) -1 v)))
     (t (ok-theorems (cdr lines)))))
 
 ;; Returns the first item of req not present in present, or nil when all required items exist.
@@ -202,11 +202,15 @@
            (out (cat (at res 2) "\n" (at res 3)))
            (lines (s/split-lines out))
            (n (ok-theorems lines))
-           (ok (and (fx= rc 0) (fx> n 0)))
+           (bridge-p (s/ends-with f "Extracted.lean"))
+           (ok (and (fx= rc 0) (if bridge-p (fx>= n 0) (fx> n 0))))
+           (thms (if (fx> n 0) n 0))
            (_ (if ok nil (print out)))
-           (g2 (make-gate (gate-pass g) (gate-fail g) (gate-skips g) (fx+ (gate-files g) 1) (fx+ (gate-thms g) n))))
+           (g2 (make-gate (gate-pass g) (gate-fail g) (gate-skips g) (fx+ (gate-files g) 1) (fx+ (gate-thms g) thms))))
       (tally-proof-results
-        (verdict g2 ok (if ok (cat f ": " (str n) " theorems, 0 sorry, all axioms audited")
+        (verdict g2 ok (if ok (if (and bridge-p (fx= thms 0))
+                                (cat f ": fresh extraction bridge verified (0 sorry, 0 warnings)")
+                                (cat f ": " (str thms) " theorems, 0 sorry, all axioms audited"))
                               (cat f ": rejected by the proof gate (exit " (str rc) ")")))
         (cdr results)))))
 
@@ -249,15 +253,17 @@
     nil
     (s/sort-strings (pick (sys-readdir dir) suffix needle ""))))
 
-;; Step 1: Lean 4 proof gate over all bench/verify/crypto/*.lean plus the extraction provenance checks.
+;; Step 1: Lean 4 proof gate over AlienPrelude.lean + all bench/verify/crypto/*.lean plus extraction provenance checks.
 (def- step-proofs ((g Gate) (runner str)) -> Gate (!io !fs !exec !actors !try)
   (let* ((files (pick (dir-files "bench/verify/crypto" ".lean" "") ".lean" "" "bench/verify/crypto/"))
          (miss (missing-from (required-lean-files) files)))
     (cond
       ((null (sh/find-lean)) (verdict g nil "Lean 4 crypto proofs: lean not found (this gate requires lean)"))
+      ((not (sh/file-p "bench/verify/AlienPrelude.lean"))
+       (verdict g nil "Lean 4 crypto proofs: required file missing: bench/verify/AlienPrelude.lean"))
       ((not (null miss)) (verdict g nil (cat "Lean 4 crypto proofs: required file missing: " miss)))
       (t
-       (let* ((g1 (prove-files g runner files))
+       (let* ((g1 (prove-files g runner (cons "bench/verify/AlienPrelude.lean" files)))
               (g2 (step-provenance-neg g1 runner "Field25519Extracted.lean" "2251799813685247" "2251799813685246"))
               (g3 (step-provenance-neg g2 runner "MlDsaNttExtracted.lean" "8380417" "8380416"))
               (g4 (step-provenance-neg g3 runner "P256Extracted.lean" "2756213597218129" "2756213597218128"))

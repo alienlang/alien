@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 14 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 15 fns, 0 structs | 7 effectful]
 // effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -116,6 +116,8 @@ pub fn xal_print_help() -> Val {
     print("  --out <out.lean>     Output Lean 4 file path (default: stdout)");
     print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)");
     print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)");
+    print("  --emit-prelude       Emit standalone shared AlienPrelude.lean module");
+    print("  --import-prelude     Import shared AlienPrelude instead of inlining the prelude");
     print("  --lean <path>        Explicit lean4 binary path for --self-test");
     print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)");
     print("  --stats              Print LEAN stats line");
@@ -184,6 +186,10 @@ pub fn xal_parse_args_loop(args: XalStrlist, opts: HashMap<String, Val>) -> XalR
             xal_take_str(a, rest, opts, "module")
         } else if (a == "--roots") {
             xal_take_str(a, rest, opts, "roots")
+        } else if (a == "--emit-prelude") {
+            xal_parse_args_loop(rest, map_put(opts, "emit-prelude", true))
+        } else if (a == "--import-prelude") {
+            xal_parse_args_loop(rest, map_put(opts, "import-prelude", true))
         } else if (a == "--lean") {
             xal_take_str(a, rest, opts, "lean")
         } else if (a == "--jobs") {
@@ -263,7 +269,12 @@ pub fn xal_run_extract_file(opts: HashMap<String, Val>) -> i64 {
             let mod_name = al_map_get_or(opts, "module", "AlienExtracted");
             let out_path = al_map_get_or(opts, "out", None);
             let want_stats = al_map_get_or(opts, "stats", None);
-            let (ok, res, dcnt, lcnt) = xal_translate_program_roots(xal_t18c_lean_erase_forms(tail(pres), None), mod_name, None, roots);
+            let (ok, res, dcnt, lcnt) = xal_translate_program_roots(
+    xal_t18c_lean_erase_forms(tail(pres), None),
+    mod_name,
+    (if al_truthy(&(opts.get("import-prelude"))) { sym("open") } else { None }),
+    roots
+);
             if ok.is_none() {
                 xal_err(res)
             } else {
@@ -286,7 +297,21 @@ pub fn xal_run_extract_file(opts: HashMap<String, Val>) -> i64 {
     }
 }
 
-/// Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, and single-file Lean 4 extraction.
+/// Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+// local
+// !caps: (!io !fs)
+fn xal_run_emit_prelude(opts: HashMap<String, Val>) -> i64 {
+    let out_path = al_map_get_or(opts, "out", None);
+    let res = xal_emit_prelude_standalone();
+    if (!out_path.is_none()) {
+        write_file(out_path, res);
+    } else {
+        xal_write_stdout(res);
+    }
+    0
+}
+
+/// Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--emit-prelude`, and single-file Lean 4 extraction.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xa_cli_main() -> Val {
     let argv = sys_argv();
@@ -307,6 +332,8 @@ pub fn xa_cli_main() -> Val {
                 xal_print_help()
             } else if al_truthy(&(opts.get("self-test"))) {
                 xal_run_self_test(opts)
+            } else if al_truthy(&(opts.get("emit-prelude"))) {
+                xal_run_emit_prelude(opts)
             } else {
                 xal_run_extract_file(opts)
             }

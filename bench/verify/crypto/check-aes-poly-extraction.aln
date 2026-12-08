@@ -57,7 +57,7 @@
         (if (not (fx= (at r1 0) 0))
           (progn (print-err (cat "alien --expand-macros failed on " (target-source tg) ": " (at r1 1) (at r1 2))) 1)
           (let ((r2 (sh/exec-cmd (list tool "--file" expanded "--roots" (target-roots tg) "--module" (target-module tg)
-                                       "--out" output) "")))
+                                       "--import-prelude" "--out" output) "")))
             (if (fx= (at r2 0) 0)
               (compare-lean tg (sh/read-file-or output "") rewrite)
               (progn (print-err (cat "alien-lean failed on " (target-source tg) ": " (at r2 1) (at r2 2))) 1))))))))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 130 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3393,6 +3393,28 @@ pub fn xal_emit_prelude(mod_name: Val) -> Val {
             mod_name,
             "\n\n",
             xal_emit_prelude_body()
+        ]
+    )
+}
+
+/// Emits the standalone shared AlienPrelude.lean module compiled once and imported by extracted bridges.
+pub fn xal_emit_prelude_standalone() -> String {
+    concat(xal_emit_prelude("AlienPrelude"), "\nend AlienPrelude\n")
+}
+
+/// Emits a proof-gate-compliant header importing AlienPrelude without `export` (valid under run_verify.aln).
+pub fn xal_emit_prelude_open(mod_name: Val) -> String {
+    bytes_concat(
+        vec![
+            "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n",
+            "import AlienPrelude\n\n",
+            "namespace ",
+            mod_name,
+            "\n\n",
+            "set_option linter.unusedVariables false\n",
+            "set_option linter.unusedSectionVars false\n\n",
+            "open AlienPrelude\n",
+            "variable [AValModel]\n\n"
         ]
     )
 }

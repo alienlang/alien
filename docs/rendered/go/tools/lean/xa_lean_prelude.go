@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 130 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3645,6 +3645,28 @@ func xalEmitPrelude(modName any) any {
 			modName,
 			"\n\n",
 			xalEmitPreludeBody(),
+		},
+	)
+}
+
+// Emits the standalone shared AlienPrelude.lean module compiled once and imported by extracted bridges.
+func xalEmitPreludeStandalone() string {
+	return alCat(xalEmitPrelude("AlienPrelude"), "\nend AlienPrelude\n")
+}
+
+// Emits a proof-gate-compliant header importing AlienPrelude without `export` (valid under run_verify.aln).
+func xalEmitPreludeOpen(modName any) string {
+	return bytesConcat(
+		[]any{
+			"-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n",
+			"import AlienPrelude\n\n",
+			"namespace ",
+			modName,
+			"\n\n",
+			"set_option linter.unusedVariables false\n",
+			"set_option linter.unusedSectionVars false\n\n",
+			"open AlienPrelude\n",
+			"variable [AValModel]\n\n",
 		},
 	)
 }

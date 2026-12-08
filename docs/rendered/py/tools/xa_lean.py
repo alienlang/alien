@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 14 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 15 fns, 0 structs | 7 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -140,6 +140,8 @@ def xal_print_help():
     print("  --out <out.lean>     Output Lean 4 file path (default: stdout)")
     print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
     print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)")
+    print("  --emit-prelude       Emit standalone shared AlienPrelude.lean module")
+    print("  --import-prelude     Import shared AlienPrelude instead of inlining the prelude")
     print("  --lean <path>        Explicit lean4 binary path for --self-test")
     print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)")
     print("  --stats              Print LEAN stats line")
@@ -198,6 +200,10 @@ def xal_parse_args_loop(args: XalStrlist, opts: dict[str, Any]) -> XalRespair:
             return xal_take_str(a, rest, opts, "module")
         elif al_equal(a, "--roots"):
             return xal_take_str(a, rest, opts, "roots")
+        elif al_equal(a, "--emit-prelude"):
+            return xal_parse_args_loop(rest, map_put(opts, "emit-prelude", True))
+        elif al_equal(a, "--import-prelude"):
+            return xal_parse_args_loop(rest, map_put(opts, "import-prelude", True))
         elif al_equal(a, "--lean"):
             return xal_take_str(a, rest, opts, "lean")
         elif al_equal(a, "--jobs"):
@@ -259,7 +265,12 @@ def xal_run_extract_file(opts: dict[str, Any]) -> int:
             mod_name = al_map_get_or(opts, "module", "AlienExtracted")
             out_path = al_map_get_or(opts, "out", None)
             want_stats = al_map_get_or(opts, "stats", None)
-            ok, res, dcnt, lcnt = xal_translate_program_roots(xal_t18c_lean_erase_forms(tail(pres), None), mod_name, None, roots)
+            ok, res, dcnt, lcnt = xal_translate_program_roots(
+    xal_t18c_lean_erase_forms(tail(pres), None),
+    mod_name,
+    (sym("open") if al_truthy(opts.get("import-prelude")) else None),
+    roots
+)
             if (ok is None):
                 return xal_err(res)
             else:
@@ -275,7 +286,19 @@ def xal_run_extract_file(opts: dict[str, Any]) -> int:
                         xal_write_stderr((st_line + "\n"))
                 return 0
 
-# Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, and single-file Lean 4 extraction.
+# Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+# local
+# !caps: (!io !fs)
+def xal_run_emit_prelude(opts: dict[str, Any]) -> int:
+    out_path = al_map_get_or(opts, "out", None)
+    res = xal_emit_prelude_standalone()
+    if (not (out_path is None)):
+        write_file(out_path, res)
+    else:
+        xal_write_stdout(res)
+    return 0
+
+# Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--emit-prelude`, and single-file Lean 4 extraction.
 # !caps: (!io !fs !exec !actors !try)
 def xa_cli_main():
     argv = sys_argv()
@@ -295,6 +318,8 @@ def xa_cli_main():
                 return xal_print_help()
             elif al_truthy(opts.get("self-test")):
                 return xal_run_self_test(opts)
+            elif al_truthy(opts.get("emit-prelude")):
+                return xal_run_emit_prelude(opts)
             else:
                 return xal_run_extract_file(opts)
 
