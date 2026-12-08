@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 115 fns, 21 structs | 67 effectful]
+// [Alien pure view (ts) | 117 fns, 21 structs | 69 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1536,13 +1536,23 @@ export namespace acr_grpc_stream {
     }
   }
 
+  /** Send GOAWAY with exact RFC 9113 error code, flush, close transport, and fail unfinished streams. */
+  // local
+  /** @caps (!io !actors !try) */
+  function gcFatal(st: GcConn, code: bigint, detail: string): GcConn | null {
+    const st1 = gcPush(st, h2.acrH2FrameGoaway(0n, code, detail));
+    gcFlush(st1);
+    gcShutdown(st1, detail);
+    return null;
+  }
+
   /** Process a complete decoded HEADERS/CONTINUATION block for client stream sid. */
   // local
-  /** @caps (!actors !try) */
+  /** @caps (!io !actors !try) */
   function gcFinishHeaders(st: GcConn, sid: bigint, block: string, es: boolean): GcConn | null {
     const __xar_m = gc.gsHpackDecode(gcconnDec(st), block, 0n, 0n, 0n, 0n, null);
     if (false) {
-      return null;
+      return gcFatal(st, 9n, detail);
     }
     if (false) {
       const st1 = gcconnWithDec(st, dec1);
@@ -1556,7 +1566,11 @@ export namespace acr_grpc_stream {
           const hst = pr[0];
           const hdrs = gc.mdDecode(pr[1]);
           if (((hst >= 100n) && (hst < 200n))) {
-            return st1;
+            if (al_truthy(es)) {
+              return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "END_STREAM on informational response", new Map());
+            } else {
+              return st1;
+            }
           } else if (al_truthy(es)) {
             const stMsg = gcResolveStatus(hst, hdrs, new Map(), true);
             const s1 = gcstreamWithHeaders(gcstreamWithHttpStatus(gcstreamWithHeadersDone(s, true), hst), hdrs);
@@ -1564,6 +1578,8 @@ export namespace acr_grpc_stream {
           } else {
             return gcPut(st1, sid, gcstreamWithHeaders(gcstreamWithHttpStatus(gcstreamWithHeadersDone(s, true), hst), hdrs));
           }
+        } else if ((!al_truthy(es))) {
+          return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "trailers without END_STREAM", new Map());
         } else {
           const pr = gcParseRespHdrs(pairs, 0n, new Map());
           const trl = gc.mdDecode(pr[1]);
@@ -1593,7 +1609,7 @@ export namespace acr_grpc_stream {
 
   /** Handle an incoming DATA frame on client stream sid. */
   // local
-  /** @caps (!actors !try) */
+  /** @caps (!io !actors !try) */
   function gcOnData(st: GcConn, frame: h2.H2frame): GcConn | null {
     const sid = h2.h2frameStreamId(frame);
     const flags = h2.h2frameFlags(frame);
@@ -1602,7 +1618,7 @@ export namespace acr_grpc_stream {
     const es = al_bool((!((flags & 1n) === 0n)));
     const cwin = al_wrap((gcconnConnRecvWin(st) - n));
     if ((cwin < 0n)) {
-      return null;
+      return gcFatal(st, 3n, "connection receive window exceeded");
     } else {
       const st0 = gcCreditConn(gcconnWithConnRecvWin(st, cwin), n);
       const ss = gcconnStreams(st0);
@@ -1611,7 +1627,9 @@ export namespace acr_grpc_stream {
       } else {
         const s = (ss.get(sid) ?? null);
         const swin = al_wrap((gcstreamRecvWin(s) - n));
-        if ((swin < 0n)) {
+        if ((!al_truthy(gcstreamHeadersDone(s)))) {
+          return gcCompleteStream(gcPush(st0, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "DATA before response HEADERS", new Map());
+        } else if ((swin < 0n)) {
           return gcCompleteStream(gcPush(st0, h2.acrH2FrameRstStream(sid, 3n)), sid, 13n, "stream flow control error", new Map());
         } else {
           const data = gc.stripData(flags, payload);
@@ -1650,42 +1668,94 @@ export namespace acr_grpc_stream {
     }
   }
 
-  /** Adjust every active stream send window by delta when peer SETTINGS_INITIAL_WINDOW_SIZE changes. */
+  /** Adjust every active stream send window by delta, reporting whether any exceeds 2^31 - 1 (RFC 9113 Section 6.9.2). */
   // local
-  function gcAdjustWins(ss: ReadonlyMap<bigint, GcStream>, ks: readonly bigint[], delta: bigint): ReadonlyMap<bigint, GcStream> {
+  function gcAdjustWins(ss: ReadonlyMap<bigint, GcStream>, ks: readonly bigint[], delta: bigint, over: boolean): [ReadonlyMap<bigint, GcStream>, boolean] {
     if ((ks === null)) {
-      return ss;
+      return cons(ss, over);
     } else {
       const sid = head(ks);
       const s = (ss.get(sid) ?? null);
-      return gcAdjustWins(mapPut(ss, sid, gcstreamWithSendWin(s, al_wrap((gcstreamSendWin(s) + delta)))), tail(ks), delta);
+      if (al_truthy(gcstreamDone(s))) {
+        return gcAdjustWins(ss, tail(ks), delta, over);
+      } else {
+        const nw = al_wrap((gcstreamSendWin(s) + delta));
+        return gcAdjustWins(mapPut(ss, sid, gcstreamWithSendWin(s, nw)), tail(ks), delta, (al_truthy(over) ? over : al_bool((nw > 2147483647n))));
+      }
     }
   }
 
-  /** Apply peer SETTINGS entries from off. */
+  /** Apply and validate peer SETTINGS entries from off (RFC 9113 Section 6.5.2), returning (cons err-code st). */
   // local
-  function gcSettingsLoop(st: GcConn, p: string, off: bigint): GcConn {
+  function gcSettingsLoop(st: GcConn, p: string, off: bigint): [bigint, GcConn] {
     if ((off >= al_len(p))) {
-      return st;
+      return cons(0n, st);
     } else {
       const id = gc.rdU16(p, off);
       const v = gc.rdU32(p, al_wrap((off + 2n)));
       const next = al_wrap((off + 6n));
       if ((id === 1n)) {
         return gcSettingsLoop(gcconnWithEnc(st, h2.acrH2HpackSetProtoMax(gcconnEnc(st), v)), p, next);
+      } else if (((id === 2n) && (!(v === 0n)))) {
+        return cons(1n, st);
       } else if ((id === 3n)) {
         return gcSettingsLoop(gcconnWithPeerMaxStreams(st, v), p, next);
       } else if ((id === 4n)) {
-        const delta = al_wrap((v - gcconnPeerInitWin(st)));
-        return gcSettingsLoop(gcconnWithPeerInitWin(
-          gcconnWithStreams(st, gcAdjustWins(gcconnStreams(st), mapKeys(gcconnStreams(st)), delta)),
-          v
-        ), p, next);
-      } else if (((id === 5n) && (v >= 16384n) && (v <= 16777215n))) {
-        return gcSettingsLoop(gcconnWithPeerMaxFrame(st, v), p, next);
+        if ((v > 2147483647n)) {
+          return cons(3n, st);
+        } else {
+          const delta = al_wrap((v - gcconnPeerInitWin(st)));
+          const ss = gcconnStreams(st);
+          const adj = gcAdjustWins(ss, mapKeys(ss), delta, null);
+          if (al_truthy(adj[1])) {
+            return cons(3n, st);
+          } else {
+            return gcSettingsLoop(gcconnWithPeerInitWin(gcconnWithStreams(st, adj[0]), v), p, next);
+          }
+        }
+      } else if ((id === 5n)) {
+        if (((v < 16384n) || (v > 16777215n))) {
+          return cons(1n, st);
+        } else {
+          return gcSettingsLoop(gcconnWithPeerMaxFrame(st, v), p, next);
+        }
       } else {
         return gcSettingsLoop(st, p, next);
       }
+    }
+  }
+
+  /** Handle WINDOW_UPDATE enforcing RFC 9113 Section 6.9.1 zero-increment and 2^31 - 1 overflow rules. */
+  // local
+  /** @caps (!io !actors !try) */
+  function gcOnWindowUpdate(st: GcConn, sid: bigint, inc: bigint): GcConn | null {
+    if (((inc === 0n) && (sid === 0n))) {
+      return gcFatal(st, 1n, "zero connection WINDOW_UPDATE");
+    } else if ((inc === 0n)) {
+      if (gcconnStreams(st).has(sid)) {
+        return gcCompleteStream(gcPush(st, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "zero stream WINDOW_UPDATE", new Map());
+      } else if (((sid >= gcconnNextSid(st)) || ((sid & 1n) === 0n))) {
+        return gcFatal(st, 1n, "zero WINDOW_UPDATE on idle stream");
+      } else {
+        return gcPush(st, h2.acrH2FrameRstStream(sid, 1n));
+      }
+    } else if ((sid === 0n)) {
+      const nw = al_wrap((gcconnConnSendWin(st) + inc));
+      if ((nw > 2147483647n)) {
+        return gcFatal(st, 3n, "connection window overflow");
+      } else {
+        return gcDrain(gcconnWithConnSendWin(st, nw));
+      }
+    } else if (gcconnStreams(st).has(sid)) {
+      const s = (gcconnStreams(st).get(sid) ?? null);
+      const nw = al_wrap((gcstreamSendWin(s) + inc));
+      if ((nw > 2147483647n)) {
+        return gcCompleteStream(gcPush(st, h2.acrH2FrameRstStream(sid, 3n)), sid, 13n, "stream send window overflow", new Map());
+      } else {
+        return gcDrain(gcPut(st, sid, gcstreamWithSendWin(s, nw)));
+      }
+    } else {
+      return st;
     }
   }
 
@@ -1703,7 +1773,7 @@ export namespace acr_grpc_stream {
 
   /** Dispatch one incoming HTTP/2 frame on the streaming client connection. */
   // local
-  /** @caps (!actors !try) */
+  /** @caps (!io !actors !try) */
   function gcOnFrame(st: GcConn, frame: h2.H2frame): GcConn | null {
     const ftype = h2.h2frameFtype(frame);
     const flags = h2.h2frameFlags(frame);
@@ -1711,11 +1781,11 @@ export namespace acr_grpc_stream {
     const payload = h2.h2framePayload(frame);
     if ((!(gcconnContSid(st) === 0n))) {
       if (((!(ftype === 9n)) || (!(sid === gcconnContSid(st))))) {
-        return null;
+        return gcFatal(st, 1n, "expected CONTINUATION");
       } else {
         const chunks = cons(payload, gcconnContChunks(st));
         if (((al_len(chunks) > 64n) || (gc.chunksLen(chunks, 0n) > 262144n))) {
-          return null;
+          return gcFatal(st, 11n, "header block too large");
         } else if (((flags & 4n) === 0n)) {
           return gcconnWithContChunks(st, chunks);
         } else {
@@ -1740,7 +1810,12 @@ export namespace acr_grpc_stream {
       if ((!((flags & 1n) === 0n))) {
         return st;
       } else {
-        return gcDrain(gcPush(gcSettingsLoop(st, payload, 0n), h2.acrH2FrameSettingsAck()));
+        const r = gcSettingsLoop(st, payload, 0n);
+        if ((r[0] === 0n)) {
+          return gcDrain(gcPush(r[1], h2.acrH2FrameSettingsAck()));
+        } else {
+          return gcFatal(st, r[0], "invalid SETTINGS");
+        }
       }
     } else if ((ftype === 6n)) {
       if (((flags & 1n) === 0n)) {
@@ -1753,17 +1828,9 @@ export namespace acr_grpc_stream {
       const ecode = gc.rdU32(payload, 4n);
       return gcFailStreams(gcconnWithGoawayIn(st, true), mapKeys(gcconnStreams(st)), lsid, 14n, ("connection GOAWAY (HTTP/2 error " + al_str(ecode) + ")"));
     } else if ((ftype === 8n)) {
-      const inc = (gc.rdU32(payload, 0n) & 2147483647n);
-      if ((inc === 0n)) {
-        return st;
-      } else if ((sid === 0n)) {
-        return gcDrain(gcconnWithConnSendWin(st, al_wrap((gcconnConnSendWin(st) + inc))));
-      } else if (gcconnStreams(st).has(sid)) {
-        const s = (gcconnStreams(st).get(sid) ?? null);
-        return gcDrain(gcPut(st, sid, gcstreamWithSendWin(s, al_wrap((gcstreamSendWin(s) + inc)))));
-      } else {
-        return st;
-      }
+      return gcOnWindowUpdate(st, sid, (gc.rdU32(payload, 0n) & 2147483647n));
+    } else if ((ftype === 9n)) {
+      return gcFatal(st, 1n, "unexpected CONTINUATION");
     } else {
       return st;
     }
@@ -1887,7 +1954,7 @@ export namespace acr_grpc_stream {
   // local
   /** @caps (!io !actors !try) */
   function gcReaderLoop(tr: h2.H2transport, buf: string, coord: Pid<GcMsg>): string {
-    const __xar_m = h2.acrH2DecodeFrame(buf, 16384n);
+    const __xar_m = gsDecodeFrameImpl(buf);
     if (false) {
       if ((!(al_truthy(gt.grpcSend(coord, GcInFrame(frame)))))) {
         return sym("coord-gone");
@@ -1939,13 +2006,7 @@ export namespace acr_grpc_stream {
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GcInFrame")) {
         const frame = __xar_m.frame;
         if (al_truthy(gt.grpcSend(reader, GcReadNext()))) {
-          const r = gcOnFrame(st, frame);
-          if ((r === null)) {
-            gcShutdown(st, "protocol error");
-            return null;
-          } else {
-            return r;
-          }
+          return gcOnFrame(st, frame);
         } else {
           gcShutdown(st, "reader unavailable");
           return null;

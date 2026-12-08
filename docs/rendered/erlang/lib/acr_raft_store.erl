@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 74 fns, 6 structs | 21 effectful]
+% [Alien pure view (erlang) | 83 fns, 6 structs | 21 effectful]
 % effects: spawn=3
 -module(acr_raft_store).
 -export([voters_init/1, voters_has/2, voters_add/2, voters_rem/2, parse_node_id/1, raft_store_node_dir/2, raft_store_recover_dir/2, raft_store_actor_start/1]).
@@ -161,13 +161,13 @@ dec_u16(S, Off) ->
 dec_u32(S, Off) ->
     (al_wrap((al_at(S, Off) bsl 24)) bor (al_wrap((al_at(S, al_wrap((Off + 1))) bsl 16)) bor (al_wrap((al_at(S, al_wrap((Off + 2))) bsl 8)) bor al_at(S, al_wrap((Off + 3)))))).
 
-%% Decode a non-negative 64-bit big-endian integer (or -1 sentinel) at off.
+%% Decode an unsigned 60-bit big-endian integer at off, returning -1 if >= 2^60.
 % local
-% -spec dec_i64(string(), integer()) -> integer().
-dec_i64(S, Off) ->
+% -spec dec_u60(string(), integer()) -> integer().
+dec_u60(S, Off) ->
     Hi = dec_u32(S, Off),
     Lo = dec_u32(S, al_wrap((Off + 4))),
-    case ((Hi =:= 4294967295) andalso (Lo =:= 4294967295)) of
+    case (Hi >= 268435456) of
         true -> -1;
         false -> (al_wrap((Hi bsl 32)) bor Lo)
     end.
@@ -209,7 +209,7 @@ enc_i64_list(Xs, Acc) ->
 enc_voters(Vs) ->
     (enc_u32(al_len(Vs)) ++ enc_i64_list(Vs, nil)).
 
-%% Decode count i64 voter IDs starting at off.
+%% Decode count non-negative 60-bit voter IDs starting at off.
 % local
 % -spec dec_voters_loop(string(), integer(), integer(), integer(), list(integer())) -> {list(integer()), integer()} | nil.
 dec_voters_loop(S, Off, End, Rem, Acc) ->
@@ -217,7 +217,11 @@ dec_voters_loop(S, Off, End, Rem, Acc) ->
         true -> al_cons(lists:reverse(Acc), Off);
         false -> case (al_wrap((Off + 8)) > End) of
             true -> nil;
-            false -> dec_voters_loop(S, al_wrap((Off + 8)), End, al_wrap((Rem - 1)), al_cons(dec_i64(S, Off), Acc))
+            false -> Vid = dec_u60(S, Off),
+            case (Vid < 0) of
+                true -> nil;
+                false -> dec_voters_loop(S, al_wrap((Off + 8)), End, al_wrap((Rem - 1)), al_cons(Vid, Acc))
+            end
         end
     end.
 
@@ -266,18 +270,18 @@ tag_from_str(S) ->
         end
     end.
 
-%% Decode one WalEntry at off within [off, end).
+%% Decode one WalEntry at off within [off, end), enforcing non-negative term and index >= 1.
 % local
 % -spec dec_wal_entry(string(), integer(), integer()) -> {walentry(), integer()} | nil.
 dec_wal_entry(S, Off, End) ->
     case (al_wrap((Off + 18)) > End) of
         true -> nil;
         false ->
-            Tm = dec_i64(S, Off),
-            Idx = dec_i64(S, al_wrap((Off + 8))),
+            Tm = dec_u60(S, Off),
+            Idx = dec_u60(S, al_wrap((Off + 8))),
             Tlen = dec_u16(S, al_wrap((Off + 16))),
             TEnd = al_wrap((al_wrap((Off + 18)) + Tlen)),
-            case (TEnd > End) of
+            case ((Tm < 0) orelse (Idx < 1) orelse (TEnd > End)) of
                 true -> nil;
                 false ->
                     Kr = dec_str(S, TEnd, End),
@@ -386,11 +390,14 @@ dec_meta_body(S, Off, End) ->
     case (al_wrap((Off + 17)) > End) of
         true -> nil;
         false ->
-            Tm = dec_i64(S, Off),
+            Tm = dec_u60(S, Off),
             Hv = al_at(S, al_wrap((Off + 8))),
-            Vf = dec_i64(S, al_wrap((Off + 9))),
+            Vf = dec_u60(S, al_wrap((Off + 9))),
             Vr = dec_voters(S, al_wrap((Off + 17)), End),
-            case ((Vr =:= nil orelse Vr =:= []) orelse (Hv > 1)) of
+            case ((Vr =:= nil orelse Vr =:= []) orelse
+                (Tm < 0) orelse
+                (Hv > 1) orelse
+                ((Hv =:= 1) andalso (Vf < 0))) of
                 true -> nil;
                 false ->
                     al_vec([
@@ -618,14 +625,32 @@ replayacc_with_log(Rec, Val) -> Rec#replayacc{log = Val}.
 replayacc_last_idx(#replayacc{last_idx = Val}) -> Val.
 replayacc_with_last_idx(Rec, Val) -> Rec#replayacc{last_idx = Val}.
 
-%% Drop entries with index > keep-idx from log map.
+%% Drop entries with index > keep-idx from log map in O(|m|) time for sparse/gapped logs.
 % local
-% -spec drop_after_loop(#{integer() => walentry()}, integer(), integer()) -> #{integer() => walentry()}.
-drop_after_loop(M, Idx, Hi) ->
+% -spec drop_after_keys(list(integer()), #{integer() => walentry()}, integer()) -> #{integer() => walentry()}.
+drop_after_keys(Ks, M, Keep) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> M;
+        false ->
+            K = al_car(Ks),
+            drop_after_keys(
+                al_cdr(Ks),
+                case (K > Keep) of
+                    true -> maps:remove(K, M);
+                    false -> M
+                end,
+                Keep
+            )
+    end.
+
+%% Drop entries in [idx, hi] from log map directly when the span is small relative to |m|.
+% local
+% -spec drop_after_dense(#{integer() => walentry()}, integer(), integer()) -> #{integer() => walentry()}.
+drop_after_dense(M, Idx, Hi) ->
     case (Idx > Hi) of
         true -> M;
         false ->
-            drop_after_loop(
+            drop_after_dense(
                 case maps:is_key(Idx, M) of
                     true -> maps:remove(Idx, M);
                     false -> M
@@ -633,6 +658,18 @@ drop_after_loop(M, Idx, Hi) ->
                 al_wrap((Idx + 1)),
                 Hi
             )
+    end.
+
+%% Drop entries with index > keep from m in O(min(hi - keep, |m|)) time.
+% local
+% -spec drop_after(#{integer() => walentry()}, integer(), integer()) -> #{integer() => walentry()}.
+drop_after(M, Keep, Hi) ->
+    case (Hi =< Keep) of
+        true -> M;
+        false -> case (al_wrap((Hi - Keep)) =< al_len(M)) of
+            true -> drop_after_dense(M, al_wrap((Keep + 1)), Hi);
+            false -> drop_after_keys(maps:keys(M), M, Keep)
+        end
     end.
 
 %% Insert WalEntry list into log map, tracking max index.
@@ -696,15 +733,19 @@ apply_wal_body(Acc, Body) ->
                         true -> case (not (N =:= 9)) of
                             true -> nil;
                             false ->
-                                Keep = dec_i64(Body, 1),
-                                M1 = drop_after_loop(replayacc_log(Acc), al_wrap((Keep + 1)), replayacc_last_idx(Acc)),
-                                replayacc_with_last_idx(
-                                    replayacc_with_log(Acc, M1),
-                                    case (Keep < replayacc_last_idx(Acc)) of
-                                        true -> Keep;
-                                        false -> replayacc_last_idx(Acc)
-                                    end
-                                )
+                                Keep = dec_u60(Body, 1),
+                                case (Keep < 0) of
+                                    true -> nil;
+                                    false ->
+                                        M1 = drop_after(replayacc_log(Acc), Keep, replayacc_last_idx(Acc)),
+                                        replayacc_with_last_idx(
+                                            replayacc_with_log(Acc, M1),
+                                            case (Keep < replayacc_last_idx(Acc)) of
+                                                true -> Keep;
+                                                false -> replayacc_last_idx(Acc)
+                                            end
+                                        )
+                                end
                         end;
                         false -> nil
                     end
@@ -792,7 +833,7 @@ valid_wal_body_p(Body) ->
                             ((not (Er =:= nil orelse Er =:= [])) andalso (al_cdr(Er) =:= N))
                     end;
                     false -> case (Typ =:= 3) of
-                        true -> (N =:= 9);
+                        true -> ((N =:= 9) andalso (dec_u60(Body, 1) >= 0));
                         false -> nil
                     end
                 end
@@ -951,14 +992,85 @@ replay_wal_loop(Data, Off, N, PrevCrc, Acc) ->
         end
     end.
 
-%% Collect chronological WalEntry list for indices in (snap-idx, last-idx].
+%% Collect map keys strictly greater than snap-idx.
 % local
-% -spec collect_post_snap(#{integer() => walentry()}, integer(), integer(), list(walentry())) -> list(walentry()).
-collect_post_snap(M, Idx, Hi, Acc) ->
+% -spec post_snap_keys(list(integer()), integer(), list(integer())) -> list(integer()).
+post_snap_keys(Ks, SnapIdx, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            K = al_car(Ks),
+            post_snap_keys(
+                al_cdr(Ks),
+                SnapIdx,
+                case (K > SnapIdx) of
+                    true -> al_cons(K, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Reverse-append xs onto tail.
+% local
+% -spec rev_append_i64s(list(integer()), list(integer())) -> list(integer()).
+rev_append_i64s(Xs, Tail) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Tail;
+        false -> rev_append_i64s(al_cdr(Xs), al_cons(al_car(Xs), Tail))
+    end.
+
+%% Split list xs into two halves (a . b) for O(n log n) merge sort.
+% local
+% -spec split_i64s(list(integer()), list(integer()), list(integer())) -> {list(integer()), list(integer())}.
+split_i64s(Xs, A, B) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(A, B);
+        false -> split_i64s(al_cdr(Xs), B, al_cons(al_car(Xs), A))
+    end.
+
+%% Merge two ascending i64 lists tail-recursively.
+% local
+% -spec merge_i64s(list(integer()), list(integer()), list(integer())) -> list(integer()).
+merge_i64s(A, B, Acc) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> rev_append_i64s(Acc, B);
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> rev_append_i64s(Acc, A);
+            false -> case (al_car(A) =< al_car(B)) of
+                true -> merge_i64s(al_cdr(A), B, al_cons(al_car(A), Acc));
+                false -> merge_i64s(A, al_cdr(B), al_cons(al_car(B), Acc))
+            end
+        end
+    end.
+
+%% Sort an i64 list in ascending order in O(n log n).
+% local
+% -spec sort_i64s(list(integer())) -> list(integer()).
+sort_i64s(Xs) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs))) of
+        true -> Xs;
+        false ->
+            Sp = split_i64s(Xs, nil, nil),
+            merge_i64s(sort_i64s(al_car(Sp)), sort_i64s(al_cdr(Sp)), nil)
+    end.
+
+%% Gather WalEntry records for sorted ascending indices ks.
+% local
+% -spec collect_by_keys(#{integer() => walentry()}, list(integer()), list(walentry())) -> list(walentry()).
+collect_by_keys(M, Ks, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> lists:reverse(Acc);
+        false -> collect_by_keys(M, al_cdr(Ks), al_cons(maps:get(al_car(Ks), M, nil), Acc))
+    end.
+
+%% Collect chronological WalEntry list for dense contiguous indices in [idx, hi] without sorting.
+% local
+% -spec collect_post_snap_dense(#{integer() => walentry()}, integer(), integer(), list(walentry())) -> list(walentry()).
+collect_post_snap_dense(M, Idx, Hi, Acc) ->
     case (Idx > Hi) of
         true -> lists:reverse(Acc);
         false ->
-            collect_post_snap(
+            collect_post_snap_dense(
                 M,
                 al_wrap((Idx + 1)),
                 Hi,
@@ -967,6 +1079,18 @@ collect_post_snap(M, Idx, Hi, Acc) ->
                     false -> Acc
                 end
             )
+    end.
+
+%% Collect chronological WalEntry list for indices > snap-idx: O(n) dense fast path, O(|m| log |m|) sparse fallback.
+% local
+% -spec collect_post_snap(#{integer() => walentry()}, integer(), integer()) -> list(walentry()).
+collect_post_snap(M, SnapIdx, Hi) ->
+    case ((Hi =< SnapIdx) orelse (al_len(M) =:= 0)) of
+        true -> nil;
+        false -> case (al_wrap((Hi - SnapIdx)) =< al_wrap((2 * al_len(M)))) of
+            true -> collect_post_snap_dense(M, al_wrap((SnapIdx + 1)), Hi, nil);
+            false -> collect_by_keys(M, sort_i64s(post_snap_keys(maps:keys(M), SnapIdx, nil)), nil)
+        end
     end.
 
 %% Decode snap.bin bytes into #(snap-idx snap-term snap-voters snap-kv) or Err.
@@ -978,10 +1102,13 @@ decode_snap_file(Blob) ->
         true -> err("corrupted snap.bin header or crc");
         false ->
             End = al_wrap((N - 4)),
-            Sidx = dec_i64(Blob, 4),
-            Stm = dec_i64(Blob, 12),
+            Sidx = dec_u60(Blob, 4),
+            Stm = dec_u60(Blob, 12),
             Vr = dec_voters(Blob, 20, End),
-            case ((Vr =:= nil orelse Vr =:= []) orelse (al_wrap((al_cdr(Vr) + 4)) > End)) of
+            case ((Sidx < 0) orelse
+                (Stm < 0) orelse
+                (Vr =:= nil orelse Vr =:= []) orelse
+                (al_wrap((al_cdr(Vr) + 4)) > End)) of
                 true -> err("corrupted snap.bin voters");
                 false ->
                     Kcnt = dec_u32(Blob, al_cdr(Vr)),
@@ -1130,7 +1257,7 @@ recover_wal_stage(Dir, Sp, Mp) ->
                         end,
                         case TrOk of
                             _ -> err(e);
-                            _ -> Es = collect_post_snap(replayacc_log(Acc1), al_wrap((al_at(Sp, 0) + 1)), replayacc_last_idx(Acc1), nil),
+                            _ -> Es = collect_post_snap(replayacc_log(Acc1), al_at(Sp, 0), replayacc_last_idx(Acc1)),
                             ok(
                                 al_cons(make_raftrecovered(
                                     replayacc_term(Acc1),

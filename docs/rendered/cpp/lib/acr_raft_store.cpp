@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 74 fns, 6 structs | 21 effectful]
+// [Alien pure view (cpp) | 83 fns, 6 structs | 21 effectful]
 // effects: spawn=3
 
 #include <any>
@@ -785,12 +785,12 @@ struct StoreHandles;
   return (al_shl(al_at(s, off), int64_t{24}) | (al_shl(al_at(s, al_fx_add(off, int64_t{1})), int64_t{16}) | (al_shl(al_at(s, al_fx_add(off, int64_t{2})), int64_t{8}) | al_at(s, al_fx_add(off, int64_t{3})))));
 }
 
-/// Decode a non-negative 64-bit big-endian integer (or -1 sentinel) at off.
+/// Decode an unsigned 60-bit big-endian integer at off, returning -1 if >= 2^60.
 // local
-[[nodiscard]] int64_t dec_i64(std::string s, int64_t off) {
+[[nodiscard]] int64_t dec_u60(std::string s, int64_t off) {
   const auto hi = dec_u32(s, off);
   const auto lo = dec_u32(s, al_fx_add(off, int64_t{4}));
-  if ((hi == int64_t{4294967295LL}) && (lo == int64_t{4294967295LL})) {
+  if (hi >= int64_t{268435456}) {
     return int64_t{-1};
   } else {
     return (al_shl(hi, int64_t{32}) | lo);
@@ -836,7 +836,7 @@ struct StoreHandles;
   return al_cat(enc_u32(al_len(vs)), enc_i64_list(vs, {}));
 }
 
-/// Decode count i64 voter IDs starting at off.
+/// Decode count non-negative 60-bit voter IDs starting at off.
 // local
 [[nodiscard]] std::optional<std::pair<std::vector<int64_t>, int64_t>> dec_voters_loop(std::string s, int64_t off, int64_t end, int64_t rem, std::vector<int64_t> acc) {
   if (rem == int64_t{0}) {
@@ -844,13 +844,18 @@ struct StoreHandles;
   } else if (al_fx_add(off, int64_t{8}) > end) {
     return std::nullopt;
   } else {
-    return dec_voters_loop(
-      s,
-      al_fx_add(off, int64_t{8}),
-      end,
-      al_fx_sub(rem, int64_t{1}),
-      al_cons(dec_i64(s, off), acc)
-    );
+    const auto vid = dec_u60(s, off);
+    if (vid < int64_t{0}) {
+      return std::nullopt;
+    } else {
+      return dec_voters_loop(
+        s,
+        al_fx_add(off, int64_t{8}),
+        end,
+        al_fx_sub(rem, int64_t{1}),
+        al_cons(vid, acc)
+      );
+    }
   }
 }
 
@@ -896,17 +901,17 @@ struct StoreHandles;
   }
 }
 
-/// Decode one WalEntry at off within [off, end).
+/// Decode one WalEntry at off within [off, end), enforcing non-negative term and index >= 1.
 // local
 [[nodiscard]] std::optional<std::pair<WalEntry, int64_t>> dec_wal_entry(std::string s, int64_t off, int64_t end) {
   if (al_fx_add(off, int64_t{18}) > end) {
     return std::nullopt;
   } else {
-    const auto tm = dec_i64(s, off);
-    const auto idx = dec_i64(s, al_fx_add(off, int64_t{8}));
+    const auto tm = dec_u60(s, off);
+    const auto idx = dec_u60(s, al_fx_add(off, int64_t{8}));
     const auto tlen = dec_u16(s, al_fx_add(off, int64_t{16}));
     const auto t_end = al_fx_add(al_fx_add(off, int64_t{18}), tlen);
-    if (t_end > end) {
+    if ((tm < int64_t{0}) || (idx < int64_t{1}) || (t_end > end)) {
       return std::nullopt;
     } else {
       const auto kr = dec_str(s, t_end, end);
@@ -1014,11 +1019,14 @@ struct StoreHandles;
   if (al_fx_add(off, int64_t{17}) > end) {
     return std::nullopt;
   } else {
-    const auto tm = dec_i64(s, off);
+    const auto tm = dec_u60(s, off);
     const auto hv = al_at(s, al_fx_add(off, int64_t{8}));
-    const auto vf = dec_i64(s, al_fx_add(off, int64_t{9}));
+    const auto vf = dec_u60(s, al_fx_add(off, int64_t{9}));
     const auto vr = dec_voters(s, al_fx_add(off, int64_t{17}), end);
-    if (al_is_null(vr) || (hv > int64_t{1})) {
+    if (al_is_null(vr) ||
+      (tm < int64_t{0}) ||
+      (hv > int64_t{1}) ||
+      ((hv == int64_t{1}) && (vf < int64_t{0}))) {
       return std::nullopt;
     } else {
       return std::vector<AlVal>{
@@ -1246,17 +1254,44 @@ struct StoreHandles;
   }
 }
 
-/// Drop entries with index > keep-idx from log map.
+/// Drop entries with index > keep-idx from log map in O(|m|) time for sparse/gapped logs.
 // local
-[[nodiscard]] std::unordered_map<int64_t, WalEntry> drop_after_loop(std::unordered_map<int64_t, WalEntry> m, int64_t idx, int64_t hi) {
+[[nodiscard]] std::unordered_map<int64_t, WalEntry> drop_after_keys(std::vector<int64_t> ks, std::unordered_map<int64_t, WalEntry> m, int64_t keep) {
+  if (al_list_empty(ks)) {
+    return m;
+  } else {
+    const auto k = al_head(ks);
+    return drop_after_keys(
+      al_tail(ks),
+      al_if((k > keep), [&]() { return al_del(m, k); }, [&]() { return m; }),
+      keep
+    );
+  }
+}
+
+/// Drop entries in [idx, hi] from log map directly when the span is small relative to |m|.
+// local
+[[nodiscard]] std::unordered_map<int64_t, WalEntry> drop_after_dense(std::unordered_map<int64_t, WalEntry> m, int64_t idx, int64_t hi) {
   if (idx > hi) {
     return m;
   } else {
-    return drop_after_loop(
+    return drop_after_dense(
       al_if(al_has(m, idx), [&]() { return al_del(m, idx); }, [&]() { return m; }),
       al_fx_add(idx, int64_t{1}),
       hi
     );
+  }
+}
+
+/// Drop entries with index > keep from m in O(min(hi - keep, |m|)) time.
+// local
+[[nodiscard]] std::unordered_map<int64_t, WalEntry> drop_after(std::unordered_map<int64_t, WalEntry> m, int64_t keep, int64_t hi) {
+  if (hi <= keep) {
+    return m;
+  } else if (al_fx_sub(hi, keep) <= al_len(m)) {
+    return drop_after_dense(m, al_fx_add(keep, int64_t{1}), hi);
+  } else {
+    return drop_after_keys(al_map_keys(m), m, keep);
   }
 }
 
@@ -1308,12 +1343,16 @@ struct StoreHandles;
       if (!(n == int64_t{9})) {
         return std::nullopt;
       } else {
-        const auto keep = dec_i64(body, int64_t{1});
-        const auto m1 = drop_after_loop(acc.log, al_fx_add(keep, int64_t{1}), acc.last_idx);
-        return replayacc_with_last_idx(
-          replayacc_with_log(acc, m1),
-          al_if((keep < acc.last_idx), [&]() { return keep; }, [&]() { return acc.last_idx; })
-        );
+        const auto keep = dec_u60(body, int64_t{1});
+        if (keep < int64_t{0}) {
+          return std::nullopt;
+        } else {
+          const auto m1 = drop_after(acc.log, keep, acc.last_idx);
+          return replayacc_with_last_idx(
+            replayacc_with_log(acc, m1),
+            al_if((keep < acc.last_idx), [&]() { return keep; }, [&]() { return acc.last_idx; })
+          );
+        }
       }
     } else {
       return std::nullopt;
@@ -1388,7 +1427,7 @@ struct StoreHandles;
         return ((!al_is_null(er)) && (al_tail(er) == n));
       }
     } else if (typ == int64_t{3}) {
-      return (n == int64_t{9});
+      return ((n == int64_t{9}) && (dec_u60(body, int64_t{1}) >= int64_t{0}));
     } else {
       return false;
     }
@@ -1541,18 +1580,100 @@ struct StoreHandles;
   }
 }
 
-/// Collect chronological WalEntry list for indices in (snap-idx, last-idx].
+/// Collect map keys strictly greater than snap-idx.
 // local
-[[nodiscard]] std::vector<WalEntry> collect_post_snap(std::unordered_map<int64_t, WalEntry> m, int64_t idx, int64_t hi, std::vector<WalEntry> acc) {
+[[nodiscard]] std::vector<int64_t> post_snap_keys(std::vector<int64_t> ks, int64_t snap_idx, std::vector<int64_t> acc) {
+  if (al_list_empty(ks)) {
+    return acc;
+  } else {
+    const auto k = al_head(ks);
+    return post_snap_keys(
+      al_tail(ks),
+      snap_idx,
+      al_if((k > snap_idx), [&]() { return al_cons(k, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Reverse-append xs onto tail.
+// local
+[[nodiscard]] std::vector<int64_t> rev_append_i64s(std::vector<int64_t> xs, std::vector<int64_t> tail) {
+  if (al_list_empty(xs)) {
+    return tail;
+  } else {
+    return rev_append_i64s(al_tail(xs), al_cons(al_head(xs), tail));
+  }
+}
+
+/// Split list xs into two halves (a . b) for O(n log n) merge sort.
+// local
+[[nodiscard]] std::pair<std::vector<int64_t>, std::vector<int64_t>> split_i64s(std::vector<int64_t> xs, std::vector<int64_t> a, std::vector<int64_t> b) {
+  if (al_list_empty(xs)) {
+    return std::pair<std::vector<int64_t>, std::vector<int64_t>>{a, b};
+  } else {
+    return split_i64s(al_tail(xs), b, al_cons(al_head(xs), a));
+  }
+}
+
+/// Merge two ascending i64 lists tail-recursively.
+// local
+[[nodiscard]] std::vector<int64_t> merge_i64s(std::vector<int64_t> a, std::vector<int64_t> b, std::vector<int64_t> acc) {
+  if (al_list_empty(a)) {
+    return rev_append_i64s(acc, b);
+  } else if (al_list_empty(b)) {
+    return rev_append_i64s(acc, a);
+  } else if (al_head(a) <= al_head(b)) {
+    return merge_i64s(al_tail(a), b, al_cons(al_head(a), acc));
+  } else {
+    return merge_i64s(a, al_tail(b), al_cons(al_head(b), acc));
+  }
+}
+
+/// Sort an i64 list in ascending order in O(n log n).
+// local
+[[nodiscard]] std::vector<int64_t> sort_i64s(std::vector<int64_t> xs) {
+  if (al_list_empty(xs) || al_list_empty(al_tail(xs))) {
+    return xs;
+  } else {
+    const auto sp = split_i64s(xs, {}, {});
+    return merge_i64s(sort_i64s(al_head(sp)), sort_i64s(al_tail(sp)), {});
+  }
+}
+
+/// Gather WalEntry records for sorted ascending indices ks.
+// local
+[[nodiscard]] std::vector<WalEntry> collect_by_keys(std::unordered_map<int64_t, WalEntry> m, std::vector<int64_t> ks, std::vector<WalEntry> acc) {
+  if (al_list_empty(ks)) {
+    return al_reverse(acc);
+  } else {
+    return collect_by_keys(m, al_tail(ks), al_cons(al_get(m, al_head(ks)), acc));
+  }
+}
+
+/// Collect chronological WalEntry list for dense contiguous indices in [idx, hi] without sorting.
+// local
+[[nodiscard]] std::vector<WalEntry> collect_post_snap_dense(std::unordered_map<int64_t, WalEntry> m, int64_t idx, int64_t hi, std::vector<WalEntry> acc) {
   if (idx > hi) {
     return al_reverse(acc);
   } else {
-    return collect_post_snap(
+    return collect_post_snap_dense(
       m,
       al_fx_add(idx, int64_t{1}),
       hi,
       al_if(al_has(m, idx), [&]() { return al_cons(al_get(m, idx), acc); }, [&]() { return acc; })
     );
+  }
+}
+
+/// Collect chronological WalEntry list for indices > snap-idx: O(n) dense fast path, O(|m| log |m|) sparse fallback.
+// local
+[[nodiscard]] std::vector<WalEntry> collect_post_snap(std::unordered_map<int64_t, WalEntry> m, int64_t snap_idx, int64_t hi) {
+  if ((hi <= snap_idx) || (al_len(m) == int64_t{0})) {
+    return {};
+  } else if (al_fx_sub(hi, snap_idx) <= al_fx_mul(int64_t{2}, al_len(m))) {
+    return collect_post_snap_dense(m, al_fx_add(snap_idx, int64_t{1}), hi, {});
+  } else {
+    return collect_by_keys(m, sort_i64s(post_snap_keys(al_map_keys(m), snap_idx, {})), {});
   }
 }
 
@@ -1566,10 +1687,13 @@ struct StoreHandles;
     return err("corrupted snap.bin header or crc");
   } else {
     const auto end = al_fx_sub(n, int64_t{4});
-    const auto sidx = dec_i64(blob, int64_t{4});
-    const auto stm = dec_i64(blob, int64_t{12});
+    const auto sidx = dec_u60(blob, int64_t{4});
+    const auto stm = dec_u60(blob, int64_t{12});
     const auto vr = dec_voters(blob, int64_t{20}, end);
-    if (al_is_null(vr) || (al_fx_add(al_tail(vr), int64_t{4}) > end)) {
+    if ((sidx < int64_t{0}) ||
+      (stm < int64_t{0}) ||
+      al_is_null(vr) ||
+      (al_fx_add(al_tail(vr), int64_t{4}) > end)) {
       return err("corrupted snap.bin voters");
     } else {
       const auto kcnt = dec_u32(blob, al_tail(vr));
@@ -1744,7 +1868,7 @@ struct StoreHandles;
           return err(e);
         }
         if (false) {
-          const auto es = collect_post_snap(acc1.log, al_fx_add(al_at_c<0>(sp), int64_t{1}), acc1.last_idx, {});
+          const auto es = collect_post_snap(acc1.log, al_at_c<0>(sp), acc1.last_idx);
           return ok(
             al_cons(make_raftrecovered(
               acc1.term,

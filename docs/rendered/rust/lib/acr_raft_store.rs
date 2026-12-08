@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 74 fns, 6 structs | 21 effectful]
+// [Alien pure view (rust) | 83 fns, 6 structs | 21 effectful]
 // effects: spawn=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -177,12 +177,12 @@ pub mod acr_raft_store {
         (al_wrap((al_at(s, off) << 24)) | (al_wrap((al_at(s, al_wrap((off + 1))) << 16)) | (al_wrap((al_at(s, al_wrap((off + 2))) << 8)) | al_at(s, al_wrap((off + 3))))))
     }
 
-    /// Decode a non-negative 64-bit big-endian integer (or -1 sentinel) at off.
+    /// Decode an unsigned 60-bit big-endian integer at off, returning -1 if >= 2^60.
     // local
-    fn dec_i64(s: String, off: i64) -> i64 {
+    fn dec_u60(s: String, off: i64) -> i64 {
         let hi = dec_u32(s, off);
         let lo = dec_u32(s, al_wrap((off + 4)));
-        if ((hi == 4294967295) && (lo == 4294967295)) {
+        if (hi >= 268435456) {
             -1
         } else {
             (al_wrap((hi << 32)) | lo)
@@ -228,7 +228,7 @@ pub mod acr_raft_store {
         concat(enc_u32(vs.len()), enc_i64_list(vs, None))
     }
 
-    /// Decode count i64 voter IDs starting at off.
+    /// Decode count non-negative 60-bit voter IDs starting at off.
     // local
     fn dec_voters_loop(s: String, off: i64, end: i64, rem: i64, acc: Vec<i64>) -> Option<(Vec<i64>, i64)> {
         if (rem == 0) {
@@ -236,7 +236,12 @@ pub mod acr_raft_store {
         } else if (al_wrap((off + 8)) > end) {
             None
         } else {
-            dec_voters_loop(s, al_wrap((off + 8)), end, al_wrap((rem - 1)), cons(dec_i64(s, off), acc))
+            let vid = dec_u60(s, off);
+            if (vid < 0) {
+                None
+            } else {
+                dec_voters_loop(s, al_wrap((off + 8)), end, al_wrap((rem - 1)), cons(vid, acc))
+            }
         }
     }
 
@@ -282,17 +287,17 @@ pub mod acr_raft_store {
         }
     }
 
-    /// Decode one WalEntry at off within [off, end).
+    /// Decode one WalEntry at off within [off, end), enforcing non-negative term and index >= 1.
     // local
     fn dec_wal_entry(s: String, off: i64, end: i64) -> Option<(WalEntry, i64)> {
         if (al_wrap((off + 18)) > end) {
             None
         } else {
-            let tm = dec_i64(s, off);
-            let idx = dec_i64(s, al_wrap((off + 8)));
+            let tm = dec_u60(s, off);
+            let idx = dec_u60(s, al_wrap((off + 8)));
             let tlen = dec_u16(s, al_wrap((off + 16)));
             let t_end = al_wrap((al_wrap((off + 18)) + tlen));
-            if (t_end > end) {
+            if ((tm < 0) || (idx < 1) || (t_end > end)) {
                 None
             } else {
                 let kr = dec_str(s, t_end, end);
@@ -396,11 +401,11 @@ pub mod acr_raft_store {
         if (al_wrap((off + 17)) > end) {
             None
         } else {
-            let tm = dec_i64(s, off);
+            let tm = dec_u60(s, off);
             let hv = al_at(s, al_wrap((off + 8)));
-            let vf = dec_i64(s, al_wrap((off + 9)));
+            let vf = dec_u60(s, al_wrap((off + 9)));
             let vr = dec_voters(s, al_wrap((off + 17)), end);
-            if (vr.is_none() || (hv > 1)) {
+            if (vr.is_none() || (tm < 0) || (hv > 1) || ((hv == 1) && (vf < 0))) {
                 None
             } else {
                 vec![tm, (if (hv == 1) { vf } else { None }), head(vr), tail(vr)]
@@ -630,13 +635,36 @@ pub mod acr_raft_store {
         ReplayAcc { term, voted_for, voters, log, last_idx }
     }
 
-    /// Drop entries with index > keep-idx from log map.
+    /// Drop entries with index > keep-idx from log map in O(|m|) time for sparse/gapped logs.
     // local
-    fn drop_after_loop(m: HashMap<i64, WalEntry>, idx: i64, hi: i64) -> HashMap<i64, WalEntry> {
+    fn drop_after_keys(ks: Vec<i64>, m: HashMap<i64, WalEntry>, keep: i64) -> HashMap<i64, WalEntry> {
+        if ks.is_none() {
+            m
+        } else {
+            let k = head(ks);
+            drop_after_keys(tail(ks), (if (k > keep) { map_del(m, k) } else { m }), keep)
+        }
+    }
+
+    /// Drop entries in [idx, hi] from log map directly when the span is small relative to |m|.
+    // local
+    fn drop_after_dense(m: HashMap<i64, WalEntry>, idx: i64, hi: i64) -> HashMap<i64, WalEntry> {
         if (idx > hi) {
             m
         } else {
-            drop_after_loop((if m.contains_key(idx) { map_del(m, idx) } else { m }), al_wrap((idx + 1)), hi)
+            drop_after_dense((if m.contains_key(idx) { map_del(m, idx) } else { m }), al_wrap((idx + 1)), hi)
+        }
+    }
+
+    /// Drop entries with index > keep from m in O(min(hi - keep, |m|)) time.
+    // local
+    fn drop_after(m: HashMap<i64, WalEntry>, keep: i64, hi: i64) -> HashMap<i64, WalEntry> {
+        if (hi <= keep) {
+            m
+        } else if (al_wrap((hi - keep)) <= m.len()) {
+            drop_after_dense(m, al_wrap((keep + 1)), hi)
+        } else {
+            drop_after_keys(map_keys(m), m, keep)
         }
     }
 
@@ -690,12 +718,16 @@ pub mod acr_raft_store {
                 if (!(n == 9)) {
                     None
                 } else {
-                    let keep = dec_i64(body, 1);
-                    let m1 = drop_after_loop(replayacc_log(acc), al_wrap((keep + 1)), replayacc_last_idx(acc));
-                    replayacc_with_last_idx(
-                        replayacc_with_log(acc, m1),
-                        (if (keep < replayacc_last_idx(acc)) { keep } else { replayacc_last_idx(acc) })
-                    )
+                    let keep = dec_u60(body, 1);
+                    if (keep < 0) {
+                        None
+                    } else {
+                        let m1 = drop_after(replayacc_log(acc), keep, replayacc_last_idx(acc));
+                        replayacc_with_last_idx(
+                            replayacc_with_log(acc, m1),
+                            (if (keep < replayacc_last_idx(acc)) { keep } else { replayacc_last_idx(acc) })
+                        )
+                    }
                 }
             } else {
                 None
@@ -775,7 +807,7 @@ pub mod acr_raft_store {
                     ((!er.is_none()) && (tail(er) == n))
                 }
             } else if (typ == 3) {
-                (n == 9)
+                ((n == 9) && (dec_u60(body, 1) >= 0))
             } else {
                 None
             }
@@ -890,13 +922,91 @@ pub mod acr_raft_store {
         }
     }
 
-    /// Collect chronological WalEntry list for indices in (snap-idx, last-idx].
+    /// Collect map keys strictly greater than snap-idx.
     // local
-    fn collect_post_snap(m: HashMap<i64, WalEntry>, idx: i64, hi: i64, acc: Vec<WalEntry>) -> Vec<WalEntry> {
+    fn post_snap_keys(ks: Vec<i64>, snap_idx: i64, acc: Vec<i64>) -> Vec<i64> {
+        if ks.is_none() {
+            acc
+        } else {
+            let k = head(ks);
+            post_snap_keys(tail(ks), snap_idx, (if (k > snap_idx) { cons(k, acc) } else { acc }))
+        }
+    }
+
+    /// Reverse-append xs onto tail.
+    // local
+    fn rev_append_i64s(xs: Vec<i64>, tail_2: Vec<i64>) -> Vec<i64> {
+        if xs.is_none() {
+            tail_2
+        } else {
+            rev_append_i64s(tail(xs), cons(head(xs), tail_2))
+        }
+    }
+
+    /// Split list xs into two halves (a . b) for O(n log n) merge sort.
+    // local
+    fn split_i64s(xs: Vec<i64>, a: Vec<i64>, b: Vec<i64>) -> (Vec<i64>, Vec<i64>) {
+        if xs.is_none() {
+            cons(a, b)
+        } else {
+            split_i64s(tail(xs), b, cons(head(xs), a))
+        }
+    }
+
+    /// Merge two ascending i64 lists tail-recursively.
+    // local
+    fn merge_i64s(a: Vec<i64>, b: Vec<i64>, acc: Vec<i64>) -> Vec<i64> {
+        if a.is_none() {
+            rev_append_i64s(acc, b)
+        } else if b.is_none() {
+            rev_append_i64s(acc, a)
+        } else if (head(a) <= head(b)) {
+            merge_i64s(tail(a), b, cons(head(a), acc))
+        } else {
+            merge_i64s(a, tail(b), cons(head(b), acc))
+        }
+    }
+
+    /// Sort an i64 list in ascending order in O(n log n).
+    // local
+    fn sort_i64s(xs: Vec<i64>) -> Vec<i64> {
+        if (xs.is_none() || tail(xs).is_none()) {
+            xs
+        } else {
+            let sp = split_i64s(xs, None, None);
+            merge_i64s(sort_i64s(head(sp)), sort_i64s(tail(sp)), None)
+        }
+    }
+
+    /// Gather WalEntry records for sorted ascending indices ks.
+    // local
+    fn collect_by_keys(m: HashMap<i64, WalEntry>, ks: Vec<i64>, acc: Vec<WalEntry>) -> Vec<WalEntry> {
+        if ks.is_none() {
+            reverse(acc)
+        } else {
+            collect_by_keys(m, tail(ks), cons(m.get(head(ks)), acc))
+        }
+    }
+
+    /// Collect chronological WalEntry list for dense contiguous indices in [idx, hi] without sorting.
+    // local
+    fn collect_post_snap_dense(m: HashMap<i64, WalEntry>, idx: i64, hi: i64, acc: Vec<WalEntry>) -> Vec<WalEntry> {
         if (idx > hi) {
             reverse(acc)
         } else {
-            collect_post_snap(m, al_wrap((idx + 1)), hi, (if m.contains_key(idx) { cons(m.get(idx), acc) } else { acc }))
+            collect_post_snap_dense(m, al_wrap((idx + 1)), hi, (if m.contains_key(idx) { cons(m.get(idx), acc) } else { acc }))
+        }
+    }
+
+    /// Collect chronological WalEntry list for indices > snap-idx: O(n) dense fast path, O(|m| log |m|) sparse fallback.
+    // local
+    fn collect_post_snap(m: HashMap<i64, WalEntry>, snap_idx: i64, hi: i64) -> Vec<WalEntry> {
+        if ((hi <= snap_idx) || (m.len() == 0)) {
+            None
+        } else if (al_wrap((hi - snap_idx)) <= al_wrap((2 * m.len()))) {
+            collect_post_snap_dense(m, al_wrap((snap_idx + 1)), hi, None)
+        } else {
+            collect_by_keys(m, sort_i64s(post_snap_keys(map_keys(m), snap_idx, None)), None)
         }
     }
 
@@ -910,10 +1020,10 @@ pub mod acr_raft_store {
             err("corrupted snap.bin header or crc")
         } else {
             let end = al_wrap((n - 4));
-            let sidx = dec_i64(blob, 4);
-            let stm = dec_i64(blob, 12);
+            let sidx = dec_u60(blob, 4);
+            let stm = dec_u60(blob, 12);
             let vr = dec_voters(blob, 20, end);
-            if (vr.is_none() || (al_wrap((tail(vr) + 4)) > end)) {
+            if ((sidx < 0) || (stm < 0) || vr.is_none() || (al_wrap((tail(vr) + 4)) > end)) {
                 err("corrupted snap.bin voters")
             } else {
                 let kcnt = dec_u32(blob, tail(vr));
@@ -1095,7 +1205,7 @@ pub mod acr_raft_store {
                     if false {
                         err(e)
                     } else if false {
-                        let es = collect_post_snap(replayacc_log(acc1), al_wrap((al_at(sp, 0) + 1)), replayacc_last_idx(acc1), None);
+                        let es = collect_post_snap(replayacc_log(acc1), al_at(sp, 0), replayacc_last_idx(acc1));
                         ok(
                             cons(
                                 make_raftrecovered(
