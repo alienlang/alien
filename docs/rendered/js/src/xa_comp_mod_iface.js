@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 180 fns, 0 structs | 28 effectful]
+// [Alien pure view (js) | 181 fns, 0 structs | 28 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -287,7 +287,7 @@ function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems,
       ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
       : mod0a
   );
-  const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
+  const mod0 = xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid));
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e);
   const _ffi = xaFfiValidateMod(mod1a);
@@ -370,11 +370,16 @@ function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems,
   const c5 = xaEmitDataFnclos(xaCmodXcmfunord(mod5), mod5, c4);
   const cres = (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(c5)) : xaXaoEncData(reverse(c5)));
   const expnames = xaExportNamesFor(mod5);
-  if (al_truthy(xao7P)) {
-    return xaXao7Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, null, userTextEnd);
-  } else {
-    return xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd);
-  }
+  return xaXaoAbiDescEmit(
+    mod5,
+    lmod,
+    xao7P,
+    (
+      al_truthy(xao7P)
+        ? xaXao7Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, null, userTextEnd)
+        : xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd)
+    )
+  );
 }
 
 /** Compile one x86-64 AIR module into text-format `XAO1`. */
@@ -3539,5 +3544,14 @@ function xaCheckEncSizes(codeinsts) {
   const tbl1 = nth(1n, rel);
   const rcode = nth(2n, rel);
   return xaCheckEncSizesLoop(rcode, codeoff, codeend, tbl1, 0n);
+}
+
+/**
+ * Interface items of an XAO unit without its stale XIF1 `abi-entry` records (a record whose provider object, symbol,
+ * ABI version, target or options no longer match), so the importer is rebuilt once with the record disabled and calls
+ * the checked entry. No `abi-entry` record exists yet, so the items are returned unchanged.
+ */
+function xaXifAbiEntryStaleItems(items) {
+  return items;
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 118 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -589,26 +589,95 @@ func xaAirParseOperand(form any) any {
 func xaAirClauseHeadP(x any) any {
 	if (pairp(x) && alTruthy(xaAirProperListP(x))) {
 		hd := xaAirIdentStr(alHead(x))
-		return (alEqual(hd, "facts") ||
-			alEqual(hd, "src") ||
-			alEqual(hd, "ord") ||
-			alEqual(hd, "reuse") ||
-			alEqual(hd, "cap") ||
-			alEqual(hd, "eff") ||
-			alEqual(hd, "attr"))
+		return alOr(
+			alEqual(hd, "facts"),
+			func() any {
+				return alOr(
+					alEqual(hd, "src"),
+					func() any {
+						return alOr(
+							alEqual(hd, "ord"),
+							func() any {
+								return alOr(
+									alEqual(hd, "reuse"),
+									func() any {
+										return alOr(
+											alEqual(hd, "cap"),
+											func() any {
+												return alOr(
+													alEqual(hd, "eff"),
+													func() any {
+														return alOr(alEqual(hd, "attr"), func() any { return xaAirReservedClauseP(hd) })
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
 	} else {
 		return nil
 	}
 }
 
+// Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
+func xaAirReservedClauseP(hd any) bool {
+	return (alEqual(hd, "wproof") ||
+		alEqual(hd, "wproof-body") ||
+		alEqual(hd, "abi") ||
+		alEqual(hd, "fma3") ||
+		alEqual(hd, "f16c") ||
+		alEqual(hd, "fpre"))
+}
+
+// Wave-13 internal function attributes (`wproof-body`, `fpre`, `h-final`), rejected in parsed input as atoms and as
+// list heads since `xa-air-v-has-tag-p` matches both shapes.
+func xaAirReservedFnAttrP(x any) bool {
+	k := func() any {
+		if (pairp(x) && alTruthy(xaAirProperListP(x))) {
+			return xaAirIdentStr(alHead(x))
+		} else if (symbolp(x) || stringp(x)) {
+			return xaAirIdentStr(x)
+		} else {
+			return nil
+		}
+	}()
+	return (alEqual(k, "h-final") || alEqual(k, "wproof-body") || alEqual(k, "fpre"))
+}
+
 // Rejects (attr k v) keys that have dedicated first-class clause syntax.
 func xaAirReservedAttrKeyP(k any) any {
-	return (alEqual(k, "ord") ||
-		alEqual(k, "reuse") ||
-		alEqual(k, "cap") ||
-		alEqual(k, "eff") ||
-		alEqual(k, "facts") ||
-		alEqual(k, "src"))
+	return alOr(
+		alEqual(k, "ord"),
+		func() any {
+			return alOr(
+				alEqual(k, "reuse"),
+				func() any {
+					return alOr(
+						alEqual(k, "cap"),
+						func() any {
+							return alOr(
+								alEqual(k, "eff"),
+								func() any {
+									return alOr(
+										alEqual(k, "facts"),
+										func() any {
+											return alOr(alEqual(k, "src"), func() any { return xaAirReservedClauseP(k) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Checks whether an attribute alist already contains a key to detect duplicate clauses.
@@ -642,7 +711,9 @@ func xaAirParseClausesLoop(xs any, facts any, src any, attrs any) any {
 		} else {
 			hd := xaAirIdentStr(alHead(cl))
 			n := xaListLen(cl)
-			if alEqual(hd, "facts") {
+			if alTruthy(xaAirReservedClauseP(hd)) {
+				return xaAirErr(xaCat3("air-parse: reserved (", hd, " ...) clause"))
+			} else if alEqual(hd, "facts") {
 				fr := xaAirParseFactsLoop(alTail(cl), nil)
 				if alTruthy(xaAirErrP(fr)) {
 					return fr
@@ -1805,7 +1876,15 @@ func xaAirParseFnAttrsLoop(xs any, effs any, caps any, attrs any) any {
 		return xaAirOk([]any{effs, caps, reverse(attrs)})
 	} else {
 		x := alHead(xs)
-		if (pairp(x) && alTruthy(xaAirProperListP(x)) && alEqual(xaAirIdentStr(alHead(x)), "effects")) {
+		if alTruthy(xaAirReservedFnAttrP(x)) {
+			return xaAirErr(
+				xaCat3(
+					"air-parse: reserved (",
+					xaAirIdentStr(func() any { if pairp(x) { return alHead(x) }; return x }()),
+					" ...) clause",
+				),
+			)
+		} else if (pairp(x) && alTruthy(xaAirProperListP(x)) && alEqual(xaAirIdentStr(alHead(x)), "effects")) {
 			er := xaAirParseEffsLoop(alTail(x), effs)
 			if alTruthy(xaAirErrP(er)) {
 				return er

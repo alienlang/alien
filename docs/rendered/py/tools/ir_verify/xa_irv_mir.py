@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 140 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -38,6 +38,95 @@ def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+# `(arch version)` of a MIR dump root: the `-v1` roots `xa-air-mir-dump` / `xa-air-a64-mir-dump` and their versioned
+# `-v2` successors (whose entries carry a mandatory 7th evidence element), nil for any other head.
+def xav_mir_dump_root_info(root) -> Any:
+    id = xav_air_id(root)
+    if al_equal(id, "xa-air-mir-dump"):
+        return ["x64", 1]
+    elif al_equal(id, "xa-air-mir-dump-v2"):
+        return ["x64", 2]
+    elif al_equal(id, "xa-air-a64-mir-dump"):
+        return ["a64", 1]
+    elif al_equal(id, "xa-air-a64-mir-dump-v2"):
+        return ["a64", 2]
+    else:
+        return None
+
+# True for a function entry's evidence element `(ev 1 SECTION ...)` (Section 5.5 of the W13 design).
+def xav_mir_ev_elem_p(x) -> bool:
+    return (
+        pairp(x) and
+        (
+            al_bool((xav_list_len(x) >= 2)) and
+            (al_equal(xav_air_id(head(x)), "ev") and al_equal(nth(1, x), 1))
+        )
+    )
+
+# MIR function entry without its evidence element: a 7-element entry ending in `(ev ...)` keeps its first six
+# elements (models that do not read the evidence see a `-v1` entry); any other entry is returned unchanged.
+def xav_mir_dump_strip_ev(fe) -> Any:
+    if (pairp(fe) and al_num_eq(xav_list_len(fe), 7) and al_truthy(xav_mir_ev_elem_p(nth(6, fe)))):
+        return [nth(0, fe), nth(1, fe), nth(2, fe), nth(3, fe), nth(4, fe), nth(5, fe)]
+    else:
+        return fe
+
+# Every entry of a MIR function list with its evidence element stripped (xav-mir-dump-strip-ev); a dotted or empty
+# list is returned as is so the callers' shape checks still see it.
+def xav_mir_dump_strip_ev_fns(fents) -> Any:
+    if (pairp(fents) and (xav_list_len(fents) >= 0)):
+        return xav_mir_dump_strip_ev_loop(fents, None)
+    else:
+        return fents
+
+# Tail loop of xav-mir-dump-strip-ev-fns over a proper entry list.
+# local
+def xav_mir_dump_strip_ev_loop(fents, acc):
+    if pairp(fents):
+        return xav_mir_dump_strip_ev_loop(tail(fents), cons(xav_mir_dump_strip_ev(head(fents)), acc))
+    else:
+        return reverse(acc)
+
+# First diagnostic for an entry of a `-v2` dump (`version` 2) that lacks the evidence element, or nil; `-v1` dumps
+# carry none and always pass.
+def xav_mir_dump_ev_err(version, fents) -> str | None:
+    if (not al_equal(version, 2)):
+        return None
+    elif (not pairp(fents)):
+        return None
+    elif (not (pairp(head(fents)) and
+        al_num_eq(xav_list_len(head(fents)), 7) and
+        al_truthy(xav_mir_ev_elem_p(nth(6, head(fents)))))):
+        return ("-v2 MIR dump entry lacks its (ev 1 ...) evidence element: " + (head(head(fents)) if (pairp(head(fents)) and stringp(head(head(fents)))) else "?"))
+    else:
+        return xav_mir_dump_ev_err(version, tail(fents))
+
+# `(arch version)` (xav-mir-dump-root-info) of dump form `form` when its root is a `-v1` or `-v2` root of `arch`
+# ("x64" or "a64"), else nil.
+def xav_mir_dump_root_of(form, arch: str) -> Any:
+    ri = (xav_mir_dump_root_info(head(form)) if pairp(form) else None)
+    if (pairp(ri) and al_equal(head(ri), arch)):
+        return ri
+    else:
+        return None
+
+# True when dump form `form` with root info `ri` (xav-mir-dump-root-info) has a legal element count: 5, or 6 for a
+# `-v2` root (the trailing `(rt-air-v1 ...)` section of xa-dump-air-mir-sexp-core).
+def xav_mir_dump_len_ok_p(ri, form) -> bool:
+    n = xav_list_len(form)
+    return (
+        al_bool(al_num_eq(n, 5)) or
+        (pairp(ri) and (al_equal(nth(1, ri), 2) and al_bool(al_num_eq(n, 6))))
+    )
+
+# `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
+def xav_mir_dump_form_ev_err(form, arch: str) -> str | None:
+    ri = xav_mir_dump_root_of(form, arch)
+    if pairp(ri):
+        return xav_mir_dump_ev_err(nth(1, ri), nth(4, form))
+    else:
+        return None
 
 # True when label `lbl` lies in a namespace the runtime, its M4b trampolines or the assembler define labels in (besides
 # `rt_*`, which xav-check-inst-bounds refuses): `_start` and every `_`-prefixed name, `xa_*`, `m4b_*`, `acr_*`, the

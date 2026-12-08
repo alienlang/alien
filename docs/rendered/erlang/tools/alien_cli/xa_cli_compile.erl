@@ -214,7 +214,12 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                         true -> xac_push_opt_kv(R1, "--target", "aarch64-linux");
                                         false -> R1
                                     end,
-                                    Cmd = lists:reverse(xac_push_opt_flag(R2, "--verify-ir", maps:get("verify-ir", Opts, nil))),
+                                    R3 = xac_push_opt_flag(R2, "--verify-ir", maps:get("verify-ir", Opts, nil)),
+                                    Fpc = maps:get("fp-contract", Opts, nil),
+                                    Cmd = lists:reverse(case (Fpc =:= nil orelse Fpc =:= []) of
+                                    true -> R3;
+                                    false -> al_cons(("--fp-contract=" ++ Fpc), R3)
+                                end),
                                     Ex = sys_exec(Cmd, ""),
                                     Rc = al_nth(0, Ex),
                                     Out = al_nth(1, Ex),
@@ -672,13 +677,21 @@ xac_run_elf_compile(Opts, Compiler, BinPath) ->
                 false -> nil
             end,
             VerifyIr = maps:get("verify-ir", Opts, nil),
-            Extra = (case al_truthy(VerifyIr) of
-    true -> ["--verify-ir"];
-    false -> nil
-end ++ case al_truthy(LseF) of
-    true -> [LseF];
-    false -> nil
-end),
+            Fpc = maps:get("fp-contract", Opts, nil),
+            Extra = append(
+                case al_truthy(VerifyIr) of
+                    true -> ["--verify-ir"];
+                    false -> nil
+                end,
+                case al_truthy(LseF) of
+                    true -> [LseF];
+                    false -> nil
+                end,
+                case (Fpc =:= nil orelse Fpc =:= []) of
+                    true -> nil;
+                    false -> [("--fp-contract=" ++ Fpc)]
+                end
+            ),
             Tail = case al_truthy(Extra) of
                 true -> (Tail1 ++ al_cons("--", Extra));
                 false -> Tail1

@@ -2373,13 +2373,16 @@
   (xa-air-opt-h-fn-dk-lit fn dk nil))
 
 ;; `xa-air-opt-h-fn-dk` with the module's literal vectors `literals` for AIR-H constant folding (the module optimizer
-;; `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits).
+;; `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits). A function the W13-C certifier
+;; already finalized (`h-final`) is returned unchanged, so the certified AIR-H text is exactly what H2L lowers.
 (def xa-air-opt-h-fn-dk-lit (fn dk literals)
-  (let ((h1 (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn-dk fn dk) literals)))
-    (if (not (xa-air-opt-licm-tag-p (xa-air-fn-attrs h1) "loop-opt"))
-      h1
-      (let ((t1 (xa-air-sroa-tt-clean h1)))
-        (if (eq t1 h1) h1 (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn-dk t1 dk) literals))))))
+  (if (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "h-final")
+    fn
+    (let ((h1 (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn-dk fn dk) literals)))
+      (if (not (xa-air-opt-licm-tag-p (xa-air-fn-attrs h1) "loop-opt"))
+        h1
+        (let ((t1 (xa-air-sroa-tt-clean h1)))
+          (if (eq t1 h1) h1 (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn-dk t1 dk) literals)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Self-test

@@ -3468,38 +3468,41 @@ fn xav_amir_pre_fns(fents: Val, code_lbls: XaiStrSet, owners: XaiStrStrMap, dup_
     }
 }
 
-/// Structural pre-check of an (xa-air-mir-dump mode air-h air-l mir-fns) form before any pass reads it, fused with the
-/// MIR label pre-passes (xav-amir-pre-fns): (values shape-err code-lbls dup-err llmaps), shape-err nil or the diagnostic
-/// for a wrong element count or a malformed MIR function entry / instruction stream, dup-err nil or the first label
+/// Structural pre-check of an (xa-air-mir-dump[-v2] mode air-h air-l mir-fns [rt-air]) form before any pass reads it,
+/// fused with the MIR label pre-passes (xav-amir-pre-fns): (values shape-err code-lbls dup-err llmaps), shape-err nil or
+/// the diagnostic for a wrong element count (5, or 6 for `-v2`), a `-v2` entry without its evidence element, or a
+/// malformed MIR function entry / instruction stream, dup-err nil or the first label
 /// defined twice (xav-amir-dup-jtbl-fns records every metadata jump table first; a dotted function list, which
 /// xav-verify-air-form-rt rejects before any duplicate is reported, skips it). Every label of a dump must name
 /// exactly one place: the direct ELF assembler keeps one label table for the whole program and lets a later definition
 /// silently overwrite an earlier one (xa-lbl-put), so a label defined twice would send direct calls, jumps and table
 /// words to code this verifier only checked elsewhere or never.
 pub fn xav_amir_dump_pre(form: Val) -> Val {
-    if (!(xav_list_len(form) == 5)) {
-        ("malformed xa-air-mir-dump (expected 5 elements)", HashMap::new(), None, None)
+    if (!(al_truthy(&(xav_mir_dump_len_ok_p(xav_mir_dump_root_of(form, "x64"), form))))) {
+        ("malformed xa-air-mir-dump (expected 5 elements, or 6 for -v2)", HashMap::new(), None, None)
     } else if ((nth(2, form)).is_none() && (nth(3, form)).is_none() && (nth(4, form)).is_none()) {
         ("empty xa-air-mir-dump (no AIR or MIR input)", HashMap::new(), None, None)
+    } else if (!(xav_mir_dump_form_ev_err(form, "x64")).is_none()) {
+        (concat("[", (nth(1, form)).to_string(), " MIR] ", (xav_mir_dump_form_ev_err(form, "x64")).to_string()), HashMap::new(), None, None)
     } else {
         let (owners0, jerr) = if (xav_list_len(nth(4, form)) < 0) {
     (HashMap::new(), None)
 } else {
-    xav_amir_dup_jtbl_fns(nth(4, form), HashMap::new())
+    xav_amir_dup_jtbl_fns(xav_mir_dump_strip_ev_fns(nth(4, form)), HashMap::new())
 };
-        let (e, code_lbls, dup_err, llmaps) = xav_amir_pre_fns(nth(4, form), HashMap::new(), owners0, jerr, None);
+        let (e, code_lbls, dup_err, llmaps) = xav_amir_pre_fns(xav_mir_dump_strip_ev_fns(nth(4, form)), HashMap::new(), owners0, jerr, None);
         ((if e.is_none() { None } else { concat("[", (nth(1, form)).to_string(), " MIR] ", e) }), code_lbls, dup_err, llmaps)
     }
 }
 
-/// Verify either an (air-module ...) OR a full (xa-air-mir-dump ...) using pre-built runtime tables.
+/// Verify either an (air-module ...) OR a full (xa-air-mir-dump[-v2] ...) using pre-built runtime tables.
 pub fn xav_verify_air_form_rt(form: Val, rt_tbls: Vec<Val>) -> Val {
     if (!pairp(form)) {
         (None, "AIR dump root must be a list", 0, 0, 0)
     } else if (xav_air_id(head(form)) == "air-module") {
         let (ok, msg, nf) = xav_air_verify_mod(form);
         (ok, msg, nf, 0, 0)
-    } else if (xav_air_id(head(form)) == "xa-air-mir-dump") {
+    } else if pairp(xav_mir_dump_root_of(form, "x64")) {
         let (serr, code_lbls, dup_err, llmaps) = xav_amir_dump_pre(form);
         if (!serr.is_none()) {
             (None, serr, 0, 0, 0)
@@ -3507,7 +3510,7 @@ pub fn xav_verify_air_form_rt(form: Val, rt_tbls: Vec<Val>) -> Val {
             let mode = nth(1, form);
             let hmod = nth(2, form);
             let lmod = nth(3, form);
-            let mir_fns = nth(4, form);
+            let mir_fns = xav_mir_dump_strip_ev_fns(nth(4, form));
             let (ok_h, msg_h, nf_h) = if hmod.is_none() {
     (true, "OK", 0)
 } else {

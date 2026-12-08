@@ -4646,8 +4646,8 @@ function xaAirH2lFnsLoop(fns, dataMap, acc) {
  * lowered functions.
  */
 function xaAirH2lMod(hmod) {
-  const dataMap = xaAirH2lBuildDataKinds(xaAirModData(hmod), new Map());
-  const fns1 = xaAirH2lFnsLoop(xaAirModFuncs(hmod), dataMap, null);
+  const wcr = xaAirWproofCertifyFns(xaAirModFuncs(hmod), xaAirH2lBuildDataKinds(xaAirModData(hmod), new Map()));
+  const fns1 = xaAirH2lFnsLoop(head(wcr), tail(wcr), null);
   const privP = xaAirVHasAttrP(xaAirModAttrs(hmod), "privileged");
   const fns = xaAirLFixEffectsOpts(fns1, privP);
   return xaAirOk(xaAirMkMod(xaAirModName(hmod), xaAirModData(hmod), fns, xaAirModAttrs(hmod)));

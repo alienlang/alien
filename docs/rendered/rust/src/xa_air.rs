@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 255 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 262 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -1422,6 +1422,87 @@ pub fn xa_air_fact_valid_p(f: Val) -> Val {
             (numberp(k) && (f64p(k).is_none() && ((k >= 0) && (k <= 1048576))))
         } else if ((hd == "len-class") && (n == 2)) {
             (stringp(nth(1, f)) && ((nth(1, f)).len() > 0))
+        } else if ((hd == "len-lin") && (n >= 2) && (n <= 6)) {
+            xa_air_fact_len_lin_ok_p(nth(1, f), tail(tail(f)))
+        } else if ((hd == "shape") && (n == 2)) {
+            (stringp(nth(1, f)) && ((nth(1, f)).len() > 0))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True for one `(C P)` term of a `len-lin` fact: integer coefficient `1 <= C <= 2^16` over a named peer `P`.
+pub fn xa_air_fact_len_lin_term_ok_p(tm: Val) -> Val {
+    if pairp(tm) {
+        if al_truthy(&(xa_air_proper_list_p(tm))) {
+            if (xa_list_len(tm) == 2) {
+                {
+                    let c = nth(0, tm);
+                    let p = nth(1, tm);
+                    (
+                        numberp(c) &&
+                        (f64p(c).is_none() && ((c >= 1) && ((c <= 65536) && (stringp(p) && (p.len() > 0)))))
+                    )
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Validates the `len-lin` schema of Section 7.2: integer `K` with `|K| < 2^40` (`K >= 0` without terms) and
+/// 0..4 well-formed peer terms.
+pub fn xa_air_fact_len_lin_ok_p(k: Val, terms: Val) -> Val {
+    if numberp(k) {
+        if f64p(k).is_none() {
+            if (k < 1099511627776) {
+                if (k > -1099511627776) {
+                    if (pairp(terms) || (k >= 0)) {
+                        (if (xa_list_len(terms) <= 4) { xa_air_fact_len_lin_terms_ok_p(terms) } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`.
+pub fn xa_air_fact_len_lin_terms_ok_p(terms: Val) -> Val {
+    if terms.is_none() {
+        true
+    } else if (!pairp(terms)) {
+        None
+    } else if al_truthy(&(xa_air_fact_len_lin_term_ok_p(head(terms)))) {
+        xa_air_fact_len_lin_terms_ok_p(tail(terms))
+    } else {
+        None
+    }
+}
+
+/// True for a valid fact that names another value of the same function (`len-of`, `len-lin` with peer terms);
+/// such facts must be dropped or renamed whenever their carrier is copied out of that function.
+pub fn xa_air_fact_peer_p(f: Val) -> Val {
+    if pairp(f) {
+        if al_truthy(&(xa_air_fact_valid_p(f))) {
+            ((head(f) == "len-of") || ((head(f) == "len-lin") && pairp(tail(tail(f)))))
         } else {
             None
         }
@@ -1436,8 +1517,10 @@ pub fn xa_air_fact_dyn_p(f: Val) -> Val {
         None
     } else if stringp(f) {
         ((f == "fix") || (f == "nonzero"))
-    } else if ((head(f) == "len-is") || (head(f) == "len-class")) {
+    } else if ((head(f) == "len-is") || (head(f) == "len-class") || (head(f) == "len-lin")) {
         None
+    } else if (head(f) == "shape") {
+        true
     } else {
         true
     }
@@ -1680,6 +1763,10 @@ pub fn xa_air_op_info_l_fl(op: Val) -> Val {
         vec!["l", "op", 3, 3, 0, 0]
     } else if (op == "l.fmsub") {
         vec!["l", "op", 3, 3, 0, 0]
+    } else if (op == "l.f16.widen") {
+        vec!["l", "op", 1, 1, 0, 0]
+    } else if (op == "l.f16.narrow") {
+        vec!["l", "op", 1, 1, 0, 0]
     } else if (op == "l.fcmp") {
         vec!["l", "op", 2, 3, 0, 0]
     } else if (op == "l.fmin") {
@@ -1872,6 +1959,7 @@ pub fn xa_air_op_info_l(op: Val) -> Val {
 /// double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
 /// `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
 /// lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+/// `v.sdot` (signed i16/i8 dot into i32 lanes) and `v.f16.widen` / `v.f16.narrow` are typed but no backend lowers them yet.
 pub fn xa_air_op_info_v(op: Val) -> Val {
     if (op == "v.load") {
         vec!["l", "op", 3, 3, 1, 16]
@@ -1899,6 +1987,12 @@ pub fn xa_air_op_info_v(op: Val) -> Val {
         vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "v.fma") {
         vec!["l", "op", 3, 3, 0, 0]
+    } else if (op == "v.sdot") {
+        vec!["l", "op", 3, 3, 0, 0]
+    } else if (op == "v.f16.widen") {
+        vec!["l", "op", 2, 2, 0, 0]
+    } else if (op == "v.f16.narrow") {
+        vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "v.broadcast") {
         vec!["l", "op", 1, 2, 0, 0]
     } else if (op == "v.cmpeq") {
@@ -2504,6 +2598,115 @@ pub fn xa_air_v_float_type_p(ty: Val) -> Val {
 /// Tests whether a type is a structured (vec elem lanes) SIMD vector type.
 pub fn xa_air_v_vec_type_p(ty: Val) -> Val {
     (pairp(ty) && ((head(ty) == sym("vec")) && (pairp(tail(ty)) && pairp(tail(tail(ty))))))
+}
+
+/// True for the five W13-D ops (`v.sdot`, `v.f16.*`, `l.f16.*`): typed here, rejected by every backend until W13-D.
+pub fn xa_air_v_typing_w13_op_p(opstr: Val) -> bool {
+    (
+        (opstr == "v.sdot") ||
+        (
+            (opstr == "v.f16.widen") ||
+            ((opstr == "v.f16.narrow") || ((opstr == "l.f16.widen") || (opstr == "l.f16.narrow")))
+        )
+    )
+}
+
+/// True when `ty` is exactly the vector type `(vec EL N)`.
+pub fn xa_air_v_vec_shape_p(ty: Val, el: String, n: i64) -> bool {
+    if al_truthy(&(xa_air_v_vec_type_p(ty))) {
+        (((nth(1, ty)).to_string() == el) && (nth(2, ty) == n))
+    } else {
+        None
+    }
+}
+
+/// Operand and result types of the W13-D ops (Section 8.1): `v.sdot` into `(vec i32 4)` from i16x8 or i8x16 pairs,
+/// the f16 widen/narrow lane forms between `(vec i16 8)` and `(vec f32 4)`, and the scalar `i64` <-> `f32` forms.
+pub fn xa_air_v_check_inst_typing_w13(inst: Val, valtbl: Val, fn_name: Val, blk_name: Val, errs: Val) -> Val {
+    let opstr = xa_air_inst_op(inst).to_string();
+    let args = xa_air_inst_args(inst);
+    let dsts = xa_air_inst_dsts(inst);
+    let src = xa_air_inst_src(inst);
+    let d0ty = (if (pairp(dsts) && tail(dsts).is_none()) { xa_air_v_dst_type(head(dsts)) } else { None });
+    let nargs = xa_list_len(args);
+    let t0 = (if (nargs >= 1) { xa_air_v_op_type(nth(0, args), valtbl) } else { None });
+    let t1 = (if (nargs >= 2) { xa_air_v_op_type(nth(1, args), valtbl) } else { None });
+    let t2 = (if (nargs >= 3) { xa_air_v_op_type(nth(2, args), valtbl) } else { None });
+    let ok = (if (opstr == "v.sdot") { if (nargs == 3) {
+        if al_truthy(&(xa_air_v_vec_shape_p(d0ty, "i32", 4))) {
+            if al_truthy(&(xa_air_v_vec_shape_p(t0, "i32", 4))) {
+                al_or(
+                    if al_truthy(&(xa_air_v_vec_shape_p(t1, "i16", 8))) {
+                        xa_air_v_vec_shape_p(t2, "i16", 8)
+                    } else {
+                        None
+                    },
+                    || if al_truthy(&(xa_air_v_vec_shape_p(t1, "i8", 16))) {
+                        xa_air_v_vec_shape_p(t2, "i8", 16)
+                    } else {
+                        None
+                    }
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    } } else { (if (opstr == "v.f16.widen") { {
+        let h = nth(1, args);
+        if (nargs == 2) {
+            if al_truthy(&(xa_air_v_vec_shape_p(d0ty, "f32", 4))) {
+                if al_truthy(&(xa_air_v_vec_shape_p(t0, "i16", 8))) {
+                    (
+                        al_eq(xa_air_v_op_tag(h), sym("imm-i")) &&
+                        ((xa_air_v_op_arg1(h) == 0) || (xa_air_v_op_arg1(h) == 1))
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } } else { (if (opstr == "v.f16.narrow") { if (nargs == 2) {
+        if al_truthy(&(xa_air_v_vec_shape_p(d0ty, "i16", 8))) {
+            if al_truthy(&(xa_air_v_vec_shape_p(t0, "f32", 4))) {
+                xa_air_v_vec_shape_p(t1, "f32", 4)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    } } else { (if (opstr == "l.f16.widen") { if (nargs == 1) {
+        if al_truthy(&(xa_air_v_type_is_p(d0ty, "f32"))) {
+            xa_air_v_type_is_p(t0, "i64")
+        } else {
+            None
+        }
+    } else {
+        None
+    } } else { if (nargs == 1) {
+        if al_truthy(&(xa_air_v_type_is_p(d0ty, "i64"))) {
+            xa_air_v_type_is_p(t0, "f32")
+        } else {
+            None
+        }
+    } else {
+        None
+    } }) }) }) });
+    if al_truthy(&(ok)) {
+        errs
+    } else {
+        xa_air_v_push_err(errs, fn_name, blk_name, src, concat(opstr, " has invalid operand or result types"))
+    }
 }
 
 /// Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 251 fns, 0 structs | 48 effectful]
+// [Alien pure view (js) | 252 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -553,10 +553,13 @@ function xalXao6MissingErrP(outS, errS) {
   );
 }
 
-/** Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1. */
-/** @param {XalStrlist} cmd @param {string} tmpXao1 @param {boolean} verifyIr @caps (!io !fs !exec) */
-function xalCompileOneXaoExec(cmd, tmpXao1, verifyIr) {
-  const tail_2 = append(["--raw", "--out", tmpXao1], (al_truthy(verifyIr) ? ["--", "--verify-ir"] : null));
+/**
+ * Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
+ * `dd` lists the compiler flags passed after `--` (`--verify-ir`, `--fp-contract=fast`).
+ */
+/** @param {XalStrlist} cmd @param {string} tmpXao1 @param {XalStrlist} dd @caps (!io !fs !exec) */
+function xalCompileOneXaoExec(cmd, tmpXao1, dd) {
+  const tail_2 = append(["--raw", "--out", tmpXao1], ((dd === null) ? null : cons("--", dd)));
   const x6Cmd = xalXao6Cmd(cmd);
   if ((x6Cmd === null)) {
     return sysExec(append(cmd, tail_2), "");
@@ -580,12 +583,12 @@ function xalCompileOneXaoNt(cmd, outXao2, label, cacheDir, tag, key, ts) {
   return xalCompileOneXaoMode(cmd, outXao2, label, cacheDir, tag, key, ts, null);
 }
 
-/** Compile and authenticate a cache object under the job's explicit verification mode. */
+/** Compile and authenticate a cache object under the job's explicit compiler flags `dd` (passed after `--`). */
 // local
-/** @param {XalStrlist} cmd @param {string} outXao2 @param {string} label @param {string} cacheDir @param {string} tag @param {string} key @param {string} ts @param {boolean} verifyIr @caps (!io !fs !exec) */
-function xalCompileOneXaoMode(cmd, outXao2, label, cacheDir, tag, key, ts, verifyIr) {
+/** @param {XalStrlist} cmd @param {string} outXao2 @param {string} label @param {string} cacheDir @param {string} tag @param {string} key @param {string} ts @param {XalStrlist} dd @caps (!io !fs !exec) */
+function xalCompileOneXaoMode(cmd, outXao2, label, cacheDir, tag, key, ts, dd) {
   const tmpXao1 = xalPathJoin(cacheDir, (".tmp_x1_" + tag + "_" + ts + ".xao"));
-  const res = xalCompileOneXaoExec(cmd, tmpXao1, verifyIr);
+  const res = xalCompileOneXaoExec(cmd, tmpXao1, dd);
   const rc = head(res);
   const outS = head(tail(res));
   const errS = nth(2n, res);
@@ -819,13 +822,17 @@ function xalExecMexpJobNt(job, ts) {
   }
 }
 
-/** Encode verification in the compiler build mode used by both cache keys and worker jobs. */
-/** @param {string} tcMode @param {boolean} verifyIr @returns {string} */
-function xalCompilerBuildMode(tcMode, verifyIr) {
-  if (al_truthy(verifyIr)) {
-    return (tcMode + "+verify-ir");
+/**
+ * Encode verification and float contraction in the compiler build mode used by both cache keys and worker jobs; the
+ * `+fp-contract=fast` suffix mirrors the compiler's xa-xao-fp-contract-key and is absent for the default (off).
+ */
+/** @param {string} tcMode @param {boolean} verifyIr @param {string} fpc @returns {string} */
+function xalCompilerBuildMode(tcMode, verifyIr, fpc) {
+  const m = (al_truthy(verifyIr) ? (tcMode + "+verify-ir") : tcMode);
+  if (al_equal(fpc, "fast")) {
+    return (m + "+fp-contract=fast");
   } else {
-    return tcMode;
+    return m;
   }
 }
 
@@ -835,16 +842,26 @@ function xalVerifyIrModeP(mode) {
   return al_bool((stringFind(mode, "+verify-ir", 0n) >= 0n));
 }
 
-/** Recover the typecheck mode from an internally constructed compiler build mode. */
+/** Recover the typecheck mode (the text before the first `+` suffix) from an internally constructed build mode. */
 // local
 /** @param {string} mode @returns {string} */
 function xalBuildTcMode(mode) {
-  const i = stringFind(mode, "+verify-ir", 0n);
+  const i = stringFind(mode, "+", 0n);
   if ((i < 0n)) {
     return mode;
   } else {
     return al_sub(mode, 0n, i);
   }
+}
+
+/** Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`). */
+// local
+/** @param {string} mode @returns {XalStrlist} */
+function xalBuildDdFlags(mode) {
+  return append(
+    (al_truthy(xalVerifyIrModeP(mode)) ? ["--verify-ir"] : null),
+    ((stringFind(mode, "+fp-contract=fast", 0n) >= 0n) ? ["--fp-contract=fast"] : null)
+  );
 }
 
 /** Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs. */
@@ -857,7 +874,7 @@ function xalExecCompileJobXaoNt(job, ts) {
     const callFn = al_at(job, 2n);
     const label = al_at(job, 3n);
     const cdir = al_at(job, 4n);
-    return xalCompileOneXaoMode([comp, "--call", callFn], outXao2, label, cdir, label, al_at(job, 7n), ts, al_vec_get_or(job, 8n, null));
+    return xalCompileOneXaoMode([comp, "--call", callFn], outXao2, label, cdir, label, al_at(job, 7n), ts, (al_truthy(al_vec_get_or(job, 8n, null)) ? ["--verify-ir"] : null));
   } else {
     const srcPath = al_at(job, 2n);
     const objId = al_at(job, 3n);
@@ -907,7 +924,7 @@ function xalExecCompileJobXaoNt(job, ts) {
     } else {
       bytesWriteFile(extB, extTmp, 420n);
       bytesWriteFile(source, srcTmp, 420n);
-      const err = xalCompileOneXaoMode(tcArgv, outXao2, (stem + " (" + origPath + ")"), cdir, tag, al_at(job, 7n), ts, xalVerifyIrModeP(mode));
+      const err = xalCompileOneXaoMode(tcArgv, outXao2, (stem + " (" + origPath + ")"), cdir, tag, al_at(job, 7n), ts, xalBuildDdFlags(mode));
       sysUnlink(extTmp);
       sysUnlink(srcTmp);
       return err;
@@ -2927,11 +2944,16 @@ function xalXifParseLoop(text, pos, n, seenT, trigs, metas, sigs) {
   }
 }
 
-/** Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures. */
+/**
+ * Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures; the
+ * W13-C shard (xa-xao-abi-entry-check) vets the interface's `abi-entry` records first.
+ */
 /** @param {string} text */
 function xalXifParse(text) {
   if ((!(al_truthy(stringEqAt(text, 0n, "XIF1\n"))))) {
     return [null, "Invalid interface header"];
+  } else if ((!al_truthy(xaXaoAbiEntryCheck(text)))) {
+    return [null, "Invalid interface abi-entry record"];
   } else {
     return xalXifParseLoop(text, 5n, al_len(text), null, null, null, null);
   }

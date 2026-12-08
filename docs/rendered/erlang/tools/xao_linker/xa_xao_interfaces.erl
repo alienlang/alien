@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 251 fns, 0 structs | 48 effectful]
+% [Alien pure view (erlang) | 252 fns, 0 structs | 48 effectful]
 % effects: sys-exec=5, spawn=3
 -module(alien_mod).
--export([xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats_srcs/5, xal_hash_all_sources_with_srcs/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source_with/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq_with/3, xal_spawn_scan_workers/3, xal_run_scan_misses_with/3, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/3, xal_compile_one_xao_nt/7, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_compiler_build_mode/2, xal_verify_ir_mode_p/1, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq_map/5, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_cache_format_ver/0, xal_compiler_cache_key/2, xal_compiler_cache_key_tc/3, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_try_load_plan_par/5, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_str_list_p/1, xal_xif_typ_list_p/1, xal_xif_trait_params_p/1, xal_xif_trait_ctrs_p/1, xal_xif_trait_methods_p/1, xal_xif_trait_method_shape_p/1, xal_xif_trait_supers_p/1, xal_xif_impl_constraints_p/1, xal_xif_impl_methods_p/1, xal_xif_valid_meta_p/1, xal_xif_sym_list_p/1, xal_xif_hdr_tparam_p/1, xal_xif_hdr_tparam_list_p/1, xal_xif_proper_list_p/1, xal_xif_param_count/2, xal_xif_valid_stub_ar_p/3, xal_xif_records_ok_p/2, xal_xif_push_elems/2, xal_xif_stub_param_types/2, xal_xif_rec_head_p/1, xal_xif_rec_kw_p/1, xal_xif_rec_seen_p/2, xal_xif_rec_items_ok_p/2, xal_xif_rec_push_types/2, xal_xif_valid_stub_p/2, xal_xif_parse_sig/1, xal_xif_parse_loop/7, xal_xif_parse/1, xal_xif_path/3, xal_prescan_delim_p/1, xal_prescan_atom_end/3, xal_iface_head_kw_p/1, xal_unit_may_have_iface_loop/5, xal_unit_may_have_iface_p/1, xal_xif_push_tok/2, xal_iface_hdr_loop/8, xal_iface_header_key/2, xal_xif_collect_loop_with/12, xal_xif_load_all/4, xal_xif_str_in_list/2, xal_xif_has_sib_idx/2, xal_xif_syms_hit_sib/4, xal_xif_last_slash/4, xal_xif_struct_ctor_name/1, xal_xif_find_ctor2_stub/2, xal_xif_one_field_hit_sib/5, xal_xif_sd_meta_needs_p/4, xal_xif_sd_needs_refine_loop/4, xal_xif_sd_needs_refine_p/3, xal_dbase_hash/4, xal_dbase_alloc/3, xal_dbase_meta_nb/1, xal_dbase_unit/4, xal_dbase_pins_loop/5, xal_dbase_pins/2, xal_xif_items_with_pins/2, xal_xif_with_pins/2, xal_xif_pin_for/2, xal_xif_refine_plan/18, xal_xif_tgen_retry_p/1, xal_xif_refine_load/4, xal_xif_refine_round/16, xal_xif_refine_fp/17, xal_xif_refine/13, xal_xif_meta_name_loop/5, xal_xif_meta_name/1, xal_xif_meta_dup_key/1, xal_xif_meta_dup_key_1/1, xal_xif_dup_kind_msg/1, xal_xif_dup_metas/4, xal_xif_trait_methods_of/2, xal_xif_trait_meth_names/3, xal_top_ord_names/4, xal_xif_add_owners/3, xal_xif_sig_names/2, xal_xif_owner_map/5, xal_xif_other_owner/2, xal_xif_trait_collide_unit/7, xal_xif_trait_collide_check_with/7, xal_xif_trait_collide_check/5, xal_xif_trait_collide_loop/8, xal_xif_any_trait_p/3, xal_macro_names_loop/2, xal_src_macro_names/1, xal_merge_owner_map/2, xal_parse_xme_meta/1, xal_prelude_macro_owners_loop/3, xal_prelude_macro_owners/3, xal_macro_owner_map/3, xal_xif_mod_exps_of/2, xal_imap_mod_exports/4, xal_pre_mod_entries/2, xal_prelude_mod_exports_loop/2, xal_prelude_mod_exports/2, xal_sym_names_lower/2, xal_str_prepend/2, xal_import_opts/4, xal_mod_import_names/3, xal_imported_descs/3, xal_xif_dup_check/5, xal_xif_index_trigs/3, xal_xif_index_sigs/4, xal_xif_index_loop/6, xal_xif_context/3, xal_stdlib_overrides/3, xal_stdlib_overrides_bin/5, xal_xif_seed_gmap/3, xal_xif_self_names/2, xal_xif_add_idxs/3, xal_xif_add_sig/4, xal_xif_add_sig_names/4, xal_xif_trig_idxs/2, xal_xif_scan_cands/7, xal_xif_scan_meta_trigs/6, xal_xif_scan_imports/7, xal_xif_meta_items/3, xal_xif_meta_items_one/2, xal_xif_sig_items/3, xal_xif_pairs/2, xal_xif_cars/2, xal_xif_sort_fx/1, xal_xif_syms_loop/2, xal_xif_syms_str_loop/2, xal_xif_meta_trig_syms/1, xal_xif_closure_seed/5, xal_xif_closure_idxs/5, xal_xif_closure_add/5, xal_xif_meta_closure/4, xal_xif_ustd_scan/5, xal_xif_ustd_items/2, xal_xif_mods_metas/3, xal_xif_impl_names_of/3, xal_xif_impl_names_loop/3, xal_xif_impl_names/3, xal_xif_names_bin/2, xal_xif_mods_for/5, xal_xif_mark_sig_names/3, xal_xif_union_keys/2, xal_xif_meta_text_for/5, xal_xif_meta_text_refine/5, xal_xif_text_for/5, xal_xif_text_of/3, xal_xif_drop_self/3, xal_collect_global_decls_h16/3]).
+-export([xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats_srcs/5, xal_hash_all_sources_with_srcs/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source_with/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq_with/3, xal_spawn_scan_workers/3, xal_run_scan_misses_with/3, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/3, xal_compile_one_xao_nt/7, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_compiler_build_mode/3, xal_verify_ir_mode_p/1, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq_map/5, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_cache_format_ver/0, xal_compiler_cache_key/2, xal_compiler_cache_key_tc/3, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_try_load_plan_par/5, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_str_list_p/1, xal_xif_typ_list_p/1, xal_xif_trait_params_p/1, xal_xif_trait_ctrs_p/1, xal_xif_trait_methods_p/1, xal_xif_trait_method_shape_p/1, xal_xif_trait_supers_p/1, xal_xif_impl_constraints_p/1, xal_xif_impl_methods_p/1, xal_xif_valid_meta_p/1, xal_xif_sym_list_p/1, xal_xif_hdr_tparam_p/1, xal_xif_hdr_tparam_list_p/1, xal_xif_proper_list_p/1, xal_xif_param_count/2, xal_xif_valid_stub_ar_p/3, xal_xif_records_ok_p/2, xal_xif_push_elems/2, xal_xif_stub_param_types/2, xal_xif_rec_head_p/1, xal_xif_rec_kw_p/1, xal_xif_rec_seen_p/2, xal_xif_rec_items_ok_p/2, xal_xif_rec_push_types/2, xal_xif_valid_stub_p/2, xal_xif_parse_sig/1, xal_xif_parse_loop/7, xal_xif_parse/1, xal_xif_path/3, xal_prescan_delim_p/1, xal_prescan_atom_end/3, xal_iface_head_kw_p/1, xal_unit_may_have_iface_loop/5, xal_unit_may_have_iface_p/1, xal_xif_push_tok/2, xal_iface_hdr_loop/8, xal_iface_header_key/2, xal_xif_collect_loop_with/12, xal_xif_load_all/4, xal_xif_str_in_list/2, xal_xif_has_sib_idx/2, xal_xif_syms_hit_sib/4, xal_xif_last_slash/4, xal_xif_struct_ctor_name/1, xal_xif_find_ctor2_stub/2, xal_xif_one_field_hit_sib/5, xal_xif_sd_meta_needs_p/4, xal_xif_sd_needs_refine_loop/4, xal_xif_sd_needs_refine_p/3, xal_dbase_hash/4, xal_dbase_alloc/3, xal_dbase_meta_nb/1, xal_dbase_unit/4, xal_dbase_pins_loop/5, xal_dbase_pins/2, xal_xif_items_with_pins/2, xal_xif_with_pins/2, xal_xif_pin_for/2, xal_xif_refine_plan/18, xal_xif_tgen_retry_p/1, xal_xif_refine_load/4, xal_xif_refine_round/16, xal_xif_refine_fp/17, xal_xif_refine/13, xal_xif_meta_name_loop/5, xal_xif_meta_name/1, xal_xif_meta_dup_key/1, xal_xif_meta_dup_key_1/1, xal_xif_dup_kind_msg/1, xal_xif_dup_metas/4, xal_xif_trait_methods_of/2, xal_xif_trait_meth_names/3, xal_top_ord_names/4, xal_xif_add_owners/3, xal_xif_sig_names/2, xal_xif_owner_map/5, xal_xif_other_owner/2, xal_xif_trait_collide_unit/7, xal_xif_trait_collide_check_with/7, xal_xif_trait_collide_check/5, xal_xif_trait_collide_loop/8, xal_xif_any_trait_p/3, xal_macro_names_loop/2, xal_src_macro_names/1, xal_merge_owner_map/2, xal_parse_xme_meta/1, xal_prelude_macro_owners_loop/3, xal_prelude_macro_owners/3, xal_macro_owner_map/3, xal_xif_mod_exps_of/2, xal_imap_mod_exports/4, xal_pre_mod_entries/2, xal_prelude_mod_exports_loop/2, xal_prelude_mod_exports/2, xal_sym_names_lower/2, xal_str_prepend/2, xal_import_opts/4, xal_mod_import_names/3, xal_imported_descs/3, xal_xif_dup_check/5, xal_xif_index_trigs/3, xal_xif_index_sigs/4, xal_xif_index_loop/6, xal_xif_context/3, xal_stdlib_overrides/3, xal_stdlib_overrides_bin/5, xal_xif_seed_gmap/3, xal_xif_self_names/2, xal_xif_add_idxs/3, xal_xif_add_sig/4, xal_xif_add_sig_names/4, xal_xif_trig_idxs/2, xal_xif_scan_cands/7, xal_xif_scan_meta_trigs/6, xal_xif_scan_imports/7, xal_xif_meta_items/3, xal_xif_meta_items_one/2, xal_xif_sig_items/3, xal_xif_pairs/2, xal_xif_cars/2, xal_xif_sort_fx/1, xal_xif_syms_loop/2, xal_xif_syms_str_loop/2, xal_xif_meta_trig_syms/1, xal_xif_closure_seed/5, xal_xif_closure_idxs/5, xal_xif_closure_add/5, xal_xif_meta_closure/4, xal_xif_ustd_scan/5, xal_xif_ustd_items/2, xal_xif_mods_metas/3, xal_xif_impl_names_of/3, xal_xif_impl_names_loop/3, xal_xif_impl_names/3, xal_xif_names_bin/2, xal_xif_mods_for/5, xal_xif_mark_sig_names/3, xal_xif_union_keys/2, xal_xif_meta_text_for/5, xal_xif_meta_text_refine/5, xal_xif_text_for/5, xal_xif_text_of/3, xal_xif_drop_self/3, xal_collect_global_decls_h16/3]).
 
 %% Send one initial job to each spawned actor worker and return remaining queued jobs plus active count.
 % !caps: !actors
@@ -450,12 +450,13 @@ xal_xao6_missing_err_p(OutS, ErrS) ->
         (string_find(OutS, "Unknown --call function", 0) >= 0)).
 
 %% Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
+%% `dd` lists the compiler flags passed after `--` (`--verify-ir`, `--fp-contract=fast`).
 % !caps: (!io !fs !exec)
-% -spec xal_compile_one_xao_exec(xal_strlist(), string(), boolean()) -> any().
-xal_compile_one_xao_exec(Cmd, TmpXao1, VerifyIr) ->
-    Tail = (["--raw", "--out", TmpXao1] ++ case al_truthy(VerifyIr) of
-    true -> ["--", "--verify-ir"];
-    false -> nil
+% -spec xal_compile_one_xao_exec(xal_strlist(), string(), xal_strlist()) -> any().
+xal_compile_one_xao_exec(Cmd, TmpXao1, Dd) ->
+    Tail = (["--raw", "--out", TmpXao1] ++ case (Dd =:= nil orelse Dd =:= []) of
+    true -> nil;
+    false -> al_cons("--", Dd)
 end),
     X6Cmd = xal_xao6_cmd(Cmd),
     case (X6Cmd =:= nil orelse X6Cmd =:= []) of
@@ -479,13 +480,13 @@ end),
 xal_compile_one_xao_nt(Cmd, OutXao2, Label, CacheDir, Tag, Key, Ts) ->
     xal_compile_one_xao_mode(Cmd, OutXao2, Label, CacheDir, Tag, Key, Ts, nil).
 
-%% Compile and authenticate a cache object under the job's explicit verification mode.
+%% Compile and authenticate a cache object under the job's explicit compiler flags `dd` (passed after `--`).
 % local
 % !caps: (!io !fs !exec)
-% -spec xal_compile_one_xao_mode(xal_strlist(), string(), string(), string(), string(), string(), string(), boolean()) -> any().
-xal_compile_one_xao_mode(Cmd, OutXao2, Label, CacheDir, Tag, Key, Ts, VerifyIr) ->
+% -spec xal_compile_one_xao_mode(xal_strlist(), string(), string(), string(), string(), string(), string(), xal_strlist()) -> any().
+xal_compile_one_xao_mode(Cmd, OutXao2, Label, CacheDir, Tag, Key, Ts, Dd) ->
     TmpXao1 = xal_path_join(CacheDir, (".tmp_x1_" ++ Tag ++ "_" ++ Ts ++ ".xao")),
-    Res = xal_compile_one_xao_exec(Cmd, TmpXao1, VerifyIr),
+    Res = xal_compile_one_xao_exec(Cmd, TmpXao1, Dd),
     Rc = al_car(Res),
     OutS = al_car(al_cdr(Res)),
     ErrS = al_nth(2, Res),
@@ -729,12 +730,17 @@ xal_exec_mexp_job_nt(Job, Ts) ->
         end
     end.
 
-%% Encode verification in the compiler build mode used by both cache keys and worker jobs.
-% -spec xal_compiler_build_mode(string(), boolean()) -> string().
-xal_compiler_build_mode(TcMode, VerifyIr) ->
-    case al_truthy(VerifyIr) of
+%% Encode verification and float contraction in the compiler build mode used by both cache keys and worker jobs; the
+%% `+fp-contract=fast` suffix mirrors the compiler's xa-xao-fp-contract-key and is absent for the default (off).
+% -spec xal_compiler_build_mode(string(), boolean(), string()) -> string().
+xal_compiler_build_mode(TcMode, VerifyIr, Fpc) ->
+    M = case al_truthy(VerifyIr) of
         true -> (TcMode ++ "+verify-ir");
         false -> TcMode
+    end,
+    case (Fpc =:= "fast") of
+        true -> (M ++ "+fp-contract=fast");
+        false -> M
     end.
 
 %% Detect the verification suffix in an internally constructed compiler build mode.
@@ -742,15 +748,27 @@ xal_compiler_build_mode(TcMode, VerifyIr) ->
 xal_verify_ir_mode_p(Mode) ->
     (string_find(Mode, "+verify-ir", 0) >= 0).
 
-%% Recover the typecheck mode from an internally constructed compiler build mode.
+%% Recover the typecheck mode (the text before the first `+` suffix) from an internally constructed build mode.
 % local
 % -spec xal_build_tc_mode(string()) -> string().
 xal_build_tc_mode(Mode) ->
-    I = string_find(Mode, "+verify-ir", 0),
+    I = string_find(Mode, "+", 0),
     case (I < 0) of
         true -> Mode;
         false -> al_sub(Mode, 0, I)
     end.
+
+%% Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`).
+% local
+% -spec xal_build_dd_flags(string()) -> xal_strlist().
+xal_build_dd_flags(Mode) ->
+    (case al_truthy(xal_verify_ir_mode_p(Mode)) of
+    true -> ["--verify-ir"];
+    false -> nil
+end ++ case (string_find(Mode, "+fp-contract=fast", 0) >= 0) of
+    true -> ["--fp-contract=fast"];
+    false -> nil
+end).
 
 %% Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 % !caps: (!io !fs !exec)
@@ -772,7 +790,10 @@ xal_exec_compile_job_xao_nt(Job, Ts) ->
                 Label,
                 al_at(Job, 7),
                 Ts,
-                al_vec_get_or(Job, 8, nil)
+                case al_truthy(al_vec_get_or(Job, 8, nil)) of
+                    true -> ["--verify-ir"];
+                    false -> nil
+                end
             );
         false ->
             SrcPath = al_at(Job, 2),
@@ -840,7 +861,7 @@ xal_exec_compile_job_xao_nt(Job, Ts) ->
                         Tag,
                         al_at(Job, 7),
                         Ts,
-                        xal_verify_ir_mode_p(Mode)
+                        xal_build_dd_flags(Mode)
                     ),
                     sys_unlink(ExtTmp),
                     sys_unlink(SrcTmp),
@@ -2862,12 +2883,16 @@ xal_xif_parse_loop(Text, Pos, N, SeenT, Trigs, Metas, Sigs) ->
             end
     end.
 
-%% Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
+%% Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures; the
+%% W13-C shard (xa-xao-abi-entry-check) vets the interface's `abi-entry` records first.
 % -spec xal_xif_parse(string()) -> any().
 xal_xif_parse(Text) ->
     case (not al_truthy(string_eq_at(Text, 0, "XIF1\n"))) of
         true -> {values, nil, "Invalid interface header"};
-        false -> xal_xif_parse_loop(Text, 5, al_len(Text), nil, nil, nil, nil)
+        false -> case (not al_truthy(xa_xao_abi_entry_check(Text))) of
+            true -> {values, nil, "Invalid interface abi-entry record"};
+            false -> xal_xif_parse_loop(Text, 5, al_len(Text), nil, nil, nil, nil)
+        end
     end.
 
 %% Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file.

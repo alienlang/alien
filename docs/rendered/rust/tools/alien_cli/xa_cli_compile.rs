@@ -217,7 +217,9 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                             } else {
                                 r1
                             };
-                            let cmd = reverse(xac_push_opt_flag(r2, "--verify-ir", opts.get("verify-ir")));
+                            let r3 = xac_push_opt_flag(r2, "--verify-ir", opts.get("verify-ir"));
+                            let fpc = opts.get("fp-contract");
+                            let cmd = reverse((if fpc.is_none() { r3 } else { cons(concat("--fp-contract=", fpc), r3) }));
                             let ex = sys_exec(cmd, "");
                             let rc = nth(0, ex);
                             let out = nth(1, ex);
@@ -588,9 +590,11 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
         let tail1 = (if al_truthy(&(opts.get("no-typecheck"))) { append(tail0, vec!["--no-typecheck"]) } else { (if al_truthy(&(opts.get("strict-types"))) { append(tail0, vec!["--strict-types"]) } else { tail0 }) });
         let lse_f = (if al_truthy(&(is_a64)) { xac_a64_lse_flag(opts) } else { None });
         let verify_ir = opts.get("verify-ir");
+        let fpc = opts.get("fp-contract");
         let extra = append(
             (if al_truthy(&(verify_ir)) { vec!["--verify-ir"] } else { None }),
-            (if al_truthy(&(lse_f)) { vec![lse_f] } else { None })
+            (if al_truthy(&(lse_f)) { vec![lse_f] } else { None }),
+            (if fpc.is_none() { None } else { vec![concat("--fp-contract=", fpc)] })
         );
         let tail_2 = (if al_truthy(&(extra)) { append(tail1, cons("--", extra)) } else { tail1 });
         let cmd = (if (al_truthy(&(opts.get("acr"))) && opts.get("acr-fastpath").is_none()) { {

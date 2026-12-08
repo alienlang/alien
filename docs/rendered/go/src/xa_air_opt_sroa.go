@@ -4868,17 +4868,22 @@ func xaAirOptHFnDk(fn any, dk any) any {
 }
 
 // `xa-air-opt-h-fn-dk` with the module's literal vectors `literals` for AIR-H constant folding (the module optimizer
-// `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits).
+// `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits). A function the W13-C certifier
+// already finalized (`h-final`) is returned unchanged, so the certified AIR-H text is exactly what H2L lowers.
 func xaAirOptHFnDkLit(fn any, dk any, literals any) any {
-	h1 := xaAirOptHFnWithLiterals(xaAirOptSroaFnDk(fn, dk), literals)
-	if (!(alTruthy(xaAirOptLicmTagP(xaAirFnAttrs(h1), "loop-opt")))) {
-		return h1
+	if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final")) {
+		return fn
 	} else {
-		t1 := xaAirSroaTtClean(h1)
-		if alEq(t1, h1) {
+		h1 := xaAirOptHFnWithLiterals(xaAirOptSroaFnDk(fn, dk), literals)
+		if (!(alTruthy(xaAirOptLicmTagP(xaAirFnAttrs(h1), "loop-opt")))) {
 			return h1
 		} else {
-			return xaAirOptHFnWithLiterals(xaAirOptSroaFnDk(t1, dk), literals)
+			t1 := xaAirSroaTtClean(h1)
+			if alEq(t1, h1) {
+				return h1
+			} else {
+				return xaAirOptHFnWithLiterals(xaAirOptSroaFnDk(t1, dk), literals)
+			}
 		}
 	}
 }

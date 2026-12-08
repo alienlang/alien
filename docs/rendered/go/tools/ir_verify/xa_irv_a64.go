@@ -4758,15 +4758,16 @@ func xavA64DupEntryErr(fents any, seen XaiStrSet, sModeP bool) *string {
 
 // Verify one AArch64 MIR function entry `(fn-lbl n-gc tot-bytes noguard insts [jtbls])`.
 func xavA64VerifyFn(fent []any, fnEntries XaiStrSet, strictP bool) (bool, string, int64) {
-	return xavA64VerifyFnCfg(fent, fnEntries, strictP, nil)
+	return xavA64VerifyFnCfg(fent, fnEntries, strictP, nil, nil)
 }
 
 // xav-a64-verify-fn with the function's liveness CFG `cfg` (xav-a64-x9-cfg, nil when absent): a CFG that exists already
 // passed the operand pre-check over the same instruction vector, so its vector, blocks and label maps are reused.
+// A verified body is then handed to the W13 cold-safepoint and Tier-2 shards with the dump's AIR-L module `lmod`.
 // local
-func xavA64VerifyFnCfg(fent []any, fnEntries XaiStrSet, strictP bool, cfg any) (bool, string, int64) {
+func xavA64VerifyFnCfg(fent []any, fnEntries XaiStrSet, strictP bool, cfg any, lmod any) (bool, string, int64) {
 	flen := xavListLen(fent)
-	if (!(((flen == 5) || (flen == 6)) &&
+	if (!(((flen == 5) || (flen == 6) || ((flen == 7) && alTruthy(xavMirEvElemP(nth(6, fent))))) &&
 		stringp(nth(0, fent)) &&
 		alTruthy(fixnump(nth(1, fent))) &&
 		alTruthy(fixnump(nth(2, fent))) &&
@@ -4775,7 +4776,7 @@ func xavA64VerifyFnCfg(fent []any, fnEntries XaiStrSet, strictP bool, cfg any) (
 	} else {
 		fnName := nth(0, fent)
 		insts := nth(4, fent)
-		jtbls := func() any { if (flen == 6) { return nth(5, fent) }; return nil }()
+		jtbls := func() any { if (flen >= 6) { return nth(5, fent) }; return nil }()
 		n := xavListLen(insts)
 		if (n <= 0) {
 			return nil, alCat(fnName, ": empty or dotted AArch64 instruction list"), 0
@@ -4812,7 +4813,9 @@ func xavA64VerifyFnCfg(fent []any, fnEntries XaiStrSet, strictP bool, cfg any) (
 	0,
 	alWrap((256 + alWrap((nb * 32)))),
 )
-					return ok, msg, n
+					ok1, msg1 := func() any { if alTruthy(ok) { return xavA64CspCheck(fent, imap, cfg, lmod) }; return alValues(ok, msg) }()
+					ok2, msg2 := func() any { if alTruthy(ok1) { return xavA64Tier2Check(fent, imap, cfg, lmod) }; return alValues(ok1, msg1) }()
+					return ok2, msg2, n
 				}
 			}
 		}
@@ -4824,7 +4827,7 @@ func xavA64VerifyFnCfg(fent []any, fnEntries XaiStrSet, strictP bool, cfg any) (
 // record (`roots` value its diagnostic) is rejected once its body verifies. `cfgm` maps each function to its liveness
 // CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
 // local
-func xavA64VerifyFnsLoop(fents any, fnEntries XaiStrSet, strictP bool, roots map[any]any, cfgm map[any]any, nf int64, ni int64) (bool, string, int64, int64) {
+func xavA64VerifyFnsLoop(fents any, fnEntries XaiStrSet, strictP bool, roots map[any]any, cfgm map[any]any, nf int64, ni int64, lmod any) (bool, string, int64, int64) {
 	if (fents == nil) {
 		return true, "OK", nf, ni
 	} else {
@@ -4833,6 +4836,7 @@ func xavA64VerifyFnsLoop(fents any, fnEntries XaiStrSet, strictP bool, roots map
 	fnEntries,
 	strictP,
 	func() any { if (pairp(alHead(fents)) && stringp(nth(0, alHead(fents)))) { return alMapGetOr(cfgm, nth(0, alHead(fents)), nil) }; return nil }(),
+	lmod,
 )
 		if (!alTruthy(ok)) {
 			return nil, msg, nf, ni
@@ -4859,20 +4863,22 @@ func xavA64VerifyFnsLoop(fents any, fnEntries XaiStrSet, strictP bool, roots map
 				cfgm,
 				alWrap((nf + 1)),
 				alWrap((ni + cnt)),
+				lmod,
 			)
 		}
 	}
 }
 
-// Verify a `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression form.
+// Verify a `(xa-air-a64-mir-dump[-v2] <mode> <air-h> <air-l> <mir-fns>)` form (`-v2` entries carry their evidence).
 func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int64) {
-	if (!(pairp(form) &&
-		(xavListLen(form) == 5) &&
-		alEqual(xavAirId(alHead(form)), "xa-air-a64-mir-dump") &&
+	if (!(pairp(xavMirDumpRootOf(form, "a64")) &&
+		alTruthy(xavMirDumpLenOkP(xavMirDumpRootOf(form, "a64"), form)) &&
 		stringp(nth(1, form)))) {
 		return nil, "malformed xa-air-a64-mir-dump root form", 0, 0, 0
 	} else if ((nth(2, form) == nil) && (nth(3, form) == nil) && (nth(4, form) == nil)) {
 		return nil, "empty xa-air-a64-mir-dump (no AIR or AArch64 MIR input)", 0, 0, 0
+	} else if (!(xavMirDumpFormEvErr(form, "a64") == nil)) {
+		return nil, alCat("[", nth(1, form), " A64-MIR] ", alStr(xavMirDumpFormEvErr(form, "a64"))), 0, 0, 0
 	} else {
 		mode := nth(1, form)
 		hmod := nth(2, form)
@@ -4926,6 +4932,7 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 	),
 	0,
 	0,
+	lmod,
 )
 					if (!alTruthy(okM)) {
 						return nil, alCat("[", mode, " A64-MIR] ", msgM), alWrap((nfH + nfL)), mf, mi
@@ -4965,7 +4972,7 @@ func xavA64VerifyAirFileRt(airPath string, rtTbls []any) (bool, string, int64, i
 					return nil, alCat("empty AIR file: ", airPath), 0, 0, 0
 				} else if (!(alTail(forms) == nil)) {
 					return nil, alCat("unexpected top-level forms after the AIR dump in ", airPath), 0, 0, 0
-				} else if (pairp(alHead(forms)) && alEqual(xavAirId(alHead(alHead(forms))), "xa-air-a64-mir-dump")) {
+				} else if pairp(xavMirDumpRootOf(alHead(forms), "a64")) {
 					return xavA64VerifyFormRt(alHead(forms), rtTbls)
 				} else {
 					return xavVerifyAirFormsRt(forms, rtTbls, airPath)

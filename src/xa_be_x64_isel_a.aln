@@ -312,7 +312,7 @@
       (cond
         (fp-or-simd
          (cond
-           ((fx< fidx 8)
+           ((xa-air-int-fp-arg-reg-p nil fidx)
             (xa-be-x64-entry-param-split (cdr params) gidx (fx+ fidx 1) eidx loc-map vmap live-m target
               (if (null loc) reg-pairs (cons (cons loc (nth fidx tfp)) reg-pairs))
               extras))
@@ -2055,7 +2055,7 @@
       (cond
         (fp-or-simd
          (cond
-           ((fx< fidx 8)
+           ((xa-air-int-fp-arg-reg-p nil fidx)
             (let ((dst-reg (nth fidx tfp)))
               (if (eq tag 'var)
                 (let* ((loc0 (get loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op))))

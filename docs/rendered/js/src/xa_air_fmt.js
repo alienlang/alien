@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 118 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -492,31 +492,74 @@ function xaAirClauseHeadP(x) {
   if ((pairp(x) && al_truthy(xaAirProperListP(x)))) {
     const hd = xaAirIdentStr(head(x));
     return (
-      al_equal(hd, "facts") ||
-      (
-        al_equal(hd, "src") ||
-        (
-          al_equal(hd, "ord") ||
-          (
-            al_equal(hd, "reuse") ||
-            (al_equal(hd, "cap") || (al_equal(hd, "eff") || al_equal(hd, "attr")))
-          )
+      al_equal(hd, "facts")
+        ? true
+        : (
+          al_equal(hd, "src")
+            ? true
+            : (
+              al_equal(hd, "ord")
+                ? true
+                : (
+                  al_equal(hd, "reuse")
+                    ? true
+                    : (
+                      al_equal(hd, "cap")
+                        ? true
+                        : (al_equal(hd, "eff") ? true : (al_equal(hd, "attr") ? true : xaAirReservedClauseP(hd)))
+                    )
+                )
+            )
         )
-      )
     );
   } else {
     return null;
   }
 }
 
+/** Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them. */
+/** @returns {boolean} */
+function xaAirReservedClauseP(hd) {
+  return (
+    al_equal(hd, "wproof") ||
+    (
+      al_equal(hd, "wproof-body") ||
+      (
+        al_equal(hd, "abi") ||
+        (al_equal(hd, "fma3") || (al_equal(hd, "f16c") || al_equal(hd, "fpre")))
+      )
+    )
+  );
+}
+
+/**
+ * Wave-13 internal function attributes (`wproof-body`, `fpre`, `h-final`), rejected in parsed input as atoms and as
+ * list heads since `xa-air-v-has-tag-p` matches both shapes.
+ */
+/** @returns {boolean} */
+function xaAirReservedFnAttrP(x) {
+  const k = ((pairp(x) && al_truthy(xaAirProperListP(x))) ? xaAirIdentStr(head(x)) : ((symbolp(x) || stringp(x)) ? xaAirIdentStr(x) : null));
+  return (al_equal(k, "h-final") || (al_equal(k, "wproof-body") || al_equal(k, "fpre")));
+}
+
 /** Rejects (attr k v) keys that have dedicated first-class clause syntax. */
 function xaAirReservedAttrKeyP(k) {
   return (
-    al_equal(k, "ord") ||
-    (
-      al_equal(k, "reuse") ||
-      (al_equal(k, "cap") || (al_equal(k, "eff") || (al_equal(k, "facts") || al_equal(k, "src"))))
-    )
+    al_equal(k, "ord")
+      ? true
+      : (
+        al_equal(k, "reuse")
+          ? true
+          : (
+            al_equal(k, "cap")
+              ? true
+              : (
+                al_equal(k, "eff")
+                  ? true
+                  : (al_equal(k, "facts") ? true : (al_equal(k, "src") ? true : xaAirReservedClauseP(k)))
+              )
+          )
+      )
   );
 }
 
@@ -551,7 +594,9 @@ function xaAirParseClausesLoop(xs, facts, src, attrs) {
     } else {
       const hd = xaAirIdentStr(head(cl));
       const n = xaListLen(cl);
-      if (al_equal(hd, "facts")) {
+      if (al_truthy(xaAirReservedClauseP(hd))) {
+        return xaAirErr(xaCat3("air-parse: reserved (", hd, " ...) clause"));
+      } else if (al_equal(hd, "facts")) {
         const fr = xaAirParseFactsLoop(tail(cl), null);
         if (al_truthy(xaAirErrP(fr))) {
           return fr;
@@ -1746,7 +1791,9 @@ function xaAirParseFnAttrsLoop(xs, effs, caps, attrs) {
     return xaAirOk([effs, caps, reverse(attrs)]);
   } else {
     const x = head(xs);
-    if ((pairp(x) && al_truthy(xaAirProperListP(x)) && al_equal(xaAirIdentStr(head(x)), "effects"))) {
+    if (al_truthy(xaAirReservedFnAttrP(x))) {
+      return xaAirErr(xaCat3("air-parse: reserved (", xaAirIdentStr((pairp(x) ? head(x) : x)), " ...) clause"));
+    } else if ((pairp(x) && al_truthy(xaAirProperListP(x)) && al_equal(xaAirIdentStr(head(x)), "effects"))) {
       const er = xaAirParseEffsLoop(tail(x), effs);
       if (al_truthy(xaAirErrP(er))) {
         return er;

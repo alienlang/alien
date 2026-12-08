@@ -304,8 +304,23 @@
           (equal hd "reuse")
           (equal hd "cap")
           (equal hd "eff")
-          (equal hd "attr")))
+          (equal hd "attr")
+          (xa-air-reserved-clause-p hd)))
     nil))
+
+;; Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
+(def xa-air-reserved-clause-p (hd) -> bool
+  (or (equal hd "wproof") (equal hd "wproof-body") (equal hd "abi") (equal hd "fma3") (equal hd "f16c")
+      (equal hd "fpre")))
+
+;; Wave-13 internal function attributes (`wproof-body`, `fpre`, `h-final`), rejected in parsed input as atoms and as
+;; list heads since `xa-air-v-has-tag-p` matches both shapes.
+(def xa-air-reserved-fn-attr-p (x) -> bool
+  (let ((k (cond
+             ((and (pairp x) (xa-air-proper-list-p x)) (xa-air-ident-str (car x)))
+             ((or (symbolp x) (stringp x)) (xa-air-ident-str x))
+             (t nil))))
+    (or (equal k "h-final") (equal k "wproof-body") (equal k "fpre"))))
 
 ;; Rejects (attr k v) keys that have dedicated first-class clause syntax.
 (def xa-air-reserved-attr-key-p (k)
@@ -314,7 +329,8 @@
       (equal k "cap")
       (equal k "eff")
       (equal k "facts")
-      (equal k "src")))
+      (equal k "src")
+      (xa-air-reserved-clause-p k)))
 
 ;; Checks whether an attribute alist already contains a key to detect duplicate clauses.
 (def xa-air-attr-has-key-p (attrs k)
@@ -339,6 +355,7 @@
         (let ((hd (xa-air-ident-str (car cl)))
               (n (xa-list-len cl)))
           (cond
+            ((xa-air-reserved-clause-p hd) (xa-air-err (xa-cat3 "air-parse: reserved (" hd " ...) clause")))
             ((equal hd "facts")
              (let ((fr (xa-air-parse-facts-loop (cdr cl) nil)))
                (if (xa-air-err-p fr)
@@ -1081,6 +1098,8 @@
     (xa-air-ok (list effs caps (reverse attrs)))
     (let ((x (car xs)))
       (cond
+        ((xa-air-reserved-fn-attr-p x)
+         (xa-air-err (xa-cat3 "air-parse: reserved (" (xa-air-ident-str (if (pairp x) (car x) x)) " ...) clause")))
         ((and (pairp x) (xa-air-proper-list-p x) (equal (xa-air-ident-str (car x)) "effects"))
          (let ((er (xa-air-parse-effs-loop (cdr x) effs)))
            (if (xa-air-err-p er) er (xa-air-parse-fn-attrs-loop (cdr xs) (cdr er) caps attrs))))

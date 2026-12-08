@@ -1125,7 +1125,10 @@ function xaBeA64BuildElfFromCmodTgt(cmod0, prof) {
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const sb = xaCmodSandboxP(cmod0);
   const bcloTbl = xaAirRtBcloTable();
-  if (((verifyIr === null) && (sb === null) && (nF0 >= 64n))) {
+  if (((verifyIr === null) &&
+    (sb === null) &&
+    (nF0 >= 64n) &&
+    (xaAirWproofModuleProposalsP(cmod0) === null))) {
     const sr = xaAirLScanCmod(cmod0, topFn, null);
     if (al_truthy(xaAirErrP(sr))) {
       throw new Error(tail(sr));

@@ -1703,6 +1703,7 @@ xrt_compiler_modules() ->
         "src/xa_be_a64_selftest_b.aln",
         "src/xa_be_wasm.aln",
         "src/xa_be_wasm_isel.aln",
+        "src/xa_be_wasm_vec.aln",
         "src/xa_comp_mac.aln",
         "src/xa_comp_mac_struct.aln",
         "src/xa_comp_newtype.aln",
@@ -3192,6 +3193,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
                 NeedCd,
                 "avx2v4f64",
                 xrt_aln_script(Repo, "tests/compiler/avx2_v4f64_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "w13-x64-edge-table",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "w13edge",
+                xrt_aln_script(Repo, "tests/compiler/w13_x64_edge_table_test.aln", nil),
                 EnvS
             ])
         ),

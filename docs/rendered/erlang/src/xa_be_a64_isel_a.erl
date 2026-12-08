@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 99 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 112 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_save_regs_onto_gc/3, xa_be_a64_init_nil_slots_loop/3, xa_be_a64_init_nil_quads/3, xa_be_a64_init_nil_slots_reg/4, xa_be_a64_init_nil_slots/3, xa_be_a64_root_reg_offs/3, xa_be_a64_save_raw_pairs/3, xa_be_a64_restore_roots_counted/3, xa_be_a64_restore_raw_pairs/3, xa_be_a64_emit_prof_entry/2, xa_be_a64_emit_prof_exit/2, xa_be_a64_collect_entry_names/2, xa_be_a64_fn_entry_aliases/2, xa_be_a64_emit_entry_aliases/2, xa_be_a64_sub_sp/2, xa_be_a64_emit_sb_fuel/1, xa_be_a64_emit_stack_guard/2, xa_be_a64_emit_prologue_opts/5, xa_be_a64_emit_epilogue/2, xa_be_a64_extra_arg_slot_ok_p/2, xa_be_a64_entry_param_split/10, xa_be_a64_load_extra_params_loop/3, xa_be_a64_load_extra_params/4, xa_be_a64_clo_self_pairs/4, xa_be_a64_emit_entry_params/8, xa_be_a64_wrap_reg_width/4, xa_be_a64_emit_alu_gpr/11, xa_be_a64_emit_alu_ovf_core/11, xa_be_a64_swap_cc/1, xa_be_a64_cmp_imm_fits_p/1, xa_be_a64_mk_cmp_imm/2, xa_be_a64_emit_cmp_flags_cc/9, xa_be_a64_emit_cmp_flags/8, xa_be_a64_emit_cmp_b1/9, xa_be_a64_emit_shift/10, xa_be_a64_emit_divrem/10, xa_be_a64_emit_addr_add/8, xa_be_a64_load_from_mem/6, xa_be_a64_reg_ok_p/1, xa_be_a64_emit_regoff_load/8, xa_be_a64_emit_load_ex/10, xa_be_a64_emit_load/9, xa_be_a64_load_op_fpr_typed_with_tmp/9, xa_be_a64_load_op_fpr_typed/8, xa_be_a64_store_to_mem/10, xa_be_a64_emit_store/7, xa_be_a64_emit_idx_addr/10, xa_be_a64_zero_disp_p/1, xa_be_a64_disp_imm/1, xa_be_a64_imm_scale/1, xa_be_a64_reg_off_regs_ok_p/2, xa_be_a64_mty_access_size/1, xa_be_a64_emit_loadx_ex/9, xa_be_a64_emit_loadx/8, xa_be_a64_emit_storex/7, xa_be_a64_emit_store_wb/6, xa_be_a64_save_plan_map/2, xa_be_a64_csp_saves/2, xa_be_a64_pairs_max_raw/2, xa_be_a64_plan_max_raw/2, xa_be_a64_emit_csp_saves_cold_onto/3, xa_be_a64_emit_csp_reloads_cold_onto/3, xa_be_a64_emit_csp_scrub_gc_cold_onto/4, xa_be_a64_emit_csp_saves_cold/3, xa_be_a64_emit_csp_restores_cold/3, xa_be_a64_emit_alloc_const_fast/8, xa_be_a64_emit_alloc/11, xa_be_a64_emit_fill_clo_env/4, xa_be_a64_stage_args_loop/8, xa_be_a64_stage_argv_loop/8, xa_be_a64_scrub_stage_slots_loop/4, xa_be_a64_scrub_stage_slots/3, xa_be_a64_emit_clo_new/8, xa_be_a64_split_call_args/10, xa_be_a64_store_extra_call_args_loop/8, xa_be_a64_store_extra_call_args/7, xa_be_a64_load_imm_call_args/6, xa_be_a64_emit_fixed_args_setup/8, xa_be_a64_mv_reg_for_idx/1, xa_be_a64_emit_recv_fill_nil_xlocs/3, xa_be_a64_mv_build_parcopy_1to7/4, xa_be_a64_any_live_in_n_p/2, xa_be_a64_clamp_mv_regs_loop/4, xa_be_a64_mv_off_ok_p/1, xa_be_a64_fp_ret_count_ok_p/1, xa_be_a64_emit_recv_mv_extra_8plus/5, xa_be_a64_drop_first_n/2, xa_be_a64_dsts_need_mv_p/3, xa_be_a64_emit_mv_gpr_recv_core/6, xa_be_a64_vname_live_p/3, xa_be_a64_split_recv_dsts_ex/10, xa_be_a64_split_recv_dsts/9, xa_be_a64_emit_fminmax/9]).
+-export([xa_be_a64_save_regs_onto_gc/3, xa_be_a64_init_nil_slots_loop/3, xa_be_a64_init_nil_quads/3, xa_be_a64_init_nil_slots_reg/4, xa_be_a64_init_nil_slots/3, xa_be_a64_root_reg_offs/3, xa_be_a64_save_raw_pairs/3, xa_be_a64_restore_roots_counted/3, xa_be_a64_restore_raw_pairs/3, xa_be_a64_emit_prof_entry/2, xa_be_a64_emit_prof_exit/2, xa_be_a64_collect_entry_names/2, xa_be_a64_fn_entry_aliases/2, xa_be_a64_emit_entry_aliases/2, xa_be_a64_sub_sp/2, xa_be_a64_emit_sb_fuel/1, xa_be_a64_emit_stack_guard/2, xa_be_a64_emit_prologue_opts/5, xa_be_a64_emit_epilogue/2, xa_be_a64_extra_arg_slot_ok_p/2, xa_be_a64_entry_param_split/10, xa_be_a64_load_extra_params_loop/3, xa_be_a64_load_extra_params/4, xa_be_a64_clo_self_pairs/4, xa_be_a64_emit_entry_params/8, xa_be_a64_wrap_reg_width/4, xa_be_a64_emit_alu_gpr/11, xa_be_a64_emit_alu_ovf_core/11, xa_be_a64_swap_cc/1, xa_be_a64_cmp_imm_fits_p/1, xa_be_a64_mk_cmp_imm/2, xa_be_a64_emit_cmp_flags_cc/9, xa_be_a64_emit_cmp_flags/8, xa_be_a64_emit_cmp_b1/9, xa_be_a64_emit_shift/10, xa_be_a64_emit_divrem/10, xa_be_a64_emit_addr_add/8, xa_be_a64_load_from_mem/6, xa_be_a64_reg_ok_p/1, xa_be_a64_emit_regoff_load/8, xa_be_a64_emit_load_ex/10, xa_be_a64_emit_load/9, xa_be_a64_load_op_fpr_typed_with_tmp/9, xa_be_a64_load_op_fpr_typed/8, xa_be_a64_store_to_mem/10, xa_be_a64_emit_store/7, xa_be_a64_emit_idx_addr/10, xa_be_a64_zero_disp_p/1, xa_be_a64_disp_imm/1, xa_be_a64_imm_scale/1, xa_be_a64_reg_off_regs_ok_p/2, xa_be_a64_mty_access_size/1, xa_be_a64_emit_loadx_ex/9, xa_be_a64_emit_loadx/8, xa_be_a64_emit_storex/7, xa_be_a64_emit_store_wb/6, xa_be_a64_save_plan_map/2, xa_be_a64_csp_saves/2, xa_be_a64_pairs_max_raw/2, xa_be_a64_plan_max_raw/2, xa_be_a64_emit_csp_saves_cold_onto/3, xa_be_a64_emit_csp_reloads_cold_onto/3, xa_be_a64_emit_csp_scrub_gc_cold_onto/4, xa_be_a64_emit_csp_saves_cold/3, xa_be_a64_emit_csp_restores_cold/3, xa_be_a64_emit_alloc_const_fast/8, xa_be_a64_emit_alloc/11, xa_be_a64_emit_fill_clo_env/4, xa_be_a64_stage_args_loop/8, xa_be_a64_stage_argv_loop/8, xa_be_a64_scrub_stage_slots_loop/4, xa_be_a64_scrub_stage_slots/3, xa_be_a64_emit_clo_new/8, xa_be_a64_split_call_args/10, xa_be_a64_store_extra_call_args_loop/8, xa_be_a64_store_extra_call_args/7, xa_be_a64_load_imm_call_args/6, xa_be_a64_emit_fixed_args_setup/8, xa_be_a64_mv_reg_for_idx/1, xa_be_a64_emit_recv_fill_nil_xlocs/3, xa_be_a64_mv_build_parcopy_1to7/4, xa_be_a64_any_live_in_n_p/2, xa_be_a64_clamp_mv_regs_loop/4, xa_be_a64_mv_off_ok_p/1, xa_be_a64_fp_ret_count_ok_p/1, xa_be_a64_emit_recv_mv_extra_8plus/5, xa_be_a64_drop_first_n/2, xa_be_a64_dsts_need_mv_p/3, xa_be_a64_emit_mv_gpr_recv_core/6, xa_be_a64_vname_live_p/3, xa_be_a64_split_recv_dsts_ex/10, xa_be_a64_split_recv_dsts/9, xa_be_a64_emit_fminmax/9, xa_be_a64_emit_recv_results_ex/6, xa_be_a64_emit_recv_results/5, xa_be_a64_emit_argv_ptr/4, xa_be_a64_args_all_gpr_p/2, xa_be_a64_emit_call_clo_ex/9, xa_be_a64_emit_call_clo/8, xa_be_a64_emit_call_rt_ex/9, xa_be_a64_emit_call_rt/8, xa_be_a64_call_stage_args/8, xa_be_a64_call_recv/7, xa_be_a64_tier2_out_bytes/1, xa_be_a64_tier2_in_p/1, xa_be_a64_tier2_dump_ev/2]).
 
 %% Save callee-saved root GPRs into counted GC slots, pairing adjacent slots into `stp-off` when in simm7 range.
 xa_be_a64_save_regs_onto_gc(Regs, Idx, St) ->
@@ -578,7 +578,7 @@ xa_be_a64_entry_param_split(Params, Gidx, Fidx, Eidx, LocMap, Vmap, LiveM, Targe
             Targs = xa_air_ra_tgt_args(Target),
             Tfp = xa_air_ra_tgt_fp(Target),
             case al_truthy(FpOrSimd) of
-                true -> case (Fidx < 8) of
+                true -> case al_truthy(xa_air_int_fp_arg_reg_p(nil, Fidx)) of
                     true -> xa_be_a64_entry_param_split(
                         al_cdr(Params),
                         Gidx,
@@ -3402,7 +3402,7 @@ xa_be_a64_split_call_args(Args, Gidx, Fidx, Eidx, Vmap, Valtbl, LocMap, RegPairs
             Targs = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
             Tfp = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"],
             case al_truthy(FpOrSimd) of
-                true -> case (Fidx < 8) of
+                true -> case al_truthy(xa_air_int_fp_arg_reg_p(nil, Fidx)) of
                     true -> DstReg = al_nth(Fidx, Tfp),
                     case (Tag =:= var) of
                         true ->
@@ -3992,6 +3992,209 @@ xa_be_a64_emit_fminmax(Opstr, DstXloc, OpA, OpB, LocMap, Vmap, Fr, DataMap, St) 
         _Th2
     ),
     xa_be_a64_store_fpr(DstXloc, RD, Fr, _Th3).
+
+%% Lower single- or multi-value call return reception across FPR and GPR/TC lanes, skipping unused MV lanes.
+xa_be_a64_emit_recv_results_ex(Dsts, LocMap, Vmap, Fr, UseCntM, St) ->
+    case (Dsts =:= nil orelse Dsts =:= []) of
+        true -> St;
+        false ->
+            Sp = xa_be_a64_split_recv_dsts_ex(Dsts, LocMap, Vmap, Fr, UseCntM, 0, nil, nil, nil, nil),
+            GprRa = al_nth(0, Sp),
+            GprXl = al_nth(1, Sp),
+            GprLive = al_nth(2, Sp),
+            FpPairs = al_nth(3, Sp),
+            FpMovs = xa_be_a64_resolve_parcopy_fast(FpPairs),
+            St1 = case ((is_list(FpMovs) andalso FpMovs =/= []) andalso (al_car(FpMovs) =:= err)) of
+                true -> error(("A64 recv FP parcopy error: " ++ al_nth(1, FpMovs)));
+                false -> xa_be_a64_emit_parcopy_movs(FpMovs, Fr, St)
+            end,
+            Ng = xa_list_len(GprXl),
+            case (Ng =:= 0) of
+                true -> St1;
+                false -> case (Ng =:= 1) of
+                    true -> case al_truthy(al_car(GprLive)) of
+                        true -> xa_be_a64_store_gpr(al_car(GprXl), 0, St1);
+                        false -> St1
+                    end;
+                    false -> xa_be_a64_emit_mv_gpr_recv_core(GprRa, GprXl, GprLive, Fr, nil, St1)
+                end
+            end
+    end.
+
+%% Lower single- or multi-value call return reception across both FPR and GPR/TC return lanes.
+xa_be_a64_emit_recv_results(Dsts, LocMap, Vmap, Fr, St) ->
+    xa_be_a64_emit_recv_results_ex(Dsts, LocMap, Vmap, Fr, nil, St).
+
+%% Compute the base pointer to GC-staged argv slots (or 0 when `argc == 0`) into `reg`.
+xa_be_a64_emit_argv_ptr(Reg, Argc, Fr, St) ->
+    case (Argc =:= 0) of
+        true -> xa_be_a64_emit([movz, Reg, 0, 0], St);
+        false -> xa_be_a64_emit_add_off(Reg, 29, xa_be_a64_stage_argv_off(Fr, Argc), 17, St)
+    end.
+
+%% Check whether all closure-call arguments are GPR/val (eligible for the inline direct `blr` fast path).
+xa_be_a64_args_all_gpr_p(Args, Valtbl) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> true;
+        false ->
+            Oty = xa_air_v_op_type(al_car(Args), Valtbl),
+            Rk = xa_air_ra_rep_kind(
+                xa_air_ra_norm_rep(
+                    case (Oty =:= nil orelse Oty =:= []) of
+                        true -> "val";
+                        false -> Oty
+                    end
+                )
+            ),
+            case ((Rk =:= fp) orelse (Rk =:= simd)) of
+                true -> nil;
+                false -> xa_be_a64_args_all_gpr_p(al_cdr(Args), Valtbl)
+            end
+    end.
+
+%% Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
+%% falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
+xa_be_a64_emit_call_clo_ex(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, UseCntM, St) ->
+    OpClo = al_car(Args),
+    Cargs = al_cdr(Args),
+    Argc = xa_list_len(Cargs),
+    case ((Argc =< 8) andalso
+        (xa_list_len(Dsts) =< 1) andalso
+        al_truthy(xa_be_a64_args_all_gpr_p(Cargs, Valtbl))) of
+        true ->
+            LslowR = xa_be_a64_new_lbl(".Lccslw_", St),
+            Lslow = al_car(LslowR),
+            LdoneR = xa_be_a64_new_lbl(".Lccdn_", al_cdr(LslowR)),
+            Ldone = al_car(LdoneR),
+            St0 = al_cdr(LdoneR),
+            St1a = begin
+                _Th1 = St0,
+                _Th2 = xa_be_a64_load_op_gpr(OpClo, 16, LocMap, Vmap, Fr, nil, DataMap, _Th1),
+                _Th3 = xa_be_a64_emit(['and-bm', 17, 16, 0, 2], _Th2),
+                _Th4 = xa_be_a64_emit(['cmp-i', 17, 4], _Th3),
+                _Th5 = xa_be_a64_emit([bcond, "ne", Lslow], _Th4),
+                xa_be_a64_emit(['ldur-x', 17, 16, 12], _Th5)
+            end,
+            St1 = case (Argc =:= 0) of
+                true -> xa_be_a64_emit([cbnz, 17, Lslow], St1a);
+                false ->
+                    _Th1_1 = St1a,
+                    _Th2_1 = xa_be_a64_emit(['cmp-i', 17, Argc], _Th1_1),
+                    xa_be_a64_emit([bcond, "ne", Lslow], _Th2_1)
+            end,
+            CloPair = case (xa_air_v_op_tag(OpClo) =:= var) of
+                true -> [al_cons("x9", xa_be_a64_ra_loc(LocMap, xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(OpClo))))];
+                false -> nil
+            end,
+            St2 = xa_be_a64_emit_fixed_args_setup(Cargs, CloPair, Valtbl, LocMap, Vmap, Fr, DataMap, St1),
+            St3 = case (xa_air_v_op_tag(OpClo) =:= var) of
+                true -> St2;
+                false -> xa_be_a64_load_op_gpr(OpClo, 9, LocMap, Vmap, Fr, nil, DataMap, St2)
+            end,
+            St4 = begin
+                _Th1_2 = St3,
+                _Th2_2 = xa_be_a64_emit(['ldur-x', 16, 9, 4], _Th1_2),
+                _Th3_1 = xa_be_a64_emit([blr, 16], _Th2_2),
+                xa_be_a64_emit([lbl, Ldone], _Th3_1)
+            end,
+            St5a = xa_be_a64_stage_argv_loop(
+                Cargs,
+                0,
+                Argc,
+                Fr,
+                LocMap,
+                Vmap,
+                DataMap,
+                [al_cons([lbl, Lslow], al_nth(1, St4)), al_nth(0, St4), al_nth(2, St4)]
+            ),
+            St5b = begin
+                _Th1_3 = St5a,
+                _Th2_3 = xa_be_a64_load_op_gpr(OpClo, 0, LocMap, Vmap, Fr, nil, DataMap, _Th1_3),
+                _Th3_2 = xa_be_a64_emit_imm64(1, Argc, _Th2_3),
+                _Th4_1 = xa_be_a64_emit_argv_ptr(2, Argc, Fr, _Th3_2),
+                _Th5_1 = xa_be_a64_emit([bl, "rt_call_clo"], _Th4_1),
+                _Th6 = xa_be_a64_scrub_stage_slots(Argc, Fr, _Th5_1),
+                xa_be_a64_emit([b, Ldone], _Th6)
+            end,
+            St5 = [al_nth(1, St5b), al_nth(0, St5b), al_nth(2, St5b)],
+            xa_be_a64_emit_recv_results_ex(Dsts, LocMap, Vmap, Fr, UseCntM, St5);
+        false ->
+            St0_1 = case al_truthy(xa_be_a64_dsts_need_mv_p(Dsts, UseCntM, nil)) of
+                true -> xa_be_a64_emit(['str-x', 31, 28, 224], St);
+                false -> St
+            end,
+            St1_1 = xa_be_a64_stage_argv_loop(Cargs, 0, Argc, Fr, LocMap, Vmap, DataMap, St0_1),
+            St2_1 = xa_be_a64_load_op_gpr(OpClo, 0, LocMap, Vmap, Fr, nil, DataMap, St1_1),
+            _Th1_5 = begin
+                _Th1_4 = St2_1,
+                _Th2_4 = xa_be_a64_emit_imm64(1, Argc, _Th1_4),
+                _Th3_3 = xa_be_a64_emit_argv_ptr(2, Argc, Fr, _Th2_4),
+                xa_be_a64_emit([bl, "rt_call_clo"], _Th3_3)
+            end,
+            _Th2_5 = xa_be_a64_scrub_stage_slots(Argc, Fr, _Th1_5),
+            xa_be_a64_emit_recv_results_ex(Dsts, LocMap, Vmap, Fr, UseCntM, _Th2_5)
+    end.
+
+%% Lower `call.clo` / `h.mv.call` using conservative full-MV reception when use counts are absent.
+xa_be_a64_emit_call_clo(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
+    xa_be_a64_emit_call_clo_ex(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, nil, St).
+
+%% Lower `call.rt` via GC-staged `(argc, argv)` for variadic runtime entries or fixed AAPCS64 register setup.
+xa_be_a64_emit_call_rt_ex(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, UseCntM, St) ->
+    RtName = xa_air_v_callee_name(Args),
+    Cargs = al_cdr(Args),
+    VarP = xa_be_a64_rt_variadic_p(RtName),
+    St0 = case al_truthy(xa_be_a64_dsts_need_mv_p(Dsts, UseCntM, nil)) of
+        true -> xa_be_a64_emit(['str-x', 31, 28, 224], St);
+        false -> St
+    end,
+    case al_truthy(VarP) of
+        true ->
+            Argc = xa_list_len(Cargs),
+            St1 = xa_be_a64_stage_argv_loop(Cargs, 0, Argc, Fr, LocMap, Vmap, DataMap, St0),
+            _Th1_1 = begin
+                _Th1 = St1,
+                _Th2 = xa_be_a64_emit_imm64(0, Argc, _Th1),
+                _Th3 = xa_be_a64_emit_argv_ptr(1, Argc, Fr, _Th2),
+                xa_be_a64_emit([bl, RtName], _Th3)
+            end,
+            _Th2_1 = xa_be_a64_scrub_stage_slots(Argc, Fr, _Th1_1),
+            xa_be_a64_emit_recv_results_ex(Dsts, LocMap, Vmap, Fr, UseCntM, _Th2_1);
+        false ->
+            St1_1 = begin
+                _Th1_2 = St0,
+                _Th2_2 = xa_be_a64_emit_fixed_args_setup(Cargs, nil, Valtbl, LocMap, Vmap, Fr, DataMap, _Th1_2),
+                xa_be_a64_emit([bl, RtName], _Th2_2)
+            end,
+            xa_be_a64_emit_recv_results_ex(Dsts, LocMap, Vmap, Fr, UseCntM, St1_1)
+    end.
+
+%% Lower `call.rt` using conservative full-MV reception when use counts are absent.
+xa_be_a64_emit_call_rt(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
+    xa_be_a64_emit_call_rt_ex(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, nil, St).
+
+%% Stage the arguments of a direct `call` / `call.u` instruction `ins` (operands `args`, callee first) into
+%% `x0..x7` / `d0..d7` and the TC `extra-args` area, with today's fixed convention.
+xa_be_a64_call_stage_args(Ins, Args, Valtbl, LocMap, Vmap, Fr, DataMap, St) ->
+    xa_be_a64_emit_fixed_args_setup(al_cdr(Args), nil, Valtbl, LocMap, Vmap, Fr, DataMap, St).
+
+%% Receive the results `dsts` of a direct call instruction `ins` from their ABI registers and the TC multi-value lanes.
+xa_be_a64_call_recv(Ins, Dsts, LocMap, Vmap, Fr, UseCntM, St) ->
+    xa_be_a64_emit_recv_results_ex(Dsts, LocMap, Vmap, Fr, UseCntM, St).
+
+%% Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
+%% rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`). None yet, so 0.
+xa_be_a64_tier2_out_bytes(X) ->
+    0.
+
+%% True when `x` (an AIR function or its IR) has incoming Tier-2 parameters and so must stay framed; none yet.
+xa_be_a64_tier2_in_p(X) ->
+    nil.
+
+%% Text of the `(tier2-v1 ...)` section of one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`;
+%% "" while dumps stay `-v1`.
+xa_be_a64_tier2_dump_ev(Afn, IrList) ->
+    "".
 
 %% Alien semantics helpers
 

@@ -3490,6 +3490,8 @@ func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, dataMap any, fnMap 
 		return xaAirVCheckInstTypingVecB(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs)
 	} else if alTruthy(xaAirVTypingMiscOpP(opstr)) {
 		return xaAirVCheckInstTypingMisc(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs)
+	} else if alTruthy(xaAirVTypingW13OpP(opstr)) {
+		return xaAirVCheckInstTypingW13(inst, valtbl, fnName, blkName, errs)
 	} else if (alEqual(opstr, "l.tc.load") || alEqual(opstr, "l.tc.store")) {
 		return xaAirVCheckTcOp(
 			opstr,

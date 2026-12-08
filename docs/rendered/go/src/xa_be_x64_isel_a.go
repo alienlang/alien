@@ -531,7 +531,7 @@ func xaBeX64EntryParamSplit(params any, gidx any, fidx any, eidx any, locMap any
 		targs := xaAirRaTgtArgs(target)
 		tfp := xaAirRaTgtFp(target)
 		if alTruthy(fpOrSimd) {
-			if (fidx < 8) {
+			if alTruthy(xaAirIntFpArgRegP(nil, fidx)) {
 				return xaBeX64EntryParamSplit(
 					alTail(params),
 					gidx,
@@ -3024,7 +3024,7 @@ func xaBeX64SplitCallArgs(args any, gidx any, fidx any, eidx any, vmap any, valt
 		targs := []any{"rdi", "rsi", "rdx", "rcx", "r8", "r9"}
 		tfp := []any{"xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"}
 		if alTruthy(fpOrSimd) {
-			if (fidx < 8) {
+			if alTruthy(xaAirIntFpArgRegP(nil, fidx)) {
 				dstReg := nth(fidx, tfp)
 				if alEq(tag, alSym("var")) {
 					loc0 := alGet(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(op)))

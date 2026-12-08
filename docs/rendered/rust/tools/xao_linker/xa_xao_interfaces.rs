@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 251 fns, 0 structs | 48 effectful]
+// [Alien pure view (rust) | 252 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -503,12 +503,10 @@ pub fn xal_xao6_missing_err_p(out_s: String, err_s: String) -> bool {
 }
 
 /// Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
+/// `dd` lists the compiler flags passed after `--` (`--verify-ir`, `--fp-contract=fast`).
 // !caps: (!io !fs !exec)
-pub fn xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: String, verify_ir: bool) -> Val {
-    let tail_2 = append(
-        vec!["--raw", "--out", tmp_xao1],
-        (if al_truthy(&(verify_ir)) { vec!["--", "--verify-ir"] } else { None })
-    );
+pub fn xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: String, dd: XalStrlist) -> Val {
+    let tail_2 = append(vec!["--raw", "--out", tmp_xao1], (if dd.is_none() { None } else { cons("--", dd) }));
     let x6_cmd = xal_xao6_cmd(cmd);
     if x6_cmd.is_none() {
         sys_exec(append(cmd, tail_2), "")
@@ -532,12 +530,12 @@ pub fn xal_compile_one_xao_nt(cmd: XalStrlist, out_xao2: String, label: String, 
     xal_compile_one_xao_mode(cmd, out_xao2, label, cache_dir, tag, key, ts, None)
 }
 
-/// Compile and authenticate a cache object under the job's explicit verification mode.
+/// Compile and authenticate a cache object under the job's explicit compiler flags `dd` (passed after `--`).
 // local
 // !caps: (!io !fs !exec)
-fn xal_compile_one_xao_mode(cmd: XalStrlist, out_xao2: String, label: String, cache_dir: String, tag: String, key: String, ts: String, verify_ir: bool) -> Val {
+fn xal_compile_one_xao_mode(cmd: XalStrlist, out_xao2: String, label: String, cache_dir: String, tag: String, key: String, ts: String, dd: XalStrlist) -> Val {
     let tmp_xao1 = xal_path_join(cache_dir, concat(".tmp_x1_", tag, "_", ts, ".xao"));
-    let res = xal_compile_one_xao_exec(cmd, tmp_xao1, verify_ir);
+    let res = xal_compile_one_xao_exec(cmd, tmp_xao1, dd);
     let rc = head(res);
     let out_s = head(tail(res));
     let err_s = nth(2, res);
@@ -769,12 +767,14 @@ pub fn xal_exec_mexp_job_nt(job: Vec<Val>, ts: String) -> Val {
     }
 }
 
-/// Encode verification in the compiler build mode used by both cache keys and worker jobs.
-pub fn xal_compiler_build_mode(tc_mode: String, verify_ir: bool) -> String {
-    if al_truthy(&(verify_ir)) {
-        concat(tc_mode, "+verify-ir")
+/// Encode verification and float contraction in the compiler build mode used by both cache keys and worker jobs; the
+/// `+fp-contract=fast` suffix mirrors the compiler's xa-xao-fp-contract-key and is absent for the default (off).
+pub fn xal_compiler_build_mode(tc_mode: String, verify_ir: bool, fpc: String) -> String {
+    let m = (if al_truthy(&(verify_ir)) { concat(tc_mode, "+verify-ir") } else { tc_mode });
+    if (fpc == "fast") {
+        concat(m, "+fp-contract=fast")
     } else {
-        tc_mode
+        m
     }
 }
 
@@ -783,15 +783,28 @@ pub fn xal_verify_ir_mode_p(mode: String) -> bool {
     (string_find(mode, "+verify-ir", 0) >= 0)
 }
 
-/// Recover the typecheck mode from an internally constructed compiler build mode.
+/// Recover the typecheck mode (the text before the first `+` suffix) from an internally constructed build mode.
 // local
 fn xal_build_tc_mode(mode: String) -> String {
-    let i = string_find(mode, "+verify-ir", 0);
+    let i = string_find(mode, "+", 0);
     if (i < 0) {
         mode
     } else {
         (&mode[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     }
+}
+
+/// Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`).
+// local
+fn xal_build_dd_flags(mode: String) -> XalStrlist {
+    append(
+        (if al_truthy(&(xal_verify_ir_mode_p(mode))) { vec!["--verify-ir"] } else { None }),
+        if (string_find(mode, "+fp-contract=fast", 0) >= 0) {
+            vec!["--fp-contract=fast"]
+        } else {
+            None
+        }
+    )
 }
 
 /// Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
@@ -804,7 +817,7 @@ pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
         let call_fn = al_at(job, 2);
         let label = al_at(job, 3);
         let cdir = al_at(job, 4);
-        xal_compile_one_xao_mode(vec![comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts, al_vec_get_or(job, 8, None))
+        xal_compile_one_xao_mode(vec![comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts, (if al_truthy(&(al_vec_get_or(job, 8, None))) { vec!["--verify-ir"] } else { None }))
     } else {
         let src_path = al_at(job, 2);
         let obj_id = al_at(job, 3);
@@ -854,7 +867,7 @@ pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
         } else {
             bytes_write_file(ext_b, ext_tmp, 420);
             bytes_write_file(source, src_tmp, 420);
-            let err = xal_compile_one_xao_mode(tc_argv, out_xao2, concat(stem, " (", orig_path, ")"), cdir, tag, al_at(job, 7), ts, xal_verify_ir_mode_p(mode));
+            let err = xal_compile_one_xao_mode(tc_argv, out_xao2, concat(stem, " (", orig_path, ")"), cdir, tag, al_at(job, 7), ts, xal_build_dd_flags(mode));
             sys_unlink(ext_tmp);
             sys_unlink(src_tmp);
             err
@@ -2779,10 +2792,13 @@ pub fn xal_xif_parse_loop(text: String, pos: i64, n: i64, seen_t: bool, trigs: X
     }
 }
 
-/// Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
+/// Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures; the
+/// W13-C shard (xa-xao-abi-entry-check) vets the interface's `abi-entry` records first.
 pub fn xal_xif_parse(text: String) -> Val {
     if (!(al_truthy(&(string_eq_at(text, 0, "XIF1\n"))))) {
         (None, "Invalid interface header")
+    } else if (!al_truthy(&(xa_xao_abi_entry_check(text)))) {
+        (None, "Invalid interface abi-entry record")
     } else {
         xal_xif_parse_loop(text, 5, text.len(), None, None, None, None)
     }
