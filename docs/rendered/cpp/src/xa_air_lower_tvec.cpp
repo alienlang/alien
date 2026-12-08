@@ -2752,7 +2752,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Twin of AIR-H function `fn` with entry facts `efs`: `__air_u_<name>`, the same body, parameters and reps, no external
 /// entry attributes, the `ipa-owner` of `<name>` (backtraces) and `(wproof-body twin (entry (I . canon) ...))`.
 [[nodiscard]] AlVal xa_air_wproof_mk_twin(auto fn, auto efs) {
-  const auto attrs = xa_air_ipa_strip_clone_attrs(xa_air_fn_attrs(fn), nullptr);
+  const auto attrs = xa_air_ipa_twin_attrs(xa_air_fn_attrs(fn));
   return xa_air_mk_fn(
     xa_air_wproof_twin_name(xa_air_fn_name(fn)),
     xa_air_fn_params(fn),

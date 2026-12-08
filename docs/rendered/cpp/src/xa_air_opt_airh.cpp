@@ -6067,13 +6067,16 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
-/// M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
+/// Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
+/// This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 [[nodiscard]] AlVal xa_air_opt_h_inline_m4b_fns(auto funcs, auto data_kinds) {
-  return xa_air_ipa_ret_sroa(
-    xa_air_opt_h_inline_local_fns(
-      xa_air_ipa_spec_hof(
-        xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+  return xa_air_w13b_promote_mod(
+    xa_air_ipa_ret_sroa(
+      xa_air_opt_h_inline_local_fns(
+        xa_air_ipa_spec_hof(
+          xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+          data_kinds
+        ),
         data_kinds
       ),
       data_kinds
@@ -6082,18 +6085,21 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
-/// Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
-/// non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
+/// Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
+/// sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
+/// inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
 [[nodiscard]] AlVal xa_air_opt_h_inline_mod(auto hmod) {
   if (!(al_is_pair(hmod) && al_eq(al_head(hmod), al_sym("air-mod")))) {
     return hmod;
   } else {
     const auto funcs = xa_air_mod_funcs(hmod);
     const auto data_kinds = al_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), AlMap{}), al_sym("keep-frames"), true);
-    const auto nfuns = xa_air_ipa_ret_sroa(
-      xa_air_opt_h_inline_local_fns(
-        xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
+    const auto nfuns = xa_air_w13b_promote_mod(
+      xa_air_ipa_ret_sroa(
+        xa_air_opt_h_inline_local_fns(
+          xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
+          data_kinds
+        ),
         data_kinds
       ),
       data_kinds

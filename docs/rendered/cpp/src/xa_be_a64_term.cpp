@@ -3048,9 +3048,7 @@ inline std::string al_string_downcase(std::string s) {
       [[maybe_unused]] const auto _x_th_2 = xa_be_a64_stage_argv_loop(targs, int64_t{0}, argc, fr, loc_map, vmap, data_map, _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit_imm64(int64_t{0}, argc, _x_th_2);
       [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit_argv_ptr(int64_t{1}, argc, fr, _x_th_3);
-      [[maybe_unused]] const auto _x_th_5 = xa_be_a64_emit(al_list(al_sym("bl"), "rt_b_error"), _x_th_4);
-      [[maybe_unused]] const auto _x_th_6 = xa_be_a64_scrub_stage_slots(argc, fr, _x_th_5);
-      return xa_be_a64_emit_mv_fwd_epilogue(fr, _x_th_6);
+      return xa_be_a64_emit_trap_call("rt_b_error", fr, _x_th_4);
     } else if (al_equal(kind, "i64") && al_is_pair(al_tail(args))) {
       [[maybe_unused]] const auto _x_th_1 = st;
       [[maybe_unused]] const auto _x_th_2 = xa_be_a64_load_op_gpr(

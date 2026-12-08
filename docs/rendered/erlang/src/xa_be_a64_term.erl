@@ -2417,9 +2417,7 @@ xa_be_a64_lower_term_g2(St, Opstr, Args, DataMap, LocMap, Vmap, Fr) ->
                 _Th2_3 = xa_be_a64_stage_argv_loop(Targs, 0, Argc, Fr, LocMap, Vmap, DataMap, _Th1_3),
                 _Th3_3 = xa_be_a64_emit_imm64(0, Argc, _Th2_3),
                 _Th4_1 = xa_be_a64_emit_argv_ptr(1, Argc, Fr, _Th3_3),
-                _Th5_1 = xa_be_a64_emit([bl, "rt_b_error"], _Th4_1),
-                _Th6_1 = xa_be_a64_scrub_stage_slots(Argc, Fr, _Th5_1),
-                xa_be_a64_emit_mv_fwd_epilogue(Fr, _Th6_1);
+                xa_be_a64_emit_trap_call("rt_b_error", Fr, _Th4_1);
                 false -> case ((Kind =:= "i64") andalso al_pairp(al_cdr(Args))) of
                     true -> _Th1_4 = St,
                     _Th2_4 = xa_be_a64_load_op_gpr(al_nth(1, Args), 0, LocMap, Vmap, Fr, nil, DataMap, _Th1_4),

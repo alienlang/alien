@@ -2215,9 +2215,7 @@ private fun xaBeA64LowerTermG2(st: Any?, opstr: Any?, args: Any?, dataMap: Any?,
                     val __th_2 = xaBeA64StageArgvLoop(targs, 0L, argc, fr, locMap, vmap, dataMap, __th_1)
                     val __th_3 = xaBeA64EmitImm64(0L, argc, __th_2)
                     val __th_4 = xaBeA64EmitArgvPtr(1L, argc, fr, __th_3)
-                    val __th_5 = xaBeA64Emit(listOf("bl", "rt_b_error"), __th_4)
-                    val __th_6 = xaBeA64ScrubStageSlots(argc, fr, __th_5)
-                    return xaBeA64EmitMvFwdEpilogue(fr, __th_6)
+                    return xaBeA64EmitTrapCall("rt_b_error", fr, __th_4)
                 }
                 (kind == "i64" && pairp(args.second)) -> {
                     val __th_1 = st

@@ -976,13 +976,13 @@ export function xaAirH2lCloseBlk(term: unknown, st: unknown): unknown {
       )
       : null
   );
-  const rw = (al_truthy(b3P) ? xaAirH2lB3BoxAtSinkL(insts0, term, f64m) : cons(insts0, term));
+  const rw = (al_truthy(b3P) ? xaAirH2lB3BoxAtSinkL(insts0, term, f64m, st) : [insts0, term, st]);
   const fblk = (
     (hdr === null)
-      ? [null, null, head(rw), tail(rw), null]
-      : [al_vec_ref(hdr, 0n), al_vec_ref(hdr, 1n), head(rw), tail(rw), battrs]
+      ? [null, null, nth(0n, rw), nth(1n, rw), null]
+      : [al_vec_ref(hdr, 0n), al_vec_ref(hdr, 1n), nth(0n, rw), nth(1n, rw), battrs]
   );
-  return xaAirH2lStAddFblk(st, fblk);
+  return xaAirH2lStAddFblk(nth(2n, rw), fblk);
 }
 
 /** Emit an AIR-L instruction carrying the current source location and empty fact list. */
@@ -2487,14 +2487,15 @@ export function xaAirH2lB3SinkTermP(tm: unknown): unknown {
 }
 
 /** Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`. */
-export function xaAirH2lB3BoxArgsL(args: unknown, f64map: unknown, uid: unknown, pre: unknown, acc: unknown): unknown {
+export function xaAirH2lB3BoxArgsL(args: unknown, f64map: unknown, st: unknown, pre: unknown, acc: unknown): unknown {
   if ((args === null)) {
-    return [pre, reverse(acc), uid];
+    return [pre, reverse(acc), st];
   } else {
     const op = head(args);
     if ((al_eq(xaAirVOpTag(op), sym("var")) && f64map.has(xaAirVOpArg1(op)))) {
       const rawv = (f64map.get(xaAirVOpArg1(op)) ?? null);
-      const bnm = ("__b3_lbox_" + al_str(uid));
+      const fr = xaAirH2lFreshVal(st);
+      const bnm = head(fr);
       const bins = xaAirMkInst(
         [[bnm, "val"]],
         "call.rt",
@@ -2503,17 +2504,17 @@ export function xaAirH2lB3BoxArgsL(args: unknown, f64map: unknown, uid: unknown,
         null,
         null
       );
-      return xaAirH2lB3BoxArgsL(tail(args), f64map, al_wrap((uid + 1n)), cons(bins, pre), cons([sym("var"), bnm], acc));
+      return xaAirH2lB3BoxArgsL(tail(args), f64map, tail(fr), cons(bins, pre), cons([sym("var"), bnm], acc));
     } else {
-      return xaAirH2lB3BoxArgsL(tail(args), f64map, uid, pre, cons(op, acc));
+      return xaAirH2lB3BoxArgsL(tail(args), f64map, st, pre, cons(op, acc));
     }
   }
 }
 
 /** Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks. */
-export function xaAirH2lB3RwInstsL(insts: unknown, f64map: unknown, uid: unknown, acc: unknown): unknown {
+export function xaAirH2lB3RwInstsL(insts: unknown, f64map: unknown, st: unknown, acc: unknown): unknown {
   if ((insts === null)) {
-    return cons(reverse(acc), uid);
+    return cons(reverse(acc), st);
   } else {
     const ins = head(insts);
     const op = al_str(xaAirInstOp(ins));
@@ -2532,9 +2533,9 @@ export function xaAirH2lB3RwInstsL(insts: unknown, f64map: unknown, uid: unknown
         : null
     );
     if ((!al_truthy(isSink))) {
-      return xaAirH2lB3RwInstsL(tail(insts), f64map, uid, cons(ins, acc));
+      return xaAirH2lB3RwInstsL(tail(insts), f64map, st, cons(ins, acc));
     } else {
-      const br = xaAirH2lB3BoxArgsL(tail(args), f64map, uid, null, null);
+      const br = xaAirH2lB3BoxArgsL(tail(args), f64map, st, null, null);
       const nins = xaAirMkInst(
         xaAirInstDsts(ins),
         xaAirInstOp(ins),
@@ -2550,8 +2551,8 @@ export function xaAirH2lB3RwInstsL(insts: unknown, f64map: unknown, uid: unknown
 }
 
 /** Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block. */
-export function xaAirH2lB3BoxAtSinkL(insts: unknown, tm: unknown, f64map: unknown): unknown {
-  const ir = xaAirH2lB3RwInstsL(insts, f64map, 0n, null);
+export function xaAirH2lB3BoxAtSinkL(insts: unknown, tm: unknown, f64map: unknown, st: unknown): unknown {
+  const ir = xaAirH2lB3RwInstsL(insts, f64map, st, null);
   const top = al_str(xaAirTermOp(tm));
   const targs = xaAirTermArgs(tm);
   const isTsink = al_or(
@@ -2571,12 +2572,12 @@ export function xaAirH2lB3BoxAtSinkL(insts: unknown, tm: unknown, f64map: unknow
     () => (al_equal(top, "trap") && (pairp(targs) && pairp(tail(targs))))
   );
   if ((!al_truthy(isTsink))) {
-    return cons(head(ir), tm);
+    return [head(ir), tm, tail(ir)];
   } else {
     const br = xaAirH2lB3BoxArgsL(tail(targs), f64map, tail(ir), null, null);
     const ntm = xaAirMkTerm(xaAirTermOp(tm), cons(head(targs), nth(1n, br)), xaAirTermSrc(tm), xaAirTermAttrs(tm));
     const ninsts = ((nth(0n, br) === null) ? head(ir) : xaAppendFast(head(ir), reverse(nth(0n, br))));
-    return cons(ninsts, ntm);
+    return [ninsts, ntm, nth(2n, br)];
   }
 }
 

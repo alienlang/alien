@@ -5103,30 +5103,36 @@ func xaAirOptHKnownCloLocal(funcs any) any {
 	}
 }
 
-// Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
-// M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
+// Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
+// This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 func xaAirOptHInlineM4bFns(funcs any, dataKinds any) any {
-	return xaAirIpaRetSroa(
-		xaAirOptHInlineLocalFns(
-			xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+	return xaAirW13bPromoteMod(
+		xaAirIpaRetSroa(
+			xaAirOptHInlineLocalFns(
+				xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+				dataKinds,
+			),
 			dataKinds,
 		),
 		dataKinds,
 	)
 }
 
-// Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
-// Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
-// non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
+// Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
+// sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
+// inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
 func xaAirOptHInlineMod(hmod any) any {
 	if (!(pairp(hmod) && alEq(alHead(hmod), alSym("air-mod")))) {
 		return hmod
 	} else {
 		funcs := xaAirModFuncs(hmod)
 		dataKinds := alPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{}), alSym("keep-frames"), true)
-		nfuns := xaAirIpaRetSroa(
-			xaAirOptHInlineLocalFns(
-				xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+		nfuns := xaAirW13bPromoteMod(
+			xaAirIpaRetSroa(
+				xaAirOptHInlineLocalFns(
+					xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+					dataKinds,
+				),
 				dataKinds,
 			),
 			dataKinds,

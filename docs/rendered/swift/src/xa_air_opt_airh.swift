@@ -4523,30 +4523,36 @@ func xaAirOptHKnownCloLocal(_ funcs: Any?) -> Any? {
     }
 }
 
-/// Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
-/// M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
+/// Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
+/// This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 func xaAirOptHInlineM4bFns(_ funcs: Any?, _ dataKinds: Any?) -> Any? {
-    return xaAirIpaRetSroa(
-        xaAirOptHInlineLocalFns(
-            xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+    return xaAirW13bPromoteMod(
+        xaAirIpaRetSroa(
+            xaAirOptHInlineLocalFns(
+                xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+                dataKinds
+            ),
             dataKinds
         ),
         dataKinds
     )
 }
 
-/// Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
-/// Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
-/// non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
+/// Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
+/// sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
+/// inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
 func xaAirOptHInlineMod(_ hmod: Any?) -> Any? {
     if !(pairp(hmod) && hmod.0 == "air-mod") {
         return hmod
     } else {
         let funcs = xaAirModFuncs(hmod)
         let dataKinds = (xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), [:])).merging(["keep-frames": true]) { _, new in new }
-        let nfuns = xaAirIpaRetSroa(
-            xaAirOptHInlineLocalFns(
-                xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+        let nfuns = xaAirW13bPromoteMod(
+            xaAirIpaRetSroa(
+                xaAirOptHInlineLocalFns(
+                    xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+                    dataKinds
+                ),
                 dataKinds
             ),
             dataKinds

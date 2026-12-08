@@ -768,13 +768,13 @@ def xa_air_h2l_close_blk(term, st):
         if (not (f64m is None))
         else None
     )
-    rw = (xa_air_h2l_b3_box_at_sink_l(insts0, term, f64m) if al_truthy(b3_p) else cons(insts0, term))
+    rw = (xa_air_h2l_b3_box_at_sink_l(insts0, term, f64m, st) if al_truthy(b3_p) else [insts0, term, st])
     fblk = (
-        [None, None, head(rw), tail(rw), None]
+        [None, None, nth(0, rw), nth(1, rw), None]
         if (hdr is None)
-        else [hdr[0], hdr[1], head(rw), tail(rw), battrs]
+        else [hdr[0], hdr[1], nth(0, rw), nth(1, rw), battrs]
     )
-    return xa_air_h2l_st_add_fblk(st, fblk)
+    return xa_air_h2l_st_add_fblk(nth(2, rw), fblk)
 
 # Emit an AIR-L instruction carrying the current source location and empty fact list.
 def xa_air_h2l_emit(dsts, op, args, attrs, st):
@@ -2139,14 +2139,15 @@ def xa_air_h2l_b3_sink_term_p(tm):
         return None
 
 # Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`.
-def xa_air_h2l_b3_box_args_l(args, f64map, uid, pre, acc):
+def xa_air_h2l_b3_box_args_l(args, f64map, st, pre, acc):
     if (args is None):
-        return [pre, reverse(acc), uid]
+        return [pre, reverse(acc), st]
     else:
         op = head(args)
         if (al_eq(xa_air_v_op_tag(op), sym("var")) and (xa_air_v_op_arg1(op) in f64map)):
             rawv = f64map.get(xa_air_v_op_arg1(op))
-            bnm = ("__b3_lbox_" + str(uid))
+            fr = xa_air_h2l_fresh_val(st)
+            bnm = head(fr)
             bins = xa_air_mk_inst(
                 [[bnm, "val"]],
                 "call.rt",
@@ -2155,14 +2156,14 @@ def xa_air_h2l_b3_box_args_l(args, f64map, uid, pre, acc):
                 None,
                 None
             )
-            return xa_air_h2l_b3_box_args_l(tail(args), f64map, al_wrap((uid + 1)), cons(bins, pre), cons([sym("var"), bnm], acc))
+            return xa_air_h2l_b3_box_args_l(tail(args), f64map, tail(fr), cons(bins, pre), cons([sym("var"), bnm], acc))
         else:
-            return xa_air_h2l_b3_box_args_l(tail(args), f64map, uid, pre, cons(op, acc))
+            return xa_air_h2l_b3_box_args_l(tail(args), f64map, st, pre, cons(op, acc))
 
 # Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks.
-def xa_air_h2l_b3_rw_insts_l(insts, f64map, uid, acc):
+def xa_air_h2l_b3_rw_insts_l(insts, f64map, st, acc):
     if (insts is None):
-        return cons(reverse(acc), uid)
+        return cons(reverse(acc), st)
     else:
         ins = head(insts)
         op = str(xa_air_inst_op(ins))
@@ -2181,9 +2182,9 @@ def xa_air_h2l_b3_rw_insts_l(insts, f64map, uid, acc):
             else None
         )
         if (not al_truthy(is_sink)):
-            return xa_air_h2l_b3_rw_insts_l(tail(insts), f64map, uid, cons(ins, acc))
+            return xa_air_h2l_b3_rw_insts_l(tail(insts), f64map, st, cons(ins, acc))
         else:
-            br = xa_air_h2l_b3_box_args_l(tail(args), f64map, uid, None, None)
+            br = xa_air_h2l_b3_box_args_l(tail(args), f64map, st, None, None)
             nins = xa_air_mk_inst(
                 xa_air_inst_dsts(ins),
                 xa_air_inst_op(ins),
@@ -2196,8 +2197,8 @@ def xa_air_h2l_b3_rw_insts_l(insts, f64map, uid, acc):
             return xa_air_h2l_b3_rw_insts_l(tail(insts), f64map, nth(2, br), cons(nins, acc1))
 
 # Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block.
-def xa_air_h2l_b3_box_at_sink_l(insts, tm, f64map):
-    ir = xa_air_h2l_b3_rw_insts_l(insts, f64map, 0, None)
+def xa_air_h2l_b3_box_at_sink_l(insts, tm, f64map, st):
+    ir = xa_air_h2l_b3_rw_insts_l(insts, f64map, st, None)
     top = str(xa_air_term_op(tm))
     targs = xa_air_term_args(tm)
     is_tsink = al_or(
@@ -2217,7 +2218,7 @@ def xa_air_h2l_b3_box_at_sink_l(insts, tm, f64map):
         lambda: (al_equal(top, "trap") and (pairp(targs) and pairp(tail(targs))))
     )
     if (not al_truthy(is_tsink)):
-        return cons(head(ir), tm)
+        return [head(ir), tm, tail(ir)]
     else:
         br = xa_air_h2l_b3_box_args_l(tail(targs), f64map, tail(ir), None, None)
         ntm = xa_air_mk_term(
@@ -2227,7 +2228,7 @@ def xa_air_h2l_b3_box_at_sink_l(insts, tm, f64map):
             xa_air_term_attrs(tm)
         )
         ninsts = (head(ir) if (nth(0, br) is None) else xa_append_fast(head(ir), reverse(nth(0, br))))
-        return cons(ninsts, ntm)
+        return [ninsts, ntm, nth(2, br)]
 
 # True when block `blk` is a cold block ending in `trap`, `unreachable`, or a `tailcall.rt` to an audited B3 sink.
 def xa_air_h2l_b3_sink_blk_p(blk):

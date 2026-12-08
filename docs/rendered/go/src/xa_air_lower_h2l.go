@@ -1127,9 +1127,9 @@ func xaAirH2lCloseBlk(term any, st any) any {
 			)
 		},
 	)
-	rw := func() any { if alTruthy(b3P) { return xaAirH2lB3BoxAtSinkL(insts0, term, f64m) }; return alCons(insts0, term) }()
-	fblk := func() any { if (hdr == nil) { return []any{nil, nil, alHead(rw), alTail(rw), nil} }; return []any{alVecRef(hdr, 0), alVecRef(hdr, 1), alHead(rw), alTail(rw), battrs} }()
-	return xaAirH2lStAddFblk(st, fblk)
+	rw := func() any { if alTruthy(b3P) { return xaAirH2lB3BoxAtSinkL(insts0, term, f64m, st) }; return []any{insts0, term, st} }()
+	fblk := func() any { if (hdr == nil) { return []any{nil, nil, nth(0, rw), nth(1, rw), nil} }; return []any{alVecRef(hdr, 0), alVecRef(hdr, 1), nth(0, rw), nth(1, rw), battrs} }()
+	return xaAirH2lStAddFblk(nth(2, rw), fblk)
 }
 
 // Emit an AIR-L instruction carrying the current source location and empty fact list.
@@ -2892,14 +2892,15 @@ func xaAirH2lB3SinkTermP(tm any) any {
 }
 
 // Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`.
-func xaAirH2lB3BoxArgsL(args any, f64map any, uid any, pre any, acc any) any {
+func xaAirH2lB3BoxArgsL(args any, f64map any, st any, pre any, acc any) any {
 	if (args == nil) {
-		return []any{pre, reverse(acc), uid}
+		return []any{pre, reverse(acc), st}
 	} else {
 		op := alHead(args)
 		if (alEq(xaAirVOpTag(op), alSym("var")) && alHas(f64map, xaAirVOpArg1(op))) {
 			rawv := alGet(f64map, xaAirVOpArg1(op))
-			bnm := alCat("__b3_lbox_", alStr(uid))
+			fr := xaAirH2lFreshVal(st)
+			bnm := alHead(fr)
 			bins := xaAirMkInst(
 				[]any{[]any{bnm, "val"}},
 				"call.rt",
@@ -2911,20 +2912,20 @@ func xaAirH2lB3BoxArgsL(args any, f64map any, uid any, pre any, acc any) any {
 			return xaAirH2lB3BoxArgsL(
 				alTail(args),
 				f64map,
-				alWrap((uid + 1)),
+				alTail(fr),
 				alCons(bins, pre),
 				alCons([]any{alSym("var"), bnm}, acc),
 			)
 		} else {
-			return xaAirH2lB3BoxArgsL(alTail(args), f64map, uid, pre, alCons(op, acc))
+			return xaAirH2lB3BoxArgsL(alTail(args), f64map, st, pre, alCons(op, acc))
 		}
 	}
 }
 
 // Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks.
-func xaAirH2lB3RwInstsL(insts any, f64map any, uid any, acc any) any {
+func xaAirH2lB3RwInstsL(insts any, f64map any, st any, acc any) any {
 	if (insts == nil) {
-		return alCons(reverse(acc), uid)
+		return alCons(reverse(acc), st)
 	} else {
 		ins := alHead(insts)
 		op := alStr(xaAirInstOp(ins))
@@ -2946,9 +2947,9 @@ func xaAirH2lB3RwInstsL(insts any, f64map any, uid any, acc any) any {
 			},
 		)
 		if (!alTruthy(isSink)) {
-			return xaAirH2lB3RwInstsL(alTail(insts), f64map, uid, alCons(ins, acc))
+			return xaAirH2lB3RwInstsL(alTail(insts), f64map, st, alCons(ins, acc))
 		} else {
-			br := xaAirH2lB3BoxArgsL(alTail(args), f64map, uid, nil, nil)
+			br := xaAirH2lB3BoxArgsL(alTail(args), f64map, st, nil, nil)
 			nins := xaAirMkInst(
 				xaAirInstDsts(ins),
 				xaAirInstOp(ins),
@@ -2964,8 +2965,8 @@ func xaAirH2lB3RwInstsL(insts any, f64map any, uid any, acc any) any {
 }
 
 // Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block.
-func xaAirH2lB3BoxAtSinkL(insts any, tm any, f64map any) any {
-	ir := xaAirH2lB3RwInstsL(insts, f64map, 0, nil)
+func xaAirH2lB3BoxAtSinkL(insts any, tm any, f64map any, st any) any {
+	ir := xaAirH2lB3RwInstsL(insts, f64map, st, nil)
 	top := alStr(xaAirTermOp(tm))
 	targs := xaAirTermArgs(tm)
 	isTsink := alOr(
@@ -2990,7 +2991,7 @@ func xaAirH2lB3BoxAtSinkL(insts any, tm any, f64map any) any {
 		},
 	)
 	if (!alTruthy(isTsink)) {
-		return alCons(alHead(ir), tm)
+		return []any{alHead(ir), tm, alTail(ir)}
 	} else {
 		br := xaAirH2lB3BoxArgsL(alTail(targs), f64map, alTail(ir), nil, nil)
 		ntm := xaAirMkTerm(
@@ -3000,7 +3001,7 @@ func xaAirH2lB3BoxAtSinkL(insts any, tm any, f64map any) any {
 			xaAirTermAttrs(tm),
 		)
 		ninsts := func() any { if (nth(0, br) == nil) { return alHead(ir) }; return xaAppendFast(alHead(ir), reverse(nth(0, br))) }()
-		return alCons(ninsts, ntm)
+		return []any{ninsts, ntm, nth(2, br)}
 	}
 }
 
