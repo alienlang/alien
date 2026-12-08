@@ -402,6 +402,7 @@
           "(movz 4 1 0) (subs-r 1 1 4) (bcond \"lo\" 1) (ret) (lbl 1) (cmp-i 1 10) (bcond \"lt\" 2) (ret) (lbl 2) (and-r 2 0 1) (ubfm 3 2 16 63) (cbnz 3 3) (lbl 3) (ret)"
           "cbnz on secret register x3")
     (list "a64-secret-cbz" "(cbz 0 1) (lbl 1) (ret)" "cbz on secret register x0 (secret branch)")
+    (list "a64-secret-ret-lr" "(mov-rr 30 0) (ret)" "ret on secret link register x30")
     (list "a64-secret-tbnz" "(tbnz 0 3 1) (lbl 1) (ret)" "tbnz on secret register x0 (secret branch)")
     (list "a64-public-cbz" "(cbz 1 1) (lbl 1) (ret)" "")
     (list "a64-cset-cbnz" "(cmp-i 0 0) (cset 1 \"eq\") (cbnz 1 1) (lbl 1) (ret)" "cbnz on secret register x1")

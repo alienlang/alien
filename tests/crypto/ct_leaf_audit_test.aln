@@ -185,6 +185,10 @@
     (list "x64 single OR-fold verdict" "488b7708 488b06 488b4e08 4809c8 7400 c3" "P" "" "rt_aead_aes128_gcm_hw")
     (list "x64 load above entry rsp rejected" "488b442408 4885c0 7400 c3" "F" "stack load above the entry stack pointer")
     (list "x64 stale unwritten frame cell treated as secret" "488b4424c0 4885c0 7400 c3" "F" "conditional branch on secret data")
+    (list "x64 join of public-written and unwritten frame cell stays secret"
+          "4883ec10 4885ff 740a 48c7042400000000 eb02 eb00 488b0424 4885c0 7400 4883c410 c3" "F" "conditional branch on secret data")
+    (list "x64 compare join does not forge zero bound on mismatched rhs reg"
+          "4883ec10 48c7042400000000 4885ff 7405 4839f2 eb03 4839ca 7309 488b0414 4885c0 7400 4883c410 c3" "F" "conditional branch on secret data")
     (list "x64 8-bit or + jp verdict rejected" "488b7708 488b06 488b4e08 08c8 7a00 c3" "F" "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
     (list "x64 32-bit or + js verdict rejected" "488b7708 488b06 488b4e08 09c8 7800 c3" "F" "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
     (list "x64 unaligned wide store spills a bound into the next cell"

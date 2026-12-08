@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 134 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 135 fns, 0 structs | 5 effectful]
 -module(alien_mod).
--export([xcl_pv/1, xcl_k/1, xcl_ub/1, xcl_spv/2, xcl_splo/1, xcl_sphi/1, xcl_stk_p/1, xcl_min/2, xcl_max/2, xcl_join/2, xcl_widen/2, xcl_norm/1, xcl_rv/2, xcl_set/3, xcl_cget/2, xcl_cput/3, xcl_ckey/1, xcl_coff/1, xcl_init_st/2, xcl_set_args/2, xcl_cjoin_keys/5, xcl_rjoin/5, xcl_sjoin/3, xcl_req/3, xcl_ceq/3, xcl_seq/2, xcl_ea/2, xcl_cjoin_range/4, xcl_call_join/3, xcl_load/4, xcl_cell_v/4, xcl_cstore/7, xcl_smear/3, xcl_smear_keys/3, xcl_store/5, xcl_jkeys/3, xcl_wkeys/4, xcl_cmp_slots/3, xcl_finish/5, xcl_mload/3, xcl_saddr_err/2, xcl_addi_v/2, xcl_add2_v/2, xcl_lea_v/2, xcl_step_stack/4, xcl_a64_frame_err/3, xcl_step/3, xcl_refine/3, xcl_err_k/4, xcl_err/3, xcl_errs/3, xcl_prop/3, xcl_verdict_linear/3, xcl_cc_verdict/5, xcl_cond_chk/5, xcl_walk_cbr/5, xcl_zref/3, xcl_kname/2, xcl_sec_keys/3, xcl_ret_ecc/3, xcl_ret/3, xcl_sec_keys_c/3, xcl_cell_span/1, xcl_walk/4, xcl_fix/2, xcl_ins/7, xcl_bad/2, xcl_pub/4, xcl_memw/3, xcl_dec_loop/10, xcl_resolve/7, xcl_x64_ecc_leaves/0, xcl_policy/2, xcl_policy_find/2, xcl_known_leaves/1, xcl_av/2, xcl_mapl/2, xcl_mapl_loop/3, xcl_lmin/2, xcl_print_all/1, xcl_range/3, xcl_unreached/4, xcl_cx_new/2, xcl_audit/7, xcl_s8/2, xcl_s32/2, xcl_disp/9, xcl_sib/7, xcl_modrm/4, xcl_b8/2, xcl_ow/2, xcl_eop/10, xcl_mregs/1, xcl_vd/1, xcl_x86_cls/1, xcl_jcc/4, xcl_x86_pfx/7, xcl_x86_dec/4, xcl_alu_ss/2, xcl_alu_name/1, xcl_x86_alu/7, xcl_x86_grp1/7, xcl_x86_grp2/7, xcl_x86_grp3/7, xcl_x86_grp5/7, xcl_x86_movs/7, xcl_x86_1b/8, xcl_x86_0f/7, xcl_x86_gpr0f/7, xcl_xop/12, xcl_same_rr/3, xcl_x86_sse/7, xcl_x86_adx/6, xcl_x86_0f38/6, xcl_x86_0f3a/6, xcl_x86_vex/4, xcl_vk/2, xcl_vex_form/3, xcl_vex_op/9, xcl_vex_build/8, xcl_x86_evex/4, xcl_evex_form/4, xcl_evex_op/10, xcl_hex/1, xcl_unhex/3, xcl_cstr/2, xcl_shdr/3, xcl_find_symtab/4, xcl_syms/8, xcl_elf/1, xcl_report/4, xcl_run_syms/7, xcl_run_elf/2, xcl_run_hex/3]).
+-export([xcl_pv/1, xcl_k/1, xcl_ub/1, xcl_spv/2, xcl_splo/1, xcl_sphi/1, xcl_stk_p/1, xcl_min/2, xcl_max/2, xcl_join/2, xcl_widen/2, xcl_norm/1, xcl_rv/2, xcl_set/3, xcl_cget/2, xcl_cput/3, xcl_ckey/1, xcl_coff/1, xcl_init_st/2, xcl_set_args/2, xcl_cjoin_keys/5, xcl_rjoin/5, xcl_sjoin/3, xcl_req/3, xcl_ceq/3, xcl_seq/2, xcl_ea/2, xcl_cjoin_range/4, xcl_call_join/3, xcl_load/4, xcl_cell_v/4, xcl_cstore/7, xcl_smear/3, xcl_smear_keys/3, xcl_store/5, xcl_jkeys/3, xcl_wkeys/4, xcl_cmp_slots/3, xcl_finish/5, xcl_mload/3, xcl_saddr_err/2, xcl_addi_v/2, xcl_add2_v/2, xcl_lea_v/2, xcl_step_stack/4, xcl_a64_frame_err/3, xcl_step/3, xcl_refine/3, xcl_err_k/4, xcl_err/3, xcl_errs/3, xcl_prop/3, xcl_verdict_linear/3, xcl_cc_verdict/5, xcl_cond_chk/5, xcl_walk_cbr/5, xcl_zref/3, xcl_kname/2, xcl_sec_keys/3, xcl_ret_ecc/3, xcl_ret/3, xcl_sec_keys_c/3, xcl_cell_span/1, xcl_walk/4, xcl_fix/2, xcl_ins/7, xcl_bad/2, xcl_pub/4, xcl_memw/3, xcl_dec_loop/10, xcl_resolve/7, xcl_x64_ecc_leaves/0, xcl_policy/2, xcl_policy_find/2, xcl_known_leaves/1, xcl_av/2, xcl_mapl/2, xcl_mapl_loop/3, xcl_lmin/2, xcl_print_all/1, xcl_range/3, xcl_unreached/4, xcl_cx_new/2, xcl_audit/7, xcl_s8/2, xcl_s32/2, xcl_disp/9, xcl_sib/7, xcl_modrm/4, xcl_b8/2, xcl_ow/2, xcl_eop/10, xcl_mregs/1, xcl_vd/1, xcl_x86_cls/1, xcl_jcc/4, xcl_x86_pfx/7, xcl_x86_dec/4, xcl_alu_ss/2, xcl_alu_name/1, xcl_x86_alu/7, xcl_x86_grp1/7, xcl_x86_grp2/7, xcl_x86_grp3/7, xcl_x86_grp5/7, xcl_x86_movs/7, xcl_x86_1b/8, xcl_x86_0f/7, xcl_x86_gpr0f/7, xcl_xop/12, xcl_same_rr/3, xcl_x86_sse/7, xcl_x86_adx/6, xcl_x86_0f38/6, xcl_x86_0f3a/6, xcl_x86_vex/4, xcl_vk/2, xcl_vex_form/3, xcl_vex_op/9, xcl_vex_build/8, xcl_x86_evex/4, xcl_evex_form/4, xcl_evex_op/10, xcl_hex/1, xcl_unhex/3, xcl_cstr/2, xcl_shdr/3, xcl_find_symtab/4, xcl_ptload_ok/9, xcl_syms/11, xcl_elf/1, xcl_report/4, xcl_run_syms/7, xcl_run_elf/2, xcl_run_hex/3]).
 
 %% Public value with unsigned upper bound ub (-1 = unbounded; bounds past 2^32 widen to unbounded).
 % -spec xcl_pv(integer()) -> integer().
@@ -153,43 +153,50 @@ xcl_set_args(St, Args) ->
         false -> xcl_set_args(xcl_set(St, al_car(al_car(Args)), al_cdr(al_car(Args))), al_cdr(Args))
     end.
 
-%% Pointwise join (widening when w) of the frame cells of b into map acc over keys ks.
+%% Pointwise join (widening when w) of frame cells over keys ks.
+%% Enforce lattice: public < absent (unwritten -> secret on read) < 2 (secret-written -> must wipe on ret).
 % -spec xcl_cjoin_keys(any(), any(), any(), any(), boolean()) -> any().
 xcl_cjoin_keys(Ks, Acc, A, B, W) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
         false ->
             C = al_car(Ks),
-            X = al_map_get_or(A, C, 1),
-            Y = al_map_get_or(B, C, 1),
-            xcl_cjoin_keys(
-                al_cdr(Ks),
-                al_put(Acc, C, case al_truthy(W) of
-                    true -> xcl_widen(X, Y);
-                    false -> xcl_join(X, Y)
-                end),
-                A,
-                B,
-                W
-            )
+            Ha = maps:is_key(C, A),
+            Hb = maps:is_key(C, B),
+            case (al_truthy(Ha) andalso al_truthy(Hb)) of
+                true -> X = maps:get(C, A, nil),
+                Y = maps:get(C, B, nil),
+                xcl_cjoin_keys(
+                    al_cdr(Ks),
+                    al_put(Acc, C, case al_truthy(W) of
+                        true -> xcl_widen(X, Y);
+                        false -> xcl_join(X, Y)
+                    end),
+                    A,
+                    B,
+                    W
+                );
+                false -> case ((al_truthy(Ha) andalso (maps:get(C, A, nil) =:= 2)) orelse
+                    (al_truthy(Hb) andalso (maps:get(C, B, nil) =:= 2))) of
+                    true -> xcl_cjoin_keys(al_cdr(Ks), al_put(Acc, C, 2), A, B, W);
+                    false -> xcl_cjoin_keys(al_cdr(Ks), Acc, A, B, W)
+                end
+            end
     end.
 
-%% Pointwise join of register keys i..84 into the i64-vec acc (the compare slots 81..83 survive only when equal).
+%% Pointwise join of register keys i..80 into the i64-vec acc.
 % -spec xcl_rjoin(any(), any(), any(), integer(), boolean()) -> any().
 xcl_rjoin(Acc, Ra, Rb, I, W) ->
-    case (I > 84) of
+    case (I > 80) of
         true -> Acc;
         false ->
             X = al_at(Ra, I),
             Y = al_at(Rb, I),
             V = case (X =:= Y) of
                 true -> X;
-                false -> case (I >= 81) of
-                    true -> -1;
-                    false -> case al_truthy(W) of
-                        true -> xcl_widen(X, Y);
-                        false -> xcl_join(X, Y)
-                    end
+                false -> case al_truthy(W) of
+                    true -> xcl_widen(X, Y);
+                    false -> xcl_join(X, Y)
                 end
             end,
             xcl_rjoin(
@@ -204,10 +211,25 @@ xcl_rjoin(Acc, Ra, Rb, I, W) ->
             )
     end.
 
-%% Join of two states (widening when w).
+%% Join of two states (widening when w); the compare tuple (81..83) survives only when all three slots match.
 % -spec xcl_sjoin(any(), any(), boolean()) -> any().
 xcl_sjoin(A, B, W) ->
-    R = xcl_rjoin(al_at(A, 0), al_at(A, 0), al_at(B, 0), 0, W),
+    Ra = al_at(A, 0),
+    Rb = al_at(B, 0),
+    R0 = xcl_rjoin(Ra, Ra, Rb, 0, W),
+    CmpOk = ((al_at(Ra, 81) =:= al_at(Rb, 81)) andalso
+        (al_at(Ra, 82) =:= al_at(Rb, 82)) andalso
+        (al_at(Ra, 83) =:= al_at(Rb, 83))),
+    R1 = case al_truthy(CmpOk) of
+        true -> R0;
+        false -> i64_vec_set(i64_vec_set(i64_vec_set(R0, 81, -1), 82, -1), 83, 0)
+    end,
+    Va = al_at(Ra, 84),
+    Vb = al_at(Rb, 84),
+    R2 = case (Va >= Vb) of
+        true -> R1;
+        false -> i64_vec_set(R1, 84, Vb)
+    end,
     Cs = xcl_cjoin_keys(
         maps:keys(al_at(B, 1)),
         xcl_cjoin_keys(maps:keys(al_at(A, 1)), #{}, al_at(A, 1), al_at(B, 1), W),
@@ -215,13 +237,7 @@ xcl_sjoin(A, B, W) ->
         al_at(B, 1),
         W
     ),
-    al_vec([
-        case (al_at(R, 81) =:= -1) of
-            true -> i64_vec_set(R, 81, -1);
-            false -> R
-        end,
-        Cs
-    ]).
+    al_vec([R2, Cs]).
 
 %% True when register vectors agree on keys i..84.
 % -spec xcl_req(any(), any(), integer()) -> boolean().
@@ -234,12 +250,12 @@ xcl_req(Ra, Rb, I) ->
         end
     end.
 
-%% True when every cell of map a has the same value in b.
+%% True when every cell of map a has the same value in b (-1 sentinel keeps absent distinct from public 1).
 % -spec xcl_ceq(any(), any(), any()) -> boolean().
 xcl_ceq(Ks, A, B) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> true;
-        false -> case (al_map_get_or(A, al_car(Ks), 1) =:= al_map_get_or(B, al_car(Ks), 1)) of
+        false -> case (al_map_get_or(A, al_car(Ks), -1) =:= al_map_get_or(B, al_car(Ks), -1)) of
             true -> xcl_ceq(al_cdr(Ks), A, B);
             false -> nil
         end
@@ -3278,9 +3294,53 @@ xcl_find_symtab(S, Shoff, I, N) ->
         end
     end.
 
+%% Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff.
+% -spec xcl_ptload_ok(string(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> boolean().
+xcl_ptload_ok(S, Phoff, Phent, Phnum, I, Va, Sz, Foff, Hits) ->
+    case (I >= Phnum) of
+        true -> (Hits =:= 1);
+        false ->
+            P = al_wrap((Phoff + al_wrap((I * Phent)))),
+            Pt = bytes_u32_at(S, P),
+            case (not (Pt =:= 1)) of
+                true -> xcl_ptload_ok(S, Phoff, Phent, Phnum, al_wrap((I + 1)), Va, Sz, Foff, Hits);
+                false ->
+                    Pf = bytes_u32_at(S, al_wrap((P + 4))),
+                    Po = bytes_u64_at(S, al_wrap((P + 8))),
+                    Pv = bytes_u64_at(S, al_wrap((P + 16))),
+                    Pfsz = bytes_u64_at(S, al_wrap((P + 32))),
+                    Pmsz = bytes_u64_at(S, al_wrap((P + 40))),
+                    End = al_wrap((Va + Sz)),
+                    Pve = al_wrap((Pv + Pmsz)),
+                    Pfe = al_wrap((Po + Pfsz)),
+                    case ((Po < 0) orelse
+                        (Pv < 0) orelse
+                        (Pfsz < 0) orelse
+                        (Pmsz < 0) orelse
+                        (Pfsz > Pmsz) orelse
+                        (Pve < Pv) orelse
+                        (Pfe < Po) orelse
+                        (Pfe > al_len(S))) of
+                        true -> nil;
+                        false -> case ((End =< Pv) orelse (Va >= Pve)) of
+                            true -> xcl_ptload_ok(S, Phoff, Phent, Phnum, al_wrap((I + 1)), Va, Sz, Foff, Hits);
+                            false -> case ((not ((Pf band 1) =:= 0)) andalso
+                                (Va >= 0) andalso
+                                (End >= Va) andalso
+                                (Va >= Pv) andalso
+                                (End =< al_wrap((Pv + Pfsz))) andalso
+                                (al_wrap((Po + al_wrap((Va - Pv)))) =:= Foff)) of
+                                true -> xcl_ptload_ok(S, Phoff, Phent, Phnum, al_wrap((I + 1)), Va, Sz, Foff, al_wrap((Hits + 1)));
+                                false -> nil
+                            end
+                        end
+                    end
+            end
+    end.
+
 %% Collect executable STT_FUNC symbols: map name -> (vec file-offset address size).
-% -spec xcl_syms(string(), integer(), integer(), integer(), integer(), integer(), integer(), any()) -> any().
-xcl_syms(S, Shoff, Shnum, So, Stro, I, N, Acc) ->
+% -spec xcl_syms(string(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), any()) -> any().
+xcl_syms(S, Shoff, Shnum, So, Stro, Phoff, Phent, Phnum, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
         false ->
@@ -3293,12 +3353,37 @@ xcl_syms(S, Shoff, Shnum, So, Stro, I, N, Acc) ->
                 true -> xcl_shdr(S, Shoff, Shndx);
                 false -> nil
             end,
+            Foff = case al_truthy(Ok) of
+                true -> al_wrap((al_at(Sh, 3) + al_wrap((Val - al_at(Sh, 2)))));
+                false -> 0
+            end,
             Good = case al_truthy(Ok) of
                 true ->
-                    ((not ((al_at(Sh, 1) band 4) =:= 0)) andalso
-                        (Val >= al_at(Sh, 2)) andalso
-                        (al_wrap((Val + Sz)) =< al_wrap((al_at(Sh, 2) + al_at(Sh, 4)))) andalso
-                        (al_wrap((al_wrap((al_at(Sh, 3) + al_wrap((Val - al_at(Sh, 2))))) + Sz)) =< al_len(S)));
+                    case (not ((al_at(Sh, 1) band 4) =:= 0)) of
+                        true ->
+                            case (Sz > 0) of
+                                true ->
+                                    case (Val >= al_at(Sh, 2)) of
+                                        true ->
+                                            case (al_wrap((Val + Sz)) =< al_wrap((al_at(Sh, 2) + al_at(Sh, 4)))) of
+                                                true ->
+                                                    case (al_wrap((Foff + Sz)) =< al_len(S)) of
+                                                        true ->
+                                                            case (Phnum =:= 0) of
+                                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                _ ->
+                                                                    xcl_ptload_ok(S, Phoff, Phent, Phnum, 0, Val, Sz, Foff, 0)
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
                 false -> nil
             end,
             xcl_syms(
@@ -3307,10 +3392,13 @@ xcl_syms(S, Shoff, Shnum, So, Stro, I, N, Acc) ->
                 Shnum,
                 So,
                 Stro,
+                Phoff,
+                Phent,
+                Phnum,
                 al_wrap((I + 1)),
                 N,
                 case al_truthy(Good) of
-                    true -> al_put(Acc, xcl_cstr(S, al_wrap((Stro + bytes_u32_at(S, E)))), al_vec([al_wrap((al_at(Sh, 3) + al_wrap((Val - al_at(Sh, 2))))), Val, Sz]));
+                    true -> al_put(Acc, xcl_cstr(S, al_wrap((Stro + bytes_u32_at(S, E)))), al_vec([Foff, Val, Sz]));
                     false -> Acc
                 end
             )
@@ -3325,7 +3413,11 @@ xcl_elf(S) ->
         (not (al_at(S, 5) =:= 1))) of
         true -> "not an ELF64 little-endian file";
         false ->
+            Etype = bytes_u16_at(S, 16),
             Mach = bytes_u16_at(S, 18),
+            Phoff = bytes_u64_at(S, 32),
+            Phent = bytes_u16_at(S, 54),
+            Phnum = bytes_u16_at(S, 56),
             Shoff = bytes_u64_at(S, 40),
             Shnum = bytes_u16_at(S, 60),
             Arch = case (Mach =:= 62) of
@@ -3337,33 +3429,46 @@ xcl_elf(S) ->
             end,
             case (Arch =:= nil orelse Arch =:= []) of
                 true -> "unsupported ELF machine (expected x86-64 or AArch64)";
-                false -> case (Shnum =:= 0) of
-                    true -> "no section headers and no .symtab (build the binary with -g)";
-                    false -> case (al_wrap((Shoff + al_wrap((Shnum * 64)))) > al_len(S)) of
-                        true -> "truncated section headers";
-                        false -> Si = xcl_find_symtab(S, Shoff, 0, Shnum),
-                        case (Si < 0) of
-                            true -> "no .symtab (build the binary with -g)";
-                            false ->
-                                Sh = xcl_shdr(S, Shoff, Si),
-                                Lk = al_at(Sh, 5),
-                                case ((Lk >= Shnum) orelse (al_wrap((al_at(Sh, 3) + al_at(Sh, 4))) > al_len(S))) of
-                                    true -> "corrupt .symtab";
-                                    false ->
-                                        al_vec([
-                                            Arch,
-                                            xcl_syms(
-                                                S,
-                                                Shoff,
-                                                Shnum,
-                                                al_at(Sh, 3),
-                                                al_at(xcl_shdr(S, Shoff, Lk), 3),
-                                                0,
-                                                al_wrap(al_div(al_at(Sh, 4), 24)),
-                                                #{}
-                                            )
-                                        ])
-                                end
+                false -> case ((not (Etype =:= 1)) andalso
+                    ((Phnum =:= 0) orelse
+                        (Phent < 56) orelse
+                        (Phoff < 0) orelse
+                        (al_wrap((Phnum * Phent)) > al_wrap((al_len(S) - Phoff))))) of
+                    true -> "missing or truncated ELF program headers";
+                    false -> case (Shnum =:= 0) of
+                        true -> "no section headers and no .symtab (build the binary with -g)";
+                        false -> case (al_wrap((Shoff + al_wrap((Shnum * 64)))) > al_len(S)) of
+                            true -> "truncated section headers";
+                            false -> Si = xcl_find_symtab(S, Shoff, 0, Shnum),
+                            case (Si < 0) of
+                                true -> "no .symtab (build the binary with -g)";
+                                false ->
+                                    Sh = xcl_shdr(S, Shoff, Si),
+                                    Lk = al_at(Sh, 5),
+                                    case ((Lk >= Shnum) orelse (al_wrap((al_at(Sh, 3) + al_at(Sh, 4))) > al_len(S))) of
+                                        true -> "corrupt .symtab";
+                                        false ->
+                                            al_vec([
+                                                Arch,
+                                                xcl_syms(
+                                                    S,
+                                                    Shoff,
+                                                    Shnum,
+                                                    al_at(Sh, 3),
+                                                    al_at(xcl_shdr(S, Shoff, Lk), 3),
+                                                    Phoff,
+                                                    Phent,
+                                                    case (Etype =:= 1) of
+                                                        true -> 0;
+                                                        false -> Phnum
+                                                    end,
+                                                    0,
+                                                    al_wrap(al_div(al_at(Sh, 4), 24)),
+                                                    #{}
+                                                )
+                                            ])
+                                    end
+                            end
                         end
                     end
                 end

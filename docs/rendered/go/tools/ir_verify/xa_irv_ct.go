@@ -1243,11 +1243,12 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 	}
 }
 
-// ror r32, imm (137) changes only CF/OF (nothing when the count is 0) and bswap32 (138) changes no flags.
+// ror r32, imm (137) changes only CF/OF (nothing when the count is 0), bswap32 (138) and bswap64 (207) change no flags;
+// only 32-bit zero-extending forms (137/138) are guaranteed to stay in signed 61-bit fixnum range (fx = t).
 func xcbStepRot(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
 	a := xcbReg(st, nth(1, ins))
-	st1 := xcbSet(st, nth(1, ins), xctMk(xctS(a), 0, 0, nil, true, nil, nil))
+	st1 := xcbSet(st, nth(1, ins), xctMk(xctS(a), 0, 0, nil, (!(op == 207)), nil, nil))
 	if ((op == 138) || (op == 207) || ((nth(2, ins) & 31) == 0)) {
 		return alValues(c, st1, 0, nil)
 	} else {
@@ -1693,6 +1694,7 @@ func xcbSimdFloatP(op int64) bool {
 			170,
 			175,
 			176,
+			194,
 			198,
 			200,
 			201,
@@ -1768,7 +1770,6 @@ func xcbSimdOpP(op int64) bool {
 				181,
 				192,
 				193,
-				194,
 				195,
 				199,
 				204,

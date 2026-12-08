@@ -1213,12 +1213,13 @@ xcb_step_unary(C, St, Ins, Idx) ->
         end
     end.
 
-%% ror r32, imm (137) changes only CF/OF (nothing when the count is 0) and bswap32 (138) changes no flags.
+%% ror r32, imm (137) changes only CF/OF (nothing when the count is 0), bswap32 (138) and bswap64 (207) change no flags;
+%% only 32-bit zero-extending forms (137/138) are guaranteed to stay in signed 61-bit fixnum range (fx = t).
 % -spec xcb_step_rot(xai_cfg_map(), any(), any(), integer()) -> any().
 xcb_step_rot(C, St, Ins, Idx) ->
     Op = al_nth(0, Ins),
     A = xcb_reg(St, al_nth(1, Ins)),
-    St1 = xcb_set(St, al_nth(1, Ins), xct_mk(xct_s(A), 0, 0, nil, true, nil, nil)),
+    St1 = xcb_set(St, al_nth(1, Ins), xct_mk(xct_s(A), 0, 0, nil, (not (Op =:= 207)), nil, nil)),
     case ((Op =:= 138) orelse (Op =:= 207) orelse ((al_nth(2, Ins) band 31) =:= 0)) of
         true -> {values, C, St1, 0, nil};
         false -> {values, C, xcb_set_flags(
@@ -1747,6 +1748,7 @@ xcb_simd_float_p(Op) ->
             170,
             175,
             176,
+            194,
             198,
             200,
             201,
@@ -1817,7 +1819,6 @@ xcb_simd_op_p(Op) ->
                             181,
                             192,
                             193,
-                            194,
                             195,
                             199,
                             204,

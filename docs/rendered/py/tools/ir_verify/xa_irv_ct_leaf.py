@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 134 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 135 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -168,31 +168,49 @@ def xcl_set_args(st, args):
     else:
         return xcl_set_args(xcl_set(st, head(head(args)), tail(head(args))), tail(args))
 
-# Pointwise join (widening when w) of the frame cells of b into map acc over keys ks.
+# Pointwise join (widening when w) of frame cells over keys ks.
+# Enforce lattice: public < absent (unwritten -> secret on read) < 2 (secret-written -> must wipe on ret).
 def xcl_cjoin_keys(ks, acc, a, b, w: bool):
     if (ks is None):
         return acc
     else:
         c = head(ks)
-        x = al_map_get_or(a, c, 1)
-        y = al_map_get_or(b, c, 1)
-        return xcl_cjoin_keys(tail(ks), map_put(acc, c, (xcl_widen(x, y) if al_truthy(w) else xcl_join(x, y))), a, b, w)
+        ha = al_bool((c in a))
+        hb = al_bool((c in b))
+        if (al_truthy(ha) and al_truthy(hb)):
+            x = a.get(c)
+            y = b.get(c)
+            return xcl_cjoin_keys(tail(ks), map_put(acc, c, (xcl_widen(x, y) if al_truthy(w) else xcl_join(x, y))), a, b, w)
+        elif ((al_truthy(ha) and al_num_eq(a.get(c), 2)) or (al_truthy(hb) and al_num_eq(b.get(c), 2))):
+            return xcl_cjoin_keys(tail(ks), map_put(acc, c, 2), a, b, w)
+        else:
+            return xcl_cjoin_keys(tail(ks), acc, a, b, w)
 
-# Pointwise join of register keys i..84 into the i64-vec acc (the compare slots 81..83 survive only when equal).
+# Pointwise join of register keys i..80 into the i64-vec acc.
 def xcl_rjoin(acc, ra, rb, i: int, w: bool):
-    if (i > 84):
+    if (i > 80):
         return acc
     else:
         x = al_vec_ref(ra, i)
         y = al_vec_ref(rb, i)
-        v = (x if al_num_eq(x, y) else (-1 if (i >= 81) else (xcl_widen(x, y) if al_truthy(w) else xcl_join(x, y))))
+        v = (x if al_num_eq(x, y) else (xcl_widen(x, y) if al_truthy(w) else xcl_join(x, y)))
         return xcl_rjoin((acc if al_num_eq(v, x) else i64_vec_set(acc, i, v)), ra, rb, al_wrap((i + 1)), w)
 
-# Join of two states (widening when w).
+# Join of two states (widening when w); the compare tuple (81..83) survives only when all three slots match.
 def xcl_sjoin(a, b, w: bool):
-    r = xcl_rjoin(al_at(a, 0), al_at(a, 0), al_at(b, 0), 0, w)
+    ra = al_at(a, 0)
+    rb = al_at(b, 0)
+    r0 = xcl_rjoin(ra, ra, rb, 0, w)
+    cmp_ok = (
+        al_bool(al_num_eq(ra[81], rb[81])) and
+        (al_bool(al_num_eq(ra[82], rb[82])) and al_bool(al_num_eq(ra[83], rb[83])))
+    )
+    r1 = (r0 if al_truthy(cmp_ok) else i64_vec_set(i64_vec_set(i64_vec_set(r0, 81, -1), 82, -1), 83, 0))
+    va = ra[84]
+    vb = rb[84]
+    r2 = (r1 if (va >= vb) else i64_vec_set(r1, 84, vb))
     cs = xcl_cjoin_keys(map_keys(al_at(b, 1)), xcl_cjoin_keys(map_keys(al_at(a, 1)), {}, al_at(a, 1), al_at(b, 1), w), al_at(a, 1), al_at(b, 1), w)
-    return [(i64_vec_set(r, 81, -1) if al_num_eq(r[81], -1) else r), cs]
+    return [r2, cs]
 
 # True when register vectors agree on keys i..84.
 def xcl_req(ra, rb, i: int) -> bool:
@@ -203,11 +221,11 @@ def xcl_req(ra, rb, i: int) -> bool:
     else:
         return None
 
-# True when every cell of map a has the same value in b.
+# True when every cell of map a has the same value in b (-1 sentinel keeps absent distinct from public 1).
 def xcl_ceq(ks, a, b) -> bool:
     if (ks is None):
         return True
-    elif al_num_eq(al_map_get_or(a, head(ks), 1), al_map_get_or(b, head(ks), 1)):
+    elif al_num_eq(al_map_get_or(a, head(ks), -1), al_map_get_or(b, head(ks), -1)):
         return xcl_ceq(tail(ks), a, b)
     else:
         return None
@@ -2108,8 +2126,47 @@ def xcl_find_symtab(s: str, shoff: int, i: int, n: int) -> int:
     else:
         return xcl_find_symtab(s, shoff, al_wrap((i + 1)), n)
 
+# Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff.
+def xcl_ptload_ok(s: str, phoff: int, phent: int, phnum: int, i: int, va: int, sz: int, foff: int, hits: int) -> bool:
+    if (i >= phnum):
+        return al_bool(al_num_eq(hits, 1))
+    else:
+        p = al_wrap((phoff + al_wrap((i * phent))))
+        pt = bytes_u32_at(s, p)
+        if (not al_num_eq(pt, 1)):
+            return xcl_ptload_ok(s, phoff, phent, phnum, al_wrap((i + 1)), va, sz, foff, hits)
+        else:
+            pf = bytes_u32_at(s, al_wrap((p + 4)))
+            po = bytes_u64_at(s, al_wrap((p + 8)))
+            pv = bytes_u64_at(s, al_wrap((p + 16)))
+            pfsz = bytes_u64_at(s, al_wrap((p + 32)))
+            pmsz = bytes_u64_at(s, al_wrap((p + 40)))
+            end = al_wrap((va + sz))
+            pve = al_wrap((pv + pmsz))
+            pfe = al_wrap((po + pfsz))
+            if ((po < 0) or
+                (pv < 0) or
+                (pfsz < 0) or
+                (pmsz < 0) or
+                (pfsz > pmsz) or
+                (pve < pv) or
+                (pfe < po) or
+                (pfe > al_len(s))):
+                return None
+            elif ((end <= pv) or (va >= pve)):
+                return xcl_ptload_ok(s, phoff, phent, phnum, al_wrap((i + 1)), va, sz, foff, hits)
+            elif ((not al_num_eq((pf & 1), 0)) and
+                (va >= 0) and
+                (end >= va) and
+                (va >= pv) and
+                (end <= al_wrap((pv + pfsz))) and
+                al_num_eq(al_wrap((po + al_wrap((va - pv)))), foff)):
+                return xcl_ptload_ok(s, phoff, phent, phnum, al_wrap((i + 1)), va, sz, foff, al_wrap((hits + 1)))
+            else:
+                return None
+
 # Collect executable STT_FUNC symbols: map name -> (vec file-offset address size).
-def xcl_syms(s: str, shoff: int, shnum: int, so: int, stro: int, i: int, n: int, acc):
+def xcl_syms(s: str, shoff: int, shnum: int, so: int, stro: int, phoff: int, phent: int, phnum: int, i: int, n: int, acc):
     if (i >= n):
         return acc
     else:
@@ -2122,22 +2179,34 @@ def xcl_syms(s: str, shoff: int, shnum: int, so: int, stro: int, i: int, n: int,
             (al_bool((shndx > 0)) and al_bool((shndx < shnum)))
         )
         sh = (xcl_shdr(s, shoff, shndx) if al_truthy(ok) else None)
+        foff = (al_wrap((al_at(sh, 3) + al_wrap((val - al_at(sh, 2))))) if al_truthy(ok) else 0)
         good = (
             (
-                al_bool((not al_num_eq((al_at(sh, 1) & 4), 0))) and
                 (
-                    al_bool((val >= al_at(sh, 2))) and
                     (
-                        al_bool((al_wrap((val + sz)) <= al_wrap((al_at(sh, 2) + al_at(sh, 4))))) and
-                        al_bool((al_wrap((al_wrap((al_at(sh, 3) + al_wrap((val - al_at(sh, 2))))) + sz)) <= al_len(s)))
+                        (
+                            (
+                                (True if al_num_eq(phnum, 0) else xcl_ptload_ok(s, phoff, phent, phnum, 0, val, sz, foff, 0))
+                                if (al_wrap((foff + sz)) <= al_len(s))
+                                else None
+                            )
+                            if (al_wrap((val + sz)) <= al_wrap((al_at(sh, 2) + al_at(sh, 4))))
+                            else None
+                        )
+                        if (val >= al_at(sh, 2))
+                        else None
                     )
+                    if (sz > 0)
+                    else None
                 )
+                if (not al_num_eq((al_at(sh, 1) & 4), 0))
+                else None
             )
             if al_truthy(ok)
             else None
         )
-        return xcl_syms(s, shoff, shnum, so, stro, al_wrap((i + 1)), n, (
-            map_put(acc, xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))), [al_wrap((al_at(sh, 3) + al_wrap((val - al_at(sh, 2))))), val, sz])
+        return xcl_syms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1)), n, (
+            map_put(acc, xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))), [foff, val, sz])
             if al_truthy(good)
             else acc
         ))
@@ -2150,12 +2219,22 @@ def xcl_elf(s: str):
         (not al_num_eq(al_at(s, 5), 1))):
         return "not an ELF64 little-endian file"
     else:
+        etype = bytes_u16_at(s, 16)
         mach = bytes_u16_at(s, 18)
+        phoff = bytes_u64_at(s, 32)
+        phent = bytes_u16_at(s, 54)
+        phnum = bytes_u16_at(s, 56)
         shoff = bytes_u64_at(s, 40)
         shnum = bytes_u16_at(s, 60)
         arch = ("x86-64" if al_num_eq(mach, 62) else ("aarch64" if al_num_eq(mach, 183) else None))
         if (arch is None):
             return "unsupported ELF machine (expected x86-64 or AArch64)"
+        elif ((not al_num_eq(etype, 1)) and
+            (al_num_eq(phnum, 0) or
+                (phent < 56) or
+                (phoff < 0) or
+                (al_wrap((phnum * phent)) > al_wrap((al_len(s) - phoff))))):
+            return "missing or truncated ELF program headers"
         elif al_num_eq(shnum, 0):
             return "no section headers and no .symtab (build the binary with -g)"
         elif (al_wrap((shoff + al_wrap((shnum * 64)))) > al_len(s)):
@@ -2172,7 +2251,7 @@ def xcl_elf(s: str):
                 else:
                     return [
                         arch,
-                        xcl_syms(s, shoff, shnum, al_at(sh, 3), al_at(xcl_shdr(s, shoff, lk), 3), 0, al_wrap((al_at(sh, 4) // 24)), {})
+                        xcl_syms(s, shoff, shnum, al_at(sh, 3), al_at(xcl_shdr(s, shoff, lk), 3), phoff, phent, (0 if al_num_eq(etype, 1) else phnum), 0, al_wrap((al_at(sh, 4) // 24)), {})
                     ]
 
 # Print one leaf verdict line (and its errors); returns ok-p.

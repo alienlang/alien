@@ -1067,12 +1067,15 @@ function xcbStepUnary(c, st, ins, idx) {
   }
 }
 
-/** ror r32, imm (137) changes only CF/OF (nothing when the count is 0) and bswap32 (138) changes no flags. */
+/**
+ * ror r32, imm (137) changes only CF/OF (nothing when the count is 0), bswap32 (138) and bswap64 (207) change no flags;
+ * only 32-bit zero-extending forms (137/138) are guaranteed to stay in signed 61-bit fixnum range (fx = t).
+ */
 /** @param {XaiCfgMap} c @param {bigint} idx */
 function xcbStepRot(c, st, ins, idx) {
   const op = nth(0n, ins);
   const a = xcbReg(st, nth(1n, ins));
-  const st1 = xcbSet(st, nth(1n, ins), xctMk(xctS(a), 0n, 0n, null, true, null, null));
+  const st1 = xcbSet(st, nth(1n, ins), xctMk(xctS(a), 0n, 0n, null, al_bool((!(op === 207n))), null, null));
   if (((op === 138n) || (op === 207n) || ((nth(2n, ins) & 31n) === 0n))) {
     return [c, st1, 0n, null];
   } else {
@@ -1465,6 +1468,7 @@ function xcbSimdFloatP(op) {
       170n,
       175n,
       176n,
+      194n,
       198n,
       200n,
       201n,
@@ -1564,7 +1568,6 @@ function xcbSimdOpP(op) {
           181n,
           192n,
           193n,
-          194n,
           195n,
           199n,
           204n,

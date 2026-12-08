@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 134 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 135 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -220,35 +220,60 @@ export function xclSetArgs(st: unknown, args: unknown): unknown {
   }
 }
 
-/** Pointwise join (widening when w) of the frame cells of b into map acc over keys ks. */
+/**
+ * Pointwise join (widening when w) of frame cells over keys ks.
+ * Enforce lattice: public < absent (unwritten -> secret on read) < 2 (secret-written -> must wipe on ret).
+ */
 export function xclCjoinKeys(ks: unknown, acc: unknown, a: unknown, b: unknown, w: boolean): unknown {
   if ((ks === null)) {
     return acc;
   } else {
     const c = head(ks);
-    const x = al_map_get_or(a, c, 1n);
-    const y = al_map_get_or(b, c, 1n);
-    return xclCjoinKeys(tail(ks), mapPut(acc, c, (al_truthy(w) ? xclWiden(x, y) : xclJoin(x, y))), a, b, w);
+    const ha = al_bool(a.has(c));
+    const hb = al_bool(b.has(c));
+    if ((al_truthy(ha) && al_truthy(hb))) {
+      const x = (a.get(c) ?? null);
+      const y = (b.get(c) ?? null);
+      return xclCjoinKeys(tail(ks), mapPut(acc, c, (al_truthy(w) ? xclWiden(x, y) : xclJoin(x, y))), a, b, w);
+    } else if (((al_truthy(ha) && ((a.get(c) ?? null) === 2n)) ||
+      (al_truthy(hb) && ((b.get(c) ?? null) === 2n)))) {
+      return xclCjoinKeys(tail(ks), mapPut(acc, c, 2n), a, b, w);
+    } else {
+      return xclCjoinKeys(tail(ks), acc, a, b, w);
+    }
   }
 }
 
-/** Pointwise join of register keys i..84 into the i64-vec acc (the compare slots 81..83 survive only when equal). */
+/** Pointwise join of register keys i..80 into the i64-vec acc. */
 export function xclRjoin(acc: unknown, ra: unknown, rb: unknown, i: bigint, w: boolean): unknown {
-  if ((i > 84n)) {
+  if ((i > 80n)) {
     return acc;
   } else {
     const x = al_vec_ref(ra, i);
     const y = al_vec_ref(rb, i);
-    const v = ((x === y) ? x : ((i >= 81n) ? -1n : (al_truthy(w) ? xclWiden(x, y) : xclJoin(x, y))));
+    const v = ((x === y) ? x : (al_truthy(w) ? xclWiden(x, y) : xclJoin(x, y)));
     return xclRjoin(((v === x) ? acc : i64VecSet(acc, i, v)), ra, rb, al_wrap((i + 1n)), w);
   }
 }
 
-/** Join of two states (widening when w). */
+/** Join of two states (widening when w); the compare tuple (81..83) survives only when all three slots match. */
 export function xclSjoin(a: unknown, b: unknown, w: boolean): unknown {
-  const r = xclRjoin(al_at(a, 0n), al_at(a, 0n), al_at(b, 0n), 0n, w);
+  const ra = al_at(a, 0n);
+  const rb = al_at(b, 0n);
+  const r0 = xclRjoin(ra, ra, rb, 0n, w);
+  const cmpOk = (
+    al_bool((al_vec_ref(ra, 81n) === al_vec_ref(rb, 81n))) &&
+    (
+      al_bool((al_vec_ref(ra, 82n) === al_vec_ref(rb, 82n))) &&
+      al_bool((al_vec_ref(ra, 83n) === al_vec_ref(rb, 83n)))
+    )
+  );
+  const r1 = (al_truthy(cmpOk) ? r0 : i64VecSet(i64VecSet(i64VecSet(r0, 81n, -1n), 82n, -1n), 83n, 0n));
+  const va = al_vec_ref(ra, 84n);
+  const vb = al_vec_ref(rb, 84n);
+  const r2 = ((va >= vb) ? r1 : i64VecSet(r1, 84n, vb));
   const cs = xclCjoinKeys(mapKeys(al_at(b, 1n)), xclCjoinKeys(mapKeys(al_at(a, 1n)), new Map(), al_at(a, 1n), al_at(b, 1n), w), al_at(a, 1n), al_at(b, 1n), w);
-  return [((al_vec_ref(r, 81n) === -1n) ? i64VecSet(r, 81n, -1n) : r), cs];
+  return [r2, cs];
 }
 
 /** True when register vectors agree on keys i..84. */
@@ -262,11 +287,11 @@ export function xclReq(ra: unknown, rb: unknown, i: bigint): boolean {
   }
 }
 
-/** True when every cell of map a has the same value in b. */
+/** True when every cell of map a has the same value in b (-1 sentinel keeps absent distinct from public 1). */
 export function xclCeq(ks: unknown, a: unknown, b: unknown): boolean {
   if ((ks === null)) {
     return true;
-  } else if ((al_map_get_or(a, head(ks), 1n) === al_map_get_or(b, head(ks), 1n))) {
+  } else if ((al_map_get_or(a, head(ks), -1n) === al_map_get_or(b, head(ks), -1n))) {
     return xclCeq(tail(ks), a, b);
   } else {
     return null;
@@ -2545,8 +2570,51 @@ export function xclFindSymtab(s: string, shoff: bigint, i: bigint, n: bigint): b
   }
 }
 
+/** Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff. */
+export function xclPtloadOk(s: string, phoff: bigint, phent: bigint, phnum: bigint, i: bigint, va: bigint, sz: bigint, foff: bigint, hits: bigint): boolean {
+  if ((i >= phnum)) {
+    return al_bool((hits === 1n));
+  } else {
+    const p = al_wrap((phoff + al_wrap((i * phent))));
+    const pt = bytesU32At(s, p);
+    if ((!(pt === 1n))) {
+      return xclPtloadOk(s, phoff, phent, phnum, al_wrap((i + 1n)), va, sz, foff, hits);
+    } else {
+      const pf = bytesU32At(s, al_wrap((p + 4n)));
+      const po = bytesU64At(s, al_wrap((p + 8n)));
+      const pv = bytesU64At(s, al_wrap((p + 16n)));
+      const pfsz = bytesU64At(s, al_wrap((p + 32n)));
+      const pmsz = bytesU64At(s, al_wrap((p + 40n)));
+      const end = al_wrap((va + sz));
+      const pve = al_wrap((pv + pmsz));
+      const pfe = al_wrap((po + pfsz));
+      if (((po < 0n) ||
+        (pv < 0n) ||
+        (pfsz < 0n) ||
+        (pmsz < 0n) ||
+        (pfsz > pmsz) ||
+        (pve < pv) ||
+        (pfe < po) ||
+        (pfe > al_len(s)))) {
+        return null;
+      } else if (((end <= pv) || (va >= pve))) {
+        return xclPtloadOk(s, phoff, phent, phnum, al_wrap((i + 1n)), va, sz, foff, hits);
+      } else if (((!((pf & 1n) === 0n)) &&
+        (va >= 0n) &&
+        (end >= va) &&
+        (va >= pv) &&
+        (end <= al_wrap((pv + pfsz))) &&
+        (al_wrap((po + al_wrap((va - pv)))) === foff))) {
+        return xclPtloadOk(s, phoff, phent, phnum, al_wrap((i + 1n)), va, sz, foff, al_wrap((hits + 1n)));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
 /** Collect executable STT_FUNC symbols: map name -> (vec file-offset address size). */
-export function xclSyms(s: string, shoff: bigint, shnum: bigint, so: bigint, stro: bigint, i: bigint, n: bigint, acc: unknown): unknown {
+export function xclSyms(s: string, shoff: bigint, shnum: bigint, so: bigint, stro: bigint, phoff: bigint, phent: bigint, phnum: bigint, i: bigint, n: bigint, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -2559,23 +2627,35 @@ export function xclSyms(s: string, shoff: bigint, shnum: bigint, so: bigint, str
       (al_bool((shndx > 0n)) && al_bool((shndx < shnum)))
     );
     const sh = (al_truthy(ok) ? xclShdr(s, shoff, shndx) : null);
+    const foff = (al_truthy(ok) ? al_wrap((al_at(sh, 3n) + al_wrap((val - al_at(sh, 2n))))) : 0n);
     const good = (
       al_truthy(ok)
         ? (
-          al_bool((!((al_at(sh, 1n) & 4n) === 0n))) &&
-          (
-            al_bool((val >= al_at(sh, 2n))) &&
-            (
-              al_bool((al_wrap((val + sz)) <= al_wrap((al_at(sh, 2n) + al_at(sh, 4n))))) &&
-              al_bool((al_wrap((al_wrap((al_at(sh, 3n) + al_wrap((val - al_at(sh, 2n))))) + sz)) <= al_len(s)))
+          (!((al_at(sh, 1n) & 4n) === 0n))
+            ? (
+              (sz > 0n)
+                ? (
+                  (val >= al_at(sh, 2n))
+                    ? (
+                      (al_wrap((val + sz)) <= al_wrap((al_at(sh, 2n) + al_at(sh, 4n))))
+                        ? (
+                          (al_wrap((foff + sz)) <= al_len(s))
+                            ? ((phnum === 0n) ? true : xclPtloadOk(s, phoff, phent, phnum, 0n, val, sz, foff, 0n))
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
             )
-          )
+            : null
         )
         : null
     );
-    return xclSyms(s, shoff, shnum, so, stro, al_wrap((i + 1n)), n, (
+    return xclSyms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1n)), n, (
       al_truthy(good)
-        ? mapPut(acc, xclCstr(s, al_wrap((stro + bytesU32At(s, e)))), [al_wrap((al_at(sh, 3n) + al_wrap((val - al_at(sh, 2n))))), val, sz])
+        ? mapPut(acc, xclCstr(s, al_wrap((stro + bytesU32At(s, e)))), [foff, val, sz])
         : acc
     ));
   }
@@ -2589,12 +2669,22 @@ export function xclElf(s: string): unknown {
     (!(al_at(s, 5n) === 1n)))) {
     return "not an ELF64 little-endian file";
   } else {
+    const etype = bytesU16At(s, 16n);
     const mach = bytesU16At(s, 18n);
+    const phoff = bytesU64At(s, 32n);
+    const phent = bytesU16At(s, 54n);
+    const phnum = bytesU16At(s, 56n);
     const shoff = bytesU64At(s, 40n);
     const shnum = bytesU16At(s, 60n);
     const arch = ((mach === 62n) ? "x86-64" : ((mach === 183n) ? "aarch64" : null));
     if ((arch === null)) {
       return "unsupported ELF machine (expected x86-64 or AArch64)";
+    } else if (((!(etype === 1n)) &&
+      ((phnum === 0n) ||
+        (phent < 56n) ||
+        (phoff < 0n) ||
+        (al_wrap((phnum * phent)) > al_wrap((al_len(s) - phoff)))))) {
+      return "missing or truncated ELF program headers";
     } else if ((shnum === 0n)) {
       return "no section headers and no .symtab (build the binary with -g)";
     } else if ((al_wrap((shoff + al_wrap((shnum * 64n)))) > al_len(s))) {
@@ -2611,7 +2701,7 @@ export function xclElf(s: string): unknown {
         } else {
           return [
             arch,
-            xclSyms(s, shoff, shnum, al_at(sh, 3n), al_at(xclShdr(s, shoff, lk), 3n), 0n, al_wrap(al_div(al_at(sh, 4n), 24n)), new Map())
+            xclSyms(s, shoff, shnum, al_at(sh, 3n), al_at(xclShdr(s, shoff, lk), 3n), phoff, phent, ((etype === 1n) ? 0n : phnum), 0n, al_wrap(al_div(al_at(sh, 4n), 24n)), new Map())
           ];
         }
       }
