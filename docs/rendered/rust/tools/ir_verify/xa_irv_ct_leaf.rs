@@ -92,6 +92,8 @@ pub fn xcl_join(a: i64, b: i64) -> i64 {
         xcl_spv(xcl_min(xcl_splo(a), xcl_splo(b)), xcl_max(xcl_sphi(a), xcl_sphi(b)))
     } else if (al_truthy(&(xcl_stk_p(a))) || al_truthy(&(xcl_stk_p(b)))) {
         4
+    } else if ((a == 0) || (b == 0) || (a == 3) || (b == 3)) {
+        0
     } else if ((xcl_k(a) == 1) && (xcl_k(b) == 1)) {
         if ((xcl_ub(a) < 0) || (xcl_ub(b) < 0)) {
             1
@@ -117,12 +119,15 @@ pub fn xcl_widen(old: i64, new: i64) -> i64 {
     }
 }
 
-/// Result of an arithmetic instruction over value v: stack pointers become X, contexts and bounds are dropped.
+/// Result of an arithmetic instruction over value v: stack pointers become X, context/global provenance becomes
+/// M (0: may alias context/global -- loads as secret, forbids secret stores), and scalar bounds are dropped.
 pub fn xcl_norm(v: i64) -> i64 {
     if (v == 2) {
         2
     } else if al_truthy(&(xcl_stk_p(v))) {
         4
+    } else if ((v == 3) || (v == 0)) {
+        0
     } else {
         1
     }
@@ -286,7 +291,9 @@ pub fn xcl_ea(st: Val, mem: Val) -> Val {
         }
     } else if (bv == 4) {
         vec![1, 0, 0]
-    } else if ((bv == 3) || (xv == 3)) {
+    } else if ((bv == 0) || (xv == 0) || ((bv == 3) && (x >= 0)) || (xv == 3)) {
+        vec![6, 0, 0]
+    } else if ((bv == 3) && (x < 0)) {
         vec![2, d, d]
     } else {
         vec![3, 0, 0]
@@ -447,6 +454,8 @@ pub fn xcl_store(st: Val, ea: Val, w: i64, v: i64, sp: i64) -> Val {
         cons(st, "secret stored into the public context struct")
     } else if ((v == 2) && (k == 4)) {
         cons(st, "secret stored to pc-relative global memory")
+    } else if ((v == 2) && (k == 6)) {
+        cons(st, "secret stored through a pointer that may alias context or global memory")
     } else if (k == 5) {
         cons(st, "secret-indexed memory access")
     } else {
@@ -541,7 +550,7 @@ pub fn xcl_saddr_err(st: Val, ins: Val) -> Val {
     }
 }
 
-/// Value of an add-immediate: stack offsets shift, bounds grow for non-negative immediates.
+/// Value of an add-immediate: stack offsets shift, context/global pointers downgrade to M (0), bounds grow for imm >= 0.
 pub fn xcl_addi_v(v: i64, imm: i64) -> i64 {
     if (xcl_k(v) == 5) {
         xcl_spv(al_wrap((xcl_splo(v) + imm)), al_wrap((xcl_sphi(v) + imm)))
@@ -549,6 +558,8 @@ pub fn xcl_addi_v(v: i64, imm: i64) -> i64 {
         2
     } else if al_truthy(&(xcl_stk_p(v))) {
         4
+    } else if ((v == 3) || (v == 0)) {
+        0
     } else if ((imm >= 0) && (xcl_ub(v) >= 0)) {
         xcl_pv(al_wrap((xcl_ub(v) + imm)))
     } else {
@@ -560,8 +571,6 @@ pub fn xcl_addi_v(v: i64, imm: i64) -> i64 {
 pub fn xcl_add2_v(a: i64, b: i64) -> i64 {
     if ((a == 2) || (b == 2)) {
         2
-    } else if ((a == 3) || (b == 3)) {
-        3
     } else if ((xcl_k(a) == 5) && (xcl_ub(b) >= 0)) {
         xcl_spv(xcl_splo(a), al_wrap((xcl_sphi(a) + xcl_ub(b))))
     } else if ((xcl_k(b) == 5) && (xcl_ub(a) >= 0)) {
@@ -573,7 +582,7 @@ pub fn xcl_add2_v(a: i64, b: i64) -> i64 {
     }
 }
 
-/// Value of `lea` of mem (preserves context/RIP-relative global provenance 3 so secrets cannot be stored through it).
+/// Value of `lea` of mem (materialized RIP-relative or context-derived addresses become M = 0 via xcl-norm/join).
 pub fn xcl_lea_v(st: Val, mem: Val) -> i64 {
     let b = al_at(mem, 0);
     let x = al_at(mem, 1);
@@ -582,8 +591,8 @@ pub fn xcl_lea_v(st: Val, mem: Val) -> i64 {
     let xv = (if (x >= 0) { xcl_rv(st, x) } else { xcl_pv(0) });
     if ((bv == 2) || (xv == 2)) {
         2
-    } else if ((b == -2) || (bv == 3) || (xv == 3)) {
-        3
+    } else if (b == -2) {
+        0
     } else if ((xcl_k(bv) == 5) && (xcl_ub(xv) >= 0)) {
         xcl_spv(al_wrap((xcl_splo(bv) + d)), al_wrap((al_wrap((xcl_sphi(bv) + d)) + al_wrap((xcl_ub(xv) * al_at(mem, 5))))))
     } else {
@@ -612,7 +621,7 @@ pub fn xcl_step_stack(st: Val, ins: Val, op: i64, av: Val) -> Val {
         if ((dv == 2) || (cv == 2)) {
             cons(st, vec!["secret-indexed memory access"])
         } else {
-            let r = xcl_store(st, (if al_truthy(&(xcl_stk_p(dv))) { vec![1, 0, 0] } else { (if (dv == 3) { vec![2, 0, 0] } else { vec![3, 0, 0] }) }), 1, xcl_rv(st, 0), xcl_rv(st, spk));
+            let r = xcl_store(st, (if al_truthy(&(xcl_stk_p(dv))) { vec![1, 0, 0] } else { (if (dv == 0) { vec![6, 0, 0] } else { (if (dv == 3) { vec![2, 0, 0] } else { vec![3, 0, 0] }) }) }), 1, xcl_rv(st, 0), xcl_rv(st, spk));
             cons(
                 xcl_set(xcl_set(xcl_set(head(r), 7, xcl_norm(dv)), 1, xcl_pv(0)), 81, -1),
                 (if tail(r).is_none() { None } else { vec![tail(r)] })
@@ -662,7 +671,12 @@ pub fn xcl_step(st: Val, ins: Val, av: Val) -> Val {
         } else if (op == 11) {
             xcl_finish(st, ins, xcl_addi_v(xcl_rv(st, head(al_at(ins, 3))), al_at(ins, 9)), av, e0)
         } else if (op == 12) {
-            xcl_finish(st, ins, xcl_lea_v(st, al_at(ins, 4)), av, e0)
+            let lv_2 = xcl_lea_v(st, al_at(ins, 4));
+            xcl_finish(st, ins, if (al_at(ins, 3)).is_none() {
+                lv_2
+            } else {
+                xcl_join(xcl_jkeys(st, al_at(ins, 3), -1), lv_2)
+            }, av, e0)
         } else if (op == 13) {
             xcl_finish(st, ins, xcl_norm(gv), av, (if (gv == 2) { cons("bit scan of a secret operand", e0) } else { e0 }))
         } else if (op == 16) {
@@ -1754,10 +1768,10 @@ pub fn xcl_x86_movs(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64, 
         } else if (b == 141) {
             if (al_at(mr, 1) == 3) {
                 xcl_bad(n, "lea with a register operand")
+            } else if ((w == 8) || (al_at(al_at(mr, 4), 0) == -2)) {
+                xcl_ins(n, 12, vec![gk], (if (w == 2) { vec![gk] } else { None }), xcl_memw(al_at(mr, 4), 0, 0), -1, "lea")
             } else if (w == 2) {
                 xcl_ins(n, 0, vec![gk], cons(gk, xcl_mregs(al_at(mr, 4))), None, -1, "lea")
-            } else if (w == 8) {
-                xcl_ins(n, 12, vec![gk], None, xcl_memw(al_at(mr, 4), 0, 0), -1, "lea")
             } else {
                 xcl_ins(n, 0, vec![gk], xcl_mregs(al_at(mr, 4)), None, -1, "lea")
             }

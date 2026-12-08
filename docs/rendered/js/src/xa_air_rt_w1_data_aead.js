@@ -3165,7 +3165,11 @@ function xaAirRtW1dKeccakBuiltins() {
           [
             sym("if"),
             [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
-            [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), 4n, [sym("shr"), sym("n"), 5n]]]
+            [
+              sym("call-void"),
+              "rt_w1d_sb_charge",
+              [sym("*"), 4n, [sym("+"), [sym("udiv"), sym("n"), sym("r")], 2n]]
+            ]
           ],
           [
             sym("let*"),
@@ -3251,7 +3255,11 @@ function xaAirRtW1dKeccakBuiltins() {
             [
               sym("call-void"),
               "rt_w1d_sb_charge",
-              [sym("+"), 4n, [sym("shr"), [sym("+"), sym("n"), sym("o")], 5n]]
+              [
+                sym("*"),
+                4n,
+                [sym("+"), [sym("+"), [sym("udiv"), sym("n"), sym("r")], 2n], [sym("udiv"), sym("o"), sym("r")]]
+              ]
             ]
           ],
           [
@@ -3864,7 +3872,15 @@ function xaAirRtW1dKeccak4Builtins() {
             [
               sym("call-void"),
               "rt_w1d_sb_charge",
-              [sym("+"), 16n, [sym("shr"), [sym("+"), sym("n4"), [sym("shl"), sym("o"), 2n]], 5n]]
+              [
+                sym("*"),
+                16n,
+                [
+                  sym("+"),
+                  [sym("+"), [sym("udiv"), [sym("shr"), sym("n4"), 2n], sym("r")], 2n],
+                  [sym("udiv"), sym("o"), sym("r")]
+                ]
+              ]
             ]
           ],
           [
