@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 222 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 224 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 package alien
 
@@ -3271,6 +3271,33 @@ func xaeBBytesFindByte(args any, genv any) any {
 		return bytesFindByte(s, i, b)
 	} else {
 		return xaeRaise("Index out of bounds")
+	}
+}
+
+// Native checks in native order (a string, then a fixnum start; a negative start scans from 0), then the reference
+// scan below rather than the native kernel, so alien-eval parity independently checks the SIMD paths.
+func xaeBBytesFindHtmlSpecial(args any, genv any) any {
+	xaeArity2(args, "bytes-find-html-special")
+	s := xaeExpectStr(alHead(args), "bytes-find-html-special")
+	i := alHead(alTail(args))
+	if (numberp(i) && alTruthy(xaeFix61p(i))) {
+		return xaeHtmlSpecialAt(s, func() any { if (i < 0) { return 0 }; return i }(), alLen(s))
+	} else {
+		return xaeRaise("Index out of bounds")
+	}
+}
+
+// Reference HTML special scan: the first index >= i of `"` (34), `&` (38), `'` (39), `<` (60) or `>` (62), else -1.
+func xaeHtmlSpecialAt(s any, i any, n any) any {
+	if (i >= n) {
+		return -1
+	} else {
+		b := alAt(s, i)
+		if ((b == 34) || (b == 38) || (b == 39) || (b == 60) || (b == 62)) {
+			return i
+		} else {
+			return xaeHtmlSpecialAt(s, alWrap((i + 1)), n)
+		}
 	}
 }
 

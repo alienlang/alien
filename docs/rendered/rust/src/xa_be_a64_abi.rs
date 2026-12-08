@@ -374,6 +374,9 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
             25 => {
                 (rt_name == "rt_b_bytes_find_non_ascii")
             }
+            28 => {
+                (rt_name == "rt_b_bytes_find_html_special")
+            }
             _ => {
                 None
             }
@@ -828,6 +831,13 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
         27 => {
             if (rt_name == "rt_b_unix_read_line_bounded") {
                 3
+            } else {
+                -1
+            }
+        }
+        28 => {
+            if (rt_name == "rt_b_bytes_find_html_special") {
+                2
             } else {
                 -1
             }

@@ -393,6 +393,10 @@ export function xaeDispatchPure2(bname: unknown, argVals: unknown, genv: unknown
     {
       return xaeBBytesFindNonAscii(argVals, genv);
     }
+    case sym("bytes-find-html-special"):
+    {
+      return xaeBBytesFindHtmlSpecial(argVals, genv);
+    }
     case sym("bytes-find-byte-in"):
     {
       return xaeBBoundedScan(argVals, "bytes-find-byte-in", sym("find"));
@@ -1555,6 +1559,7 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("bytes-scan-atom"),
     sym("bytes-find-byte"),
     sym("bytes-find-non-ascii"),
+    sym("bytes-find-html-special"),
     sym("bytes-i64-at"),
     sym("bytes-find-byte-in"),
     sym("bytes-find-json-special"),

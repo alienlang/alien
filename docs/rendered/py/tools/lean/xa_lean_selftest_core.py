@@ -1602,11 +1602,13 @@ def xal_st_native_prim_srcs(ops: list[str], call: bool, params: str, acc: list[s
 
 # Offline self-test confirming every native byte/word primitive without a Lean model fails closed in call and in value
 # position (a first-class reference would otherwise extract to an unbound or user-aliased Lean name), while a local
-# binding that reuses a primitive's name is still an ordinary variable.
+# binding that reuses a primitive's name is still an ordinary variable. A constrained generic returning a native byte
+# scan's i64 as its type variable fails in the T9C audit itself, with the trait error.
 # !caps: !io
 def xal_st_native_prim_reject():
     ops = [
         "bytes-find-non-ascii",
+        "bytes-find-html-special",
         "u8-vec-copy-str",
         "u8-vec-copy-str-2d",
         "u8-vec-blit-2d",
@@ -1632,14 +1634,20 @@ def xal_st_native_prim_reject():
     needle = "No Lean model for native primitive "
     call_rej = xal_st_all_rejected_with_p(calls, needle)
     val_rej = xal_st_all_rejected_with_p(append(values, alias), needle)
-    pass_ = ((good_ok if al_truthy(val_rej) else None) if al_truthy(call_rej) else None)
+    sh = "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\")) (def (bad (a Sh)) ((x a) (s str)) -> a "
+    t9c_rej = xal_st_all_rejected_with_p([(sh + "(bytes-find-byte s 0 60))"), (sh + "(bytes-find-html-special s 0))")], "Trait error: return in constrained generic bad expected a, got i64")
+    pass_ = (
+        ((t9c_rej if al_truthy(good_ok) else None) if al_truthy(val_rej) else None)
+        if al_truthy(call_rej)
+        else None
+    )
     return xal_st_report(
         "native-primitive-fail-closed",
         pass_,
         (
-            "15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
+            ("15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted; " + "i64 byte-scan results returned as a type variable fail the T9C audit")
             if al_truthy(pass_)
-            else ("calls=" + ("t" if al_truthy(call_rej) else "nil") + " values=" + ("t" if al_truthy(val_rej) else "nil") + " good=" + ("t" if al_truthy(good_ok) else "nil"))
+            else ("calls=" + ("t" if al_truthy(call_rej) else "nil") + " values=" + ("t" if al_truthy(val_rej) else "nil") + " good=" + ("t" if al_truthy(good_ok) else "nil") + " t9c=" + ("t" if al_truthy(t9c_rej) else "nil"))
         )
     )
 

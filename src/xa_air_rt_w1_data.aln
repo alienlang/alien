@@ -440,7 +440,8 @@
                           (cons bit32
                             (cons hmac-consts
                               (cons crc32c-s8
-                                (cons mask8-idx (xa-append-fast strs (xa-air-rt-w1d-aead-data)))))))))))))))))))
+                                (cons mask8-idx
+                                  (xa-append-fast strs (xa-append-fast (xa-air-rt-w1d-html-data) (xa-air-rt-w1d-aead-data))))))))))))))))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Routines Group A: Shared Errors, Nursery Check & Numeric/Index Helpers
@@ -2988,6 +2989,7 @@
     (xa-append-fast (xa-air-rt-w1d-u8-2d-routines))
     (xa-append-fast (xa-air-rt-w1d-x64-simd-routines))
     (xa-append-fast (xa-air-rt-w1d-bytes-routines))
+    (xa-append-fast (xa-air-rt-w1d-html-scan-routines))
     (xa-append-fast (xa-air-rt-w1d-beam))
     (xa-append-fast (xa-air-rt-w1d-rng))
     (xa-append-fast (xa-air-rt-w1d-crypto-routines))

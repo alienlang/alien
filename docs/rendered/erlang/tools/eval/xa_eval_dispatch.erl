@@ -85,6 +85,7 @@ xae_dispatch_pure_2(Bname, ArgVals, Genv) ->
         'bytes-scan-atom' -> xae_b_bytes_scan_atom(ArgVals, Genv);
         'bytes-find-byte' -> xae_b_bytes_find_byte(ArgVals, Genv);
         'bytes-find-non-ascii' -> xae_b_bytes_find_non_ascii(ArgVals, Genv);
+        'bytes-find-html-special' -> xae_b_bytes_find_html_special(ArgVals, Genv);
         'bytes-find-byte-in' -> xae_b_bounded_scan(ArgVals, "bytes-find-byte-in", find);
         'bytes-find-json-special' -> xae_b_bounded_scan(ArgVals, "bytes-find-json-special", special);
         'bytes-skip-json-ws' -> xae_b_bounded_scan(ArgVals, "bytes-skip-json-ws", ws);
@@ -544,6 +545,7 @@ xae_make_env_ex(IsChild) ->
             'bytes-scan-atom',
             'bytes-find-byte',
             'bytes-find-non-ascii',
+            'bytes-find-html-special',
             'bytes-i64-at',
             'bytes-find-byte-in',
             'bytes-find-json-special',

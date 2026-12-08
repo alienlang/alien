@@ -2028,7 +2028,8 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                                 end
                             end;
                             false -> case (((Argc =:= 4) andalso (Hn =:= "bytes-find-byte-in")) orelse
-                                ((Argc =:= 3) andalso al_truthy(xa_str_in(Hn, "bytes-find-json-special", "bytes-skip-json-ws")))) of
+                                ((Argc =:= 3) andalso al_truthy(xa_str_in(Hn, "bytes-find-json-special", "bytes-skip-json-ws"))) orelse
+                                ((Argc =:= 2) andalso (Hn =:= "bytes-find-html-special"))) of
                                 true -> case (Idx =:= 0) of
                                     true -> "str";
                                     false -> 1

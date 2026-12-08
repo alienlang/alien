@@ -2705,6 +2705,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             "u8blit2d",
             xrt_aln_script(repo, "tests/compiler/u8_vec_blit_2d_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "bytes-find-html-special", "", [
+            repo,
+            need_cd,
+            "htmlspc",
+            xrt_aln_script(repo, "tests/compiler/bytes_find_html_special_test.aln", None),
+            env_s
         ])
     ]
 

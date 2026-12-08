@@ -647,7 +647,7 @@
   (or (xan-special-head-p sym) (xan-pure-builtin-p sym) (xan-impure-op-p sym)
       (eq sym 'bytes-find-non-ascii) (eq sym 'u8-vec-copy-str)
       (case sym
-        ((u8-vec-copy-str-2d u8-vec-blit-2d
+        ((u8-vec-copy-str-2d u8-vec-blit-2d bytes-find-html-special
           bytes-u16-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi
           strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!
           bytes-f64-at bytes-f32-at bytes-f64be-at bytes-ascii-upcase bytes-ascii-downcase

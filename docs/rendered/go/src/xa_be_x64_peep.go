@@ -1319,6 +1319,7 @@ func xaBeX64PeepRtSvP(lbl any) any {
 														alEqual(lbl, "rt_b_cons") ||
 														alEqual(lbl, "rt_b_equal") ||
 														alEqual(lbl, "rt_b_bytes_skip_ws") ||
+														alEqual(lbl, "rt_b_bytes_find_html_special") ||
 														alEqual(lbl, "rt_b_bytes_scan_atom") ||
 														alEqual(lbl, "rt_b_bytes_find_byte") ||
 														alEqual(lbl, "rt_b_map_get") ||

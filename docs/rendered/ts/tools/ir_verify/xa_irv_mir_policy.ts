@@ -1391,6 +1391,7 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_skip_ws") ||
         al_equal(nm, "rt_b_bytes_find_non_ascii") ||
         al_equal(nm, "rt_b_bytes_scan_atom") ||
+        al_equal(nm, "rt_b_bytes_find_html_special") ||
         al_equal(nm, "rt_b_bytes_aes128_ecb_block"))) {
         return 2n;
       } else if ((al_equal(nm, "rt_b_bytes_patch_u32") ||

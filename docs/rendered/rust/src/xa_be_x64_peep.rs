@@ -1153,12 +1153,15 @@ pub fn xa_be_x64_peep_rt_sv_p(lbl: Val) -> Val {
                                                     (
                                                         (lbl == "rt_b_bytes_skip_ws") ||
                                                         (
-                                                            (lbl == "rt_b_bytes_scan_atom") ||
+                                                            (lbl == "rt_b_bytes_find_html_special") ||
                                                             (
-                                                                (lbl == "rt_b_bytes_find_byte") ||
+                                                                (lbl == "rt_b_bytes_scan_atom") ||
                                                                 (
-                                                                    (lbl == "rt_b_map_get") ||
-                                                                    ((lbl == "rt_b_map_put") || ((lbl == "rt_b_reverse") || (lbl == "rt_b_substring")))
+                                                                    (lbl == "rt_b_bytes_find_byte") ||
+                                                                    (
+                                                                        (lbl == "rt_b_map_get") ||
+                                                                        ((lbl == "rt_b_map_put") || ((lbl == "rt_b_reverse") || (lbl == "rt_b_substring")))
+                                                                    )
                                                                 )
                                                             )
                                                         )

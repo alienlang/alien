@@ -988,14 +988,17 @@ def xa_be_x64_peep_rt_sv_p(lbl):
                                         (
                                             al_equal(lbl, "rt_b_bytes_skip_ws") or
                                             (
-                                                al_equal(lbl, "rt_b_bytes_scan_atom") or
+                                                al_equal(lbl, "rt_b_bytes_find_html_special") or
                                                 (
-                                                    al_equal(lbl, "rt_b_bytes_find_byte") or
+                                                    al_equal(lbl, "rt_b_bytes_scan_atom") or
                                                     (
-                                                        al_equal(lbl, "rt_b_map_get") or
+                                                        al_equal(lbl, "rt_b_bytes_find_byte") or
                                                         (
-                                                            al_equal(lbl, "rt_b_map_put") or
-                                                            (al_equal(lbl, "rt_b_reverse") or al_equal(lbl, "rt_b_substring"))
+                                                            al_equal(lbl, "rt_b_map_get") or
+                                                            (
+                                                                al_equal(lbl, "rt_b_map_put") or
+                                                                (al_equal(lbl, "rt_b_reverse") or al_equal(lbl, "rt_b_substring"))
+                                                            )
                                                         )
                                                     )
                                                 )

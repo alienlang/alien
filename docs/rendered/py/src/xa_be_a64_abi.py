@@ -387,6 +387,8 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
             return al_equal(rt_name, "rt_arena_unwind_to_depth")
         elif al_equal(__xar_case_k, 25):
             return al_equal(rt_name, "rt_b_bytes_find_non_ascii")
+        elif al_equal(__xar_case_k, 28):
+            return al_equal(rt_name, "rt_b_bytes_find_html_special")
         else:
             return None
 
@@ -801,6 +803,11 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
     elif al_equal(__xar_case_k, 27):
         if al_equal(rt_name, "rt_b_unix_read_line_bounded"):
             return 3
+        else:
+            return -1
+    elif al_equal(__xar_case_k, 28):
+        if al_equal(rt_name, "rt_b_bytes_find_html_special"):
+            return 2
         else:
             return -1
     else:
