@@ -465,13 +465,17 @@
                ((or (fx> (count-field fs "content-length" 0) 0) (fx> (count-field fs "transfer-encoding" 0) 0)) -1)
                (t 1))))))
 
+  ;; Static QPACK field-section decoder adapter returning (fields . timed-out).
+  (def- decode-static ((blk str)) -> (pair (? (list (pair str str))) bool)
+    (cons (qpack-decode-field-section blk) nil))
+
   ;; Assemble DATA in an affine, growing buffer, with no per-frame slices or retained list cells.
-  ;; Status -1 still checks frame envelopes, but stops collecting payloads after a message error.
+  ;; Negative status (-1 malformed, -2 QPACK timeout) still checks frame envelopes but stops collecting payloads.
   (def- (message-loop !e) ((wire str) (off i64) (left i64) (interim i64) (response bool)
-                           (decode (fn (str) (? (list (pair str str))) !e))
+                           (decode (fn (str) (pair (? (list (pair str str))) bool) !e))
                            (fs (list (pair str str))) (st i64) (body !strbuf) (trailers bool)) -> H3Parsed !e
     (cond
-      ((fx= off (len wire)) (make-h3parsed 0 fs st (if (fx< st 0) "" (strbuf-to-str body))))
+      ((fx= off (len wire)) (make-h3parsed (if (fx= st -2) -1 0) fs st (if (fx< st 0) "" (strbuf-to-str body))))
       (t
        (let* ((size (len wire))
               (type-ok (qw/vlq-ok wire off size))
@@ -486,7 +490,7 @@
          (cond
            ((fx> err 0) (make-h3parsed err nil -1 ""))
            ((fx< rem 0) (make-h3parsed 0 nil -1 ""))
-           ((fx< st 0) (message-loop wire end rem interim response decode nil -1 body nil))
+           ((fx< st 0) (message-loop wire end rem interim response decode nil st body nil))
            ((fx= ft 0)
             (cond ((or (null fs) trailers) (message-loop wire end rem interim response decode nil -1 body nil))
                   ((fx= n 0) (message-loop wire end rem interim response decode fs st body nil))
@@ -494,13 +498,18 @@
            ((fx= ft 1)
             (cond
               ((null fs)
-               (let* ((fields (funcall decode (sub wire p end))) (status (message-status fields response)))
+               (let* ((dec (funcall decode (sub wire p end)))
+                      (fields (car dec))
+                      (status (if (cdr dec) -2 (message-status fields response))))
                  (if (and (fx= status 1) (fx>= interim (interim-limit)))
                    (make-h3parsed 0 nil -1 "")
                    (message-loop wire end rem (if (fx= status 1) (fx+ interim 1) interim) response decode
                      (if (or (fx< status 0) (fx= status 1)) nil fields) status body nil))))
-              ((and (not trailers) (trailers-fields-ok (funcall decode (sub wire p end))))
-               (message-loop wire end rem interim response decode fs st body t))
+              ((not trailers)
+               (let ((dec (funcall decode (sub wire p end))))
+                 (cond ((cdr dec) (message-loop wire end rem interim response decode nil -2 body nil))
+                       ((trailers-fields-ok (car dec)) (message-loop wire end rem interim response decode fs st body t))
+                       (t (message-loop wire end rem interim response decode nil -1 body nil)))))
               (t (message-loop wire end rem interim response decode nil -1 body nil))))
            (t (message-loop wire end rem interim response decode fs st body trailers)))))))
 
@@ -520,16 +529,17 @@
 
   ;; Parse a complete request with static QPACK, or nil on malformed or excessive framing.
   (def h3-parse-request ((wire str)) -> (? H3Request)
-    (parsed-request (message-loop wire 0 (ignorable-frame-limit) 0 nil qpack-decode-field-section nil 0 (strbuf-new 0) nil)))
+    (parsed-request (message-loop wire 0 (ignorable-frame-limit) 0 nil decode-static nil 0 (strbuf-new 0) nil)))
 
   ;; Parse a complete response with static QPACK, skipping valid interim responses.
   (def h3-parse-response ((wire str) (head bool)) -> (? H3Response)
-    (parsed-response (message-loop wire 0 (ignorable-frame-limit) 0 t qpack-decode-field-section nil 0 (strbuf-new 0) nil) head))
+    (parsed-response (message-loop wire 0 (ignorable-frame-limit) 0 t decode-static nil 0 (strbuf-new 0) nil) head))
 
   ;; Parse a complete response with a caller-provided QPACK decoder for both headers and trailers.
   (def (h3-parse-response-with !e) ((wire str) (head bool) (decode (fn (str) (? (list (pair str str))) !e)))
     -> (? H3Response) !e
-    (parsed-response (message-loop wire 0 (ignorable-frame-limit) 0 t decode nil 0 (strbuf-new 0) nil) head))
+    (parsed-response (message-loop wire 0 (ignorable-frame-limit) 0 t (lambda ((blk str)) (cons (funcall decode blk) nil))
+                       nil 0 (strbuf-new 0) nil) head))
 
   ;; Drop pseudo-headers, content-length and connection-specific fields from application headers so
   ;; the library-generated message stays well formed.
@@ -1075,19 +1085,21 @@
     (let ((blk (qpack-rpc-enc-opt owner sid fields)))
       (if (null blk) (qpack-encode-field-section fields) blk)))
 
-  ;; RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout. A wait lasts
-  ;; at most 5 s and never past dl (absolute sys-time-ns, 0 for none), so a peer that unblocks one interim field
-  ;; section after another cannot hold the caller past its message deadline; nil once dl has passed.
-  (def- qpack-rpc-dec ((owner (pid H3Ctl)) (sid i64) (blk str) (dl i64)) -> (? (list (pair str str))) (!io !actors)
+  ;; RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout. Returns
+  ;; (fields . timed-out); waits at most 5 s and uses ceiling ms up to dl (absolute sys-time-ns, 0 for none) so a
+  ;; sub-millisecond remaining window never truncates to 0 and deadline aborts are always classified as 'timeout.
+  (def- qpack-rpc-dec ((owner (pid H3Ctl)) (sid i64) (blk str) (dl i64)) -> (pair (? (list (pair str str))) bool) (!io !actors)
     (let* ((tag (sys-time-ns))
-           (left (if (fx<= dl 0) 5000 (fx/ (fx- dl tag) 1000000)))
-           (wait (if (fx> left 5000) 5000 left)))
-      (if (fx<= wait 0) nil
+           (rem-ns (if (fx<= dl 0) 5000000000 (fx- dl tag)))
+           (wait (cond ((fx<= rem-ns 0) 0)
+                       ((fx>= rem-ns 5000000000) 5000)
+                       (t (fx/ (fx+ rem-ns 999999) 1000000)))))
+      (if (fx<= wait 0) (cons nil t)
         (progn
           (send owner (H3QpackDecReq (self) tag sid blk))
           (recv-match
-            ((H3DecReply tg fs _) :when (fx= tg tag) fs)
-            ((:after wait) (progn (send owner (H3QpackCancel sid)) nil)))))))
+            ((H3DecReply tg fs _) :when (fx= tg tag) (cons fs nil))
+            ((:after wait) (progn (send owner (H3QpackCancel sid)) (cons nil t))))))))
 
   ;; ==========================================================================
   ;; 7. Server
@@ -1150,8 +1162,10 @@
   ;; (each interim response, the final response and its trailers) share the deadline dl (absolute sys-time-ns, 0 for none).
   (def- parse-message-opt ((wire str) (sid i64) (owner (pid H3Ctl)) (response bool) (qpack-on bool) (dl i64))
       -> H3Parsed (!io !actors)
-    (message-loop wire 0 (ignorable-frame-limit) 0 response
-      (lambda ((blk str)) (if qpack-on (qpack-rpc-dec owner sid blk dl) (qpack-decode-field-section blk))) nil 0 (strbuf-new 0) nil))
+    (if qpack-on
+      (message-loop wire 0 (ignorable-frame-limit) 0 response
+        (lambda ((blk str)) (qpack-rpc-dec owner sid blk dl)) nil 0 (strbuf-new 0) nil)
+      (message-loop wire 0 (ignorable-frame-limit) 0 response decode-static nil 0 (strbuf-new 0) nil)))
 
   ;; Stand-in QPACK owner for h3-qpack-parse-probe: answers each decode request with the static decoding after
   ;; delay-ms, and answers H3QpackStats with the number of decode requests it answered, then exits.
@@ -1166,14 +1180,21 @@
       ((:after 30000) t)))
 
   ;; Test hook: parse a response stream through the dynamic-QPACK decode path against a stand-in owner that answers
-  ;; every field section after delay-ms, under a deadline dl-ms from now (0 for none); (response . decodes answered).
-  (def h3-qpack-parse-probe ((wire str) (delay-ms i64) (dl-ms i64)) -> (pair (? H3Response) i64) (!io !actors)
+  ;; every field section after delay-ms, under a deadline dl-us microseconds from now (0 for none); returns
+  ;; (Result H3Response sym . decodes answered), matching finish-response's 'timeout vs 'invalid-response classification.
+  (def h3-qpack-parse-probe ((wire str) (delay-ms i64) (dl-us i64)) -> (pair (res/Result H3Response sym) i64) (!io !actors)
     (let* (((owner (pid H3Ctl)) (spawn (lambda () (probe-owner-loop delay-ms 0)) nil))
-           (dl (if (fx<= dl-ms 0) 0 (fx+ (sys-time-ns) (fx* dl-ms 1000000))))
-           (pr (parsed-response (parse-message-opt wire 0 owner t t dl) nil))
+           (dl (if (fx<= dl-us 0) 0 (fx+ (sys-time-ns) (fx* dl-us 1000))))
+           (parsed (parse-message-opt wire 0 owner t t dl))
+           (code (h3parsed-code parsed))
+           (pr (parsed-response parsed nil))
+           (res (cond ((fx> code 0) (res/Err 'invalid-response))
+                      ((not (null pr)) (res/Ok pr))
+                      ((fx< code 0) (res/Err 'timeout))
+                      (t (res/Err 'invalid-response))))
            (tag (sys-time-ns)))
       (send owner (H3QpackStats (self) tag))
-      (cons pr (recv-match ((H3Pair tg n _) :when (fx= tg tag) n) ((:after 30000) -1)))))
+      (cons res (recv-match ((H3Pair tg n _) :when (fx= tg tag) n) ((:after 30000) -1)))))
 
   ;; Serve one HTTP/3 request stream: consume pre-delivered bytes (or read within the connection budget),
   ;; release any reservation, run the handler and write the response with FIN asynchronously.
@@ -1771,7 +1792,7 @@
              ((eq tag 'frame-budget) (cancel-stream c sid 263))
              ((or (eq tag 'too-large) (eq tag 'timeout)) (cancel-stream c sid 268))
              (t nil))
-           (res/Err (cond ((not (eq tag 'ok)) tag) ((and qon (fx>= (sys-time-ns) deadline)) 'timeout) (t 'invalid-response)))))))
+           (res/Err (cond ((not (eq tag 'ok)) tag) ((fx< code 0) 'timeout) (t 'invalid-response)))))))
 
   ;; Close the client: GOAWAY on the control stream, then CONNECTION_CLOSE with H3_NO_ERROR.
   (def acr-h3-close ((cl H3Client)) -> bool (!io !actors)
