@@ -16,7 +16,7 @@
     oidcflow-stepup-tag oidcflow-state oidcflow-nonce oidcflow-verifier oidcflow-provider oidcflow-return-to
     oidc-flow-encode oidc-flow-decode oidc-start-url oidc-callback-check oidc-token-request oidc-token-id-token
     oidc-verify-claims oidc-email-claims OidcLink LnLogin LnLinkSession LnTryEmail LnCreate LnRefuse oidc-link-decision
-    oidc-email-authoritative-p oidc-host-tenant oidc-token-kid oidc-jwks-has-kid oidc-basic-auth)
+    oidc-email-authoritative-p oidc-host-tenant oidc-token-kid oidc-jwks-has-kid oidc-jwks-usable-p oidc-basic-auth)
 
   (import result :as res)
   (import crypto :as crypto)
@@ -24,6 +24,7 @@
   (import uri :as uri)
   (import web.oidc :as oidc)
   (import web.webhook_core :as whc)
+  (import webauth :as webauth)
   (import mvc.auth_core :as ac)
 
   ;; ---------------------------------------------------------------------------
@@ -244,6 +245,11 @@
     (let ((parsed (json/parse-unique jwks)))
       (and (car parsed) (mapp (cdr parsed))
            (let ((ks (get (cdr parsed) "keys"))) (and (vecp ks) (kid-loop (erase ks) 0 kid))))))
+
+  ;; True iff a fetched JWKS body parses (with the same strict RFC 7517 parser the ID token check uses) to at least
+  ;; one usable signing key, so a 200 error page or truncated document never replaces the last good one.
+  (def oidc-jwks-usable-p ((doc str)) -> bool
+    (match (webauth/jwks-parse doc) ((res/Ok ks) (fx>= (webauth/jwks-key-count ks) 1)) ((res/Err _) nil)))
 
   ;; True iff some key object of ks from i carries an explicit string kid equal to kid.
   (def- (kid-loop v) ((ks (vec v)) (i i64) (kid str)) -> bool
