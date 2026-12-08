@@ -2870,6 +2870,14 @@ AMUIKitOps am_uikit_host_ops(void) {
   NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
   return am_anim_active_count(&_animEngine);
 }
+- (int)applyAmbsChunk:(NSData *)chunk {
+  NSCAssert([NSThread isMainThread], @"Alien applyAmbsChunk off main thread");
+  if (!_alienHost || !chunk || chunk.length == 0U)
+    return AM_ERR_INVALID;
+  bool needReset = false;
+  return am_ios_host_apply_ambs_chunk(_alienHost, (const uint8_t *)chunk.bytes,
+                                      (size_t)chunk.length, &needReset);
+}
 - (void)dealloc {
   [self stopAnimDisplayLink];
   [NSNotificationCenter.defaultCenter removeObserver:self];

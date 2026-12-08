@@ -442,7 +442,8 @@
          (harness (cat dir "/dev-push"))
          (r (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios")
                                  (core-sources)
-                                 (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
+                                 (list "ext/touch/core/am_ambp_stream.c"
+                                       "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
                                        "examples/touch/touch_dev_posix.c" "-o" tool)) ""))
          (hb (build-push-harness cc harness)))
     (cond

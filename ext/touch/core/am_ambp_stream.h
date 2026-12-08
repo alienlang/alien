@@ -78,6 +78,48 @@ int am_ambs_reader_feed(AmAmbpStreamReader *r, const uint8_t *chunk, uint32_t ch
 bool am_ambs_reader_is_complete(const AmAmbpStreamReader *r);
 bool am_ambs_reader_is_aborted(const AmAmbpStreamReader *r);
 
+typedef struct {
+    AmAmbpStreamReader reader;
+    uint8_t           *dst;
+    uint32_t           dst_cap;
+    uint32_t           applied_epoch;
+    uint32_t           applied_seq;
+    uint32_t           inflight_epoch;
+    uint32_t           inflight_seq;
+    uint8_t            has_applied;
+    uint8_t            has_inflight;
+    uint8_t            chunk0_full_reset;
+    uint8_t            _pad;
+} AmAmbsHostGate;
+
+/* Initializes a host-owned AMBS v2 + direct AMBP monotonic admission gate. */
+int am_ambs_gate_init(AmAmbsHostGate *g, uint8_t *dst, uint32_t dst_cap);
+
+/* Enforces universal (bp_epoch, bp_seq) > max(applied, inflight) admission for a
+ * direct single-buffer AMBP v1 patch without mutating state. */
+int am_ambs_gate_admit_direct(const AmAmbsHostGate *g, const uint8_t *bp, size_t bp_len,
+                              uint32_t *out_epoch, uint32_t *out_seq);
+
+/* Commits a succeeded direct AMBP v1 apply and aborts/clears any superseded
+ * in-flight AMBS stream. Must be called ONLY after native reconciliation returns AM_OK. */
+int am_ambs_gate_commit_direct(AmAmbsHostGate *g, uint32_t epoch, uint32_t seq);
+
+/* Feeds one AMBS v2 chunk through universal admission, reassembly, envelope-vs-AMBP
+ * header binding, and completion freshness checks.
+ * Returns:
+ *   AM_STATUS_PATCH_PENDING (2): valid non-final chunk buffered.
+ *   AM_OK (0): final chunk reassembled & header-verified; out_bp and out_bp_len ready to apply.
+ *   negative AmStatus: fail-closed rejection (zero native mutations). */
+int am_ambs_gate_feed_chunk(AmAmbsHostGate *g, const uint8_t *chunk, uint32_t chunk_len,
+                            const uint8_t **out_bp, uint32_t *out_bp_len,
+                            uint32_t *out_epoch, uint32_t *out_seq);
+
+/* Commits a succeeded completed AMBS apply (call ONLY after native reconciler returns AM_OK). */
+int am_ambs_gate_commit_ambs(AmAmbsHostGate *g, uint32_t epoch, uint32_t seq);
+
+/* Aborts an unapplied completed AMBS stream if native pre-validation/reconciliation failed. */
+void am_ambs_gate_abort_inflight(AmAmbsHostGate *g);
+
 /* ========================================================================= */
 /* 2. Compact Read-Only AOT Source-Location Frame Line Map                   */
 /* ========================================================================= */

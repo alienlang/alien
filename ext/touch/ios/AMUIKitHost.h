@@ -89,6 +89,8 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
 - (void)setAllowedImageHosts:(NSArray<NSString *> *)hosts;
 - (void)setAllowedDeepLinkHosts:(NSArray<NSString *> *)hosts;
 - (BOOL)handleDeepLinkURL:(NSURL *)url;
+/* Wave 13B: multi-chunk AMBS v2 host transport (main-thread only). */
+- (int)applyAmbsChunk:(NSData *)chunk;
 @end
 #endif
 #endif

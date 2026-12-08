@@ -2,6 +2,7 @@
  * the three input buffers; output pointers are borrowed until admission. */
 #include "am_runtime.h"
 #include "am_anim.h"
+#include "am_ambp_stream.h"
 
 #if !defined(__wasm32__)
 #error "The browser bridge requires wasm32"
@@ -69,8 +70,23 @@ static uint32_t instance_gen;
 static uint32_t buf_ptrs[AM_WASM_BUF_COUNT], buf_caps[AM_WASM_BUF_COUNT];
 static AmAnimEngine wasm_anim;
 static AmAnimOut wasm_anim_out[AM_ANIM_MAX_SLOTS];
+static uint64_t tier_end;         /* First byte past the live tier's pages */
+static AmAmbsHostGate wasm_ambs_gate;
+static uint32_t wasm_ambs_region; /* Lazily grown 64 KiB page past tier_end */
+static bool wasm_ambs_inited;
 
 static uint32_t offset(const void *p) { return (uint32_t)(uintptr_t)p; }
+
+static uint8_t *ambs_region(void) {
+    if (wasm_ambs_region != 0U && (uint64_t)wasm_ambs_region >= tier_end) {
+        return (uint8_t *)(uintptr_t)wasm_ambs_region;
+    }
+    size_t have = __builtin_wasm_memory_size(0);
+    if ((uint64_t)have * AM_WASM_PAGE_BYTES < tier_end) return NULL;
+    if (have + 1U > 65536U || __builtin_wasm_memory_grow(0, 1U) == (size_t)-1) return NULL;
+    wasm_ambs_region = (uint32_t)(have * AM_WASM_PAGE_BYTES);
+    return (uint8_t *)(uintptr_t)wasm_ambs_region;
+}
 
 #ifndef ALIEN_TOUCH_RELEASE
 /* Dev-only AmDevTape plus the raw AMEV of the step turn awaiting commit. It
@@ -85,7 +101,6 @@ typedef struct {
 
 static AmWasmDevTape *dev_tape;   /* NULL until started on this instance */
 static uint32_t dev_tape_region;  /* Grown region, reusable while above tier_end */
-static uint64_t tier_end;         /* First byte past the live tier's pages */
 static bool tape_recording;
 
 /* Reuse the grown region unless a larger tier now owns those pages. */
@@ -230,9 +245,9 @@ int32_t am_wasm_init(uint32_t profile, uint32_t policy_mask, uint32_t tier) {
     buf_caps[AM_WASM_BUF_BC] = cfg->bc_max_bytes;
     buf_caps[AM_WASM_BUF_AMEV] = ev_cap;
     buf_caps[AM_WASM_BUF_AMMR] = mr_cap;
-#ifndef ALIEN_TOUCH_RELEASE
     tier_end = end;
-#endif
+    am_ambs_gate_init(&wasm_ambs_gate, NULL, 0U);
+    wasm_ambs_inited = true;
     return AM_OK;
 }
 
@@ -245,6 +260,8 @@ void am_wasm_destroy(void) {
     }
     am_anim_init(&wasm_anim);
     am_memset(wasm_anim_out, 0, sizeof(wasm_anim_out));
+    am_memset(&wasm_ambs_gate, 0, sizeof(wasm_ambs_gate));
+    wasm_ambs_inited = false;
 #ifndef ALIEN_TOUCH_RELEASE
     dev_tape = NULL;
     tape_recording = false;
@@ -540,4 +557,69 @@ uint32_t am_wasm_anim_tick(uint32_t dt_us) {
 AM_WASM_EXPORT(am_wasm_anim_out_ptr)
 uint32_t am_wasm_anim_out_ptr(void) {
     return offset(wasm_anim_out);
+}
+
+/* ========================================================================= */
+/* Wave 13B: Universal monotonic AMBS v2 chunk + gated direct AMBP transport */
+/* ========================================================================= */
+
+AM_WASM_EXPORT(am_wasm_ambs_admit_direct)
+int32_t am_wasm_ambs_admit_direct(uint32_t bp_len) {
+    if (app == NULL || !wasm_ambs_inited || bp_len > buf_caps[AM_WASM_BUF_AMEV]) {
+        return AM_ERR_INVALID;
+    }
+    out = (AmWasmOut){0};
+    uint32_t epoch = 0U, seq = 0U;
+    int rc = am_ambs_gate_admit_direct(&wasm_ambs_gate, input(AM_WASM_BUF_AMEV), bp_len, &epoch, &seq);
+    if (rc == AM_OK) {
+        out.meta0 = epoch;
+        out.meta1 = seq;
+    }
+    return finish(rc);
+}
+
+AM_WASM_EXPORT(am_wasm_ambs_commit_direct)
+int32_t am_wasm_ambs_commit_direct(uint32_t epoch, uint32_t seq) {
+    if (app == NULL || !wasm_ambs_inited) return AM_ERR_INVALID;
+    return am_ambs_gate_commit_direct(&wasm_ambs_gate, epoch, seq);
+}
+
+AM_WASM_EXPORT(am_wasm_ambs_feed)
+int32_t am_wasm_ambs_feed(uint32_t chunk_len) {
+    if (app == NULL || !wasm_ambs_inited || chunk_len == 0U || chunk_len > buf_caps[AM_WASM_BUF_AMEV]) {
+        return AM_ERR_INVALID;
+    }
+    out = (AmWasmOut){0};
+    if (wasm_ambs_gate.dst == NULL) {
+        uint8_t *dst = ambs_region();
+        if (dst == NULL) return finish(AM_ERR_OOM);
+        wasm_ambs_gate.dst = dst;
+        wasm_ambs_gate.dst_cap = AM_WASM_PAGE_BYTES;
+        wasm_ambs_gate.reader.dst = dst;
+        wasm_ambs_gate.reader.dst_cap = AM_WASM_PAGE_BYTES;
+    }
+    const uint8_t *bp = NULL;
+    uint32_t bp_len = 0U, epoch = 0U, seq = 0U;
+    int rc = am_ambs_gate_feed_chunk(&wasm_ambs_gate, input(AM_WASM_BUF_AMEV), chunk_len,
+                                     &bp, &bp_len, &epoch, &seq);
+    if (rc == AM_OK) {
+        out.ptr = offset(bp);
+        out.len = bp_len;
+        out.meta0 = epoch;
+        out.meta1 = seq;
+    }
+    return finish(rc);
+}
+
+AM_WASM_EXPORT(am_wasm_ambs_commit)
+int32_t am_wasm_ambs_commit(uint32_t epoch, uint32_t seq) {
+    if (app == NULL || !wasm_ambs_inited) return AM_ERR_INVALID;
+    return am_ambs_gate_commit_ambs(&wasm_ambs_gate, epoch, seq);
+}
+
+AM_WASM_EXPORT(am_wasm_ambs_abort)
+int32_t am_wasm_ambs_abort(void) {
+    if (app == NULL || !wasm_ambs_inited) return AM_ERR_INVALID;
+    am_ambs_gate_abort_inflight(&wasm_ambs_gate);
+    return AM_OK;
 }

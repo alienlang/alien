@@ -8,7 +8,8 @@
 
 ;; Keep the C11 kernel list explicit so unrelated files cannot enter a gate.
 (def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c"
+  (list "ext/touch/core/am_ambp_stream.c"
+        "ext/touch/core/am_codec.c"
         "ext/touch/core/am_layout.c"
         "ext/touch/core/am_reconcile.c"
         "ext/touch/core/am_reload.c"
@@ -1074,6 +1075,68 @@
                  (san (c11-sanitize dir "Touch layout_v2 C11" "lv2" nil srcs)))
             (+ c-ok (+ a-ok (+ par san)))))))))
 
+(def- layout-v2-e2e-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((cc (or (find-clang) (sh/sys-which "cc"))))
+    (if (null cc)
+      (progn (print "[SKIP] Wave 13B Layout v2 E2E + AMBS host gate: clang/cc not found") 0)
+      (let* ((wrap-aln (cat dir "/w13b_wrap.aln"))
+             (rtl-aln (cat dir "/w13b_rtl.aln"))
+             (vs-aln (cat dir "/w13b_vstack.aln"))
+             (bad-aln (cat dir "/w13b_bad.aln"))
+             (wrap-bc (cat dir "/w13b_wrap.ambc"))
+             (rtl-bc (cat dir "/w13b_rtl.ambc"))
+             (vs-bc (cat dir "/w13b_vstack.ambc"))
+             (bad-bc (cat dir "/w13b_bad.ambc"))
+             (bin (cat dir "/test-layout-v2-e2e"))
+             (wrap-src
+               (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                    "(def update ((s State) (ev Event)) (cons s nil))\n"
+                    "(def view ((s State))\n"
+                    "  (let ((pst (make-style 100 200 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 (pack-layout-flags 1 0 0)))\n"
+                    "        (c0 (make-style 120 40 70 536870911 0 536870911 0 0 0 0 0 0 1 120 0 0 255))\n"
+                    "        (c1 (make-style 30 40 0 536870911 0 536870911 0 0 0 0 0 0 0 30 0 0 255)))\n"
+                    "    (v-hstack 1 pst (vec (v-box 2 c0 nil) (v-box 3 c1 nil)))))\n"))
+             (rtl-src
+               (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                    "(def update ((s State) (ev Event)) (cons s nil))\n"
+                    "(def view ((s State))\n"
+                    "  (let ((pst (make-style 100 100 0 536870911 0 536870911 0 20 0 10 5 0 1 -1 0 0 255 (pack-layout-flags 0 0 1)))\n"
+                    "        (c0 (make-style 30 20 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255))\n"
+                    "        (c1 (make-style 15 20 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255)))\n"
+                    "    (v-hstack 1 pst (vec (v-box 2 c0 nil) (v-box 3 c1 nil)))))\n"))
+             (vs-src
+               (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                    "(def update ((s State) (ev Event)) (cons s nil))\n"
+                    "(def view ((s State))\n"
+                    "  (let ((pst (make-style 200 100 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 (pack-layout-flags 1 0 0)))\n"
+                    "        (c0 (make-style 40 60 0 536870911 0 536870911 0 0 0 0 0 0 0 60 0 0 255))\n"
+                    "        (c1 (make-style 40 60 0 536870911 0 536870911 0 0 0 0 0 0 0 60 0 0 255)))\n"
+                    "    (v-vstack 1 pst (vec (v-box 2 c0 nil) (v-box 3 c1 nil)))))\n"))
+             (bad-src
+               (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                    "(def update ((s State) (ev Event)) (cons s nil))\n"
+                    "(def view ((s State))\n"
+                    "  (let ((pst (make-style 100 100 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 67)))\n"
+                    "    (v-hstack 1 pst nil)))\n"))
+             (_ (sh/write-atomic wrap-aln wrap-src 420))
+             (_ (sh/write-atomic rtl-aln rtl-src 420))
+             (_ (sh/write-atomic vs-aln vs-src 420))
+             (_ (sh/write-atomic bad-aln bad-src 420))
+             (e1 (run "Emit w13b wrap fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" wrap-aln wrap-bc)))
+             (e2 (run "Emit w13b rtl fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" rtl-aln rtl-bc)))
+             (e3 (run "Emit w13b vstack fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" vs-aln vs-bc)))
+             (e4 (run "Emit w13b bad-flags fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" bad-aln bad-bc)))
+             (srcs (append (core-srcs)
+                           (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
+                                 "tests/touch/test_layout_v2_e2e.c")))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"))
+             (cmp (run "Compile Wave 13B Layout v2 E2E + AMBS gate"
+                       (append cpp (append srcs (list "-lpthread" "-o" bin)))))
+             (r (if (= (+ e1 (+ e2 (+ e3 (+ e4 cmp)))) 0)
+                  (run "Wave 13B Layout v2 E2E + AMBS host gate" (list bin wrap-bc rtl-bc vs-bc bad-bc))
+                  1)))
+        (+ e1 (+ e2 (+ e3 (+ e4 (+ cmp r)))))))))
+
 (def- ambp-stream-alien () -> (list str)
   (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_ambp_stream.aln"))
 
@@ -1207,8 +1270,9 @@
          (f34 (ambp-stream-suite root))
          (f35 (run "DevTools inspector, telemetry & AmDevTape regression export (touch.devtools)"
                 (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
-                      "tests/touch/test_touch_devtools.aln"))))
-    (+ f35 (+ f34 (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28))))))))))))))))))))))))))))))))))))
+                      "tests/touch/test_touch_devtools.aln")))
+         (f36 (layout-v2-e2e-suite root)))
+    (+ f36 (+ f35 (+ f34 (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28)))))))))))))))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.
