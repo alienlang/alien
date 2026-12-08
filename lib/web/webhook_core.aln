@@ -242,14 +242,19 @@
   (def webhook-url-origin ((url WebhookUrl)) -> str
     (cat (webhookurl-scheme url) "://" (webhookurl-authority url)))
 
-  ;; Resolve relative locations against the exact request target, then check the canonical origin again.
+  ;; Strip a validated RFC 3986 fragment before validating the HTTP request target (RFC 9110 10.2.2).
+  (def- strip-url-fragment ((u str)) -> str
+    (let ((hash (bytes-find-byte u 0 35)))
+      (if (fx< hash 0) u (sub u 0 hash))))
+
+  ;; Resolve relative locations against the exact request target, strip any validated fragment, then check the canonical origin again.
   (def webhook-redirect-url ((policy SsrfPolicy) (from WebhookUrl) (location str)) -> (res/Result WebhookUrl WebhookError)
     (if (or (equal location "") (fx> (len location) 4363) (fx>= (string-find location "," 0) 0))
       (res/Err (WebhookErrInvalidUrl))
       (match (uri/url-resolve (cat (webhook-url-origin from) (webhookurl-target from)) location)
         ((res/Err _) (res/Err (WebhookErrInvalidUrl)))
         ((res/Ok next)
-         (match (webhook-validate-url policy next)
+         (match (webhook-validate-url policy (strip-url-fragment next))
            ((res/Err e) (res/Err e))
            ((res/Ok url) (if (equal (webhook-url-origin from) (webhook-url-origin url)) (res/Ok url)
                            (res/Err (WebhookErrSsrfBlocked)))))))))

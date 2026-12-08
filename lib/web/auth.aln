@@ -79,7 +79,8 @@
       ((fx< (len secret) 32) (res/Err "csrf: secret must be at least 32 bytes"))
       ((not (wt/valid-header-name-p cookie-name)) (res/Err "csrf: invalid cookie name"))
       ((not (wt/valid-header-name-p header-name)) (res/Err "csrf: invalid header name"))
-      ((fx= (len expected-origin) 0) (res/Err "csrf: expected-origin must be non-empty"))
+      ((or (fx= (len expected-origin) 0) (equal expected-origin "null"))
+       (res/Err "csrf: expected-origin must be non-empty and not null"))
       (t (res/Ok (make-csrfcfg secret cookie-name (wt/ascii-lower header-name) expected-origin)))))
 
   ;; Compute the domain-separated HMAC-SHA256 tag for a CSRF token binding session-id and nonce.
@@ -126,18 +127,18 @@
   (def csrf-safe-method-p ((method str)) -> bool
     (or (equal method "GET") (equal method "HEAD") (equal method "OPTIONS")))
 
-  ;; Scan an application/x-www-form-urlencoded body for the csrf_token field value.
-  (def- form-field-scan ((body str) (pos i64) (n i64) (want str)) -> (? str)
+  ;; Scan an application/x-www-form-urlencoded body in O(N) for a singleton csrf_token field, failing closed on duplicates.
+  (def- form-field-scan-unique ((body str) (pos i64) (n i64) (want str) (found (? str))) -> (? str)
     (if (fx>= pos n)
-      nil
+      found
       (let* ((amp0 (bytes-find-byte body pos 38))
              (end (if (fx< amp0 0) n amp0))
-             (eq0 (bytes-find-byte body pos 61)))
-        (if (and (fx>= eq0 pos) (fx< eq0 end))
-          (let ((k (sub body pos eq0))
-                (v (sub body (fx+ eq0 1) end)))
-            (if (equal k want) v (form-field-scan body (fx+ end 1) n want)))
-          (form-field-scan body (fx+ end 1) n want)))))
+             (eq0 (bytes-find-byte-in body pos end 61)))
+        (if (and (fx>= eq0 pos) (fx= (fx- eq0 pos) (len want)) (string-eq-at body pos want))
+          (if (not (null found))
+            nil
+            (form-field-scan-unique body (fx+ end 1) n want (sub body (fx+ eq0 1) end)))
+          (form-field-scan-unique body (fx+ end 1) n want found)))))
 
   ;; True iff ct is exactly the application/x-www-form-urlencoded media type, optionally followed by OWS or parameters;
   ;; a longer subtype such as application/x-www-form-urlencodedX is a different media type and is not scanned.
@@ -148,46 +149,81 @@
            (or (fx= n 33)
                (let ((b (byte ct 33))) (or (fx= b 59) (fx= b 32) (fx= b 9)))))))
 
-  ;; Extract CSRF token from the configured header, falling back to csrf_token in form-urlencoded bodies.
-  (def- csrf-extract-req-token ((req wt/WebReq) (hdr-name str)) -> (? str)
-    (let ((h (wt/req-header-get req hdr-name)))
-      (if (not (null h))
-        h
-        (let ((ct (wt/req-header-get req "content-type")))
-          (if (and (not (null ct)) (form-urlencoded-ct-p ct))
-            (match (wt/webreq-body req)
-              ((wt/ReqBytes body) (form-field-scan body 0 (len body) "csrf_token"))
-              (_ nil))
-            nil)))))
+  ;; Scan one Cookie header line in O(N) for cookie name want, returning (values dup-p value-or-nil).
+  (def- csrf-cookie-line ((s str) (pos i64) (n i64) (want str) (found (? str))) -> (values bool (? str))
+    (if (fx>= pos n)
+      (values nil found)
+      (let* ((semi (bytes-find-byte s pos 59))
+             (end (if (fx< semi 0) n semi))
+             (eq0 (bytes-find-byte-in s pos end 61)))
+        (if (and (fx>= eq0 pos) (equal (wt/trim-ows (sub s pos eq0)) want))
+          (if (not (null found))
+            (values t nil)
+            (csrf-cookie-line s (fx+ end 1) n want (wt/trim-ows (sub s (fx+ eq0 1) end))))
+          (csrf-cookie-line s (fx+ end 1) n want found)))))
 
-  ;; Validate Origin and Sec-Fetch-Site headers strictly against expected-origin (fail-closed when both absent).
-  (def- csrf-origin-ok-p ((req wt/WebReq) (expected-origin str)) -> bool
-    (if (fx= (len expected-origin) 0)
-      nil
-      (let ((sfs (wt/req-header-get req "sec-fetch-site"))
-            (orig (wt/req-header-get req "origin")))
+  ;; Zero-allocation single-pass header scan for CSRF middleware: checks singleton Origin/Sec-Fetch-Site,
+  ;; extracts unique CSRF cookie, singleton CSRF header token (tracking presence so duplicates never fall back), and singleton Content-Type.
+  (def- csrf-req-scan ((hs (list (pair str str))) (exp-orig str) (cname str) (hname str) (hnlen i64)
+                       (seen-o bool) (seen-s bool) (ctok (? str)) (dup-c bool)
+                       (htok (? str)) (dup-h bool) (ct (? str)) (dup-ct bool))
+    -> (values bool (? str) (? str) bool (? str))
+    (if (null hs)
+      (values (or seen-o seen-s) (if dup-c nil ctok) (if dup-h nil htok) (or dup-h (not (null htok))) (if dup-ct nil ct))
+      (let* ((k (car (car hs))) (v (cdr (car hs))) (kn (len k)))
         (cond
-          ((and (null sfs) (null orig)) nil)
-          ((and (not (null sfs)) (not (equal sfs "same-origin"))) nil)
-          ((and (not (null orig)) (not (equal orig expected-origin))) nil)
-          (t t)))))
+          ((and (fx= kn 6) (or (equal k "origin") (and (not (equal k "cookie")) (not (equal k "accept")) (equal (wt/ascii-lower k) "origin"))))
+           (if (or seen-o (equal v "null") (not (equal v exp-orig)))
+             (values nil nil nil nil nil)
+             (csrf-req-scan (cdr hs) exp-orig cname hname hnlen t seen-s ctok dup-c htok dup-h ct dup-ct)))
+          ((and (fx= kn 14) (or (equal k "sec-fetch-site") (and (not (equal k "content-length")) (equal (wt/ascii-lower k) "sec-fetch-site"))))
+           (if (or seen-s (not (equal v "same-origin")))
+             (values nil nil nil nil nil)
+             (csrf-req-scan (cdr hs) exp-orig cname hname hnlen seen-o t ctok dup-c htok dup-h ct dup-ct)))
+          ((and (fx= kn 6) (or (equal k "cookie") (and (not (equal k "accept")) (equal (wt/ascii-lower k) "cookie"))))
+           (if dup-c
+             (csrf-req-scan (cdr hs) exp-orig cname hname hnlen seen-o seen-s nil t htok dup-h ct dup-ct)
+             (bind ((d bool) (cv (? str))) (csrf-cookie-line v 0 (len v) cname ctok)
+               (csrf-req-scan (cdr hs) exp-orig cname hname hnlen seen-o seen-s cv d htok dup-h ct dup-ct))))
+          ((and (fx= kn hnlen) (or (equal k hname) (equal (wt/ascii-lower k) hname)))
+           (if (not (null htok))
+             (csrf-req-scan (cdr hs) exp-orig cname hname hnlen seen-o seen-s ctok dup-c htok t ct dup-ct)
+             (csrf-req-scan (cdr hs) exp-orig cname hname hnlen seen-o seen-s ctok dup-c v dup-h ct dup-ct)))
+          ((and (fx= kn 12) (or (equal k "content-type") (equal (wt/ascii-lower k) "content-type")))
+           (if (not (null ct))
+             (csrf-req-scan (cdr hs) exp-orig cname hname hnlen seen-o seen-s ctok dup-c htok dup-h ct t)
+             (csrf-req-scan (cdr hs) exp-orig cname hname hnlen seen-o seen-s ctok dup-c htok dup-h v dup-ct)))
+          (t (csrf-req-scan (cdr hs) exp-orig cname hname hnlen seen-o seen-s ctok dup-c htok dup-h ct dup-ct))))))
 
   ;; Fail-closed CSRF middleware enforcing Origin/Sec-Fetch-Site plus double-submit HMAC token verification.
   (def (csrf-middleware !e) ((cfg CsrfCfg) (session-fn (fn (wt/WebReq) (? str) !pure))) -> (mw/PureMiddleware !e) !e
-    (lambda ((next (mw/WebHandler !e))) -> (mw/WebHandler !e)
-      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-        (cond
-          ((csrf-safe-method-p (wt/webreq-method req)) (funcall next req env))
-          ((not (csrf-origin-ok-p req (csrfcfg-expected-origin cfg)))
-           (wt/resp-text 403 "Forbidden: CSRF origin check failed"))
-          (t
-           (let ((sid (funcall session-fn req))
-                 (ctok (mw/req-cookie-get req (csrfcfg-cookie-name cfg)))
-                 (rtok (csrf-extract-req-token req (csrfcfg-header-name cfg))))
-             (if (and (not (null sid)) (not (null ctok)) (not (null rtok))
-                      (csrf-verify (csrfcfg-secret cfg) sid ctok rtok))
-               (funcall next req env)
-               (wt/resp-text 403 "Forbidden: invalid CSRF token"))))))))
+    (let* ((exp-orig (csrfcfg-expected-origin cfg))
+           (cname (csrfcfg-cookie-name cfg))
+           (hname (csrfcfg-header-name cfg))
+           (hnlen (len hname))
+           (bad-orig (or (fx= (len exp-orig) 0) (equal exp-orig "null"))))
+      (lambda ((next (mw/WebHandler !e))) -> (mw/WebHandler !e)
+        (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+          (cond
+            ((csrf-safe-method-p (wt/webreq-method req)) (funcall next req env))
+            (bad-orig (wt/resp-text 403 "Forbidden: CSRF origin check failed"))
+            (t
+             (bind ((orig-ok bool) (ctok (? str)) (htok (? str)) (has-h bool) (ct (? str)))
+                   (csrf-req-scan (wt/webreq-headers req) exp-orig cname hname hnlen nil nil nil nil nil nil nil nil)
+               (if (not orig-ok)
+                 (wt/resp-text 403 "Forbidden: CSRF origin check failed")
+                 (let* ((sid (funcall session-fn req))
+                        (rtok (cond
+                                (has-h htok)
+                                ((and (not (null ct)) (form-urlencoded-ct-p ct))
+                                 (match (wt/webreq-body req)
+                                   ((wt/ReqBytes body) (form-field-scan-unique body 0 (len body) "csrf_token" nil))
+                                   (_ nil)))
+                                (t nil))))
+                   (if (and (not (null sid)) (not (null ctok)) (not (null rtok))
+                            (csrf-verify (csrfcfg-secret cfg) sid ctok rtok))
+                     (funcall next req env)
+                     (wt/resp-text 403 "Forbidden: invalid CSRF token")))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. OAuth2 PKCE S256 Helper (RFC 7636)
