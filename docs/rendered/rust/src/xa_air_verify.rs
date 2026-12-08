@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3679,12 +3679,6 @@ pub fn xa_air_v_operands_typed_p(args: Val, ty: Val, valtbl: Val, data_map: Val)
     }
 }
 
-/// Look up a validated sibling signature supplied by the incremental compiler, not by textual AIR.
-// local
-fn xa_air_v_extern_clo_sig(name: Val, fn_map: Val) -> Val {
-    xa_sb_get_val(name, xa_sb_get_val(sym("xa-verify-extern-sigs"), fn_map))
-}
-
 /// Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
 // local
 fn xa_air_v_acr_clo_target_p(name: Val) -> Val {
@@ -3831,12 +3825,12 @@ pub fn xa_air_v_boxed_clo_target_p(args: Val, fn_map: Val) -> Val {
         None
     } else {
         let alias = string_eq_at(name, 0, "__xa_b_");
-        let fn_ = (if al_truthy(&(alias)) { None } else { xa_sb_get_val(name, fn_map) });
+        let fn_ = xa_air_v_clo_local(name, fn_map);
         if fn_.is_none() {
             if tail(args).is_none() {
                 al_or(
                     xa_air_v_acr_clo_target_p(name),
-                    || if (alias.is_none() && (!(xa_air_v_extern_clo_sig(name, fn_map)).is_none())) {
+                    || if (!(xa_air_v_clo_ext(name, fn_map)).is_none()) {
                         true
                     } else {
                         {
@@ -5282,16 +5276,64 @@ pub fn xa_air_v_check_attr_caps(attrs: Val, allowed: Val, fn_name: Val, blk_name
     }
 }
 
-/// True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
-/// and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
-pub fn xa_air_v_dyn_thunk_p(nm: Val) -> Val {
-    (
-        stringp(nm) &&
-        (
-            (nm.len() > 10) &&
-            ((&nm[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xat_dyn_")
-        )
-    )
+/// `(own . deps)` plus one op's charges (what xa-air-v-check-op-caps-eff requires of it, a module callee or closure
+/// target counted as a dependency instead of by its caps, its declared caps forgiven on the closure's caps attrs, and
+/// no (dyn Trait) thunk charged), or 'unk once a direct call leaves the module.
+pub fn xa_air_v_eff_add(acc: Val, op: Val, args: Val, attrs: Val, fn_map: Val) -> Val {
+    if al_eq(acc, sym("unk")) {
+        acc
+    } else {
+        let opstr = op.to_string();
+        let cn = xa_air_v_callee_name(args);
+        let dep = xa_air_v_eff_dep(opstr, args, fn_map);
+        let pa = xa_air_v_get_attr(attrs, "pure");
+        let am = xa_air_v_cap_minus(xa_air_v_attrs_req_mask(attrs, 0), xa_air_v_clo_decl_mask(opstr, args, fn_map));
+        let ext = if ((opstr == "h.clo.new") && (!al_truthy(&(xa_air_v_dyn_thunk_p(cn))))) {
+            xa_air_v_clo_ext(cn, fn_map)
+        } else {
+            None
+        };
+        if (dep.is_none() && al_truthy(&(xa_air_v_call_op_p(opstr))) && stringp(cn)) {
+            sym("unk")
+        } else {
+            cons(
+                ((head(acc) | xa_air_v_req_mask(xa_air_v_op_extra_cap(xa_air_op_info(op)), 0)) | ((am | xa_air_v_req_mask((if ext.is_none() { None } else { nth(2, ext) }), 0)) | if (((opstr == "call.clo") || (opstr == "tailcall.clo") || (opstr == "h.mv.call")) &&
+                        (pa.is_none() || tail(pa).is_none())) {
+                    256
+                } else {
+                    0
+                })),
+                (if dep.is_none() { tail(acc) } else { cons(dep, tail(acc)) })
+            )
+        }
+    }
+}
+
+/// `(own . deps)` charges of insts[i..n) onto `acc` (xa-air-v-eff-add).
+pub fn xa_air_v_eff_insts(insts: Val, i: Val, n: Val, fn_map: Val, acc: Val) -> Val {
+    if (al_eq(acc, sym("unk")) || (i >= n)) {
+        acc
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        xa_air_v_eff_insts(insts, al_wrap((i + 1)), n, fn_map, xa_air_v_eff_add(acc, xa_air_inst_op(ins), xa_air_inst_args(ins), xa_air_inst_attrs(ins), fn_map))
+    }
+}
+
+/// `(own . deps)` charges of the instructions and terminators of blocks[b..) onto `acc`, or 'unk.
+pub fn xa_air_v_eff_blks(blocks: Val, b: Val, nb: Val, fn_map: Val, acc: Val) -> Val {
+    if (al_eq(acc, sym("unk")) || (b >= nb)) {
+        acc
+    } else {
+        let blk = xa_air_v_blk_at(blocks, b);
+        let insts = xa_air_blk_insts(blk);
+        let a1 = xa_air_v_eff_insts(insts, 0, xa_air_v_ninsts(insts), fn_map, acc);
+        let tm = xa_air_blk_term(blk);
+        xa_air_v_eff_blks(blocks, al_wrap((b + 1)), nb, fn_map, if tm.is_none() {
+            a1
+        } else {
+            xa_air_v_eff_add(a1, xa_air_term_op(tm), xa_air_term_args(tm), xa_air_term_attrs(tm), fn_map)
+        })
+    }
 }
 
 /// Checks privilege/capability constraints for one op or terminator and accumulates its effect bitmask.
@@ -5328,7 +5370,7 @@ pub fn xa_air_v_check_op_caps_eff(op: Val, args: Val, attrs: Val, src: Val, priv
     } else {
         {
             let ea = xa_air_v_check_cap_allowed(extra_cap, fn_caps, fn_name, blk_name, src, opstr, e0);
-            let cr = xa_air_v_check_attr_caps(attrs, fn_caps, fn_name, blk_name, src, opstr, ea, None);
+            let cr = xa_air_v_check_attr_caps(attrs, xa_air_v_attr_allowed(opstr, args, fn_caps, fn_map), fn_name, blk_name, src, opstr, ea, None);
             let has_cap = head(cr);
             let eb = tail(cr);
             let ec = if ((opstr == "l.sys") && has_cap.is_none()) {
@@ -5351,14 +5393,10 @@ pub fn xa_air_v_check_op_caps_eff(op: Val, args: Val, attrs: Val, src: Val, priv
                 }
             } else if (opstr == "h.clo.new") {
                 let cname = xa_air_v_callee_name(args);
-                let local = (if al_truthy(&(cname)) { xa_sb_get_val(cname, fn_map) } else { None });
-                let ext = if (al_truthy(&(cname)) && local.is_none()) {
-                    xa_air_v_extern_clo_sig(cname, fn_map)
-                } else {
-                    None
-                };
+                let local = xa_air_v_clo_local(cname, fn_map);
+                let ext = xa_air_v_clo_ext(cname, fn_map);
                 if ((al_truthy(&(local)) || al_truthy(&(ext))) && (!al_truthy(&(xa_air_v_dyn_thunk_p(cname))))) {
-                    xa_air_v_check_cap_allowed((if al_truthy(&(local)) { xa_air_fn_caps(local) } else { nth(2, ext) }), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), ec)
+                    xa_air_v_check_cap_allowed((if al_truthy(&(local)) { xa_air_v_fn_eff_caps(cname, local, fn_map) } else { nth(2, ext) }), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), ec)
                 } else {
                     ec
                 }
@@ -5390,7 +5428,7 @@ pub fn xa_air_v_check_op_caps_eff(op: Val, args: Val, attrs: Val, src: Val, priv
             let e2 = if al_truthy(&(priv_p)) {
                 e1
             } else {
-                xa_air_v_check_cap_allowed(xa_air_fn_caps(callee), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), e1)
+                xa_air_v_check_cap_allowed(xa_air_v_fn_eff_caps(cname, callee, fn_map), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), e1)
             };
             cons(u2, e2)
         }
@@ -5824,11 +5862,12 @@ pub fn xa_air_verify_mod_ext_opts(mod_: Val, allow_priv_p: Val, ext_sigs: Val) -
     let data_map = head(dm_res);
     let e0 = tail(dm_res);
     let fm_res = xa_air_v_build_fn_map(funcs, HashMap::new(), e0);
-    let fn_map = if al_truthy(&(ext_sigs)) {
+    let fn_map0 = if al_truthy(&(ext_sigs)) {
         map_put(head(fm_res), sym("xa-verify-extern-sigs"), ext_sigs)
     } else {
         head(fm_res)
     };
+    let fn_map = xa_air_v_attach_eff_caps(funcs, fn_map0, mod_priv_p);
     let e1 = tail(fm_res);
     let e1b = xa_air_v_check_all_entry_aliases(funcs, fn_map, HashMap::new(), e1);
     let e2 = xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p, e1b);
