@@ -1,0 +1,243 @@
+;;; audio_rt.graph -- typed immutable DSP graph and Wave 1 core node specifications
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 4.1 and 9). Pure.
+;;; Covers all nine Wave 1 core nodes: gain, mix, constant-power pan, DC blocker, one-pole smoother, TDF-II
+;;; biquad cascade, closed-form topology-preserving state-variable filter (scalar or f32x4 lane-packed),
+;;; integer delay line, and linear-interpolated fractional delay line. Validates parameter/bank references,
+;;; port arities, unique C-identifier node names, and topological acyclicity (zero-delay cycles rejected;
+;;; feedback delay lines express their 1+ sample recurrence explicitly inside NDelayInt/NDelayFrac).
+(module audio_rt.graph
+  (export
+    GPort GIn GNodePort
+    SvfMode SvfLP SvfBP SvfHP
+    NodeKind NGain NMix NPan NDcBlock NSmooth NBiquad NSvf NDelayInt NDelayFrac
+    node-kind-ins node-kind-outs
+    GParam make-gparam gparam-id gparam-name gparam-lo gparam-hi gparam-def gparam-stab-limit
+    GBank make-gbank gbank-id gbank-name gbank-sections gbank-partial-p gbank-mag-bound gbank-margin gbank-defaults
+    GNode make-gnode gnode-id gnode-name gnode-kind gnode-inputs
+    Graph make-graph graph-name graph-max-frames graph-chans-in graph-chans-out graph-rates graph-ring-log2
+    graph-budget-e graph-group-g graph-fused graph-ceiling graph-params graph-banks graph-nodes graph-outputs
+    topo-order graph-violations)
+
+  (import audio_rt.f32_exact :as fe)
+
+  ;; Connection endpoint in a DSP graph: kernel audio input channel `ch` or output `port` of node `id`.
+  (data GPort (GIn (ch i64)) (GNodePort (id i64) (port i64)))
+
+  ;; Output tap of a closed-form topology-preserving state-variable filter.
+  (data SvfMode (SvfLP) (SvfBP) (SvfHP))
+
+  ;; The nine Wave 1 core DSP node kinds (section 9).
+  ;; - `NGain chans param-id`: applies `param[param-id]` to `chans` audio inputs.
+  ;; - `NMix n-buses chans`: sums `n-buses` buses of `chans` channels each (`n-buses * chans` ins -> `chans` outs).
+  ;; - `NPan param-id`: constant-power stereo pan (`1` in -> `2` outs, `param` in `[-1, 1]`).
+  ;; - `NDcBlock chans pole-param`: per-channel DC blocker `y[n] = x[n] - x[n-1] + r * y[n-1]`.
+  ;; - `NSmooth param-id coeff`: one-pole parameter smoother (`0` audio ins -> `1` out, `0 < coeff <= 1`).
+  ;; - `NBiquad chans sections bank-id`: `chans`-channel cascade of `sections` TDF-II biquads driven by `bank-id`.
+  ;; - `NSvf n-filters g-param k-param mode scales`: `1` in -> `1` out summing `n-filters` parallel TPT SVFs
+  ;;   (lane-packed into `f32x4` when `n-filters` is a multiple of 4; `scales` gives per-filter `g` multipliers).
+  ;; - `NDelayInt chans cap delay-param fb-param`: integer delay line (power-of-two `cap >= 2`) with feedback.
+  ;; - `NDelayFrac chans cap delay-param fb-param`: linear-interpolated fractional delay (`cap >= 4`) with feedback.
+  (data NodeKind
+    (NGain (chans i64) (param-id i64))
+    (NMix (n-buses i64) (chans i64))
+    (NPan (param-id i64))
+    (NDcBlock (chans i64) (pole-param i64))
+    (NSmooth (param-id i64) (coeff f64))
+    (NBiquad (chans i64) (sections i64) (bank-id i64))
+    (NSvf (n-filters i64) (g-param i64) (k-param i64) (mode SvfMode) (scales (list f64)))
+    (NDelayInt (chans i64) (cap i64) (delay-param i64) (fb-param i64))
+    (NDelayFrac (chans i64) (cap i64) (delay-param i64) (fb-param i64)))
+
+  ;; Number of audio input ports of a node kind.
+  (def node-kind-ins ((nk NodeKind)) -> i64
+    (match nk
+      ((NGain c _) c) ((NMix nb c) (fx* nb c)) ((NPan _) 1) ((NDcBlock c _) c) ((NSmooth _ _) 0)
+      ((NBiquad c _ _) c) ((NSvf _ _ _ _ _) 1) ((NDelayInt c _ _ _) c) ((NDelayFrac c _ _ _) c)))
+
+  ;; Number of audio output ports of a node kind.
+  (def node-kind-outs ((nk NodeKind)) -> i64
+    (match nk
+      ((NGain c _) c) ((NMix _ c) c) ((NPan _) 2) ((NDcBlock c _) c) ((NSmooth _ _) 1)
+      ((NBiquad c _ _) c) ((NSvf _ _ _ _ _) 1) ((NDelayInt c _ _ _) c) ((NDelayFrac c _ _ _) c)))
+
+  ;; Scalar parameter declaration of a graph (stored as f32).
+  (struct GParam (id i64) (name str) (lo f64) (hi f64) (def f64) (stab-limit f64))
+
+  ;; Biquad coefficient-bank declaration of a graph (`5 * sections` logical coefficients).
+  (struct GBank (id i64) (name str) (sections i64) (partial-p bool) (mag-bound f64) (margin f64)
+    (defaults (list f64)))
+
+  ;; One DSP node in a graph.
+  (struct GNode (id i64) (name str) (kind NodeKind) (inputs (list GPort)))
+
+  ;; Complete immutable DSP graph ready for lowering by audio_rt.lower.
+  (struct Graph (name str) (max-frames i64) (chans-in i64) (chans-out i64) (rates (list i64)) (ring-log2 i64)
+    (budget-e i64) (group-g i64) (fused bool) (ceiling i64) (params (list GParam)) (banks (list GBank))
+    (nodes (list GNode)) (outputs (list GPort)))
+
+  ;; True when `s` is a valid C identifier (letter or `_`, then letters, digits, `_`).
+  (def- c-ident-p ((s str)) -> bool (and (fx> (len s) 0) (c-ident-at s 0)))
+
+  ;; Check identifier bytes from index `i`.
+  (def- c-ident-at ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)
+                 (and (fx> i 0) (fx>= b 48) (fx<= b 57)))
+             (c-ident-at s (fx+ i 1))))))
+
+  ;; True when `n` is a power of two.
+  (def- pow2-p ((n i64)) -> bool (and (fx> n 0) (fx= (fxand n (fx- n 1)) 0)))
+
+  ;; True when `x` is finite.
+  (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; True when `x <= y`.
+  (def- f64<= ((x f64) (y f64)) -> bool (or (f64< x y) (f64= x y)))
+
+  ;; True when every value in `xs` is finite and positive (and exact/representable in f32).
+  (def- scales-ok-p ((xs (list f64))) -> bool
+    (if (null xs) t
+      (let ((r (fe/f32-round (car xs))))
+        (and (finite-p r) (f64< 0.0 r) (scales-ok-p (cdr xs))))))
+
+  ;; Lookup a GNode by id, or nil.
+  (def- find-node ((ns (list GNode)) (id i64)) -> (? GNode)
+    (cond ((null ns) nil) ((fx= (gnode-id (car ns)) id) (car ns)) (t (find-node (cdr ns) id))))
+
+  ;; Check whether a GPort references a valid kernel input or node output.
+  (def- port-ok-p ((g Graph) (p GPort)) -> bool
+    (match p
+      ((GIn ch) (and (fx>= ch 0) (fx< ch (graph-chans-in g))))
+      ((GNodePort nid pt)
+       (if-some (nd (find-node (graph-nodes g) nid))
+         (and (fx>= pt 0) (fx< pt (node-kind-outs (gnode-kind nd))))
+         nil))))
+
+  ;; True when all ports in `ps` are valid.
+  (def- all-ports-ok ((g Graph) (ps (list GPort))) -> bool
+    (or (null ps) (and (port-ok-p g (car ps)) (all-ports-ok g (cdr ps)))))
+
+  ;; True when parameter id `pid` exists in `g`.
+  (def- param-ok-p ((g Graph) (pid i64)) -> bool (and (fx>= pid 0) (fx< pid (len (graph-params g)))))
+
+  ;; True when bank id `bid` exists in `g` with `sections` sections.
+  (def- bank-ok-p ((g Graph) (bid i64) (sections i64)) -> bool
+    (and (fx>= bid 0) (fx< bid (len (graph-banks g)))
+         (fx= (gbank-sections (nth bid (graph-banks g))) sections)))
+
+  ;; Validate one NodeKind's own parameters.
+  (def- kind-error ((g Graph) (nk NodeKind)) -> str
+    (match nk
+      ((NGain c pid) (cond ((or (fx<= c 0) (fx> c 16)) "NGain chans must be 1..16")
+                           ((not (param-ok-p g pid)) "NGain invalid param id") (t "")))
+      ((NMix nb c) (if (and (fx>= nb 2) (fx<= nb 16) (fx>= c 1) (fx<= c 16)) "" "NMix needs 2..16 buses, 1..16 chans"))
+      ((NPan pid) (if (param-ok-p g pid) "" "NPan invalid param id"))
+      ((NDcBlock c pid) (cond ((or (fx<= c 0) (fx> c 16)) "NDcBlock chans must be 1..16")
+                              ((not (param-ok-p g pid)) "NDcBlock invalid pole param") (t "")))
+      ((NSmooth pid co)
+       (let ((rc (fe/f32-round co)))
+         (cond ((not (param-ok-p g pid)) "NSmooth invalid param id")
+               ((not (and (finite-p rc) (f64< 0.0 rc) (f64<= rc 1.0))) "NSmooth coeff must be in (0, 1]")
+               (t ""))))
+      ((NBiquad c secs bid)
+       (cond ((or (fx<= c 0) (fx> c 8)) "NBiquad chans must be 1..8")
+             ((or (fx<= secs 0) (fx> secs 32)) "NBiquad sections must be 1..32")
+             ((not (bank-ok-p g bid secs)) "NBiquad bank id missing or section count mismatch")
+             (t "")))
+      ((NSvf nf gp kp _ scs)
+       (cond ((or (fx<= nf 0) (fx> nf 64) (and (fx> nf 1) (not (fx= (fxmod nf 4) 0))))
+              "NSvf n-filters must be 1 or a positive multiple of 4 up to 64")
+             ((or (not (param-ok-p g gp)) (not (param-ok-p g kp))) "NSvf invalid g or k param")
+             ((not (and (fx= (len scs) nf) (scales-ok-p scs))) "NSvf scales must have n-filters positive finite entries")
+             (t "")))
+      ((NDelayInt c cap dp fp)
+       (cond ((or (fx<= c 0) (fx> c 8)) "NDelayInt chans must be 1..8")
+             ((or (not (pow2-p cap)) (fx< cap 2) (fx> cap 65536)) "NDelayInt cap must be power of two in 2..65536")
+             ((or (not (param-ok-p g dp)) (not (param-ok-p g fp))) "NDelayInt invalid delay or feedback param")
+             (t "")))
+      ((NDelayFrac c cap dp fp)
+       (cond ((or (fx<= c 0) (fx> c 8)) "NDelayFrac chans must be 1..8")
+             ((or (not (pow2-p cap)) (fx< cap 4) (fx> cap 65536)) "NDelayFrac cap must be power of two in 4..65536")
+             ((or (not (param-ok-p g dp)) (not (param-ok-p g fp))) "NDelayFrac invalid delay or feedback param")
+             (t "")))))
+
+  ;; Validate sequential parameter ids.
+  (def- gparam-violations ((ps (list GParam)) (idx i64)) -> (list str)
+    (if (null ps) nil
+      (let ((pr (car ps)))
+        (append (if (and (fx= (gparam-id pr) idx) (c-ident-p (gparam-name pr))) nil
+                  (list (cat "graph param '" (gparam-name pr) "': invalid name or non-sequential id")))
+                (gparam-violations (cdr ps) (fx+ idx 1))))))
+
+  ;; Validate sequential bank ids and unique usage.
+  (def- gbank-violations ((bs (list GBank)) (idx i64)) -> (list str)
+    (if (null bs) nil
+      (let ((b (car bs)))
+        (append (if (and (fx= (gbank-id b) idx) (c-ident-p (gbank-name b)) (fx> (gbank-sections b) 0)) nil
+                  (list (cat "graph bank '" (gbank-name b) "': invalid name, id, or sections")))
+                (gbank-violations (cdr bs) (fx+ idx 1))))))
+
+  ;; Validate nodes: sequential ids, unique C-identifier names (not "_sched"), valid kinds and ports, unique bank use.
+  (def- gnode-violations ((g Graph) (ns (list GNode)) (idx i64) (names (list str)) (banks (list i64))) -> (list str)
+    (if (null ns) nil
+      (let* ((nd (car ns)) (nm (gnode-name nd)) (nk (gnode-kind nd))
+             (ke (kind-error g nk))
+             (bid (match nk ((NBiquad _ _ b) b) (_ -1)))
+             (v (cond
+                  ((not (fx= (gnode-id nd) idx)) (cat "node '" nm "': non-sequential id"))
+                  ((or (not (c-ident-p nm)) (equal nm "_sched") (not (null (member nm names))))
+                   (cat "node '" nm "': invalid, reserved, or duplicate name"))
+                  ((not (equal ke "")) (cat "node '" nm "': " ke))
+                  ((and (fx>= bid 0) (not (null (member bid banks))))
+                   (cat "node '" nm "': bank " (str bid) " is already owned by another biquad node"))
+                  ((not (fx= (len (gnode-inputs nd)) (node-kind-ins nk)))
+                   (cat "node '" nm "': input count mismatch"))
+                  ((not (all-ports-ok g (gnode-inputs nd)))
+                   (cat "node '" nm "': invalid input port"))
+                  (t ""))))
+        (append (if (equal v "") nil (list v))
+                (gnode-violations g (cdr ns) (fx+ idx 1) (cons nm names) (if (fx>= bid 0) (cons bid banks) banks))))))
+
+  ;; Upstream node ids referenced by `ps`.
+  (def- port-deps ((ps (list GPort)) (acc (list i64))) -> (list i64)
+    (if (null ps) acc
+      (match (car ps)
+        ((GIn _) (port-deps (cdr ps) acc))
+        ((GNodePort nid _) (port-deps (cdr ps) (if (null (member nid acc)) (cons nid acc) acc))))))
+
+  ;; True when every node id in `deps` is already in `placed`.
+  (def- deps-ready-p ((deps (list i64)) (placed (list i64))) -> bool
+    (or (null deps) (and (not (null (member (car deps) placed))) (deps-ready-p (cdr deps) placed))))
+
+  ;; Pick the first unplaced node whose dependencies are all in `placed`, or -1.
+  (def- pick-ready ((ns (list GNode)) (placed (list i64))) -> i64
+    (if (null ns) -1
+      (let ((nd (car ns)))
+        (if (and (null (member (gnode-id nd) placed)) (deps-ready-p (port-deps (gnode-inputs nd) nil) placed))
+          (gnode-id nd)
+          (pick-ready (cdr ns) placed)))))
+
+  ;; Topological ordering of graph node ids (`nil` when empty, or `nil` on cycle; caller checks length == len nodes).
+  (def topo-order ((g Graph)) -> (list i64) (topo-loop (graph-nodes g) (len (graph-nodes g)) nil))
+
+  ;; Repeatedly append ready nodes to `placed` (in reverse order, then reverse).
+  (def- topo-loop ((ns (list GNode)) (rem i64) (placed (list i64))) -> (list i64)
+    (if (fx<= rem 0) (reverse placed)
+      (let ((nxt (pick-ready ns placed)))
+        (if (fx< nxt 0) nil (topo-loop ns (fx- rem 1) (cons nxt placed))))))
+
+  ;; All validation violations of a Graph (empty when valid and acyclic).
+  (def graph-violations ((g Graph)) -> (list str)
+    (let* ((pvs (gparam-violations (graph-params g) 0))
+           (bvs (gbank-violations (graph-banks g) 0))
+           (nvs (gnode-violations g (graph-nodes g) 0 nil nil))
+           (ovs (cond ((not (fx= (len (graph-outputs g)) (graph-chans-out g)))
+                       (list "graph outputs length must equal channels_out"))
+                      ((not (all-ports-ok g (graph-outputs g)))
+                       (list "graph outputs contain an invalid port"))
+                      (t nil)))
+           (cyc (if (and (null nvs) (not (fx= (len (topo-order g)) (len (graph-nodes g)))))
+                  (list "graph contains an illegal zero-delay cycle")
+                  nil)))
+      (append pvs (append bvs (append nvs (append ovs cyc)))))))

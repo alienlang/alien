@@ -1,0 +1,218 @@
+;;; tests/audio_rt/lower_test.aln -- pure tests of audio_rt.graph, audio_rt.lower, audio_rt.kernels_w1, and
+;;; audio_rt.cert_emit (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 4.1, 6.4, and 9).
+;;; Pure (--caps none --strict-types); prints 0 on pass.
+;;; Covers:
+;;;   1. Graph validation accepts all 9 core nodes and rejects zero-delay cycles, shared biquad banks, invalid
+;;;      ports/arities/names/capacities/SVF widths/smoother coefficients.
+;;;   2. Lowering & audio_rt.sched semantics for all 9 Wave 1 core nodes (NGain, NMix, NPan, NDcBlock, NSmooth,
+;;;      NBiquad, NSvf scalar LP/BP/HP + W2 16-wide f32x4 SIMD bank, NDelayInt, NDelayFrac) in fused & unfused
+;;;      profiles, plus finite recovery after +Inf/NaN impulses.
+;;;   3. Offline parity of W1 (`adsp_w1_biquad8`) against `lib/dsp_filter.aln`'s f64 TDF-II cascade (`dsp-sos-filter`).
+;;;   4. Per-kernel Lean certificate generation (`audio_rt.cert_emit`) source-rule cleanliness and rejection of
+;;;      invalid programs.
+
+(import result :as res)
+(import dsp_filter :as df)
+(import audio_rt.ir :as ir)
+(import audio_rt.f32_exact :as fe)
+(import audio_rt.sched :as sc)
+(import audio_rt.graph :as gr)
+(import audio_rt.lower :as lw)
+(import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.cert :as cert)
+(import audio_rt.cert_emit :as ce)
+
+;; True when |a - b| <= tol and both are finite.
+(def- near ((a f64) (b f64) (tol f64)) -> bool
+  (and (f64= (f64- a a) 0.0) (f64= (f64- b b) 0.0) (f64< (fe/f-abs (f64- a b)) tol)))
+
+;; True when every value in `xs` is finite.
+(def- all-finite ((xs (list f64))) -> bool
+  (or (null xs) (and (f64= (f64- (car xs) (car xs)) 0.0) (all-finite (cdr xs)))))
+
+;; Build a simple 1-node test graph with given node kind, params, banks, and channel counts.
+(def- single-node-graph ((nm str) (ci i64) (co i64) (fused bool) (ps (list gr/GParam)) (bs (list gr/GBank))
+                         (nk gr/NodeKind) (ins (list gr/GPort)) (outs (list gr/GPort))) -> gr/Graph
+  (gr/make-graph nm 64 ci co (list 48000) 4 8 8 fused 65536 ps bs (list (gr/make-gnode 0 "nd0" nk ins)) outs))
+
+;; Group 1: graph validation accepts all 4 Wave 1 graphs and rejects malformed graphs (cycles, bad params/banks/ports).
+(def- t-graph-validation () -> bool
+  (let* ((g-gm (kw1/w1-gain-mix-graph t))
+         (g-bq (kw1/w1-biquad8-graph t))
+         (g-sv (kw1/w2-svf16-graph t))
+         (g-dl (kw1/w1-delay-graph t))
+         ;; 2-node zero-delay cycle: n0 -> n1 -> n0.
+         (g-cyc (gr/make-graph "cyc" 64 1 1 (list 48000) 4 8 4 nil 16384
+                  (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0)) nil
+                  (list (gr/make-gnode 0 "a" (gr/NGain 1 0) (list (gr/GNodePort 1 0)))
+                        (gr/make-gnode 1 "b" (gr/NGain 1 0) (list (gr/GNodePort 0 0))))
+                  (list (gr/GNodePort 1 0))))
+         ;; Two biquads sharing bank 0.
+         (lp (list 0.1 0.2 0.1 -1.0 0.4))
+         (g-shbk (gr/make-graph "shbk" 64 1 1 (list 48000) 4 8 8 nil 32768 nil
+                   (list (gr/make-gbank 0 "b0" 1 t 100.0 0.001 lp))
+                   (list (gr/make-gnode 0 "f0" (gr/NBiquad 1 1 0) (list (gr/GIn 0)))
+                         (gr/make-gnode 1 "f1" (gr/NBiquad 1 1 0) (list (gr/GNodePort 0 0))))
+                   (list (gr/GNodePort 1 0))))
+         ;; Invalid SVF width (3 is neither 1 nor multiple of 4).
+         (g-sv3 (single-node-graph "sv3" 1 1 nil
+                  (list (gr/make-gparam 0 "g" 0.01 1.0 0.1 0.0) (gr/make-gparam 1 "k" 0.1 2.0 1.0 0.0)) nil
+                  (gr/NSvf 3 0 1 (gr/SvfLP) (list 1.0 1.0 1.0)) (list (gr/GIn 0)) (list (gr/GNodePort 0 0))))
+         ;; Invalid delay capacity (non-power-of-two).
+         (g-dl6 (single-node-graph "dl6" 1 1 nil
+                  (list (gr/make-gparam 0 "d" 1.0 4.0 2.0 0.0) (gr/make-gparam 1 "fb" -0.5 0.5 0.0 1.0)) nil
+                  (gr/NDelayInt 1 6 0 1) (list (gr/GIn 0)) (list (gr/GNodePort 0 0))))
+         ;; Invalid smoother coeff 0.0.
+         (g-sm0 (single-node-graph "sm0" 0 1 nil (list (gr/make-gparam 0 "p" 0.0 1.0 0.5 0.0)) nil
+                  (gr/NSmooth 0 0.0) nil (list (gr/GNodePort 0 0))))
+         ;; Reserved node name "_sched".
+         (g-res (gr/make-graph "res" 64 1 1 (list 48000) 4 8 4 nil 16384
+                  (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0)) nil
+                  (list (gr/make-gnode 0 "_sched" (gr/NGain 1 0) (list (gr/GIn 0))))
+                  (list (gr/GNodePort 0 0)))))
+    (and (null (gr/graph-violations g-gm))
+         (null (gr/graph-violations g-bq))
+         (null (gr/graph-violations g-sv))
+         (null (gr/graph-violations g-dl))
+         (not (null (gr/graph-violations g-cyc)))
+         (match (lw/lower-graph g-cyc) ((res/Err _) t) (_ nil))
+         (not (null (gr/graph-violations g-shbk)))
+         (not (null (gr/graph-violations g-sv3)))
+         (not (null (gr/graph-violations g-dl6)))
+         (not (null (gr/graph-violations g-sm0)))
+         (not (null (gr/graph-violations g-res))))))
+
+;; Unwrap lowered program for test fixtures.
+(def- lower-ok ((g gr/Graph)) -> sc/Program
+  (match (lw/lower-graph g) ((res/Ok p) p) ((res/Err m) (error m))))
+
+;; Group 2: all 9 core nodes lower cleanly (fused & unfused) and obey their mathematical DSP identities.
+(def- t-core-nodes () -> bool
+  (let* (;; Pan: p=0 -> L=R=sqrt(0.5), p=-1 -> (1,0), p=1 -> (0,1).
+         (p-pan (lower-ok (single-node-graph "t_pan" 1 2 t (list (gr/make-gparam 0 "pan" -1.0 1.0 0.0 0.0)) nil
+                            (gr/NPan 0) (list (gr/GIn 0)) (list (gr/GNodePort 0 0) (gr/GNodePort 0 1)))))
+         (st-p0 (cdr (sc/sched-init p-pan (sc/sched-empty p-pan) 48000)))
+         (r-pc (sc/sched-process p-pan st-p0 (list (list 1.0)) 1))
+         (st-pl (cdr (sc/sched-param-set p-pan st-p0 0 -1.0)))
+         (r-pl (sc/sched-process p-pan st-pl (list (list 1.0)) 1))
+         (st-pr (cdr (sc/sched-param-set p-pan st-p0 0 1.0)))
+         (r-pr (sc/sched-process p-pan st-pr (list (list 1.0)) 1))
+         ;; DC blocker: constant 1.0 decays (y[3] < y[0]); recovers cleanly after +Inf.
+         (p-dc (lower-ok (single-node-graph "t_dc" 1 1 t (list (gr/make-gparam 0 "r" 0.0 0.999 0.95 1.0)) nil
+                           (gr/NDcBlock 1 0) (list (gr/GIn 0)) (list (gr/GNodePort 0 0)))))
+         (st-dc (cdr (sc/sched-init p-dc (sc/sched-empty p-dc) 48000)))
+         (dc-o (car (sc/schedout-outs (sc/sched-process p-dc st-dc (list (list 1.0 1.0 1.0 1.0)) 4))))
+         (dc-f (car (sc/schedout-outs (sc/sched-process p-dc st-dc (list (list (f64/ 1.0 0.0) 0.0 0.0 0.0)) 4))))
+         ;; One-pole smoother: coeff=0.5 targeting 1.0 produces 0.5, 0.75, 0.875, 0.9375!
+         (p-sm (lower-ok (single-node-graph "t_sm" 0 1 nil (list (gr/make-gparam 0 "v" 0.0 2.0 1.0 0.0)) nil
+                           (gr/NSmooth 0 0.5) nil (list (gr/GNodePort 0 0)))))
+         (st-sm (cdr (sc/sched-init p-sm (sc/sched-empty p-sm) 48000)))
+         (sm-o (car (sc/schedout-outs (sc/sched-process p-sm st-sm nil 4))))
+         ;; Integer delay: cap=8, d=3, fb=0 -> impulse at frame 0 emerges at frame 3!
+         (p-di (lower-ok (single-node-graph "t_di" 1 1 t
+                           (list (gr/make-gparam 0 "d" 1.0 7.0 3.0 0.0) (gr/make-gparam 1 "fb" -0.9 0.9 0.0 1.0)) nil
+                           (gr/NDelayInt 1 8 0 1) (list (gr/GIn 0)) (list (gr/GNodePort 0 0)))))
+         (st-di (cdr (sc/sched-init p-di (sc/sched-empty p-di) 48000)))
+         (di-o (car (sc/schedout-outs (sc/sched-process p-di st-di (list (list 1.0 0.0 0.0 0.0 0.0)) 5))))
+         ;; Fractional delay: cap=8, d=2.5, fb=0 -> impulse at frame 0 produces 0.5 at frames 2 and 3!
+         (p-df (lower-ok (single-node-graph "t_df" 1 1 t
+                           (list (gr/make-gparam 0 "d" 1.0 6.0 2.5 0.0) (gr/make-gparam 1 "fb" -0.9 0.9 0.0 1.0)) nil
+                           (gr/NDelayFrac 1 8 0 1) (list (gr/GIn 0)) (list (gr/GNodePort 0 0)))))
+         (st-df (cdr (sc/sched-init p-df (sc/sched-empty p-df) 48000)))
+         (df-o (car (sc/schedout-outs (sc/sched-process p-df st-df (list (list 1.0 0.0 0.0 0.0 0.0)) 5))))
+         ;; Scalar SVF identity: LP + k*BP + HP == input!
+         (sp (list (gr/make-gparam 0 "g" 0.01 1.0 0.25 0.0) (gr/make-gparam 1 "k" 0.1 2.0 1.25 0.0)))
+         (p-lp (lower-ok (single-node-graph "sv_lp" 1 1 t sp nil (gr/NSvf 1 0 1 (gr/SvfLP) (list 1.0)) (list (gr/GIn 0)) (list (gr/GNodePort 0 0)))))
+         (p-bp (lower-ok (single-node-graph "sv_bp" 1 1 t sp nil (gr/NSvf 1 0 1 (gr/SvfBP) (list 1.0)) (list (gr/GIn 0)) (list (gr/GNodePort 0 0)))))
+         (p-hp (lower-ok (single-node-graph "sv_hp" 1 1 t sp nil (gr/NSvf 1 0 1 (gr/SvfHP) (list 1.0)) (list (gr/GIn 0)) (list (gr/GNodePort 0 0)))))
+         (sinp (list 1.0 -0.5 0.25 0.75))
+         (lp-o (car (sc/schedout-outs (sc/sched-process p-lp (cdr (sc/sched-init p-lp (sc/sched-empty p-lp) 48000)) (list sinp) 4))))
+         (bp-o (car (sc/schedout-outs (sc/sched-process p-bp (cdr (sc/sched-init p-bp (sc/sched-empty p-bp) 48000)) (list sinp) 4))))
+         (hp-o (car (sc/schedout-outs (sc/sched-process p-hp (cdr (sc/sched-init p-hp (sc/sched-empty p-hp) 48000)) (list sinp) 4))))
+         ;; W2 16-SVF SIMD bank recovers cleanly after +Inf/NaN!
+         (p-w2 (kw1/w2-svf16 t))
+         (w2-f (car (sc/schedout-outs (sc/sched-process p-w2 (cdr (sc/sched-init p-w2 (sc/sched-empty p-w2) 48000))
+                                        (list (list (f64/ 1.0 0.0) (f64/ 0.0 0.0) 0.5 0.25 0.0 0.0)) 6)))))
+    (and (near (car (nth 0 (sc/schedout-outs r-pc))) 0.70710678 1.0e-5)
+         (near (car (nth 1 (sc/schedout-outs r-pc))) 0.70710678 1.0e-5)
+         (near (car (nth 0 (sc/schedout-outs r-pl))) 1.0 1.0e-6)
+         (near (car (nth 1 (sc/schedout-outs r-pl))) 0.0 1.0e-6)
+         (near (car (nth 0 (sc/schedout-outs r-pr))) 0.0 1.0e-6)
+         (near (car (nth 1 (sc/schedout-outs r-pr))) 1.0 1.0e-6)
+         (f64< (nth 3 dc-o) (nth 0 dc-o))
+         (all-finite (cdr dc-f))
+         (near (nth 0 sm-o) 0.5 1.0e-6) (near (nth 1 sm-o) 0.75 1.0e-6)
+         (near (nth 2 sm-o) 0.875 1.0e-6) (near (nth 3 sm-o) 0.9375 1.0e-6)
+         (near (nth 2 di-o) 0.0 1.0e-6) (near (nth 3 di-o) 1.0 1.0e-6) (near (nth 4 di-o) 0.0 1.0e-6)
+         (near (nth 1 df-o) 0.0 1.0e-6) (near (nth 2 df-o) 0.5 1.0e-6) (near (nth 3 df-o) 0.5 1.0e-6) (near (nth 4 df-o) 0.0 1.0e-6)
+         ;; LP + 1.25 * BP + HP == input at frame 3!
+         (near (f64+ (nth 3 lp-o) (f64+ (f64* 1.25 (nth 3 bp-o)) (nth 3 hp-o))) (nth 3 sinp) 1.0e-5)
+         (all-finite (cdr (cdr w2-f))))))
+
+;; Build a deterministic 32-sample test signal.
+(def- make-sig ((i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (let ((v (fe/f32-round (if (fx= (fxmod i 4) 0) 0.8 (if (fx= (fxmod i 4) 1) -0.3 (if (fx= (fxmod i 4) 2) 0.5 -0.6))))))
+      (make-sig (fx+ i 1) n (cons v acc)))))
+
+;; Convert a list of f64 into an `f64-vec`.
+(def- list-to-f64v ((xs (list f64)) (v !f64-vec) (i i64)) -> f64-vec
+  (if (null xs) v (list-to-f64v (cdr xs) (f64-vec-set v i (car xs)) (fx+ i 1))))
+
+;; Extract 40 logical coefficients [b0, b1, b2, a1, a2] x 8 from a `df/Sos` (whose rows are [b0, b1, b2, 1, a1, a2]).
+(def- sos-to-bank40 ((c f64-vec) (s i64) (acc (list f64))) -> (list f64)
+  (if (fx>= s 8) acc
+    (let ((o (fx* s 6)))
+      (sos-to-bank40 c (fx+ s 1)
+        (append acc (list (f64-vec-ref c o) (f64-vec-ref c (fx+ o 1)) (f64-vec-ref c (fx+ o 2))
+                          (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 5))))))))
+
+;; Max absolute difference between `xs` (list) and `v` (`f64-vec`).
+(def- max-diff ((xs (list f64)) (v f64-vec) (i i64) (acc f64)) -> f64
+  (if (null xs) acc
+    (let ((d (fe/f-abs (f64- (car xs) (f64-vec-ref v i)))))
+      (max-diff (cdr xs) v (fx+ i 1) (if (f64< acc d) d acc)))))
+
+;; Group 3: offline parity of W1 (`adsp_w1_biquad8`) against `lib/dsp_filter.aln`'s Butterworth SOS cascade!
+(def- t-biquad-dsp-parity () -> bool
+  (match (df/dsp-butter-sos 16 2000.0 48000.0 'lowpass)
+    ((res/Err _) nil)
+    ((res/Ok sos)
+     (let* ((sig (make-sig 0 32 nil))
+            (sigv (list-to-f64v sig (f64-vec-make 32 0.0) 0))
+            (coeffs40 (sos-to-bank40 (df/sos-coefs sos) 0 nil))
+            (pw1 (kw1/w1-biquad8 t))
+            (st0 (cdr (sc/sched-init pw1 (sc/sched-empty pw1) 48000)))
+            (bk-r (sc/sched-bank-set pw1 st0 0 coeffs40))
+            (out-r (sc/sched-process pw1 (cdr bk-r) (list sig sig) 32))
+            (out0 (nth 0 (sc/schedout-outs out-r)))
+            ;; Recovery test: inject +Inf then 16 zeros -> all post-fault samples stay finite!
+            (f-r (sc/sched-process pw1 (cdr bk-r) (list (cons (f64/ 1.0 0.0) (make-sig 0 15 nil))
+                                                        (cons (f64/ 1.0 0.0) (make-sig 0 15 nil))) 16)))
+       (match (df/dsp-sos-filter sos sigv)
+         ((res/Err _) nil)
+         ((res/Ok refv)
+          (and (fx= (car bk-r) (sc/ADSP-OK))
+               (fx= (sc/schedout-status out-r) (sc/ADSP-OK))
+               (f64< (max-diff out0 refv 0 0.0) 1.0e-4)
+               (all-finite (cdr (nth 0 (sc/schedout-outs f-r)))))))))))
+
+;; Group 4: `audio_rt.cert_emit` produces source-rule-clean Lean for all 4 Wave 1 kernels and rejects bad programs.
+(def- t-cert-emit () -> bool
+  (let* ((secs (ce/wave1-kernel-sections))
+         (bad-k (ir/make-kernel "1bad" 128 0 0 (list 48000) 6 16 8 nil 1000 nil nil))
+         (bad-p (sc/program-build bad-k 0 nil nil nil nil nil nil nil nil nil)))
+    (and (fx= (len secs) 4)
+         (null (cert/cert-source-violations (nth 0 secs)))
+         (null (cert/cert-source-violations (nth 1 secs)))
+         (null (cert/cert-source-violations (nth 2 secs)))
+         (null (cert/cert-source-violations (nth 3 secs)))
+         (match (ce/cert-for-program bad-p) ((res/Err _) t) (_ nil)))))
+
+;; Return the 1-based index of the first failing group, or 0.
+(def- first-fail ((xs (list bool)) (i i64)) -> i64
+  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
+
+;; Entry point: returns 0 when all groups pass.
+(def main () -> i64
+  (first-fail (list (t-graph-validation) (t-core-nodes) (t-biquad-dsp-parity) (t-cert-emit)) 1))

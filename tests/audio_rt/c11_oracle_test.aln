@@ -22,6 +22,7 @@
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
 (import audio_rt.gain_kernel :as gk)
+(import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.emit_c11 :as c11)
 
 ;; Build the comprehensive `adsp_ops` kernel exercising every IR operation, type, vector (incl. i16x8 wrapping
@@ -196,7 +197,33 @@
   (if (or (null a) (null b)) acc
     (fmt-pairs (cdr a) (cdr b) (cat acc " " (hex-n (fe/f32-bits (car a)) 8 "") " " (hex-n (fe/f32-bits (car b)) 8 "")))))
 
-;; Compute expected reference lines (GM_F, GM_U, OPS_OUT, OPS_PERSIST) by running audio_rt.sched!
+;; Format single-channel output list as 8-hex words.
+(def- fmt-mono ((a (list f64)) (acc str)) -> str
+  (if (null a) acc (fmt-mono (cdr a) (cat acc " " (hex-n (fe/f32-bits (car a)) 8 "")))))
+
+;; Compute expected reference lines for the four certified Wave 1 kernels (`W1_GM`, `W1_BQ8`, `W2_SVF16`, `W1_DLY`).
+(def- compute-w1-expected () -> (list str)
+  (let* ((s0 (list 1.0 (fe/f32-of-bits 2139095040) (fe/f32-of-bits 2141192193) (fe/f32-of-bits 2147483648)
+                   (fe/f32-of-bits 1) 0.5 -0.75 0.25 0.125 -0.5 0.875 -0.25 0.375 -0.125 0.625 -0.375))
+         (s1 (list -0.5 0.25 1.0 -0.25 0.75 -0.125 0.5 -0.75 -0.25 0.625 -0.375 0.125 -0.5 0.25 -0.125 0.5))
+         (pgm (kw1/w1-gain-mix t))
+         (sgm0 (cdr (sc/sched-init pgm (sc/sched-empty pgm) 48000)))
+         (sgm1 (cdr (sc/sched-param-set pgm (cdr (sc/sched-param-set pgm sgm0 0 1.25)) 1 0.75)))
+         (rgm (sc/sched-process pgm sgm1 (list s0 s1 s1 s0) 16))
+         (pbq (kw1/w1-biquad8 t))
+         (rbq (sc/sched-process pbq (cdr (sc/sched-init pbq (sc/sched-empty pbq) 48000)) (list s0 s1) 16))
+         (psv (kw1/w2-svf16 t))
+         (rsv (sc/sched-process psv (cdr (sc/sched-init psv (sc/sched-empty psv) 48000)) (list s0) 16))
+         (pdl (kw1/w1-delay t))
+         (sdl0 (cdr (sc/sched-init pdl (sc/sched-empty pdl) 48000)))
+         (sdl1 (cdr (sc/sched-param-set pdl sdl0 0 3.5)))
+         (rdl (sc/sched-process pdl sdl1 (list s0 s1) 16)))
+    (list (cat "W1_GM" (fmt-pairs (nth 0 (sc/schedout-outs rgm)) (nth 1 (sc/schedout-outs rgm)) ""))
+          (cat "W1_BQ8" (fmt-pairs (nth 0 (sc/schedout-outs rbq)) (nth 1 (sc/schedout-outs rbq)) ""))
+          (cat "W2_SVF16" (fmt-mono (nth 0 (sc/schedout-outs rsv)) ""))
+          (cat "W1_DLY" (fmt-pairs (nth 0 (sc/schedout-outs rdl)) (nth 1 (sc/schedout-outs rdl)) "")))))
+
+;; Compute expected reference lines (GM_F, GM_U, OPS_OUT, OPS_PERSIST, W1_GM, W1_BQ8, W2_SVF16, W1_DLY).
 (def- compute-expected ((pf sc/Program) (pu sc/Program) (po sc/Program)) -> (list str)
   (let* ((sf0 (cdr (sc/sched-init pf (sc/sched-empty pf) 48000)))
          (su0 (cdr (sc/sched-init pu (sc/sched-empty pu) 48000)))
@@ -271,7 +298,7 @@
                      " " (hex-n (sc/schedstate-prod stf) 8 "")
                      " " (hex-n (sc/schedstate-cons stf) 8 "")
                      " " (hex-n (sc/schedstate-pos stf) 8 ""))))
-    (list l-gmf l-gmu l-out l-per)))
+    (append (list l-gmf l-gmu l-out l-per) (compute-w1-expected))))
 
 ;; Byte offset of region `rn` in Program `p`.
 (def- off-of ((p sc/Program) (rn str)) -> i64
@@ -1012,8 +1039,12 @@
               (tls (make-tools nm-b re-b od-e od-m))
               (e1 (audit-kernel-targets clang dir "adsp_gm_f" targets tls))
               (e2 (if (equal e1 "") (audit-kernel-targets clang dir "adsp_gm_u" targets tls) e1))
-              (e3 (if (equal e2 "") (audit-kernel-targets clang dir "adsp_ops" targets tls) e2)))
-         (if (not (equal e3 "")) e3 (run-audit-negatives clang dir tls)))))))
+              (e3 (if (equal e2 "") (audit-kernel-targets clang dir "adsp_ops" targets tls) e2))
+              (e4 (if (equal e3 "") (audit-kernel-targets clang dir "adsp_w1_gain_mix" targets tls) e3))
+              (e5 (if (equal e4 "") (audit-kernel-targets clang dir "adsp_w1_biquad8" targets tls) e4))
+              (e6 (if (equal e5 "") (audit-kernel-targets clang dir "adsp_w2_svf16" targets tls) e5))
+              (e7 (if (equal e6 "") (audit-kernel-targets clang dir "adsp_w1_delay" targets tls) e6)))
+         (if (not (equal e7 "")) e7 (run-audit-negatives clang dir tls)))))))
 
 ;; Link and run x86-64 oracle against the EXACT audited release objects (`dir/<name>_<obj-tag>.o`).
 (def- run-x64-audited ((clang str) (root str) (dir str) (tag str) (obj-tag str) (expected (list str)))
@@ -1025,6 +1056,10 @@
                      (sh/path-join dir (cat "adsp_gm_f_" obj-tag ".o"))
                      (sh/path-join dir (cat "adsp_gm_u_" obj-tag ".o"))
                      (sh/path-join dir (cat "adsp_ops_" obj-tag ".o"))
+                     (sh/path-join dir (cat "adsp_w1_gain_mix_" obj-tag ".o"))
+                     (sh/path-join dir (cat "adsp_w1_biquad8_" obj-tag ".o"))
+                     (sh/path-join dir (cat "adsp_w2_svf16_" obj-tag ".o"))
+                     (sh/path-join dir (cat "adsp_w1_delay_" obj-tag ".o"))
                      "-o" bin))
          (br (sh/exec-cmd args "")))
     (if (not (fx= (at br 0) 0))
@@ -1046,6 +1081,10 @@
                                      (sh/path-join dir "adsp_gm_f.c")
                                      (sh/path-join dir "adsp_gm_u.c")
                                      (sh/path-join dir "adsp_ops.c")
+                                     (sh/path-join dir "adsp_w1_gain_mix.c")
+                                     (sh/path-join dir "adsp_w1_biquad8.c")
+                                     (sh/path-join dir "adsp_w2_svf16.c")
+                                     (sh/path-join dir "adsp_w1_delay.c")
                                      "-o" bin))))
          (br (sh/exec-cmd args "")))
     (if (not (fx= (at br 0) 0))
@@ -1083,12 +1122,18 @@
       (let* ((o-gmf (sh/path-join dir "adsp_gm_f_a64_gnu.o"))
              (o-gmu (sh/path-join dir "adsp_gm_u_a64_gnu.o"))
              (o-ops (sh/path-join dir "adsp_ops_a64_gnu.o"))
+             (o-w1gm (sh/path-join dir "adsp_w1_gain_mix_a64_gnu.o"))
+             (o-w1bq (sh/path-join dir "adsp_w1_biquad8_a64_gnu.o"))
+             (o-w2sv (sh/path-join dir "adsp_w2_svf16_a64_gnu.o"))
+             (o-w1dl (sh/path-join dir "adsp_w1_delay_a64_gnu.o"))
              (o-st (sh/path-join dir "q_start.o"))
              (b4 (build-freestanding clang "aarch64-linux-gnu"
                                      (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir))
                                      (sh/path-join root "tests/audio_rt/oracle_a64_start.c") o-st)))
         (if (not (equal b4 "")) b4
-          (let ((lk (link-a64-elf (list (read-file o-st) (read-file o-gmf) (read-file o-gmu) (read-file o-ops)) "_start")))
+          (let ((lk (link-a64-elf (list (read-file o-st) (read-file o-gmf) (read-file o-gmu) (read-file o-ops)
+                                        (read-file o-w1gm) (read-file o-w1bq) (read-file o-w2sv) (read-file o-w1dl))
+                                  "_start")))
             (match lk
               ((res/Err m) (cat "AArch64 static ELF link failed: " m))
               ((res/Ok elf)
@@ -1121,10 +1166,13 @@
              (let* ((e-gmf (emit-to-dir pf dir))
                     (e-gmu (emit-to-dir pu dir))
                     (e-ops (emit-to-dir po dir))
+                    (e-w1 (emit-to-dir (kw1/w1-gain-mix t) dir))
+                    (e-w2 (emit-to-dir (kw1/w1-biquad8 t) dir))
+                    (e-w3 (emit-to-dir (kw1/w2-svf16 t) dir))
+                    (e-w4 (emit-to-dir (kw1/w1-delay t) dir))
                     (_oh (write-file (sh/path-join dir "ops_offsets.h") (make-offsets-h pf po)))
-                    (e-aud (if (and (equal e-gmf "") (equal e-gmu "") (equal e-ops ""))
-                             (run-audit-suite clang dir)
-                             (cat "emit failed: " e-gmf e-gmu e-ops))))
+                    (e-em (cat e-gmf e-gmu e-ops e-w1 e-w2 e-w3 e-w4))
+                    (e-aud (if (equal e-em "") (run-audit-suite clang dir) (cat "emit failed: " e-em))))
                (if (not (equal e-aud ""))
                  (progn (print-err (cat "[FAIL] c11_oracle audit: " e-aud)) 1)
                  (let* ((r-sw (run-x64-audited clang root dir "swfma" "x64_sw" expected))

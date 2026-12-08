@@ -3240,6 +3240,161 @@ theorem schedule_staged {R : Type} (cls : List R → Cls) (r : Ring R) (G S : Na
 
 end AdspCertificates
 
+namespace AdspCertificates
+
+/-- Layout soundness certificate for kernel adsp_w1_gain_mix: every slab and constant region is aligned,
+in bounds, and pairwise disjoint inside the certified slab and constant area. -/
+theorem adsp_w1_gain_mix_layout_ok :
+    384 ≤ 5888 ∧ 5888 ≤ 67108864 ∧ 128 ≤ 128 ∧ 5888 % 128 = 0 ∧ 0 ≤ 16777216 ∧ 16 ≤ 16 ∧
+    384 ≤ 384 ∧ 384 + 8 ≤ 5888 ∧ 384 % 16 = 0 ∧
+    392 ≤ 400 ∧ 400 + 2048 ≤ 5888 ∧ 400 % 16 = 0 ∧
+    2448 ≤ 2448 ∧ 2448 + 1024 ≤ 5888 ∧ 2448 % 16 = 0 ∧
+    3472 ≤ 3472 ∧ 3472 + 1536 ≤ 5888 ∧ 3472 % 16 = 0 ∧
+    5008 ≤ 5008 ∧ 5008 + 768 ≤ 5888 ∧ 5008 % 16 = 0 ∧
+    5776 ≤ 5776 ∧ 5776 + 40 ≤ 5888 ∧ 5776 % 16 = 0 ∧
+    5816 ≤ 5824 ∧ 5824 + 4 ≤ 5888 ∧ 5824 % 16 = 0 := by
+  omega
+
+/-- Memory-access bounds certificate for kernel adsp_w1_gain_mix: every step load, store, block read, and
+delay access stays within its region count and below the 2^27 byte-offset ceiling. -/
+theorem adsp_w1_gain_mix_access_in_bounds :
+    0 < 1 ∧ 1 ≤ 2 ∧ 0 ≤ 0 ∧ 0 + 1 ≤ 2 ∧ (0 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 2 ∧ 1 ≤ 1 ∧ 1 + 1 ≤ 2 ∧ (1 + 1) * 4 ≤ 134217728 := by
+  omega
+
+/-- Work-bound certificate for kernel adsp_w1_gain_mix: for every admitted frame count, the certified static
+work bound stays within the declared ceiling. -/
+theorem adsp_w1_gain_mix_work_bound (frames : Nat) (hf : frames ≤ 128) :
+    frames * 50 + 32 * (16 + 1) + 16 * 80 + 152 ≤ 16384 := by
+  omega
+
+end AdspCertificates
+
+namespace AdspCertificates
+
+/-- Layout soundness certificate for kernel adsp_w1_biquad8: every slab and constant region is aligned,
+in bounds, and pairwise disjoint inside the certified slab and constant area. -/
+theorem adsp_w1_biquad8_layout_ok :
+    384 ≤ 5632 ∧ 5632 ≤ 67108864 ∧ 128 ≤ 128 ∧ 5632 % 128 = 0 ∧ 0 ≤ 16777216 ∧ 16 ≤ 16 ∧
+    384 ≤ 384 ∧ 384 + 160 ≤ 5632 ∧ 384 % 16 = 0 ∧
+    544 ≤ 544 ∧ 544 + 160 ≤ 5632 ∧ 544 % 16 = 0 ∧
+    704 ≤ 704 ∧ 704 + 160 ≤ 5632 ∧ 704 % 16 = 0 ∧
+    864 ≤ 864 ∧ 864 + 160 ≤ 5632 ∧ 864 % 16 = 0 ∧
+    1024 ≤ 1024 ∧ 1024 + 128 ≤ 5632 ∧ 1024 % 16 = 0 ∧
+    1152 ≤ 1152 ∧ 1152 + 1024 ≤ 5632 ∧ 1152 % 16 = 0 ∧
+    2176 ≤ 2176 ∧ 2176 + 1024 ≤ 5632 ∧ 2176 % 16 = 0 ∧
+    3200 ≤ 3200 ∧ 3200 + 1536 ≤ 5632 ∧ 3200 % 16 = 0 ∧
+    4736 ≤ 4736 ∧ 4736 + 768 ≤ 5632 ∧ 4736 % 16 = 0 ∧
+    5504 ≤ 5504 ∧ 5504 + 40 ≤ 5632 ∧ 5504 % 16 = 0 ∧
+    5544 ≤ 5552 ∧ 5552 + 20 ≤ 5632 ∧ 5552 % 16 = 0 := by
+  omega
+
+/-- Memory-access bounds certificate for kernel adsp_w1_biquad8: every step load, store, block read, and
+delay access stays within its region count and below the 2^27 byte-offset ceiling. -/
+theorem adsp_w1_biquad8_access_in_bounds :
+    0 < 1 ∧ 1 ≤ 40 ∧ 0 ≤ 35 ∧ 35 + 1 ≤ 40 ∧ (35 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 40 ∧ 1 ≤ 36 ∧ 36 + 1 ≤ 40 ∧ (36 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 40 ∧ 2 ≤ 37 ∧ 37 + 1 ≤ 40 ∧ (37 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 40 ∧ 3 ≤ 38 ∧ 38 + 1 ≤ 40 ∧ (38 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 40 ∧ 4 ≤ 39 ∧ 39 + 1 ≤ 40 ∧ (39 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 32 ∧ 0 ≤ 14 ∧ 14 + 1 ≤ 32 ∧ (14 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 32 ∧ 1 ≤ 15 ∧ 15 + 1 ≤ 32 ∧ (15 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 32 ∧ 0 ≤ 14 ∧ 14 + 1 ≤ 32 ∧ (14 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 32 ∧ 1 ≤ 15 ∧ 15 + 1 ≤ 32 ∧ (15 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 40 ∧ 0 ≤ 35 ∧ 35 + 1 ≤ 40 ∧ (35 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 40 ∧ 1 ≤ 36 ∧ 36 + 1 ≤ 40 ∧ (36 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 40 ∧ 2 ≤ 37 ∧ 37 + 1 ≤ 40 ∧ (37 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 40 ∧ 3 ≤ 38 ∧ 38 + 1 ≤ 40 ∧ (38 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 40 ∧ 4 ≤ 39 ∧ 39 + 1 ≤ 40 ∧ (39 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 32 ∧ 16 ≤ 30 ∧ 30 + 1 ≤ 32 ∧ (30 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 32 ∧ 17 ≤ 31 ∧ 31 + 1 ≤ 32 ∧ (31 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 32 ∧ 16 ≤ 30 ∧ 30 + 1 ≤ 32 ∧ (30 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 32 ∧ 17 ≤ 31 ∧ 31 + 1 ≤ 32 ∧ (31 + 1) * 4 ≤ 134217728 := by
+  omega
+
+/-- Work-bound certificate for kernel adsp_w1_biquad8: for every admitted frame count, the certified static
+work bound stays within the declared ceiling. -/
+theorem adsp_w1_biquad8_work_bound (frames : Nat) (hf : frames ≤ 128) :
+    frames * 638 + 32 * (16 + 1) + 16 * 240 + 144 ≤ 131072 := by
+  omega
+
+end AdspCertificates
+
+namespace AdspCertificates
+
+/-- Layout soundness certificate for kernel adsp_w2_svf16: every slab and constant region is aligned,
+in bounds, and pairwise disjoint inside the certified slab and constant area. -/
+theorem adsp_w2_svf16_layout_ok :
+    384 ≤ 3968 ∧ 3968 ≤ 67108864 ∧ 128 ≤ 128 ∧ 3968 % 128 = 0 ∧ 64 ≤ 16777216 ∧ 16 ≤ 16 ∧
+    384 ≤ 384 ∧ 384 + 8 ≤ 3968 ∧ 384 % 16 = 0 ∧
+    392 ≤ 400 ∧ 400 + 128 ≤ 3968 ∧ 400 % 16 = 0 ∧
+    528 ≤ 528 ∧ 528 + 512 ≤ 3968 ∧ 528 % 16 = 0 ∧
+    1040 ≤ 1040 ∧ 1040 + 512 ≤ 3968 ∧ 1040 % 16 = 0 ∧
+    1552 ≤ 1552 ∧ 1552 + 1536 ≤ 3968 ∧ 1552 % 16 = 0 ∧
+    3088 ≤ 3088 ∧ 3088 + 768 ≤ 3968 ∧ 3088 % 16 = 0 ∧
+    3856 ≤ 3856 ∧ 3856 + 40 ≤ 3968 ∧ 3856 % 16 = 0 ∧
+    3896 ≤ 3904 ∧ 3904 + 4 ≤ 3968 ∧ 3904 % 16 = 0 ∧
+    0 ≤ 0 ∧ 0 + 64 ≤ 64 ∧ 0 % 16 = 0 := by
+  omega
+
+/-- Memory-access bounds certificate for kernel adsp_w2_svf16: every step load, store, block read, and
+delay access stays within its region count and below the 2^27 byte-offset ceiling. -/
+theorem adsp_w2_svf16_access_in_bounds :
+    0 < 1 ∧ 1 ≤ 2 ∧ 0 ≤ 0 ∧ 0 + 1 ≤ 2 ∧ (0 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 2 ∧ 1 ≤ 1 ∧ 1 + 1 ≤ 2 ∧ (1 + 1) * 4 ≤ 134217728 ∧
+    0 < 4 ∧ 4 ≤ 16 ∧ 0 ≤ 12 ∧ 12 + 4 ≤ 16 ∧ (12 + 4) * 4 ≤ 134217728 ∧
+    0 < 4 ∧ 4 ≤ 32 ∧ 0 ≤ 12 ∧ 12 + 4 ≤ 32 ∧ (12 + 4) * 4 ≤ 134217728 ∧
+    0 < 4 ∧ 4 ≤ 32 ∧ 16 ≤ 28 ∧ 28 + 4 ≤ 32 ∧ (28 + 4) * 4 ≤ 134217728 ∧
+    0 < 4 ∧ 4 ≤ 32 ∧ 0 ≤ 12 ∧ 12 + 4 ≤ 32 ∧ (12 + 4) * 4 ≤ 134217728 ∧
+    0 < 4 ∧ 4 ≤ 32 ∧ 16 ≤ 28 ∧ 28 + 4 ≤ 32 ∧ (28 + 4) * 4 ≤ 134217728 := by
+  omega
+
+/-- Work-bound certificate for kernel adsp_w2_svf16: for every admitted frame count, the certified static
+work bound stays within the declared ceiling. -/
+theorem adsp_w2_svf16_work_bound (frames : Nat) (hf : frames ≤ 128) :
+    frames * 204 + 32 * (16 + 1) + 16 * 80 + 136 ≤ 65536 := by
+  omega
+
+end AdspCertificates
+
+namespace AdspCertificates
+
+/-- Layout soundness certificate for kernel adsp_w1_delay: every slab and constant region is aligned,
+in bounds, and pairwise disjoint inside the certified slab and constant area. -/
+theorem adsp_w1_delay_layout_ok :
+    384 ≤ 37632 ∧ 37632 ≤ 67108864 ∧ 128 ≤ 128 ∧ 37632 % 128 = 0 ∧ 0 ≤ 16777216 ∧ 16 ≤ 16 ∧
+    384 ≤ 384 ∧ 384 + 8 ≤ 37632 ∧ 384 % 16 = 0 ∧
+    392 ≤ 400 ∧ 400 + 16384 ≤ 37632 ∧ 400 % 16 = 0 ∧
+    16784 ≤ 16784 ∧ 16784 + 16384 ≤ 37632 ∧ 16784 % 16 = 0 ∧
+    33168 ≤ 33168 ∧ 33168 + 1024 ≤ 37632 ∧ 33168 % 16 = 0 ∧
+    34192 ≤ 34192 ∧ 34192 + 1024 ≤ 37632 ∧ 34192 % 16 = 0 ∧
+    35216 ≤ 35216 ∧ 35216 + 1536 ≤ 37632 ∧ 35216 % 16 = 0 ∧
+    36752 ≤ 36752 ∧ 36752 + 768 ≤ 37632 ∧ 36752 % 16 = 0 ∧
+    37520 ≤ 37520 ∧ 37520 + 40 ≤ 37632 ∧ 37520 % 16 = 0 ∧
+    37560 ≤ 37568 ∧ 37568 + 12 ≤ 37632 ∧ 37568 % 16 = 0 := by
+  omega
+
+/-- Memory-access bounds certificate for kernel adsp_w1_delay: every step load, store, block read, and
+delay access stays within its region count and below the 2^27 byte-offset ceiling. -/
+theorem adsp_w1_delay_access_in_bounds :
+    0 < 1 ∧ 1 ≤ 2 ∧ 0 ≤ 0 ∧ 0 + 1 ≤ 2 ∧ (0 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 2 ∧ 1 ≤ 1 ∧ 1 + 1 ≤ 2 ∧ (1 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 4096 ∧ 0 ≤ 4095 ∧ 4095 + 1 ≤ 4096 ∧ (4095 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 4096 ∧ 0 ≤ 4095 ∧ 4095 + 1 ≤ 4096 ∧ (4095 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 4096 ∧ 0 ≤ 4095 ∧ 4095 + 1 ≤ 4096 ∧ (4095 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 4096 ∧ 0 ≤ 4095 ∧ 4095 + 1 ≤ 4096 ∧ (4095 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 4096 ∧ 0 ≤ 4095 ∧ 4095 + 1 ≤ 4096 ∧ (4095 + 1) * 4 ≤ 134217728 ∧
+    0 < 1 ∧ 1 ≤ 4096 ∧ 0 ≤ 4095 ∧ 4095 + 1 ≤ 4096 ∧ (4095 + 1) * 4 ≤ 134217728 := by
+  omega
+
+/-- Work-bound certificate for kernel adsp_w1_delay: for every admitted frame count, the certified static
+work bound stays within the declared ceiling. -/
+theorem adsp_w1_delay_work_bound (frames : Nat) (hf : frames ≤ 128) :
+    frames * 57 + 32 * (16 + 1) + 16 * 80 + 144 ≤ 32768 := by
+  omega
+
+end AdspCertificates
+
 -- Axiom audit: one report for every theorem above.
 #print axioms AdspCertificates.bmod_of_inR
 #print axioms AdspCertificates.toInt_ofInt_of_inR
@@ -3374,3 +3529,15 @@ end AdspCertificates
 #print axioms AdspCertificates.schedule_on_time
 #print axioms AdspCertificates.schedule_when
 #print axioms AdspCertificates.schedule_staged
+#print axioms AdspCertificates.adsp_w1_gain_mix_layout_ok
+#print axioms AdspCertificates.adsp_w1_gain_mix_access_in_bounds
+#print axioms AdspCertificates.adsp_w1_gain_mix_work_bound
+#print axioms AdspCertificates.adsp_w1_biquad8_layout_ok
+#print axioms AdspCertificates.adsp_w1_biquad8_access_in_bounds
+#print axioms AdspCertificates.adsp_w1_biquad8_work_bound
+#print axioms AdspCertificates.adsp_w2_svf16_layout_ok
+#print axioms AdspCertificates.adsp_w2_svf16_access_in_bounds
+#print axioms AdspCertificates.adsp_w2_svf16_work_bound
+#print axioms AdspCertificates.adsp_w1_delay_layout_ok
+#print axioms AdspCertificates.adsp_w1_delay_access_in_bounds
+#print axioms AdspCertificates.adsp_w1_delay_work_bound

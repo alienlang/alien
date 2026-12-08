@@ -11,6 +11,10 @@
 #include "adsp_gm_f.h"
 #include "adsp_gm_u.h"
 #include "adsp_ops.h"
+#include "adsp_w1_gain_mix.h"
+#include "adsp_w1_biquad8.h"
+#include "adsp_w2_svf16.h"
+#include "adsp_w1_delay.h"
 #include "ops_offsets.h"
 
 static uint32_t f32_bits(float f) { uint32_t u = 0u; memcpy(&u, &f, 4u); return u; }
@@ -368,10 +372,68 @@ static int test_full_ops(void) {
   return 0;
 }
 
+static int test_w1_certified(void) {
+  float s0[16] = {1.0f, bits_f32(0x7F800000u), bits_f32(0x7FA00001u), bits_f32(0x80000000u),
+                  bits_f32(0x00000001u), 0.5f, -0.75f, 0.25f, 0.125f, -0.5f, 0.875f, -0.25f,
+                  0.375f, -0.125f, 0.625f, -0.375f};
+  float s1[16] = {-0.5f, 0.25f, 1.0f, -0.25f, 0.75f, -0.125f, 0.5f, -0.75f,
+                  -0.25f, 0.625f, -0.375f, 0.125f, -0.5f, 0.25f, -0.125f, 0.5f};
+
+  /* 1. adsp_w1_gain_mix (4 in -> 2 out) */
+  uint8_t *sgm = (uint8_t *)alloc_slab(adsp_w1_gain_mix_slab_align(), adsp_w1_gain_mix_slab_bytes());
+  CHECK(sgm && adsp_w1_gain_mix_init(sgm, 48000u) == ADSP_OK, "w1_gm init");
+  CHECK(adsp_w1_gain_mix_param_set(sgm, 0u, 1.25) == ADSP_OK && adsp_w1_gain_mix_param_set(sgm, 1u, 0.75) == ADSP_OK, "w1_gm p");
+  const float *gm_in[4] = {s0, s1, s1, s0};
+  float gm_o0[16] = {0}, gm_o1[16] = {0};
+  float *gm_out[2] = {gm_o0, gm_o1};
+  CHECK(adsp_w1_gain_mix_process(sgm, gm_in, gm_out, 16u) == ADSP_OK, "w1_gm proc");
+  printf("W1_GM");
+  for (uint32_t i = 0; i < 16u; i++) printf(" %08x %08x", f32_bits(gm_o0[i]), f32_bits(gm_o1[i]));
+  printf("\n");
+
+  /* 2. adsp_w1_biquad8 (W1: stereo 8-section TDF-II cascade) */
+  uint8_t *sbq = (uint8_t *)alloc_slab(adsp_w1_biquad8_slab_align(), adsp_w1_biquad8_slab_bytes());
+  CHECK(sbq && adsp_w1_biquad8_init(sbq, 48000u) == ADSP_OK, "w1_bq init");
+  const float *bq_in[2] = {s0, s1};
+  float bq_o0[16] = {0}, bq_o1[16] = {0};
+  float *bq_out[2] = {bq_o0, bq_o1};
+  CHECK(adsp_w1_biquad8_process(sbq, bq_in, bq_out, 16u) == ADSP_OK, "w1_bq proc");
+  printf("W1_BQ8");
+  for (uint32_t i = 0; i < 16u; i++) printf(" %08x %08x", f32_bits(bq_o0[i]), f32_bits(bq_o1[i]));
+  printf("\n");
+
+  /* 3. adsp_w2_svf16 (W2: 16-filter f32x4 SIMD TPT SVF bank) */
+  uint8_t *ssv = (uint8_t *)alloc_slab(adsp_w2_svf16_slab_align(), adsp_w2_svf16_slab_bytes());
+  CHECK(ssv && adsp_w2_svf16_init(ssv, 48000u) == ADSP_OK && adsp_w2_svf16_prefault(ssv) == ADSP_OK, "w2_svf init");
+  const float *sv_in[1] = {s0};
+  float sv_o0[16] = {0};
+  float *sv_out[1] = {sv_o0};
+  CHECK(adsp_w2_svf16_process(ssv, sv_in, sv_out, 16u) == ADSP_OK, "w2_svf proc");
+  printf("W2_SVF16");
+  for (uint32_t i = 0; i < 16u; i++) printf(" %08x", f32_bits(sv_o0[i]));
+  printf("\n");
+
+  /* 4. adsp_w1_delay (stereo 4096-sample interpolated feedback delay line, d=3.5, fb=0.45) */
+  uint8_t *sdl = (uint8_t *)alloc_slab(adsp_w1_delay_slab_align(), adsp_w1_delay_slab_bytes());
+  CHECK(sdl && adsp_w1_delay_init(sdl, 48000u) == ADSP_OK, "w1_dly init");
+  CHECK(adsp_w1_delay_param_set(sdl, 0u, 3.5) == ADSP_OK, "w1_dly p0");
+  const float *dl_in[2] = {s0, s1};
+  float dl_o0[16] = {0}, dl_o1[16] = {0};
+  float *dl_out[2] = {dl_o0, dl_o1};
+  CHECK(adsp_w1_delay_process(sdl, dl_in, dl_out, 16u) == ADSP_OK, "w1_dly proc");
+  printf("W1_DLY");
+  for (uint32_t i = 0; i < 16u; i++) printf(" %08x %08x", f32_bits(dl_o0[i]), f32_bits(dl_o1[i]));
+  printf("\n");
+
+  free(sgm); free(sbq); free(ssv); free(sdl);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "--valgrind") == 0) g_valgrind_mode = 1;
   printf("FMA_PROBE %d\n", adsp_x64_has_usable_fma());
   if (test_gain_mix() != 0) return 1;
   if (test_full_ops() != 0) return 1;
+  if (test_w1_certified() != 0) return 1;
   return 0;
 }

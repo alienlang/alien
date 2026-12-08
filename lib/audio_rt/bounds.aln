@@ -21,7 +21,9 @@
     INT32-MIN INT32-MAX BYTE-LIMIT
     VarInfo make-varinfo varinfo-name varinfo-trips varinfo-data-p
     Range make-range range-lo range-hi
-    iexpr-range iexpr-stride access-align access-violations step-violations kernel-bounds-violations)
+    AccessSite make-accesssite accesssite-w accesssite-count accesssite-lo accesssite-hi accesssite-elem-bytes
+    iexpr-range iexpr-stride access-align access-violations step-violations kernel-bounds-violations
+    kernel-access-sites)
 
   (import result :as res)
   (import audio_rt.ir :as ir)
@@ -349,4 +351,79 @@
 
   ;; Accumulate the violations of steps.
   (def- steps-violations ((k ir/Kernel) (sts (list ir/Step)) (acc (list str))) -> (list str)
-    (if (null sts) acc (steps-violations k (cdr sts) (append acc (step-violations k (car sts)))))))
+    (if (null sts) acc (steps-violations k (cdr sts) (append acc (step-violations k (car sts))))))
+
+  ;; One proven memory-access obligation `(w, count, lo, hi, elem-bytes)` for Lean certificate emission.
+  (struct AccessSite (w i64) (count i64) (lo i64) (hi i64) (elem-bytes i64))
+
+  ;; Build an AccessSite for a checked access into region `rn`, or nil if malformed.
+  (def- site-of-access ((k ir/Kernel) (env (list VarInfo)) (ty ir/Ty) (rn str) (idx ir/IExpr)) -> (list AccessSite)
+    (if-some (r (ir/kernel-find-region k rn))
+      (match (iexpr-range env idx)
+        ((res/Ok rg) (list (make-accesssite (ir/ty-lanes ty) (ir/region-count r) (range-lo rg) (range-hi rg)
+                                            (ir/elem-bytes (ir/region-elem r)))))
+        (_ nil))
+      nil))
+
+  ;; Collect AccessSites inside an expression.
+  (def- expr-sites ((k ir/Kernel) (env (list VarInfo)) (blk i64) (e ir/Expr)) -> (list AccessSite)
+    (match e
+      ((ir/XLoad ty rn idx) (site-of-access k env ty rn idx))
+      ((ir/XBlockIn _ j)
+       (if (fx<= blk 0) nil
+         (match (iexpr-range env j)
+           ((res/Ok rg) (list (make-accesssite 1 blk (range-lo rg) (range-hi rg) 4)))
+           (_ nil))))
+      ((ir/XDelayRead ln d)
+       (append (if-some (r (ir/kernel-find-region k ln))
+                 (list (make-accesssite 1 (ir/region-count r) 0 (fx- (ir/region-count r) 1) 4)) nil)
+               (expr-sites k env blk d)))
+      ((ir/XFBin _ _ a b) (append (expr-sites k env blk a) (expr-sites k env blk b)))
+      ((ir/XFUn _ _ a) (expr-sites k env blk a))
+      ((ir/XFma _ a b c) (append (expr-sites k env blk a) (append (expr-sites k env blk b) (expr-sites k env blk c))))
+      ((ir/XFCmp _ _ a b) (append (expr-sites k env blk a) (expr-sites k env blk b)))
+      ((ir/XIBin _ _ a b) (append (expr-sites k env blk a) (expr-sites k env blk b)))
+      ((ir/XIUn _ _ a) (expr-sites k env blk a))
+      ((ir/XICmp _ _ a b) (append (expr-sites k env blk a) (expr-sites k env blk b)))
+      ((ir/XSelect _ m a b) (append (expr-sites k env blk m) (append (expr-sites k env blk a) (expr-sites k env blk b))))
+      ((ir/XGuard _ a r) (append (expr-sites k env blk a) (expr-sites k env blk r)))
+      ((ir/XCvt _ _ _ a) (expr-sites k env blk a))
+      ((ir/XSplat _ a) (expr-sites k env blk a))
+      ((ir/XExtract _ _ a) (expr-sites k env blk a))
+      ((ir/XInsert _ _ a v) (append (expr-sites k env blk a) (expr-sites k env blk v)))
+      ((ir/XHadd _ a) (expr-sites k env blk a))
+      (_ nil)))
+
+  ;; Collect AccessSites inside a statement list.
+  (def- stmts-sites ((k ir/Kernel) (env (list VarInfo)) (blk i64) (ss (list ir/Stmt))) -> (list AccessSite)
+    (if (null ss) nil
+      (let ((s (car ss)))
+        (match s
+          ((ir/SLet n ty e)
+           (append (expr-sites k env blk e)
+                   (stmts-sites k (if (equal ty (ir/TI32)) (cons (make-varinfo n 0 t) env) env) blk (cdr ss))))
+          ((ir/SFor v tr body)
+           (append (stmts-sites k (cons (make-varinfo v tr nil) env) blk body) (stmts-sites k env blk (cdr ss))))
+          ((ir/SLoopExit v m ex body)
+           (let ((e2 (cons (make-varinfo v m nil) env)))
+             (append (expr-sites k e2 blk ex) (append (stmts-sites k e2 blk body) (stmts-sites k env blk (cdr ss))))))
+          ((ir/SSet _ e) (append (expr-sites k env blk e) (stmts-sites k env blk (cdr ss))))
+          ((ir/SStore ty rn idx v)
+           (append (site-of-access k env ty rn idx) (append (expr-sites k env blk v) (stmts-sites k env blk (cdr ss)))))
+          ((ir/SIf c th el)
+           (append (expr-sites k env blk c)
+                   (append (stmts-sites k env blk th) (append (stmts-sites k env blk el) (stmts-sites k env blk (cdr ss))))))
+          ((ir/SOut _ e) (append (expr-sites k env blk e) (stmts-sites k env blk (cdr ss))))
+          ((ir/SDelayWrite ln v)
+           (append (if-some (r (ir/kernel-find-region k ln))
+                     (list (make-accesssite 1 (ir/region-count r) 0 (fx- (ir/region-count r) 1) 4)) nil)
+                   (append (expr-sites k env blk v) (stmts-sites k env blk (cdr ss)))))))))
+
+  ;; Collect every memory-access obligation across all steps of `k`, in order.
+  (def kernel-access-sites ((k ir/Kernel)) -> (list AccessSite) (steps-sites k (ir/kernel-steps k) nil))
+
+  ;; Accumulate AccessSites over steps.
+  (def- steps-sites ((k ir/Kernel) (sts (list ir/Step)) (acc (list AccessSite))) -> (list AccessSite)
+    (if (null sts) acc
+      (let* ((st (car sts)) (blk (match (ir/step-kind st) ((ir/SKBlock b) b) (_ 0))))
+        (steps-sites k (cdr sts) (append acc (stmts-sites k nil blk (ir/step-body st))))))))
