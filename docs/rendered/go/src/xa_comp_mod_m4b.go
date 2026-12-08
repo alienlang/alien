@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 184 fns, 0 structs | 18 effectful]
+// [Alien pure view (go) | 186 fns, 0 structs | 19 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3101,20 +3101,7 @@ func xaCompileAirM4bElfFullProf(forms any, capsStr any, shk any, prof any, pure 
 // !caps: (!jit !io !try)
 func xaAirM4bElfFromPrep(mod1c any, mres0 any, o2 any, prof any) any {
 	if alTruthy(xaCliVerifyIrP()) {
-		cmod := xaAirPrepCmodCanonTail(mod1c, mres0, o2)
-		topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
-		lr := xaAirLLowerModCmodOpts(cmod, topFn, []any{"module", true, nil})
-		hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
-		noInl := xaAirM4bNoInlineP(cmod, prof)
-		return xaAirM4bFinishHmodIr(
-			cmod,
-			topFn,
-			prof,
-			alAnd(o2, func() any { return (noInl == nil) }),
-			noInl,
-			hmod,
-			true,
-		)
+		return xaAirM4bVerifiedCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof)
 	} else {
 		r := xaTry(
 			func() any {
@@ -3126,6 +3113,37 @@ func xaAirM4bElfFromPrep(mod1c any, mres0 any, o2 any, prof any) any {
 		} else {
 			return xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof)
 		}
+	}
+}
+
+// Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` inline plan and inlining decisions, then one
+// sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
+// !caps: (!jit !try)
+func xaAirM4bVerifiedCmodElf(cmod any, prof any) any {
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
+	noInl := xaAirM4bNoInlineP(cmod, prof)
+	inlineP := alAnd(
+		xaCmodO2P(cmod),
+		func() any {
+			return ((!alTruthy(xaCmodSandboxP(cmod))) && (noInl == nil))
+		},
+	)
+	plan := func() any { if alTruthy(inlineP) { return xaAirM4bInlinePlan(cmod) }; return map[any]any{} }()
+	if (alLen(plan) > 0) {
+		pk := xaAirM4bO2InlinePick(cmod, plan, topFn)
+		return xaAirM4bFinishHmodIr(
+			nth(0, pk),
+			topFn,
+			nil,
+			nil,
+			true,
+			xaAirMkMod("module", nth(2, pk), nth(1, pk), []any{"target-independent"}),
+			true,
+		)
+	} else {
+		lr := xaAirLLowerModCmodOpts(cmod, topFn, []any{"module", true, nil})
+		hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
+		return xaAirM4bFinishHmodIr(cmod, topFn, prof, inlineP, noInl, hmod, true)
 	}
 }
 
@@ -4176,10 +4194,31 @@ func xaAirM4bInlinePhases(cmod any, fns any, ct any, plan any, kinds any) any {
 }
 
 // Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
-// (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen). The plan
-// gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+// (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
 func xaAirM4bO2InlineSinglePass(cmod any, plan0 any, chk any) any {
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
+	pk := xaAirM4bO2InlinePick(cmod, plan0, topFn)
+	finalCmod := nth(0, pk)
+	finalFns := nth(1, pk)
+	data := nth(2, pk)
+	if (xaListLen(finalFns) >= 128) {
+		return xaAirM4bFinishHmodPar(finalCmod, topFn, nil, finalFns, data, chk)
+	} else {
+		_c := xaAirRunDeferredChk(chk)
+		return xaAirM4bFinishHmod(
+			finalCmod,
+			topFn,
+			nil,
+			nil,
+			true,
+			xaAirMkMod("module", data, finalFns, []any{"target-independent"}),
+		)
+	}
+}
+
+// Lower once and apply the `-O2` inline plan, returning `(cmod fns data)`; shared by the stock and checked builds so
+// both inline identically. The plan gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+func xaAirM4bO2InlinePick(cmod any, plan0 any, topFn any) any {
 	sr := xaAirLScanCmod(cmod, topFn, nil)
 	sigs := func() any { if alTruthy(xaAirErrP(sr)) { return func() any { panic(alTail(sr)) }() }; return nth(0, alTail(sr)) }()
 	plan := xaAirM4bInlinePlanDuals(mapKeys(plan0), sigs, plan0)
@@ -4201,21 +4240,7 @@ func xaAirM4bO2InlineSinglePass(cmod any, plan0 any, chk any) any {
 		plan,
 	)
 	picked := func() any { if (alLen(alHead(ct)) == 0) { return alCons(cmod, xaAirOptHInlineM4bFns(fns, kinds)) }; return xaAirM4bInlinePhases(cmod, fns, ct, plan, kinds) }()
-	finalCmod := alHead(picked)
-	finalFns := alTail(picked)
-	if (xaListLen(finalFns) >= 128) {
-		return xaAirM4bFinishHmodPar(finalCmod, topFn, nil, finalFns, data, chk)
-	} else {
-		_c := xaAirRunDeferredChk(chk)
-		return xaAirM4bFinishHmod(
-			finalCmod,
-			topFn,
-			nil,
-			nil,
-			true,
-			xaAirMkMod("module", data, finalFns, []any{"target-independent"}),
-		)
-	}
+	return []any{alHead(picked), alTail(picked), data}
 }
 
 // Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares

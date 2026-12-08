@@ -394,7 +394,8 @@ xa_obj_pick_entry_lbl(FnLblMap) ->
             end
     end.
 
-%% Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
+%% Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
+%% builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 % local
 xa_obj_x64_compile_fns_td_loop(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, CheckP, Nogc, NhrCtx, Acc) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
@@ -416,18 +417,27 @@ xa_obj_x64_compile_fns_td_loop(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, CheckP
                 true -> error(al_cdr(Res));
                 false ->
                     Pl = al_cdr(Res),
-                    xa_obj_x64_compile_fns_td_loop(
-                        al_cdr(Funcs),
-                        FnLblMap,
-                        DataMap,
-                        xa_cmod_upd(al_nth(1, Pl), ':code', nil),
-                        RaTgt,
-                        Td,
-                        CheckP,
-                        Nogc,
-                        NhrCtx,
-                        al_cons(xa_peephole_for_mod(al_nth(0, Pl), al_nth(1, Pl)), Acc)
-                    )
+                    Ir = xa_peephole_for_mod(al_nth(0, Pl), al_nth(1, Pl)),
+                    E = case al_truthy(CheckP) of
+                        true -> xa_be_x64_final_ir_err(xa_air_fn_name(al_car(Funcs)), Ir, al_nth(2, Pl));
+                        false -> nil
+                    end,
+                    case al_truthy(E) of
+                        true -> error(E);
+                        false ->
+                            xa_obj_x64_compile_fns_td_loop(
+                                al_cdr(Funcs),
+                                FnLblMap,
+                                DataMap,
+                                xa_cmod_upd(al_nth(1, Pl), ':code', nil),
+                                RaTgt,
+                                Td,
+                                CheckP,
+                                Nogc,
+                                NhrCtx,
+                                al_cons(Ir, Acc)
+                            )
+                    end
             end
     end.
 

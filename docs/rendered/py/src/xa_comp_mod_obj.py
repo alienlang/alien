@@ -364,7 +364,8 @@ def xa_obj_pick_entry_lbl(fn_lbl_map):
         else:
             return None
 
-# Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
+# Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
+# builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 # local
 def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, nogc, nhr_ctx, acc):
     if (funcs is None):
@@ -386,7 +387,16 @@ def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td
             raise RuntimeError(tail(res))
         else:
             pl = tail(res)
-            return xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, check_p, nogc, nhr_ctx, cons(xa_peephole_for_mod(nth(0, pl), nth(1, pl)), acc))
+            ir = xa_peephole_for_mod(nth(0, pl), nth(1, pl))
+            e = (
+                xa_be_x64_final_ir_err(xa_air_fn_name(head(funcs)), ir, nth(2, pl))
+                if al_truthy(check_p)
+                else None
+            )
+            if al_truthy(e):
+                raise RuntimeError(e)
+            else:
+                return xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, check_p, nogc, nhr_ctx, cons(ir, acc))
 
 # Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc):

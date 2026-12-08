@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 246 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 247 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3303,7 +3303,33 @@ def xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fa
         if (head(chk) is None):
             return xa_air_err(("Post-emission IR check failed in " + (fname + (": " + xa_be_x64_join_errs(tail(chk))))))
         else:
-            return xa_air_ok([ir_list, new_cmod, [n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)]])
+            return xa_air_ok(
+                [
+                    ir_list,
+                    new_cmod,
+                    [
+                        n_vregs,
+                        n_gc_slots,
+                        tot_bytes,
+                        xa_air_ra_res_mode(ra_res),
+                        ([xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard] if al_truthy(check_p) else None)
+                    ]
+                ]
+            )
+
+# Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
+# the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).
+def xa_be_x64_final_ir_err(fname, ir, meta):
+    ca = xa_nth_safe(4, meta)
+    chk = (
+        xa_be_x64_check_ir_full(ir, nth(0, ca), nth(1, ca), nth(2, ca), nth(3, ca))
+        if pairp(ca)
+        else cons(None, ["no post-emission frame facts"])
+    )
+    if al_truthy(head(chk)):
+        return None
+    else:
+        return ("Post-peephole IR check failed in " + (fname + (": " + xa_be_x64_join_errs(tail(chk)))))
 
 # Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
 def xa_be_x64_compile_fn_ra_sv_td(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, td, nogc_fns):
@@ -3350,7 +3376,8 @@ def xa_be_x64_data_quote(kind, lbl, payload, cm):
         return xa_cmod_add_quote(xa_be_x64_norm_qval(payload), cm)
 
 # Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
-# the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
+# the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
+# caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
 # local
 def xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, ipra, acc):
     if (funcs is None):
@@ -3363,7 +3390,15 @@ def xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_
             payload = tail(res)
             fn_ir = nth(0, payload)
             cmod1 = nth(1, payload)
-            return xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, xa_be_x64_ipra_record(ipra, head(funcs), fn_ir), cons(xa_be_x64_ipra_align(ipra, head(funcs), fn_ir), acc))
+            e = (
+                xa_be_x64_final_ir_err(xa_air_fn_name(head(funcs)), xa_peephole_for_mod(fn_ir, cmod1), nth(2, payload))
+                if al_truthy(check_p)
+                else None
+            )
+            if al_truthy(e):
+                return xa_air_err(e)
+            else:
+                return xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, xa_be_x64_ipra_record(ipra, head(funcs), fn_ir), cons(xa_be_x64_ipra_align(ipra, head(funcs), fn_ir), acc))
 
 # Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
 # leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
