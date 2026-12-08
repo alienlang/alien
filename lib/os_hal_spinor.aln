@@ -1,0 +1,446 @@
+;;; lib/os_hal_spinor.aln -- Read-only v1 SPI-NOR discovery, SFDP, supported-part table and read transducers
+;;;
+;;; Pure (--caps none) control-plane transducers (DrvState, DevEvent) -> DrvStep layered over os_hal_spi.
+;;; Implements only the read side per Section 6.2 (raw flash is read-only in v1): JEDEC ID (0x9F), SFDP
+;;; Basic Flash Parameter Table and 4-Byte Address Instruction Table parsing (0x5A), supported-part table
+;;; lookup, status polling (0x05), unique-ID read (0x4B), and 3-byte (0x03) / dedicated 4-byte (0x13) reads.
+;;; Enforces the Section 6.3 rule: a part above 16 MiB without declared 4-byte opcodes is refused, and
+;;; stateful EN4B mode is never used. Exports zero write, mutation or non-volatile register entry points.
+;;; Specification: docs/ALIEN-OS-HW-HAL-DESIGN.md (Sections 3.2, 3.3, 4.2, 6.2, 6.3, A.1).
+
+(module os_hal_spinor
+  (export
+    SPINOR-OP-RDID SPINOR-OP-RDSR SPINOR-OP-RDSFDP SPINOR-OP-RDUID
+    SPINOR-OP-READ-3B SPINOR-OP-READ-4B
+    SPINOR-LIMIT-3B SPINOR-MAX-READ SPINOR-CHUNK-SZ SPINOR-SR-WIP
+    SpinorPart make-spinorpart spinorpart-p spinorpart-jedec-id spinorpart-density
+    spinorpart-eblk spinorpart-ppage spinorpart-addr-bytes spinorpart-has-4b-ops
+    spinorpart-part-flags spinorpart-max-read-us
+    SpinorSfdp make-spinorsfdp spinorsfdp-p spinorsfdp-rev-major spinorsfdp-rev-minor
+    spinorsfdp-density spinorsfdp-addr-mode spinorsfdp-has-4k spinorsfdp-has-4b-read
+    spinorsfdp-has-4b-fast
+    spinor-supported-parts spinor-lookup-part spinor-part-allowed-p spinor-parse-sfdp
+    spinor-status-begin spinor-id-begin spinor-read-begin spinor-make-flashchip spinor-step)
+
+  (import result :as res)
+  (import os_hal_core :as core)
+  (import os_hal_types :as ht)
+  (import os_hal_spi :as spi)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants, supported-part table and SFDP parser (Section 6.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; SPI-NOR Read JEDEC ID opcode (0x9F).
+  (def SPINOR-OP-RDID () -> i64 159)
+  ;; SPI-NOR Read Status Register 1 opcode (0x05).
+  (def SPINOR-OP-RDSR () -> i64 5)
+  ;; SPI-NOR Read SFDP opcode (0x5A).
+  (def SPINOR-OP-RDSFDP () -> i64 90)
+  ;; SPI-NOR Read Unique ID opcode (0x4B).
+  (def SPINOR-OP-RDUID () -> i64 75)
+  ;; SPI-NOR 3-byte address Read opcode (0x03).
+  (def SPINOR-OP-READ-3B () -> i64 3)
+  ;; SPI-NOR dedicated 4-byte address Read opcode (0x13).
+  (def SPINOR-OP-READ-4B () -> i64 19)
+  ;; Maximum density addressable with 3-byte commands (16 MiB).
+  (def SPINOR-LIMIT-3B () -> i64 16777216)
+  ;; Maximum byte count per single read operation (64 KiB).
+  (def SPINOR-MAX-READ () -> i64 65536)
+  ;; Data bytes read per SPI frame chunk.
+  (def SPINOR-CHUNK-SZ () -> i64 256)
+  ;; Status register bit 0: Write In Progress (WIP).
+  (def SPINOR-SR-WIP () -> i64 1)
+
+  ;; Supported SPI-NOR part descriptor keyed by 24-bit JEDEC ID.
+  (struct SpinorPart
+    (jedec-id i64) (density i64) (eblk i64) (ppage i64) (addr-bytes i64)
+    (has-4b-ops bool) (part-flags i64) (max-read-us i64))
+
+  ;; Parsed SFDP summary (Basic Flash Parameter Table and optional 4-Byte Address Instruction Table).
+  (struct SpinorSfdp
+    (rev-major i64) (rev-minor i64) (density i64) (addr-mode i64)
+    (has-4k bool) (has-4b-read bool) (has-4b-fast bool))
+
+  ;; Supported-part table for v1 SPI-NOR devices; unlisted JEDEC IDs are refused.
+  (def spinor-supported-parts () -> (list SpinorPart)
+    (list (make-spinorpart 15679512 16777216 4096 256 3 nil 15 50000)
+          (make-spinorpart 15679513 33554432 4096 256 4 t 15 50000)
+          (make-spinorpart 12722199 8388608 4096 256 3 nil 7 50000)
+          (make-spinorpart 2144793 33554432 4096 256 4 t 7 50000)
+          (make-spinorpart 13123608 16777216 4096 256 3 nil 15 50000)))
+
+  ;; Search supported-part list for jedec-id.
+  (def- lookup-loop ((jid i64) (ps (list SpinorPart))) -> (res/Option SpinorPart)
+    (cond
+      ((null ps) (res/None))
+      ((fx= (spinorpart-jedec-id (car ps)) jid) (res/Some (car ps)))
+      (t (lookup-loop jid (cdr ps)))))
+
+  ;; Look up a 24-bit JEDEC ID in the supported-part table.
+  (def spinor-lookup-part ((jedec-id i64)) -> (res/Option SpinorPart)
+    (lookup-loop jedec-id (spinor-supported-parts)))
+
+  ;; True iff x is a positive power of two.
+  (def- pow2-p ((x i64)) -> bool
+    (and (fx>= x 1) (fx= (fxand x (fx- x 1)) 0)))
+
+  ;; Validate part geometry and enforce the Section 6.3 rule: >16 MiB requires dedicated 4-byte opcodes.
+  (def spinor-part-allowed-p ((part SpinorPart)) -> (res/Result bool str)
+    (let ((den (spinorpart-density part)) (eb (spinorpart-eblk part))
+          (pp (spinorpart-ppage part)) (ab (spinorpart-addr-bytes part))
+          (h4 (spinorpart-has-4b-ops part)))
+      (cond
+        ((or (fx<= (spinorpart-jedec-id part) 0) (fx> (spinorpart-jedec-id part) 16777215))
+         (res/Err "ERR_ARG"))
+        ((or (not (pow2-p den)) (fx< den 65536) (not (fx= eb 4096)) (not (pow2-p pp)) (fx> pp eb))
+         (res/Err "ERR_ARG"))
+        ((not (or (fx= ab 3) (fx= ab 4))) (res/Err "ERR_ARG"))
+        ((and (fx> den (SPINOR-LIMIT-3B)) (not (and (fx= ab 4) h4)))
+         (res/Err "ERR_KIND"))
+        ((and (fx= ab 4) (not h4)) (res/Err "ERR_KIND"))
+        (t (res/Ok t)))))
+
+  ;; Decode SFDP BFPT DW2 density field into byte count (0 if invalid).
+  (def- decode-sfdp-density ((dw2 i64)) -> i64
+    (if (fx= (fxand dw2 2147483648) 0)
+      (fxshr (fx+ dw2 1) 3)
+      (let ((exp (fxand dw2 2147483647)))
+        (if (or (fx< exp 19) (fx> exp 48)) 0 (fxshl 1 (fx- exp 3))))))
+
+  ;; Scan SFDP parameter headers to locate BFPT (0xFF00) and optional 4BAIT (0xFF84).
+  (def- scan-sfdp-hdrs ((buf str) (idx i64) (nph i64) (bfpt-off i64) (bfpt-dw i64)
+                        (t4-off i64) (t4-dw i64)) -> (vec i64)
+    (if (fx>= idx nph)
+      (vec bfpt-off bfpt-dw t4-off t4-dw)
+      (let* ((ho (fx+ 8 (fx* idx 8)))
+             (id-lo (byte buf ho))
+             (dwlen (byte buf (fx+ ho 3)))
+             (ptr (fxor (byte buf (fx+ ho 4))
+                        (fxor (fxshl (byte buf (fx+ ho 5)) 8) (fxshl (byte buf (fx+ ho 6)) 16))))
+             (id-hi (byte buf (fx+ ho 7))))
+        (cond
+          ((and (fx= id-lo 0) (fx= id-hi 255))
+           (scan-sfdp-hdrs buf (fx+ idx 1) nph ptr dwlen t4-off t4-dw))
+          ((and (fx= id-lo 132) (fx= id-hi 255))
+           (scan-sfdp-hdrs buf (fx+ idx 1) nph bfpt-off bfpt-dw ptr dwlen))
+          (t (scan-sfdp-hdrs buf (fx+ idx 1) nph bfpt-off bfpt-dw t4-off t4-dw))))))
+
+  ;; Parse an SFDP buffer (header + BFPT + optional 4BAIT) and enforce the >16 MiB 4-byte-opcode rule.
+  (def spinor-parse-sfdp ((buf str)) -> (res/Result SpinorSfdp str)
+    (cond
+      ((fx< (len buf) 16) (res/Err "ERR_CORRUPT"))
+      ((not (and (fx= (byte buf 0) 83) (fx= (byte buf 1) 70)
+                 (fx= (byte buf 2) 68) (fx= (byte buf 3) 80)))
+       (res/Err "ERR_CORRUPT"))
+      (t
+       (let* ((rmin (byte buf 4)) (rmaj (byte buf 5))
+              (nph (fx+ (byte buf 6) 1)))
+         (if (or (fx= rmaj 0) (fx> nph 16) (fx< (len buf) (fx+ 8 (fx* nph 8))))
+           (res/Err "ERR_CORRUPT")
+           (let* ((hs (scan-sfdp-hdrs buf 0 nph -1 0 -1 0))
+                  (bo (at hs 0)) (bdw (at hs 1)) (t4o (at hs 2)) (t4dw (at hs 3)))
+             (if (or (fx< bo 0) (fx< bdw 2) (fx> (fx+ bo (fx* bdw 4)) (len buf)))
+               (res/Err "ERR_CORRUPT")
+               (let* ((dw1 (bytes-u32-at buf bo))
+                      (dw2 (bytes-u32-at buf (fx+ bo 4)))
+                      (den (decode-sfdp-density dw2))
+                      (amode (fxand (fxshr dw1 17) 3))
+                      (has4k (fx= (fxand dw1 3) 1))
+                      (t4-ok (and (fx>= t4o 0) (fx>= t4dw 1) (fx<= (fx+ t4o 4) (len buf))))
+                      (t4w1 (if t4-ok (bytes-u32-at buf t4o) 0))
+                      (h4r (and t4-ok (not (fx= (fxand t4w1 1) 0))))
+                      (h4f (and t4-ok (not (fx= (fxand t4w1 2) 0)))))
+                 (cond
+                   ((or (fx<= den 0) (not (pow2-p den))) (res/Err "ERR_CORRUPT"))
+                   ((and (fx> den (SPINOR-LIMIT-3B)) (not h4r)) (res/Err "ERR_KIND"))
+                   (t (res/Ok (make-spinorsfdp rmaj rmin den amode has4k h4r h4f))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Frame builders and inner SPI delegation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a string of n zero dummy bytes.
+  (def- zero-pad ((n i64) (acc str)) -> str
+    (if (fx<= n 0) acc (zero-pad (fx- n 1) (cat acc (bytes-byte 0)))))
+
+  ;; Build a 3-byte or 4-byte big-endian address read command frame followed by dlen dummy bytes.
+  (def- read-cmd-frame ((use-4b bool) (off i64) (dlen i64)) -> str
+    (let ((hdr (if use-4b
+                 (cat (bytes-byte (SPINOR-OP-READ-4B))
+                      (bytes-byte (fxand (fxshr off 24) 255))
+                      (bytes-byte (fxand (fxshr off 16) 255))
+                      (bytes-byte (fxand (fxshr off 8) 255))
+                      (bytes-byte (fxand off 255)))
+                 (cat (bytes-byte (SPINOR-OP-READ-3B))
+                      (bytes-byte (fxand (fxshr off 16) 255))
+                      (bytes-byte (fxand (fxshr off 8) 255))
+                      (bytes-byte (fxand off 255))))))
+      (cat hdr (zero-pad dlen ""))))
+
+  ;; Build an RDSFDP command frame (0x5A + 3-byte zero addr + 1 dummy + 128 data bytes).
+  (def- sfdp-cmd-frame () -> str
+    (cat (bytes-byte (SPINOR-OP-RDSFDP)) (zero-pad 132 "")))
+
+  ;; Build an RDUID command frame (0x4B + 4 dummy + 16 UID bytes).
+  (def- uid-cmd-frame () -> str
+    (cat (bytes-byte (SPINOR-OP-RDUID)) (zero-pad 20 "")))
+
+  ;; Reconstruct SpiCfg from outer words[1..7].
+  (def- cfg-of-ws ((ws (vec i64))) -> spi/SpiCfg
+    (spi/make-spicfg (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) (at ws 7)))
+
+  ;; Pack outer DrvState with updated phase, inner SPI state fields, flash scratch and bytes.
+  (def- pack-st ((ph i64) (ws (vec i64)) (sph i64) (sip i64) (stlen i64)
+                 (alen i64) (a i64) (b i64) (c i64) (d i64) (bs str)) -> ht/DrvState
+    (ht/make-drvstate ph
+                      (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4)
+                           (at ws 5) (at ws 6) (at ws 7) sph sip stlen alen a b c d)
+                      bs))
+
+  ;; Start a sub-SPI transfer frame under outer phase next-ph, preserving flash accumulator fbuf.
+  (def- start-spi ((next-ph i64) (ws (vec i64)) (a i64) (b i64) (c i64) (d i64)
+                   (fbuf str) (frame str)) -> ht/DrvStep
+    (let* ((ist (spi/spi-xfer-begin (cfg-of-ws ws) frame nil))
+           (r (spi/spi-step ist (ht/EvStart)))
+           (st2 (ht/drvstep-state r))
+           (iws (ht/drvstate-words st2)))
+      (if (ht/drvstep-done r)
+        (ht/drv-finish (pack-st 99 ws 0 0 0 0 a b c d "") (core/hal-err 1 "ERR_DEV_FAULT" 0))
+        (ht/drv-continue
+          (pack-st next-ph ws (ht/drvstate-phase st2) (at iws 9) (at iws 10)
+                   (len fbuf) a b c d (cat fbuf (ht/drvstate-bytes st2)))
+          (ht/drvstep-ops r)))))
+
+  ;; Reconstruct inner SPI DrvState from outer state and advance it by one DevEvent.
+  (def- step-inner-spi ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let* ((alen (at ws 11)) (bs (ht/drvstate-bytes st))
+           (sbs (sub bs alen (len bs)))
+           (iws (vec 3 (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) (at ws 7)
+                     0 (at ws 9) (at ws 10)))
+           (ist (ht/make-drvstate (at ws 8) iws sbs)))
+      (spi/spi-step ist ev)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. State constructors (*-begin) and FlashChip builder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a refused initial state (code-id 1 ERR_ARG, 2 ERR_KIND).
+  (def- bad-state ((code-id i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec 0 0 0 0 0 0 0 0 0 0 0 0 code-id 0 0 0) ""))
+
+  ;; Begin a status register read (RDSR 0x05), returning DvInt sr1.
+  (def spinor-status-begin ((cfg spi/SpiCfg)) -> ht/DrvState
+    (if (not (spi/spi-cfg-ok-p cfg))
+      (bad-state 1)
+      (ht/make-drvstate 0
+                        (vec 1 (spi/spicfg-kind cfg) (spi/spicfg-win cfg) (spi/spicfg-mode cfg)
+                             (spi/spicfg-cs cfg) (spi/spicfg-clk-div cfg) (spi/spicfg-poll-us cfg)
+                             (spi/spicfg-max-polls cfg) 0 0 0 0 0 0 0 0)
+                        "")))
+
+  ;; Begin SPI-NOR discovery: RDID (0x9F), supported-part lookup, SFDP validation, and RDUID (0x4B).
+  (def spinor-id-begin ((cfg spi/SpiCfg)) -> ht/DrvState
+    (if (not (spi/spi-cfg-ok-p cfg))
+      (bad-state 1)
+      (ht/make-drvstate 0
+                        (vec 2 (spi/spicfg-kind cfg) (spi/spicfg-win cfg) (spi/spicfg-mode cfg)
+                             (spi/spicfg-cs cfg) (spi/spicfg-clk-div cfg) (spi/spicfg-poll-us cfg)
+                             (spi/spicfg-max-polls cfg) 0 0 0 0 0 0 0 0)
+                        "")))
+
+  ;; Begin a read-only SPI-NOR range read (3-byte 0x03 or dedicated 4-byte 0x13 after WIP poll).
+  (def spinor-read-begin ((cfg spi/SpiCfg) (part SpinorPart) (off i64) (rlen i64)) -> ht/DrvState
+    (if (not (spi/spi-cfg-ok-p cfg))
+      (bad-state 1)
+      (match (spinor-part-allowed-p part)
+        ((res/Err tok) (bad-state (if (equal tok "ERR_KIND") 2 1)))
+        ((res/Ok _)
+         (if (or (fx< off 0) (fx<= rlen 0) (fx> rlen (SPINOR-MAX-READ))
+                 (fx> (fx+ off rlen) (spinorpart-density part)))
+           (bad-state 1)
+           (let ((u4 (if (and (fx= (spinorpart-addr-bytes part) 4) (spinorpart-has-4b-ops part)) 1 0)))
+             (ht/make-drvstate 0
+                               (vec 3 (spi/spicfg-kind cfg) (spi/spicfg-win cfg) (spi/spicfg-mode cfg)
+                                    (spi/spicfg-cs cfg) (spi/spicfg-clk-div cfg) (spi/spicfg-poll-us cfg)
+                                    (spi/spicfg-max-polls cfg) 0 0 0 0 off rlen u4 0)
+                               "")))))))
+
+  ;; Build a read-only FlashChip interface record (Section 3.2) for part and 16-byte unique-id.
+  (def spinor-make-flashchip ((cfg spi/SpiCfg) (part SpinorPart) (uid str)) -> (res/Result ht/FlashChip str)
+    (cond
+      ((not (spi/spi-cfg-ok-p cfg)) (res/Err "ERR_ARG"))
+      ((not (fx= (len uid) 16)) (res/Err "ERR_ARG"))
+      (t
+       (match (spinor-part-allowed-p part)
+         ((res/Err tok) (res/Err tok))
+         ((res/Ok _)
+          (let ((fc (ht/make-flashchip
+                      1 (spinorpart-jedec-id part) (spinorpart-density part) (spinorpart-eblk part)
+                      1 (spinorpart-ppage part) (spinorpart-addr-bytes part)
+                      (spinorpart-has-4b-ops part) (spinorpart-part-flags part) 0
+                      (spinorpart-max-read-us part) uid t
+                      (lambda () (spinor-id-begin cfg))
+                      (lambda (o l) (spinor-read-begin cfg part o l))
+                      spinor-step)))
+            (if (core/hal-flash-ok-p fc) (res/Ok fc) (res/Err "ERR_ARG"))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Transducer step handlers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract rx bytes from a completed inner SPI DevOutcome, or empty string on error.
+  (def- spi-rx-bytes ((o ht/DevOutcome)) -> str
+    (match (ht/dev-outcome-value o) ((ht/DvBytes b) b) (_ "")))
+
+  ;; Convert a failed inner SPI outcome to a clean read failure (Section 4.2: reads never mutate).
+  (def- read-fail ((st ht/DrvState) (o ht/DevOutcome)) -> ht/DrvStep
+    (ht/drv-finish st (core/hal-err 1 (ht/dev-outcome-token o) (ht/dev-outcome-diag o))))
+
+  ;; Step RDSR (op 1).
+  (def- step-status ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)))
+      (if (fx= ph 0)
+        (match ev
+          ((ht/EvStart)
+           (start-spi 10 ws 0 0 0 0 "" (cat (bytes-byte (SPINOR-OP-RDSR)) (bytes-byte 0))))
+          (_ (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))
+        (let ((r (step-inner-spi st ws ev)))
+          (if (not (ht/drvstep-done r))
+            (let* ((st2 (ht/drvstep-state r)) (iws (ht/drvstate-words st2)))
+              (ht/drv-continue
+                (pack-st ph ws (ht/drvstate-phase st2) (at iws 9) (at iws 10)
+                         0 0 0 0 0 (ht/drvstate-bytes st2))
+                (ht/drvstep-ops r)))
+            (let ((o (ht/drvstep-out r)))
+              (if (not (fx= (ht/dev-outcome-tag o) 0))
+                (read-fail st o)
+                (let ((rx (spi-rx-bytes o)))
+                  (if (fx< (len rx) 2)
+                    (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
+                    (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 0 0 "")
+                                   (core/hal-ok (ht/DvInt (byte rx 1)) 0)))))))))))
+
+  ;; Handle completed sub-SPI frame during discovery (op 2).
+  (def- id-done ((st ht/DrvState) (ws (vec i64)) (ph i64) (rx str)) -> ht/DrvStep
+    (cond
+      ((fx= ph 20)
+       (if (fx< (len rx) 4)
+         (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
+         (let ((jid (fxor (fxshl (byte rx 1) 16) (fxor (fxshl (byte rx 2) 8) (byte rx 3)))))
+           (match (spinor-lookup-part jid)
+             ((res/None) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" jid)))
+             ((res/Some part)
+              (match (spinor-part-allowed-p part)
+                ((res/Err tok) (ht/drv-finish st (core/hal-err 1 tok jid)))
+                ((res/Ok _)
+                 (start-spi 21 ws jid (spinorpart-density part)
+                            (if (spinorpart-has-4b-ops part) 1 0) 0 "" (sfdp-cmd-frame)))))))))
+      ((fx= ph 21)
+       (if (fx< (len rx) 133)
+         (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
+         (match (spinor-parse-sfdp (sub rx 5 (len rx)))
+           ((res/Err tok) (ht/drv-finish st (core/hal-err 1 tok (at ws 12))))
+           ((res/Ok sf)
+            (if (not (fx= (spinorsfdp-density sf) (at ws 13)))
+              (ht/drv-finish st (core/hal-err 1 "ERR_CORRUPT" (at ws 12)))
+              (start-spi 22 ws (at ws 12) (at ws 13) (at ws 14) 0 "" (uid-cmd-frame)))))))
+      ((fx= ph 22)
+       (if (fx< (len rx) 21)
+         (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
+         (let ((out (cat (bytes-u32 (at ws 12)) (sub rx 5 21))))
+           (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 0 0 "") (core/hal-ok (ht/DvBytes out) 0)))))
+      (t (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph)))))
+
+  ;; Step discovery (op 2): RDID -> supported-part check -> SFDP -> RDUID.
+  (def- step-id ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)))
+      (if (fx= ph 0)
+        (match ev
+          ((ht/EvStart)
+           (start-spi 20 ws 0 0 0 0 "" (cat (bytes-byte (SPINOR-OP-RDID)) (zero-pad 3 ""))))
+          (_ (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))
+        (let ((r (step-inner-spi st ws ev)))
+          (if (not (ht/drvstep-done r))
+            (let* ((st2 (ht/drvstep-state r)) (iws (ht/drvstate-words st2)))
+              (ht/drv-continue
+                (pack-st ph ws (ht/drvstate-phase st2) (at iws 9) (at iws 10)
+                         0 (at ws 12) (at ws 13) (at ws 14) (at ws 15) (ht/drvstate-bytes st2))
+                (ht/drvstep-ops r)))
+            (let ((o (ht/drvstep-out r)))
+              (if (not (fx= (ht/dev-outcome-tag o) 0))
+                (read-fail st o)
+                (id-done st ws ph (spi-rx-bytes o)))))))))
+
+  ;; Handle completed sub-SPI frame during range read (op 3): WIP poll then chunked 3B/4B read.
+  (def- read-done ((st ht/DrvState) (ws (vec i64)) (ph i64) (rx str)) -> ht/DrvStep
+    (let* ((alen (at ws 11))
+           (fbuf (sub (ht/drvstate-bytes st) 0 alen))
+           (off (at ws 12))
+           (rem (at ws 13))
+           (u4 (at ws 14))
+           (polls (at ws 15)))
+      (cond
+        ((fx= ph 30)
+         (cond
+           ((fx< (len rx) 2)
+            (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0)))
+           ((fx= (fxand (byte rx 1) (SPINOR-SR-WIP)) 0)
+            (let ((chunk (if (fx> rem (SPINOR-CHUNK-SZ)) (SPINOR-CHUNK-SZ) rem)))
+              (start-spi 31 ws off rem u4 chunk fbuf (read-cmd-frame (fx= u4 1) off chunk))))
+           ((fx>= polls (at ws 7))
+            (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" polls)))
+           (t
+            (start-spi 30 ws off rem u4 (fx+ polls 1) fbuf
+                       (cat (bytes-byte (SPINOR-OP-RDSR)) (bytes-byte 0))))))
+        ((fx= ph 31)
+         (let* ((hlen (if (fx= u4 1) 5 4)) (chunk polls))
+           (if (fx< (len rx) (fx+ hlen chunk))
+             (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
+             (let ((nfbuf (cat fbuf (sub rx hlen (fx+ hlen chunk))))
+                   (noff (fx+ off chunk))
+                   (nrem (fx- rem chunk)))
+               (if (fx<= nrem 0)
+                 (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 0 0 "")
+                                (core/hal-ok (ht/DvBytes nfbuf) 0))
+                 (let ((nch (if (fx> nrem (SPINOR-CHUNK-SZ)) (SPINOR-CHUNK-SZ) nrem)))
+                   (start-spi 31 ws noff nrem u4 nch nfbuf
+                              (read-cmd-frame (fx= u4 1) noff nch))))))))
+        (t (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))))
+
+  ;; Step range read (op 3): poll WIP then issue chunked 3B/4B READ frames.
+  (def- step-read ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)))
+      (if (fx= ph 0)
+        (match ev
+          ((ht/EvStart)
+           (start-spi 30 ws (at ws 12) (at ws 13) (at ws 14) 0 ""
+                      (cat (bytes-byte (SPINOR-OP-RDSR)) (bytes-byte 0))))
+          (_ (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))
+        (let ((r (step-inner-spi st ws ev)))
+          (if (not (ht/drvstep-done r))
+            (let* ((st2 (ht/drvstep-state r)) (iws (ht/drvstate-words st2))
+                   (alen (at ws 11)) (fbuf (sub (ht/drvstate-bytes st) 0 alen)))
+              (ht/drv-continue
+                (pack-st ph ws (ht/drvstate-phase st2) (at iws 9) (at iws 10)
+                         alen (at ws 12) (at ws 13) (at ws 14) (at ws 15)
+                         (cat fbuf (ht/drvstate-bytes st2)))
+                (ht/drvstep-ops r)))
+            (let ((o (ht/drvstep-out r)))
+              (if (not (fx= (ht/dev-outcome-tag o) 0))
+                (read-fail st o)
+                (read-done st ws ph (spi-rx-bytes o)))))))))
+
+  ;; Total read-only SPI-NOR control-plane transducer (DrvState, DevEvent) -> DrvStep.
+  (def spinor-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ws (ht/drvstate-words st)))
+      (if (fx< (len ws) 16)
+        (ht/drv-finish st (core/hal-err 1 "ERR_STATE" 0))
+        (let ((op (at ws 0)))
+          (cond
+            ((fx= op 0)
+             (ht/drv-finish st (core/hal-err 1 (if (fx= (at ws 12) 2) "ERR_KIND" "ERR_ARG") 0)))
+            ((fx= op 1) (step-status st ws ev))
+            ((fx= op 2) (step-id st ws ev))
+            ((fx= op 3) (step-read st ws ev))
+            (t (ht/drv-finish st (core/hal-err 1 "ERR_STATE" op)))))))))

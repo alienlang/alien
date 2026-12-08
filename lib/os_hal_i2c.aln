@@ -1,0 +1,460 @@
+;;; lib/os_hal_i2c.aln -- Polled DesignWare I2C and BCM2835 BSC transducers with bounded clock stretching
+;;;
+;;; Pure (--caps none) control-plane transducers (DrvState, DevEvent) -> DrvStep emitting only frozen BusOps
+;;; for DesignWare I2C and BCM2835 BSC controllers. Validates 7-bit target addresses (0x08..0x77), enforces
+;;; bounded clock-stretch timeouts, exact 32-bit register widths and readback after control writes
+;;; (Section 7.1 MMIO contract), and classifies NACK/stretch/bus faults under Root 23.
+;;; Specification: docs/ALIEN-OS-HW-HAL-DESIGN.md (Sections 3.2, 3.3, 4.2, 6.1, 7.1, A.1).
+
+(module os_hal_i2c
+  (export
+    I2C-KIND-DW I2C-KIND-BCM2835 I2C-SPEED-STD I2C-SPEED-FAST
+    I2C-MAX-XFER I2C-POLL-MAX I2C-STRETCH-US-MAX
+    DW-I2C-CON DW-I2C-TAR DW-I2C-DATA-CMD DW-I2C-SS-HCNT DW-I2C-SS-LCNT
+    DW-I2C-INTR-MASK DW-I2C-CLR-INTR DW-I2C-CLR-TX-ABRT DW-I2C-ENABLE DW-I2C-STATUS DW-I2C-TX-ABRT
+    BCM-BSC-C BCM-BSC-S BCM-BSC-DLEN BCM-BSC-A BCM-BSC-FIFO BCM-BSC-DIV BCM-BSC-CLKT
+    I2cCfg make-i2ccfg i2ccfg-p i2ccfg-kind i2ccfg-win i2ccfg-clk-hz i2ccfg-bus-hz
+    i2ccfg-stretch-us i2ccfg-poll-us i2ccfg-max-polls
+    I2cRegSpec make-i2cregspec i2cregspec-p i2cregspec-off i2cregspec-width
+    i2cregspec-rw i2cregspec-readback
+    i2c-cfg-ok-p i2c-addr-ok-p i2c-reg-table
+    i2c-init-begin i2c-write-begin i2c-read-begin i2c-write-read-begin i2c-step)
+
+  (import result :as res)
+  (import os_hal_core :as core)
+  (import os_hal_types :as ht)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants, configuration and frozen register tables (Section 7.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Controller kind: DesignWare APB I2C.
+  (def I2C-KIND-DW () -> i64 1)
+  ;; Controller kind: BCM2835 BSC I2C.
+  (def I2C-KIND-BCM2835 () -> i64 2)
+  ;; Standard-mode I2C bus speed (100 kHz).
+  (def I2C-SPEED-STD () -> i64 100000)
+  ;; Fast-mode I2C bus speed (400 kHz).
+  (def I2C-SPEED-FAST () -> i64 400000)
+  ;; Maximum bytes per I2C read or write segment.
+  (def I2C-MAX-XFER () -> i64 256)
+  ;; Maximum poll iterations per transfer wait.
+  (def I2C-POLL-MAX () -> i64 4096)
+  ;; Maximum bounded clock-stretch timeout in microseconds (50 ms).
+  (def I2C-STRETCH-US-MAX () -> i64 50000)
+
+  ;; DesignWare I2C Control Register offset.
+  (def DW-I2C-CON () -> i64 0)
+  ;; DesignWare I2C Target Address Register offset.
+  (def DW-I2C-TAR () -> i64 4)
+  ;; DesignWare I2C Data Buffer and Command Register offset.
+  (def DW-I2C-DATA-CMD () -> i64 16)
+  ;; DesignWare I2C Standard Speed SCL High Count offset.
+  (def DW-I2C-SS-HCNT () -> i64 20)
+  ;; DesignWare I2C Standard Speed SCL Low Count offset.
+  (def DW-I2C-SS-LCNT () -> i64 24)
+  ;; DesignWare I2C Interrupt Mask Register offset.
+  (def DW-I2C-INTR-MASK () -> i64 48)
+  ;; DesignWare I2C Clear Combined Interrupt Register offset.
+  (def DW-I2C-CLR-INTR () -> i64 64)
+  ;; DesignWare I2C Clear TX_ABRT Interrupt Register offset.
+  (def DW-I2C-CLR-TX-ABRT () -> i64 84)
+  ;; DesignWare I2C Enable Register offset.
+  (def DW-I2C-ENABLE () -> i64 108)
+  ;; DesignWare I2C Status Register offset (ACTIVITY=1, TFNF=2, TFE=4, RFNE=8).
+  (def DW-I2C-STATUS () -> i64 112)
+  ;; DesignWare I2C TX Abort Source Register offset.
+  (def DW-I2C-TX-ABRT () -> i64 128)
+
+  ;; BCM2835 BSC Control Register offset (I2CEN=0x8000, ST=0x80, CLEAR=0x30, READ=1).
+  (def BCM-BSC-C () -> i64 0)
+  ;; BCM2835 BSC Status Register offset (TA=1, DONE=2, TXD=16, RXD=32, ERR=256, CLKT=512).
+  (def BCM-BSC-S () -> i64 4)
+  ;; BCM2835 BSC Data Length Register offset.
+  (def BCM-BSC-DLEN () -> i64 8)
+  ;; BCM2835 BSC Slave Address Register offset.
+  (def BCM-BSC-A () -> i64 12)
+  ;; BCM2835 BSC Data FIFO Register offset.
+  (def BCM-BSC-FIFO () -> i64 16)
+  ;; BCM2835 BSC Clock Divider Register offset.
+  (def BCM-BSC-DIV () -> i64 20)
+  ;; BCM2835 BSC Clock Stretch Timeout Register offset.
+  (def BCM-BSC-CLKT () -> i64 28)
+
+  ;; I2C controller configuration: kind 1..2, window 0..5, input clock Hz, bus speed (100/400 kHz),
+  ;; bounded clock-stretch limit in us, poll interval in us and maximum poll iterations.
+  (struct I2cCfg
+    (kind i64) (win i64) (clk-hz i64) (bus-hz i64) (stretch-us i64) (poll-us i64) (max-polls i64))
+
+  ;; Frozen register table entry: byte offset, exact width (4), rw mask (1 RO, 2 WO, 3 RW) and readback flag.
+  (struct I2cRegSpec (off i64) (width i64) (rw i64) (readback bool))
+
+  ;; True iff cfg satisfies controller, window, clock, bus speed and bounded clock-stretch invariants.
+  (def i2c-cfg-ok-p ((cfg I2cCfg)) -> bool
+    (let ((k (i2ccfg-kind cfg)) (w (i2ccfg-win cfg)) (clk (i2ccfg-clk-hz cfg))
+          (bus (i2ccfg-bus-hz cfg)) (st (i2ccfg-stretch-us cfg))
+          (pu (i2ccfg-poll-us cfg)) (mp (i2ccfg-max-polls cfg)))
+      (and (or (fx= k (I2C-KIND-DW)) (fx= k (I2C-KIND-BCM2835)))
+           (fx>= w 0) (fx<= w 5)
+           (or (fx= bus (I2C-SPEED-STD)) (fx= bus (I2C-SPEED-FAST)))
+           (fx>= clk (fx* bus 4)) (fx<= clk 1000000000)
+           (fx>= st 1) (fx<= st (I2C-STRETCH-US-MAX))
+           (fx>= pu 1) (fx<= pu 1000000)
+           (fx>= mp 1) (fx<= mp (I2C-POLL-MAX)))))
+
+  ;; True iff addr is a valid non-reserved 7-bit I2C slave address (0x08..0x77).
+  (def i2c-addr-ok-p ((addr i64)) -> bool
+    (and (fx>= addr 8) (fx<= addr 119)))
+
+  ;; Frozen register table for controller kind.
+  (def i2c-reg-table ((kind i64)) -> (list I2cRegSpec)
+    (if (fx= kind (I2C-KIND-DW))
+      (list (make-i2cregspec (DW-I2C-CON) 4 3 nil)
+            (make-i2cregspec (DW-I2C-TAR) 4 3 t)
+            (make-i2cregspec (DW-I2C-DATA-CMD) 4 3 nil)
+            (make-i2cregspec (DW-I2C-SS-HCNT) 4 3 nil)
+            (make-i2cregspec (DW-I2C-SS-LCNT) 4 3 nil)
+            (make-i2cregspec (DW-I2C-INTR-MASK) 4 3 t)
+            (make-i2cregspec (DW-I2C-CLR-INTR) 4 1 nil)
+            (make-i2cregspec (DW-I2C-CLR-TX-ABRT) 4 1 nil)
+            (make-i2cregspec (DW-I2C-ENABLE) 4 3 t)
+            (make-i2cregspec (DW-I2C-STATUS) 4 1 nil)
+            (make-i2cregspec (DW-I2C-TX-ABRT) 4 1 nil))
+      (list (make-i2cregspec (BCM-BSC-C) 4 3 t)
+            (make-i2cregspec (BCM-BSC-S) 4 3 nil)
+            (make-i2cregspec (BCM-BSC-DLEN) 4 3 nil)
+            (make-i2cregspec (BCM-BSC-A) 4 3 t)
+            (make-i2cregspec (BCM-BSC-FIFO) 4 3 nil)
+            (make-i2cregspec (BCM-BSC-DIV) 4 3 nil)
+            (make-i2cregspec (BCM-BSC-CLKT) 4 3 t))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. State constructors (*-begin)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a refused initial state that terminates cleanly with ERR_ARG.
+  (def- bad-state ((code-id i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec 0 0 0 0 0 0 0 0 0 0 code-id) ""))
+
+  ;; Compute bounded clock-stretch timeout in SCL cycles (1..65535).
+  (def- stretch-cycles ((bus-hz i64) (stretch-us i64)) -> i64
+    (let ((c (fx/ (fx* bus-hz stretch-us) 1000000)))
+      (cond ((fx< c 1) 1) ((fx> c 65535) 65535) (t c))))
+
+  ;; Begin polled I2C controller initialization with bounded clock-stretch timeout.
+  (def i2c-init-begin ((cfg I2cCfg)) -> ht/DrvState
+    (if (not (i2c-cfg-ok-p cfg))
+      (bad-state 1)
+      (let* ((dv (fx/ (i2ccfg-clk-hz cfg) (i2ccfg-bus-hz cfg)))
+             (clkt (stretch-cycles (i2ccfg-bus-hz cfg) (i2ccfg-stretch-us cfg))))
+        (if (or (fx< dv 4) (fx> dv 65535))
+          (bad-state 1)
+          (ht/make-drvstate 0
+                            (vec 1 (i2ccfg-kind cfg) (i2ccfg-win cfg) dv clkt
+                                 (i2ccfg-bus-hz cfg) (i2ccfg-poll-us cfg) (i2ccfg-max-polls cfg)
+                                 0 0 0)
+                            "")))))
+
+  ;; Begin a polled I2C write of data (1..I2C-MAX-XFER bytes) to 7-bit slave addr.
+  (def i2c-write-begin ((cfg I2cCfg) (addr i64) (data str)) -> ht/DrvState
+    (if (or (not (i2c-cfg-ok-p cfg)) (not (i2c-addr-ok-p addr))
+            (fx<= (len data) 0) (fx> (len data) (I2C-MAX-XFER)))
+      (bad-state 1)
+      (ht/make-drvstate 0
+                        (vec 2 (i2ccfg-kind cfg) (i2ccfg-win cfg) addr (len data)
+                             0 (i2ccfg-poll-us cfg) (i2ccfg-max-polls cfg) 0 0 0)
+                        data)))
+
+  ;; Begin a polled I2C read of rlen (1..I2C-MAX-XFER) bytes from 7-bit slave addr.
+  (def i2c-read-begin ((cfg I2cCfg) (addr i64) (rlen i64)) -> ht/DrvState
+    (if (or (not (i2c-cfg-ok-p cfg)) (not (i2c-addr-ok-p addr))
+            (fx<= rlen 0) (fx> rlen (I2C-MAX-XFER)))
+      (bad-state 1)
+      (ht/make-drvstate 0
+                        (vec 3 (i2ccfg-kind cfg) (i2ccfg-win cfg) addr 0
+                             rlen (i2ccfg-poll-us cfg) (i2ccfg-max-polls cfg) 0 0 0)
+                        "")))
+
+  ;; Begin a combined write-then-read transaction (repeated START) to 7-bit slave addr.
+  (def i2c-write-read-begin ((cfg I2cCfg) (addr i64) (wdata str) (rlen i64)) -> ht/DrvState
+    (if (or (not (i2c-cfg-ok-p cfg)) (not (i2c-addr-ok-p addr))
+            (fx<= (len wdata) 0) (fx> (len wdata) (I2C-MAX-XFER))
+            (fx<= rlen 0) (fx> rlen (I2C-MAX-XFER)))
+      (bad-state 1)
+      (ht/make-drvstate 0
+                        (vec 4 (i2ccfg-kind cfg) (i2ccfg-win cfg) addr (len wdata)
+                             rlen (i2ccfg-poll-us cfg) (i2ccfg-max-polls cfg) 0 0 0)
+                        wdata)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Internal helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build updated DrvState with new phase, idx, polls, ridx and bytes.
+  (def- next-st ((ph i64) (ws (vec i64)) (idx i64) (polls i64) (ridx i64) (bs str)) -> ht/DrvState
+    (ht/make-drvstate ph
+                      (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4)
+                           (at ws 5) (at ws 6) (at ws 7) idx polls ridx)
+                      bs))
+
+  ;; Mutation error tag: DevErrClean for pure read or before first write byte, else DevErrIndeterminate.
+  (def- err-tag ((op i64) (ph i64) (idx i64)) -> i64
+    (if (or (fx= op 3) (and (fx= idx 0) (fx<= ph 10))) 1 3))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Init step handler
+  ;; ---------------------------------------------------------------------------
+
+  ;; Step I2C init: disable, program clock/stretch/mask, enable and verify readback.
+  (def- step-init ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st))
+          (k (at ws 1))
+          (w (at ws 2))
+          (dv (at ws 3))
+          (clkt (at ws 4))
+          (bus (at ws 5)))
+      (match ev
+        ((ht/EvStart)
+          (cond
+            ((not (fx= ph 0))
+             (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
+            ((fx= k (I2C-KIND-DW))
+             (ht/drv-continue (next-st 1 ws 0 0 0 "")
+                              (list (ht/MmioWr w (DW-I2C-ENABLE) 4 0 0)
+                                    (ht/MmioRd w (DW-I2C-ENABLE) 4 1))))
+            (t
+             (ht/drv-continue (next-st 2 ws 0 0 0 "")
+                              (list (ht/MmioWr w (BCM-BSC-DIV) 4 dv 0)
+                                    (ht/MmioWr w (BCM-BSC-CLKT) 4 clkt 0)
+                                    (ht/MmioRd w (BCM-BSC-CLKT) 4 3)
+                                    (ht/MmioWr w (BCM-BSC-S) 4 770 0)
+                                    (ht/MmioWr w (BCM-BSC-C) 4 32816 0)
+                                    (ht/Fence (ht/FENCE-WRITE))
+                                    (ht/MmioRd w (BCM-BSC-C) 4 2))))))
+        ((ht/EvRead tg lo _)
+         (cond
+           ((and (fx= ph 1) (fx= tg 1))
+            (let ((con (if (fx= bus (I2C-SPEED-FAST)) 101 99))
+                  (half (fx/ dv 2)))
+              (ht/drv-continue (next-st 2 ws 0 0 0 "")
+                               (list (ht/MmioWr w (DW-I2C-INTR-MASK) 4 0 0)
+                                     (ht/MmioRd w (DW-I2C-INTR-MASK) 4 3)
+                                     (ht/MmioWr w (DW-I2C-CON) 4 con 0)
+                                     (ht/MmioWr w (DW-I2C-SS-HCNT) 4 half 0)
+                                     (ht/MmioWr w (DW-I2C-SS-LCNT) 4 half 0)
+                                     (ht/MmioWr w (DW-I2C-ENABLE) 4 1 0)
+                                     (ht/Fence (ht/FENCE-WRITE))
+                                     (ht/MmioRd w (DW-I2C-ENABLE) 4 2)))))
+           ((and (fx= ph 2) (fx= tg 3)) (ht/drv-continue st nil))
+           ((and (fx= ph 2) (fx= tg 2))
+            (let ((okp (if (fx= k (I2C-KIND-DW))
+                         (fx= (fxand lo 1) 1)
+                         (fx= (fxand lo 32768) 32768))))
+              (if okp
+                (ht/drv-finish (next-st 99 ws 0 0 0 "") (core/hal-ok (ht/DvNone) 0))
+                (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))))
+           (t (ht/drv-finish st (core/hal-err 3 "ERR_STATE" tg)))))
+        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_TIMEOUT" ph)))
+        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c)))
+        (_ (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. DesignWare I2C transfer step handler
+  ;; ---------------------------------------------------------------------------
+
+  ;; Step DesignWare I2C write, read or combined write-read with bounded polling and abort detection.
+  (def- step-dw ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st))
+          (op (at ws 0))
+          (w (at ws 2))
+          (addr (at ws 3))
+          (wlen (at ws 4))
+          (rlen (at ws 5))
+          (pu (at ws 6))
+          (mp (at ws 7))
+          (idx (at ws 8))
+          (polls (at ws 9))
+          (ridx (at ws 10))
+          (bs (ht/drvstate-bytes st)))
+      (match ev
+        ((ht/EvStart)
+         (ht/drv-continue (next-st 10 ws 0 0 0 bs)
+                          (list (ht/MmioWr w (DW-I2C-ENABLE) 4 0 0)
+                                (ht/MmioRd w (DW-I2C-ENABLE) 4 9)
+                                (ht/MmioWr w (DW-I2C-TAR) 4 addr 0)
+                                (ht/MmioRd w (DW-I2C-TAR) 4 8)
+                                (ht/MmioWr w (DW-I2C-ENABLE) 4 1 0)
+                                (ht/Fence (ht/FENCE-WRITE))
+                                (ht/MmioRd w (DW-I2C-ENABLE) 4 10))))
+        ((ht/EvRead tg lo _)
+          (cond
+            ((and (fx= ph 10) (or (fx= tg 8) (fx= tg 9))) (ht/drv-continue st nil))
+            ((and (fx= ph 10) (fx= tg 10))
+             (if (fx> wlen 0)
+               (ht/drv-continue (next-st 11 ws 0 0 0 bs)
+                                (list (ht/MmioRd w (DW-I2C-STATUS) 4 11)))
+               (ht/drv-continue (next-st 20 ws 0 0 0 bs)
+                                (list (ht/MmioRd w (DW-I2C-STATUS) 4 20)))))
+            ((and (fx= ph 11) (fx= tg 11))
+             (cond
+               ((not (fx= (fxand lo 2) 0))
+                (let* ((last-w (fx= (fx+ idx 1) wlen))
+                       (cmd (fxor (byte bs idx) (if (and last-w (fx= rlen 0)) 512 0))))
+                  (ht/drv-continue (next-st 12 ws (fx+ idx 1) 0 0 bs)
+                                   (list (ht/MmioWr w (DW-I2C-DATA-CMD) 4 cmd 0)
+                                         (ht/Fence (ht/FENCE-WRITE))
+                                         (ht/MmioRd w (DW-I2C-TX-ABRT) 4 12)))))
+               ((fx>= polls mp)
+                (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_DEV_TIMEOUT" idx)))
+               (t
+                (ht/drv-continue (next-st 11 ws idx (fx+ polls 1) 0 bs)
+                                 (list (ht/WaitEvent (ht/WAIT-POLL) pu)
+                                       (ht/MmioRd w (DW-I2C-STATUS) 4 11))))))
+            ((and (fx= ph 12) (fx= tg 12))
+             (cond
+               ((not (fx= lo 0))
+                (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_FAULT" lo)))
+               ((fx< idx wlen)
+                (ht/drv-continue (next-st 11 ws idx 0 0 bs)
+                                 (list (ht/MmioRd w (DW-I2C-STATUS) 4 11))))
+               ((fx> rlen 0)
+                (ht/drv-continue (next-st 20 ws idx 0 0 bs)
+                                 (list (ht/MmioRd w (DW-I2C-STATUS) 4 20))))
+               (t
+                (ht/drv-finish (next-st 99 ws idx 0 0 "") (core/hal-ok (ht/DvInt wlen) 0)))))
+            ((and (fx= ph 20) (fx= tg 20))
+             (cond
+               ((not (fx= (fxand lo 2) 0))
+                (let* ((first-r (and (fx= ridx 0) (fx> wlen 0)))
+                       (last-r (fx= (fx+ ridx 1) rlen))
+                       (cmd (fxor 256 (fxor (if first-r 1024 0) (if last-r 512 0)))))
+                  (ht/drv-continue (next-st 21 ws idx 0 ridx bs)
+                                   (list (ht/MmioWr w (DW-I2C-DATA-CMD) 4 cmd 0)
+                                         (ht/Fence (ht/FENCE-WRITE))
+                                         (ht/MmioRd w (DW-I2C-TX-ABRT) 4 21)))))
+               ((fx>= polls mp)
+                (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_TIMEOUT" ridx)))
+               (t
+                (ht/drv-continue (next-st 20 ws idx (fx+ polls 1) ridx bs)
+                                 (list (ht/WaitEvent (ht/WAIT-POLL) pu)
+                                       (ht/MmioRd w (DW-I2C-STATUS) 4 20))))))
+            ((and (fx= ph 21) (fx= tg 21))
+             (if (not (fx= lo 0))
+               (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_FAULT" lo))
+               (ht/drv-continue (next-st 22 ws idx 0 ridx bs)
+                                (list (ht/MmioRd w (DW-I2C-STATUS) 4 22)))))
+            ((and (fx= ph 22) (fx= tg 22))
+             (cond
+               ((not (fx= (fxand lo 8) 0))
+                (ht/drv-continue (next-st 23 ws idx 0 ridx bs)
+                                 (list (ht/MmioRd w (DW-I2C-DATA-CMD) 4 23))))
+               ((fx>= polls mp)
+                (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_TIMEOUT" ridx)))
+               (t
+                (ht/drv-continue (next-st 22 ws idx (fx+ polls 1) ridx bs)
+                                 (list (ht/WaitEvent (ht/WAIT-POLL) pu)
+                                       (ht/MmioRd w (DW-I2C-STATUS) 4 22))))))
+            ((and (fx= ph 23) (fx= tg 23))
+             (let ((nbs (cat bs (bytes-byte (fxand lo 255)))) (nr (fx+ ridx 1)))
+               (if (fx< nr rlen)
+                 (ht/drv-continue (next-st 20 ws idx 0 nr nbs)
+                                  (list (ht/MmioRd w (DW-I2C-STATUS) 4 20)))
+                 (ht/drv-finish (next-st 99 ws idx 0 nr "")
+                                (core/hal-ok (ht/DvBytes (sub nbs wlen (len nbs))) 0)))))
+            (t (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_STATE" tg)))))
+        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_DEV_TIMEOUT" idx)))
+        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_DEV_FAULT" c)))
+        (_ (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_STATE" ph))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. BCM2835 BSC transfer step handler
+  ;; ---------------------------------------------------------------------------
+
+  ;; Issue BCM2835 BSC start ops for write (is-rd = nil) or read (is-rd = t) segment.
+  (def- bcm-start-ops ((w i64) (addr i64) (slen i64) (is-rd bool) (tg i64)) -> (list ht/BusOp)
+    (let ((ctrl (if is-rd 32897 32896)))
+      (list (ht/MmioWr w (BCM-BSC-S) 4 770 0)
+            (ht/MmioWr w (BCM-BSC-A) 4 addr 0)
+            (ht/MmioRd w (BCM-BSC-A) 4 8)
+            (ht/MmioWr w (BCM-BSC-DLEN) 4 slen 0)
+            (ht/MmioWr w (BCM-BSC-C) 4 ctrl 0)
+            (ht/Fence (ht/FENCE-WRITE))
+            (ht/MmioRd w (BCM-BSC-C) 4 tg))))
+
+  ;; Step BCM2835 BSC write, read or combined write-read with NACK (ERR) and clock-stretch (CLKT) checks.
+  (def- step-bcm ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)) (op (at ws 0)) (w (at ws 2)) (addr (at ws 3))
+          (wlen (at ws 4)) (rlen (at ws 5)) (pu (at ws 6)) (mp (at ws 7))
+          (idx (at ws 8)) (polls (at ws 9)) (ridx (at ws 10)) (bs (ht/drvstate-bytes st)))
+      (match ev
+        ((ht/EvStart)
+         (if (fx> wlen 0)
+           (ht/drv-continue (next-st 10 ws 0 0 0 bs) (bcm-start-ops w addr wlen nil 10))
+           (ht/drv-continue (next-st 20 ws 0 0 0 bs) (bcm-start-ops w addr rlen t 20))))
+        ((ht/EvRead tg lo _)
+         (cond
+           ((and (or (fx= ph 10) (fx= ph 20)) (fx= tg 8)) (ht/drv-continue st nil))
+           ((and (fx= ph 10) (fx= tg 10))
+            (ht/drv-continue (next-st 11 ws 0 0 0 bs) (list (ht/MmioRd w (BCM-BSC-S) 4 11))))
+           ((and (fx= ph 11) (fx= tg 11))
+            (cond
+              ((not (fx= (fxand lo 512) 0))
+               (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_TIMEOUT" lo)))
+              ((not (fx= (fxand lo 256) 0))
+               (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_FAULT" lo)))
+              ((and (fx< idx wlen) (not (fx= (fxand lo 16) 0)))
+               (ht/drv-continue (next-st 11 ws (fx+ idx 1) 0 0 bs)
+                                (list (ht/MmioWr w (BCM-BSC-FIFO) 4 (byte bs idx) 0)
+                                      (ht/Fence (ht/FENCE-WRITE))
+                                      (ht/MmioRd w (BCM-BSC-S) 4 11))))
+              ((and (fx>= idx wlen) (not (fx= (fxand lo 2) 0)))
+               (if (fx> rlen 0)
+                 (ht/drv-continue (next-st 20 ws idx 0 0 bs) (bcm-start-ops w addr rlen t 20))
+                 (ht/drv-finish (next-st 99 ws idx 0 0 "") (core/hal-ok (ht/DvInt wlen) 0))))
+              ((fx>= polls mp)
+               (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_DEV_TIMEOUT" idx)))
+              (t
+               (ht/drv-continue (next-st 11 ws idx (fx+ polls 1) 0 bs)
+                                (list (ht/WaitEvent (ht/WAIT-POLL) pu)
+                                      (ht/MmioRd w (BCM-BSC-S) 4 11))))))
+           ((and (fx= ph 20) (fx= tg 20))
+            (ht/drv-continue (next-st 21 ws idx 0 0 bs) (list (ht/MmioRd w (BCM-BSC-S) 4 21))))
+           ((and (fx= ph 21) (fx= tg 21))
+            (cond
+              ((not (fx= (fxand lo 512) 0))
+               (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_TIMEOUT" lo)))
+              ((not (fx= (fxand lo 256) 0))
+               (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_FAULT" lo)))
+              ((and (fx< ridx rlen) (not (fx= (fxand lo 32) 0)))
+               (ht/drv-continue (next-st 22 ws idx 0 ridx bs)
+                                (list (ht/MmioRd w (BCM-BSC-FIFO) 4 22))))
+              ((and (fx>= ridx rlen) (not (fx= (fxand lo 2) 0)))
+               (ht/drv-finish (next-st 99 ws idx 0 ridx "")
+                              (core/hal-ok (ht/DvBytes (sub bs wlen (len bs))) 0)))
+              ((fx>= polls mp)
+               (ht/drv-finish st (core/hal-err (if (fx= op 3) 1 3) "ERR_DEV_TIMEOUT" ridx)))
+              (t
+               (ht/drv-continue (next-st 21 ws idx (fx+ polls 1) ridx bs)
+                                (list (ht/WaitEvent (ht/WAIT-POLL) pu)
+                                      (ht/MmioRd w (BCM-BSC-S) 4 21))))))
+           ((and (fx= ph 22) (fx= tg 22))
+            (let ((nbs (cat bs (bytes-byte (fxand lo 255)))) (nr (fx+ ridx 1)))
+              (ht/drv-continue (next-st 21 ws idx 0 nr nbs)
+                               (list (ht/MmioRd w (BCM-BSC-S) 4 21)))))
+           (t (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_STATE" tg)))))
+        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_DEV_TIMEOUT" idx)))
+        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_DEV_FAULT" c)))
+        (_ (ht/drv-finish st (core/hal-err (err-tag op ph idx) "ERR_STATE" ph))))))
+
+  ;; Total I2C control-plane transducer (DrvState, DevEvent) -> DrvStep.
+  (def i2c-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ws (ht/drvstate-words st)))
+      (if (fx< (len ws) 11)
+        (ht/drv-finish st (core/hal-err 3 "ERR_STATE" 0))
+        (let ((op (at ws 0)) (k (at ws 1)))
+          (cond
+            ((fx= op 0) (ht/drv-finish st (core/hal-err 1 "ERR_ARG" (at ws 10))))
+            ((fx= op 1) (step-init st ws ev))
+            ((or (fx= op 2) (fx= op 3) (fx= op 4))
+             (if (fx= k (I2C-KIND-DW)) (step-dw st ws ev) (step-bcm st ws ev)))
+            (t (ht/drv-finish st (core/hal-err 3 "ERR_STATE" op)))))))))
