@@ -705,7 +705,7 @@
                    `(,handler ,svc mvc_reg ,base mvc_c mvc_sc)))
            (body `(let* ((mvc_reg (,(mksym n "--registry"))) (mvc_sc (,(mksym n "--scope") mvc_c))) ,call))
            (rv 'mvc_r) (cv 'mvc_c))
-      `(:action ,act ((mvc_c0 mvc.types/MvcCtx)) -> mvc.types/MvcResp (!io !actors)
+      `(:action ,act ((mvc_c0 mvc.types/MvcCtx)) -> mvc.types/MvcResp (!io !actors !try)
          ,(if (null guard) `(let ((mvc_c mvc_c0)) ,body)
             `(match ,(callback-call guard d svc 'mvc_c0)
                ((mvc.core/BeforeHalt ,rv) (mvc.admin/admin-halt-private ,rv))

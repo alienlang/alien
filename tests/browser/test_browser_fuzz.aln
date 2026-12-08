@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_fuzz.aln -- Deterministic 5,000,000-trial hostile & differential fuzz gate:
+;;; tests/browser/test_browser_fuzz.aln -- Deterministic 5,500,000-trial hostile & differential fuzz gate:
 ;;;   - 250,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, html5, js_vm)
 ;;;   - 50,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
 ;;;   - 100,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
@@ -21,6 +21,8 @@
 ;;;   - 500,000 V8.1 Wave 3 trials: CSS nested var() bombs + calc() overflow safety, quirks vs standards mode
 ;;;     CSS selector differential, JBC try-scalar-dom vs js-exec-source differential (0..200 iters, tight vs loose fuel),
 ;;;     and u-aligned HiDPI strip-scroll + AMLV1 rollback invariants!
+;;;   - 500,000 V9 trials: Brotli bomb/ratio/window caps, external CSS & image subresource budgets, 4096x4096 image
+;;;     dim overflow boundaries, javascript:/file:/data: form URL scheme-lock, multi-tab slot OOB, and differential HTML/CSS/URL!
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
 
 (import result :as res)
@@ -1089,6 +1091,117 @@
         (fuzz-v81-w3-loop (fx+ i 1) n r2 lims)
         (cons (fx+ 4500000 (fx+ i 1)) r2)))))
 
+;; Arm 0 of Phase 14: Brotli decompression bomb, ratio, and 4 MiB window-size cap fuzzer.
+(def- fuzz-v9-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((raw-len (fx- (fxmod r1 120000) 1000))
+         (out-len (fx- (fxmod r2 2000000) 1000))
+         (max-out (fxmod (fxshr r1 5) 2097152))
+         (win-bits (fx- (fxmod (fxshr r2 4) 32) 2))
+         (res (vs/sec-brotli-budget-ok raw-len out-len max-out win-bits))
+         (cap (if (fx> (fx* raw-len 20) 262144) (fx* raw-len 20) 262144))
+         (exp (if (and (fx>= raw-len 0) (fx>= out-len 0) (fx>= win-bits 0)
+                       (fx<= out-len max-out) (fx<= out-len cap) (fx<= win-bits 22))
+                1 0))
+         (bomb-ok (and (fx= (vs/sec-brotli-budget-ok 64 500000 1048576 22) 0)
+                       (fx= (vs/sec-brotli-budget-ok 64 1024 1048576 23) 0)
+                       (fx= (vs/sec-brotli-budget-ok 64 262144 262144 22) 1)))
+         (dec-ok (if (fx= (fxmod i 2000) 0)
+                   (match (dec/decode-content-encoding "br" (mutate-str "\x0b\x02\x80hello\x03" r1) lims)
+                     ((res/Err _) t)
+                     ((res/Ok out) (fx<= (len out) (lim/browserlimits-max-response-bytes lims))))
+                   t)))
+    (and (fx= res exp) bomb-ok dec-ok)))
+
+;; Arm 1 of Phase 14: External CSS & image subresource budgets + image dimension RGBA overflow fuzzer.
+(def- fuzz-v9-arm1 ((r1 i64) (r2 i64)) -> bool
+  (let* ((css-cnt (fx- (fxmod r1 14) 2))
+         (css-tot (fx- (fxmod r2 600000) 1000))
+         (css-add (fx- (fxmod (fxshr r1 3) 200000) 500))
+         (css-res (vs/sec-subresource-css-ok css-cnt css-tot css-add))
+         (css-exp (if (and (fx>= css-cnt 0) (fx< css-cnt 8) (fx>= css-tot 0) (fx>= css-add 0)
+                           (fx<= (fx+ css-tot css-add) 524288)) 1 0))
+         (img-cnt (fx- (fxmod (fxshr r2 2) 32) 2))
+         (img-tot (fx- (fxmod r1 5000000) 1000))
+         (img-add (fx- (fxmod r2 2000000) 1000))
+         (img-res (vs/sec-subresource-img-ok img-cnt img-tot img-add))
+         (img-exp (if (and (fx>= img-cnt 0) (fx< img-cnt 24) (fx>= img-tot 0) (fx>= img-add 0)
+                           (fx<= (fx+ img-tot img-add) 4194304)) 1 0))
+         (w (fx- (fxmod r1 5000) 10))
+         (h (fx- (fxmod r2 5000) 10))
+         (md (fx- (fxmod (fxshr r1 6) 5000) 10))
+         (dim-res (vs/sec-img-dim-clamp w h md))
+         (dim-sym (vs/sec-img-dim-clamp h w md))
+         (dim-exp (if (and (fx>= md 1) (fx<= md 4096) (fx>= w 1) (fx<= w md)
+                           (fx>= h 1) (fx<= h md) (fx<= (fx* w h) 4194304)) 1 0))
+         (edge-ok (and (fx= (vs/sec-img-dim-clamp 4096 4096 4096) 0)
+                       (fx= (vs/sec-img-dim-clamp 2048 2048 4096) 1)
+                       (or (fx= dim-res 0) (fx<= (fx* (fx* w h) 4) 16777216)))))
+    (and (fx= css-res css-exp) (fx= img-res img-exp)
+         (fx= dim-res dim-exp) (fx= dim-res dim-sym) edge-ok)))
+
+;; Arm 2 of Phase 14: Form URL scheme-lock & length caps + live hostile form submission differential.
+(def- fuzz-v9-arm2 ((i i64) (r1 i64) (r2 i64) (su-a u/SafeUrl) (pol u/UrlPolicy)) -> bool
+  (let* ((sc (fx- (fxmod r1 12) 2))
+         (ulen (fx- (fxmod r2 5000) 100))
+         (res (vs/sec-form-url-ok sc ulen))
+         (exp (if (and (or (fx= sc 1) (fx= sc 2)) (fx>= ulen 1) (fx<= ulen 4096)) 1 0))
+         (blk-ok (and (fx= (vs/sec-form-url-ok (vs/SCHEME-UNKNOWN) 24) 0)
+                      (fx= (vs/sec-form-url-ok (vs/SCHEME-AML) 24) 0)
+                      (fx= (vs/sec-form-url-ok (vs/SCHEME-DATA-IMG) 24) 0)
+                      (fx= (vs/sec-form-url-ok (vs/SCHEME-HTTPS) 0) 0)
+                      (fx= (vs/sec-form-url-ok (vs/SCHEME-HTTPS) 4097) 0)))
+         (form-ok (if (fx= (fxmod i 2000) 2)
+                    (let* ((evil-u (cond
+                                     ((fx= (fxmod r1 3) 0) "javascript:alert(1)")
+                                     ((fx= (fxmod r1 3) 1) "file:///etc/passwd")
+                                     (t "data:text/html,<script>1</script>")))
+                           (r-bad (lh/legacy-form-build-request evil-u su-a "GET" (list (cons "q" "x")) pol))
+                           (r-good (lh/legacy-form-build-request "/search" su-a "GET" (list (cons "q" (str (fxmod r2 999)))) pol)))
+                      (and (match r-bad ((res/Err _) t) ((res/Ok _) nil))
+                           (match r-good ((res/Ok _) t) ((res/Err _) nil))))
+                    t)))
+    (and (fx= res exp) blk-ok form-ok)))
+
+;; Arm 3 of Phase 14: Multi-tab slot bounds invariant + differential HTML/CSS/URL stress.
+(def- fuzz-v9-arm3 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((tc (fx- (fxmod r1 24) 2))
+         (sl (fx- (fxmod r2 24) 2))
+         (res (vs/sec-tab-slot-ok tc sl))
+         (exp (if (and (fx>= tc 1) (fx<= tc 16) (fx>= sl 0) (fx< sl tc)) 1 0))
+         (add-ok (if (and (fx= res 1) (fx< tc 16))
+                   (fx= (vs/sec-tab-slot-ok (fx+ tc 1) sl) 1)
+                   t))
+         (cls-ok (if (and (fx>= tc 2) (fx<= tc 16) (fx>= sl 0))
+                   (let ((clamped (if (fx<= sl (fx- tc 2)) sl (fx- tc 2))))
+                     (fx= (vs/sec-tab-slot-ok (fx- tc 1) clamped) 1))
+                   t))
+         (web-ok (if (fx= (fxmod i 2000) 3)
+                   (let* ((h (cat "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/s" (str (fxmod r1 10))
+                                  ".css\"><style>.t{padding:" (str (fxmod r2 24)) "px}</style></head><body><div class=\"t\">Tab "
+                                  (str (fxmod r1 16)) "</div></body></html>"))
+                          (pg (we/web-load-page "https://v9.alien.dev/tabs" h 375 667 nil nil nil nil nil nil nil lims)))
+                     (fx<= (len (we/webpage-boxes pg)) 4096))
+                   t)))
+    (and (fx= res exp) add-ok cls-ok web-ok)))
+
+;; Phase 14: 500,000 V9 hostile & differential trials covering all 6 new verify_sec kernels + HTML/CSS/URL/form surfaces.
+(def fuzz-v9-loop ((i i64) (n i64) (rng i64) (su-a u/SafeUrl) (pol u/UrlPolicy)
+                   (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-v9-arm0 i r1 r2 lims))
+               ((fx= arm 1) (fuzz-v9-arm1 r1 r2))
+               ((fx= arm 2) (fuzz-v9-arm2 i r1 r2 su-a pol))
+               (t (fuzz-v9-arm3 i r1 r2 lims)))))
+      (if ok
+        (fuzz-v9-loop (fx+ i 1) n r2 su-a pol lims)
+        (cons (fx+ 5000000 (fx+ i 1)) r2)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -1146,11 +1259,12 @@
          (p10 (if (= (car p9) 0) (fuzz-v8-loop 0 500000 (cdr p9) seed-pg seed-wasm seed-html seed-css lims) p9))
          (p11 (if (= (car p10) 0) (fuzz-v81-loop 0 500000 (cdr p10) seed-pg deep-html huge-s seed-wasm wasm-imp wasm-bigmem wasm-spin seed-ts low-lims lims) p10))
          (p12 (if (= (car p11) 0) (fuzz-v81-w2-loop 0 1000000 (cdr p11) seed-v2 rw0 lims) p11))
-         (p13 (if (= (car p12) 0) (fuzz-v81-w3-loop 0 500000 (cdr p12) lims) p12)))
-    (if (= (car p13) 0)
+         (p13 (if (= (car p12) 0) (fuzz-v81-w3-loop 0 500000 (cdr p12) lims) p12))
+         (p14 (if (= (car p13) 0) (fuzz-v9-loop 0 500000 (cdr p13) su-a pol lims) p13)))
+    (if (= (car p14) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 5000000/5000000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3, seed="
+        (print (cat "[PASS] test_browser_fuzz: 5500000/5500000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p13)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p14)) " (seed=" (str seed) ")")))))

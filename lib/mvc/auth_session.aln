@@ -4,9 +4,10 @@
 ;;; tag), the sid fence, the atomic old-sid-pinned rotation batch (with the lockout step 5 no-refund retry), the
 ;;; standalone revocation batch, the privilege-change barrier (default role installed under an absence pin,
 ;;; repo-bump-user-epoch! with role "", on-revoke hooks, generation-specific Batch C), the step-up pins of sensitive
-;;; batches, the maintenance actor (begin admission, expired-row sweep, fair dirty-cursor repair) and the single-flight
-;;; JWKS cache actor. Every send of a long-lived
-;;; actor is inside xa-try, every call carries an absolute deadline, and no message carries a closure or a key.
+;;; batches, the begin-admission actor (in-memory GCRA only), the maintenance actor (expired-row sweep, fair
+;;; dirty-cursor repair, rate-limited on-demand repair) and the single-flight JWKS cache actor. Every send of a
+;;; long-lived actor is inside xa-try, every call carries an absolute deadline, and no message carries a closure or a
+;;; key.
 
 (module mvc.auth_session
   (export
@@ -17,7 +18,7 @@
     st-markers st-marker-ok st-sens-pins st-sens-pins-of st-fence st-epoch-ensure st-rotate st-revoke-sid st-barrier st-hooks
     st-clear-dirty st-repair st-err-status st-sens-status st-denied-p
     LkRetry LkNone LkTotp LkRc
-    MaintMsg MaintReply maint-start maint-admit maint-repair maint-stop
+    MaintMsg MaintReply admit-start maint-start maint-admit maint-repair maint-stop
     JwksMsg JwksReply jwks-start jwks-get jwks-stop jwks-probe)
 
   (import result :as res)
@@ -574,10 +575,11 @@
       ((res/Ok e2) (if (and (st-hooks s uid nil e2) (st-clear-dirty s uid gen)) (res/Ok e2) (res/Err "repair")))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 5. Maintenance actor: begin admission, expired-row sweep and fair dirty-cursor repair
+  ;; 5. Begin-admission actor and maintenance actor (expired-row sweep, fair dirty-cursor repair)
   ;; ---------------------------------------------------------------------------
 
-  ;; Maintenance protocol (plain data; every call carries an absolute deadline).
+  ;; Maintenance protocol (plain data; every call carries an absolute deadline). The admission actor answers MtAdmit
+  ;; and MtStop; the maintenance actor answers MtRepair and MtStop.
   (data MaintMsg
     (MtAdmit (ref i64) (anon bool) (deadline-ms i64) (reply (pid MaintReply)))
     (MtRepair (uid i64))
@@ -586,13 +588,37 @@
   ;; Maintenance replies.
   (data MaintReply (MtAdmitted (ref i64) (ok bool)) (MtStopped (ref i64)))
 
-  ;; Actor state: GCRA tats of the two admission classes (ns), the next tick, the dirty cursor, the catch-up flag and
-  ;; the next dirty repair pass (repair stays on the 5 s tick interval even in sweep catch-up mode).
-  (struct MtSt (anon-tat i64) (auth-tat i64) (next-tick-ms i64) (cur-gen i64) (cur-uid i64) (catch-up bool) (next-repair-ms i64))
+  ;; Admission actor state: GCRA tats of the two admission classes (ns).
+  (struct AdSt (anon-tat i64) (auth-tat i64))
 
-  ;; st with new admission tats.
-  (def- mt-tats ((st MtSt) (a i64) (u i64)) -> MtSt
-    (make-mtst a u (mtst-next-tick-ms st) (mtst-cur-gen st) (mtst-cur-uid st) (mtst-catch-up st) (mtst-next-repair-ms st)))
+  ;; One in-flight maintenance tick, advanced one unit at a time: phase 'chal or 'sess (sweep pages left in the
+  ;; table, the tick's Writer-clock seconds) or 'repair (the dirty rows still to repair and whether their page was
+  ;; full); catch records a sweep that spent its whole page budget on full pages.
+  (struct MtWork (phase sym) (left i64) (now i64) (catch bool) (rows (list dbt/DbRow)) (rfull bool))
+
+  ;; Maintenance actor state: the next tick, the dirty cursor, the catch-up flag, the next dirty repair pass (repair
+  ;; stays on the 5 s interval even in sweep catch-up mode), the per-uid MtRepair cooldown (uid to the ms its last
+  ;; on-demand repair ended) and the in-flight tick.
+  (struct MtSt (next-tick-ms i64) (cur-gen i64) (cur-uid i64) (catch-up bool) (next-repair-ms i64) (cool (map i64 i64))
+    (w (? MtWork)))
+
+  ;; st with the in-flight tick w.
+  (def- mt-with-w ((st MtSt) (w (? MtWork))) -> MtSt
+    (make-mtst (mtst-next-tick-ms st) (mtst-cur-gen st) (mtst-cur-uid st) (mtst-catch-up st) (mtst-next-repair-ms st) (mtst-cool st) w))
+
+  ;; st with the cooldown map c.
+  (def- mt-with-cool ((st MtSt) (c (map i64 i64))) -> MtSt
+    (make-mtst (mtst-next-tick-ms st) (mtst-cur-gen st) (mtst-cur-uid st) (mtst-catch-up st) (mtst-next-repair-ms st) c (mtst-w st)))
+
+  ;; st with the dirty cursor (gen, uid).
+  (def- mt-cursor ((st MtSt) (gen i64) (uid i64)) -> MtSt
+    (make-mtst (mtst-next-tick-ms st) gen uid (mtst-catch-up st) (mtst-next-repair-ms st) (mtst-cool st) (mtst-w st)))
+
+  ;; End of a tick: the next one at once after a catch-up sweep, otherwise in 5 s; rep schedules the next repair
+  ;; pass 5 s from now.
+  (def- mt-finish ((st MtSt) (catch bool) (rep bool)) -> MtSt !io
+    (make-mtst (fx+ (now-ms) (if catch 0 5000)) (mtst-cur-gen st) (mtst-cur-uid st) catch
+      (if rep (fx+ (now-ms) 5000) (mtst-next-repair-ms st)) (mtst-cool st) nil))
 
   ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to the registration-free liveness probe.
   (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
@@ -606,14 +632,31 @@
     (let ((r (xa-try (lambda () -> bool (progn (send p msg) t))))) (and (vecp r) (eq (at r 0) 'ok))))
 
   ;; Admit one begin under the class's GCRA (monotonic ns, always below 2^59).
-  (def- admit ((st MtSt) (anon bool) (pa rlc/GcraParams) (pu rlc/GcraParams)) -> (pair bool MtSt) !io
-    (let* ((now (net/acr-monotonic-ns)) (tat (if anon (mtst-anon-tat st) (mtst-auth-tat st)))
+  (def- admit ((st AdSt) (anon bool) (pa rlc/GcraParams) (pu rlc/GcraParams)) -> (pair bool AdSt) !io
+    (let* ((now (net/acr-monotonic-ns)) (tat (if anon (adst-anon-tat st) (adst-auth-tat st)))
            (d (rlc/gcra-decide (if anon pa pu) (if (fx> tat (fx+ now 4503599627370496)) now tat) now 1)))
       (match d
         ((rlc/GcraInvalid _) (cons nil st))
         ((rlc/GcraDecided g)
          (if (not (rlc/gcradecision-allowed g)) (cons nil st)
-           (cons t (if anon (mt-tats st (rlc/gcradecision-new-tat g) (mtst-auth-tat st)) (mt-tats st (mtst-anon-tat st) (rlc/gcradecision-new-tat g)))))))))
+           (cons t (if anon (make-adst (rlc/gcradecision-new-tat g) (adst-auth-tat st)) (make-adst (adst-anon-tat st) (rlc/gcradecision-new-tat g)))))))))
+
+  ;; Admission loop: in-memory GCRA only (zero repository or hook I/O), so no sweep, repair or slow hook can delay a
+  ;; begin; admission answered only before its deadline (dropped otherwise), a stray MtRepair dropped, exit on MtStop
+  ;; or when root is dead (probed at least once per second).
+  (def- admit-loop ((pa rlc/GcraParams) (pu rlc/GcraParams) (root (pid sym)) (st AdSt)) -> bool (!io !actors !try)
+    (if (not (__acr_rt_pid_alive root)) t
+      (recv-match
+        ((MtStop ref r) (safe-send r (MtStopped ref)) t)
+        ((MtAdmit ref anon dl r)
+         (if (fx> (now-ms) dl) (admit-loop pa pu root st)
+           (let ((d (admit st anon pa pu))) (safe-send r (MtAdmitted ref (car d))) (admit-loop pa pu root (cdr d)))))
+        ((MtRepair _) (admit-loop pa pu root st))
+        ((:after 1000) (admit-loop pa pu root st)))))
+
+  ;; Spawn the dedicated begin-admission actor (owned by AuthSvc next to the maintenance actor).
+  (def admit-start ((pa rlc/GcraParams) (pu rlc/GcraParams) (root (pid sym))) -> (pid MaintMsg) (!io !actors !try)
+    (let (((p (pid MaintMsg)) (spawn (lambda () (admit-loop pa pu root (make-adst 0 0))) nil))) p))
 
   ;; Group expired rows by shard and delete each shard's rows with their pinned preconditions in one batch.
   (def- sweep-batch ((s AuthStore) (rows (list dbt/DbRow)) (sess bool)) -> i64 (!io !actors)
@@ -648,78 +691,103 @@
         ((res/Err _) nil)
         ((res/Ok rows) (progn (sweep-batch s rows sess) (fx>= (len rows) 200))))))
 
-  ;; Up to n pages; t when the last page was still full (catch-up mode next tick).
-  (def- sweep-pages ((s AuthStore) (now i64) (sess bool) (n i64)) -> bool (!io !actors)
-    (cond
-      ((fx<= n 0) t)
-      ((sweep-page s now sess) (sweep-pages s now sess (fx- n 1)))
-      (t nil)))
+  ;; Sweep pages per table in this tick: 5, or 25 in catch-up mode.
+  (def- mt-pages ((st MtSt)) -> i64 (if (mtst-catch-up st) 25 5))
 
-  ;; Fair repair: up to 32 dirty rows strictly after the cursor (wrapping when the page is short), every attempted
-  ;; row advancing the cursor whether its repair succeeded or not; returns the new cursor and whether the page was full.
-  (def- repair-pass ((s AuthStore) (gen i64) (uid i64)) -> (tuple i64 i64 bool) (!io !actors !try)
-    (let ((rs (st-index s (mdl/SubIndexRangeAfter (fx+ (authstore-base s) (mf/T-USER)) "auth_user_dirty-gen" (dbt/DbInt 1)
-                            (dbt/DbInt (dbt/DB-I61-MAX)) (dbt/DbInt gen) uid 32))))
-      (match rs
-        ((res/Err _) (vec gen uid nil))
-        ((res/Ok rows) (let ((c (repair-rows s rows gen uid))) (if (fx< (len rows) 32) (vec 0 0 nil) (vec (car c) (cdr c) t)))))))
+  ;; Start a due tick at the challenge table (Writer clock seconds, 0 when the clock is unavailable).
+  (def- mt-tick-start ((s AuthStore) (st MtSt)) -> MtWork (!io !actors)
+    (make-mtwork 'chal (mt-pages st) (fx/ (match (mdl/repo-now-ms (authstore-repo s)) ((res/Ok ms) ms) ((res/Err _) 0)) 1000) nil nil nil))
 
-  ;; Repair each row (failures leave dirty-gen for the next pass); the cursor of the last attempted row.
-  (def- repair-rows ((s AuthStore) (rows (list dbt/DbRow)) (gen i64) (uid i64)) -> (pair i64 i64) (!io !actors !try)
-    (if (null rows) (cons gen uid)
-      (let* ((r (car rows)) (g (mf/dv-int r (mf/UC-DIRTY))) (u (dbt/dbrow-pk r)))
-        (st-repair s u g)
-        (repair-rows s (cdr rows) g u))))
+  ;; One sweep page: a full page continues the table until its page budget is spent (catch-up), then the session
+  ;; table, then the repair read.
+  (def- mt-sweep ((s AuthStore) (st MtSt) (w MtWork) (sess bool)) -> MtSt (!io !actors !try)
+    (let ((full (sweep-page s (mtwork-now w) sess)) (left (fx- (mtwork-left w) 1)))
+      (cond
+        ((and full (fx> left 0)) (mt-with-w st (make-mtwork (mtwork-phase w) left (mtwork-now w) (mtwork-catch w) nil nil)))
+        ((not sess) (mt-with-w st (make-mtwork 'sess (mt-pages st) (mtwork-now w) (or (mtwork-catch w) full) nil nil)))
+        (t (mt-repair-read s st (or (mtwork-catch w) full))))))
 
-  ;; One maintenance tick: sweep (5 pages, 25 in catch-up mode) both tables, then, once per 5 s, one fair repair pass;
-  ;; a full sweep page schedules the next tick at once (catch-up), otherwise in 5 s.
-  (def- tick ((s AuthStore) (st MtSt)) -> MtSt (!io !actors !try)
-    (let* ((now (fx/ (match (mdl/repo-now-ms (authstore-repo s)) ((res/Ok ms) ms) ((res/Err _) 0)) 1000))
-           (pages (if (mtst-catch-up st) 25 5))
-           (c1 (sweep-pages s now nil pages)) (c2 (sweep-pages s now t pages))
-           (rep (fx>= (now-ms) (mtst-next-repair-ms st)))
-           (cur (if rep (repair-pass s (mtst-cur-gen st) (mtst-cur-uid st)) (vec (mtst-cur-gen st) (mtst-cur-uid st) nil))))
-      (make-mtst (mtst-anon-tat st) (mtst-auth-tat st) (fx+ (now-ms) (if (or c1 c2) 0 5000)) (at cur 0) (at cur 1) (or c1 c2)
-        (if rep (fx+ (now-ms) 5000) (mtst-next-repair-ms st)))))
+  ;; Once per 5 s after the sweep, the fair repair page: up to 32 dirty rows strictly after the cursor (wrapping
+  ;; when the page is short); otherwise the tick ends.
+  (def- mt-repair-read ((s AuthStore) (st MtSt) (catch bool)) -> MtSt (!io !actors !try)
+    (if (fx< (now-ms) (mtst-next-repair-ms st)) (mt-finish st catch nil)
+      (match (st-index s (mdl/SubIndexRangeAfter (fx+ (authstore-base s) (mf/T-USER)) "auth_user_dirty-gen" (dbt/DbInt 1)
+                           (dbt/DbInt (dbt/DB-I61-MAX)) (dbt/DbInt (mtst-cur-gen st)) (mtst-cur-uid st) 32))
+        ((res/Err _) (mt-finish st catch t))
+        ((res/Ok rows) (mt-with-w st (make-mtwork 'repair 0 0 catch rows (fx>= (len rows) 32)))))))
 
-  ;; Before a due tick: answer pending stop and admission requests without blocking (at most n), so a catch-up
-  ;; sweep never starves auth-flows-stop or begin admission; (continue . state).
-  (def- mt-pending ((st MtSt) (pa rlc/GcraParams) (pu rlc/GcraParams) (n i64)) -> (pair bool MtSt) (!io !actors !try)
-    (if (fx<= n 0) (cons t st)
-      (recv-match
-        ((MtStop ref r) (safe-send r (MtStopped ref)) (cons nil st))
-        ((MtAdmit ref anon dl r)
-         (if (fx> (now-ms) dl) (mt-pending st pa pu (fx- n 1))
-           (let ((d (admit st anon pa pu))) (safe-send r (MtAdmitted ref (car d))) (mt-pending (cdr d) pa pu (fx- n 1)))))
-        ((:after 0) (cons t st)))))
+  ;; One row of the repair page (a failure leaves dirty-gen for the next pass), every attempted row advancing the
+  ;; cursor whether its repair succeeded or not; a short page wraps the cursor once it is done.
+  (def- mt-repair-step ((s AuthStore) (st MtSt) (w MtWork)) -> MtSt (!io !actors !try)
+    (let ((rows (mtwork-rows w)))
+      (if (null rows) (mt-finish (if (mtwork-rfull w) st (mt-cursor st 0 0)) (mtwork-catch w) t)
+        (let* ((r (car rows)) (g (mf/dv-int r (mf/UC-DIRTY))) (u (dbt/dbrow-pk r)))
+          (st-repair s u g)
+          (mt-with-w (mt-cursor st g u) (make-mtwork 'repair 0 0 (mtwork-catch w) (cdr rows) (mtwork-rfull w)))))))
 
-  ;; Maintenance loop: control messages first (also checked without blocking before every due tick), admission
-  ;; answered only before its deadline (dropped otherwise), the tick run whenever next-tick passed (starvation-free
-  ;; under continuous traffic), exit when root is dead.
-  (def- maint-loop ((s AuthStore) (pa rlc/GcraParams) (pu rlc/GcraParams) (root (pid sym)) (st MtSt)) -> bool (!io !actors !try)
+  ;; One unit of maintenance work: start a due tick, one sweep page, the repair page read or one row repair.
+  (def- mt-step ((s AuthStore) (st MtSt)) -> MtSt (!io !actors !try)
+    (let ((w (mtst-w st)))
+      (if (null w) (mt-with-w st (mt-tick-start s st))
+        (case (mtwork-phase w)
+          (chal (mt-sweep s st w nil))
+          (sess (mt-sweep s st w t))
+          (else (mt-repair-step s st w))))))
+
+  ;; Cooldown entries younger than 1 s at now.
+  (def- cool-prune ((c (map i64 i64)) (ks (list i64)) (now i64) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null ks) acc
+      (let ((v (get-or c (car ks) -1)))
+        (cool-prune c (cdr ks) now (if (and (fx>= v 0) (fx< (fx- now v) 1000)) (put acc (car ks) v) acc)))))
+
+  ;; Rate-limited on-demand repair of uid: at most one per uid per second after the previous one ended, the cooldown
+  ;; map bounded at 1,024 uids (a full map first drops expired entries; a uid that still finds no room is left to the
+  ;; fair 5 s pass), so a request flood from dirty users cannot queue endless hook calls.
+  (def- mt-repair-now ((s AuthStore) (st MtSt) (uid i64)) -> MtSt (!io !actors !try)
+    (let* ((now (now-ms)) (cool (mtst-cool st)) (last (get-or cool uid -1))
+           (c1 (if (and (fx< last 0) (fx>= (len cool) 1024)) (cool-prune cool (map-keys cool) now (map)) cool)))
+      (cond
+        ((and (fx>= last 0) (fx< (fx- now last) 1000)) st)
+        ((and (fx< last 0) (fx>= (len c1) 1024)) (mt-with-cool st c1))
+        (t (progn
+             (match (st-user s uid)
+               ((res/Ok u) (if (fx> (mf/userrow-dirty u) 0) (st-repair s uid (mf/userrow-dirty u)) (res/Ok 0)))
+               ((res/Err e) (res/Err e)))
+             (mt-with-cool st (put c1 uid (now-ms))))))))
+
+  ;; A pending MtStop, taken by selective receive ahead of any queued repair request and answered; t when stopping.
+  (def- mt-stop-p () -> bool (!actors !try)
+    (recv-match ((MtStop ref r) (safe-send r (MtStopped ref)) t) ((:after 0) nil)))
+
+  ;; One message within wait ms: MtStop answers and stops (nil), MtRepair runs the rate-limited repair and a stray
+  ;; MtAdmit is refused at once.
+  (def- mt-msg ((s AuthStore) (st MtSt) (wait i64)) -> (? MtSt) (!io !actors !try)
+    (recv-match
+      ((MtStop ref r) (safe-send r (MtStopped ref)) nil)
+      ((MtRepair uid) (mt-repair-now s st uid))
+      ((MtAdmit ref _ _ r) (safe-send r (MtAdmitted ref nil)) st)
+      ((:after wait) st)))
+
+  ;; Milliseconds until the next tick, clamped to [0, 1000] (root is probed at least once per second).
+  (def- mt-wait ((st MtSt)) -> i64 !io
+    (let ((w (fx- (mtst-next-tick-ms st) (now-ms)))) (cond ((fx< w 0) 0) ((fx> w 1000) 1000) (t w))))
+
+  ;; Maintenance loop: a pending stop first, then at most one message, then (while a tick is due or in flight) one
+  ;; unit of work, so stop and repair requests are drained between every sweep page and every row repair; exit
+  ;; when root is dead.
+  (def- maint-loop ((s AuthStore) (root (pid sym)) (st MtSt)) -> bool (!io !actors !try)
     (cond
       ((not (__acr_rt_pid_alive root)) t)
-      ((fx>= (now-ms) (mtst-next-tick-ms st))
-       (let ((pq (mt-pending st pa pu 64))) (if (car pq) (maint-loop s pa pu root (tick s (cdr pq))) t)))
-      (t
-       (let ((wait (let ((w (fx- (mtst-next-tick-ms st) (now-ms)))) (cond ((fx< w 0) 0) ((fx> w 1000) 1000) (t w)))))
-         (recv-match
-           ((MtStop ref r) (safe-send r (MtStopped ref)) t)
-           ((MtAdmit ref anon dl r)
-            (if (fx> (now-ms) dl) (maint-loop s pa pu root st)
-              (let ((d (admit st anon pa pu))) (safe-send r (MtAdmitted ref (car d))) (maint-loop s pa pu root (cdr d)))))
-           ((MtRepair uid)
-            (match (st-user s uid)
-              ((res/Ok u) (if (fx> (mf/userrow-dirty u) 0) (st-repair s uid (mf/userrow-dirty u)) (res/Ok 0)))
-              ((res/Err e) (res/Err e)))
-            (maint-loop s pa pu root st))
-           ((:after wait) (maint-loop s pa pu root st)))))))
+      ((mt-stop-p) t)
+      (t (let* ((due (or (not (null (mtst-w st))) (fx>= (now-ms) (mtst-next-tick-ms st))))
+                (st2 (mt-msg s st (if due 0 (mt-wait st)))))
+           (if (null st2) t (maint-loop s root (if due (mt-step s st2) st2)))))))
 
   ;; Spawn the maintenance actor (first tick at once, so a crash between Batch A and B is repaired after restart).
-  (def maint-start ((s AuthStore) (pa rlc/GcraParams) (pu rlc/GcraParams) (root (pid sym))) -> (pid MaintMsg) (!io !actors !try)
-    (let (((p (pid MaintMsg)) (spawn (lambda () (maint-loop s pa pu root (make-mtst 0 0 0 0 0 nil 0))) nil))) p))
+  (def maint-start ((s AuthStore) (root (pid sym))) -> (pid MaintMsg) (!io !actors !try)
+    (let (((p (pid MaintMsg)) (spawn (lambda () (maint-loop s root (make-mtst 0 0 0 nil 0 (map) nil))) nil))) p))
 
-  ;; Ask for one begin token (200 ms deadline); nil on denial or timeout (the begin answers 503).
+  ;; Ask the admission actor for one begin token (200 ms deadline); nil on denial or timeout (the begin answers 503).
   (def maint-admit ((m (pid MaintMsg)) (anon bool)) -> bool (!io !actors !try)
     (let* ((ref (net/acr-monotonic-ns)) ((me (pid MaintReply)) (self)) (dl (fx+ (now-ms) 200)))
       (drain-maint)
@@ -730,12 +798,10 @@
   (def- drain-maint () -> bool !actors
     (recv-match ((MtAdmitted _ _) (drain-maint)) ((MtStopped _) (drain-maint)) ((:after 0) t)))
 
-  ;; Ask the maintenance actor to repair uid now (fire and forget, nil when it is gone). It needs no !try, so request
-  ;; guards keep the (!io !actors) row of section 5.7; a full mailbox raises in the request, which answers 500.
-  (def maint-repair ((m (pid MaintMsg)) (uid i64)) -> bool !actors
-    (if (__acr_rt_pid_alive m) (progn (send m (MtRepair uid)) t) nil))
+  ;; Ask the maintenance actor to repair uid now (fire and forget; deduplicated per uid by the actor).
+  (def maint-repair ((m (pid MaintMsg)) (uid i64)) -> bool (!actors !try) (safe-send m (MtRepair uid)))
 
-  ;; Stop the maintenance actor (idempotent; bounded by deadline-ms).
+  ;; Stop the admission or maintenance actor (idempotent; bounded by deadline-ms).
   (def maint-stop ((m (pid MaintMsg)) (deadline-ms i64)) -> bool (!io !actors !try)
     (let ((ref (net/acr-monotonic-ns)) ((me (pid MaintReply)) (self)))
       (if (not (__acr_rt_pid_alive m)) t
@@ -782,10 +848,11 @@
       (progn (if (fx<= now (jwwait-deadline-ms (car ws))) (safe-send (jwwait-reply (car ws)) (JwDoc (jwwait-ref (car ws)) doc)) nil)
              (jw-answer (cdr ws) doc now))))
 
-  ;; Fetcher body: one bounded GET of the JWKS URI, then the result and JwExit (both inside xa-try).
+  ;; Fetcher body: one bounded GET of the JWKS URI, then the result and JwExit (both inside xa-try). Only a 200 body
+  ;; that parses to at least one usable key is a document; anything else is nil, so the cache keeps its last good one.
   (def- jw-fetch ((c wc/Client) (cache (pid JwksMsg)) (p str) (url str) (gen i64)) -> bool (!io !actors !fs-ro !try)
     (let* ((r (wc/client-request c (cc/make-clientreq "GET" url (list (cons "accept" "application/json")) "" nil (cat "oidc:" p) nil)))
-           (doc (match r ((cc/ClientOk st _ body _ _) (if (and (fx= st 200) (fx<= (len body) 65536)) body nil)) (_ nil))))
+           (doc (match r ((cc/ClientOk st _ body _ _) (if (and (fx= st 200) (fx<= (len body) 65536) (ao/oidc-jwks-usable-p body)) body nil)) (_ nil))))
       (safe-send cache (JwResult p gen doc))
       (safe-send cache (JwExit p gen))))
 

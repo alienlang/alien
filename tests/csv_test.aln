@@ -252,6 +252,26 @@
        (and (res/ok-p r1) (res/ok-p r2)
             (equal (res/result-unwrap-or r1 "") (cat "HDR\n" (res/result-unwrap-or r2 ""))))))))
 
+;; A first cell that starts with a UTF-8 BOM is quoted at byte zero only, so it survives the default BOM-stripping
+;; parse in every formatter path.
+(def- bom-round-trip-tests ((o csv/CsvOpts)) -> bool
+  (let* ((bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+         (rows (vec (vec (cat bom "a") "b") (vec (cat bom "c") "d")))
+         (semi (csv/csvopts-with-delimiter o ";"))
+         (esc (csv/csvopts-with-escape-formulas o t)))
+    (and (ok-is (csv/csv-format rows) (cat "\"" bom "a\",b\r\n" bom "c,d\r\n"))
+         (ok-is (csv/csv-parse (res/result-unwrap-or (csv/csv-format rows) "")) rows)
+         (ok-is (csv/csv-parse-opts (res/result-unwrap-or (csv/csv-format-opts rows semi) "") semi) rows)
+         (ok-is (csv/csv-parse (res/result-unwrap-or (csv/csv-format-opts rows esc) "")) rows)
+         (ok-is (csv/csv-parse (res/result-unwrap-or (csv/csv-format (vec (vec bom))) "")) (vec (vec bom)))
+         (ok-is (csv/csv-format (vec (vec "x") (vec (cat bom "y")))) (cat "x\r\n" bom "y\r\n"))
+         (match (csv/csv-parse-records (cat "\"" bom "k\",v\n1,2\n"))
+           ((res/Err _) nil)
+           ((res/Ok tbl)
+            (match (csv/csv-parse-records (res/result-unwrap-or (csv/csv-format-table tbl) ""))
+              ((res/Err _) nil)
+              ((res/Ok back) (equal (csv/csvtable-columns back) (vec (cat bom "k") "v")))))))))
+
 ;; Identify the failing class without requiring I/O or a throwing assertion.
 (def main () -> str
   (let ((o (csv/default-csv-opts)))
@@ -263,4 +283,5 @@
       ((not (table-tests)) "FAIL: table queries")
       ((not (numeric-tests)) "FAIL: numeric boundaries")
       ((not (finish-append-tests o)) "FAIL: csv-format-table-finish")
+      ((not (bom-round-trip-tests o)) "FAIL: leading BOM round trip")
       (t "ALL_TESTS_PASSED"))))
