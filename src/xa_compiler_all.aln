@@ -307509,7 +307509,8 @@ PG U2 ^ !PG0 xA8w
 
 ;; Explicit-stack exactness: passing the emitted test implies membership. Scalars, strict `bool`, singletons,
 ;; `any`, bare containers and monomorphic nominals are exact; records are exact when closed or anonymously open
-;; with exact fields; parameterized types and row-variable records are not.
+;; with exact fields; parameterized types and row-variable records are not. A nominal's header test still passes a
+;; plain vector or tuple forging its header, judged member by member (`xa-mty-forge-p`).
 (def xa-mty-exact-loop (stk cx)
   (if (null stk)
     t
@@ -307543,21 +307544,44 @@ PG U2 ^ !PG0 xA8w
 (def xa-mty-vecp-cls-p (cls)
   (or (equal cls "VEC") (equal cls "S") (equal cls "PVEC") (xa-mty-pfx-p cls "D:")))
 
-;; True when a vector member's slot 0 may hold a nominal header (a struct's tag symbol or an ADT's integer tag), so a
-;; forged nominal value may hide in it.
-(def xa-mty-vec-sym-p (m subst)
+;; True when a vector member's slot 0 may hold the header of a nominal of header kind `hk` (`xa-mty-hdr-kind`), so a
+;; forged value of it may hide in it: some member of the slot's type has a runtime class such a header may occupy
+;; (`xa-mty-hdr-cls-p`), an erased newtype (`Tag0` over `i64`, `(Wrap i64)`, one over `(? i64)`) read through its base
+;; as `xa-mty-classes` reads it, since its values are the base's own. A newtype member over a vector carries type
+;; arguments, not slots, so it may hold one.
+(def xa-mty-vec-sym-p (m hk cx)
+  (if (and (pairp m) (equal (car m) "g") (pairp (nth 2 m)) (null (xa-mty-nt-member-p m (nth 1 cx))))
+    (xa-mty-hdr-mems-p (xa-mty-members (car (nth 2 m)) (nth 0 cx)) hk (nth 1 cx))
+    t))
+
+;; True when some member of `ms` may hold a header of kind `hk`: a heterogeneous slot, or one whose runtime classes may.
+(def xa-mty-hdr-mems-p (ms hk st0)
   (cond
-    ((stringp m) t)
-    ((and (pairp m) (equal (car m) "g") (pairp (nth 2 m)))
-     (let ((e (xa-gtyp-deref (car (nth 2 m)) subst)))
-       (or (null e) (xa-str-in e "sym" "i64" "fixnum" "int" "integer" "num" "number") (xa-sym-lit-p e)
-           (and (pairp e) (xa-str-in (car e) "or" "?" "tp" "uv")))))
-    (t t)))
+    ((null ms) nil)
+    ((or (equal (car ms) "__het__") (xa-mty-hdr-cls-p (xa-mty-classes (car ms) st0) hk)) t)
+    (t (xa-mty-hdr-mems-p (cdr ms) hk st0))))
+
+;; True when class list `cs` holds a class a header of kind `hk` may occupy: an unknown value, a symbol (`t` and
+;; singletons included) for a struct's tag (`"S"`), an integer for an ADT's variant tag (`"D"`), either for `"B"`.
+(def xa-mty-hdr-cls-p (cs hk)
+  (cond
+    ((null cs) nil)
+    ((or (equal (car cs) "ANY")
+         (and (not (equal hk "D")) (or (xa-str-in (car cs) "SYM" "T") (xa-mty-pfx-p (car cs) "SYM:")))
+         (and (not (equal hk "S")) (xa-str-in (car cs) "FIX" "BIG")))
+     t)
+    (t (xa-mty-hdr-cls-p (cdr cs) hk))))
+
+;; Header kind of nominal `nm`, as its emitted tests compare slot 0 with `eq`: `"S"` for a struct (its tag symbol),
+;; `"D"` for an ADT (an integer variant tag), `"B"` (both) when the nominal is unknown.
+(def xa-mty-hdr-kind (nm cx)
+  (let ((tm (xa-sb-get-val (cat " ?typmeta:" nm) (nth 1 cx))))
+    (cond ((null (pairp tm)) "B") ((nth 3 tm) "D") (t "S"))))
 
 ;; Nominal predicate inclusion: the nominal's own atoms (a newtype member read through its erased base, as the
-;; runtime test sees it), plus symbol-admitting plain vectors (forgeries).
+;; runtime test sees it), plus plain vectors that may hold its header (forgeries).
 (def xa-mty-nom-may-p (nm m cls cx)
-  (or (and (equal cls "VEC") (xa-mty-vec-sym-p m (nth 0 cx)))
+  (or (and (equal cls "VEC") (xa-mty-vec-sym-p m (xa-mty-hdr-kind nm cx) cx))
       (and (xa-mty-rt-nom-p m nm (nth 1 cx)) (or (equal cls "S") (xa-mty-pfx-p cls "D:")))))
 
 ;; Predicate inclusion for a base-type string member `tm` of a pattern type.
@@ -307740,10 +307764,10 @@ PG U2 ^ !PG0 xA8w
       ((equal k "rec")
        (or (equal cls "MAP") (and (equal cls "R") (null (xa-mty-pat-rec-disjoint-p (nth 1 s) (nth 2 s) m cx)))))
       ((equal k "var")
-       (or (and (equal cls "VEC") (xa-mty-vec-sym-p m (nth 0 cx)))
+       (or (and (equal cls "VEC") (xa-mty-vec-sym-p m "D" cx))
            (and (equal cls (cat "D:" (nth 2 s))) (xa-mty-rt-nom-p m (nth 1 s) (nth 1 cx)))))
       ((equal k "struct")
-       (or (and (equal cls "VEC") (xa-mty-vec-sym-p m (nth 0 cx)))
+       (or (and (equal cls "VEC") (xa-mty-vec-sym-p m "S" cx))
            (and (equal cls "S") (xa-mty-rt-nom-p m (nth 1 s) (nth 1 cx)))))
       (t t))))
 
@@ -307871,28 +307895,101 @@ PG U2 ^ !PG0 xA8w
     (xa-mty-adm-loop res tms (car tr) ex (nth 1 s) ms st cx)))
 
 ;; Walks the residual atoms for `xa-mty-chk-admissible`; an exact pattern decides every member but a newtype one,
-;; whose erased values pass the test without being values of the pattern type.
+;; whose erased values pass the test without being values of the pattern type, and a forgery of a nominal member of
+;; the pattern (`xa-mty-tms-forge-p`).
 (def xa-mty-adm-loop (res tms term ex rawt ms st cx)
   (if (null res)
     t
     (let* ((a (car res))
            (m (nth (car a) ms))
            (cls (cdr a)))
-      (if (and (xa-mty-tms-may-p tms m cls cx)
-               (or (null ex) (xa-mty-nt-member-p m (nth 1 cx)))
-               (or (equal cls "ANY") (null (xa-mty-sub-p m term cx))))
+      (if (xa-mty-adm-bad-p m cls tms term ex cx)
         (xa-mty-err cx
           (cat "type pattern " (cat (xa-mty-raw-disp rawt) (cat " cannot be decided against " (cat (xa-mty-fmt st cx)
             (cat ": " (cat (xa-mty-fmt m cx) (cat " passes the same runtime test"
               (xa-mty-adm-hint m (or (xa-mty-nt-member-p m (nth 1 cx)) (xa-mty-nt-tms-may-p tms m cls cx)) cx)))))))))
         (xa-mty-adm-loop (cdr res) tms term ex rawt ms st cx)))))
 
+;; True when atom `(m . cls)` passes the test of pattern members `tms` (of type `term`, exact when `ex`) without being a
+;; value of it: the test does not decide it (an inexact type, a newtype member, a forgery) and it is no subtype.
+(def xa-mty-adm-bad-p (m cls tms term ex cx)
+  (and (xa-mty-tms-may-p tms m cls cx)
+       (or (equal cls "ANY") (null (xa-mty-sub-p m term cx)))
+       (or (null ex) (xa-mty-nt-member-p m (nth 1 cx)) (xa-mty-tms-forge-p tms m cls cx))))
+
+;; True when atom `(m . cls)` passes the test of a struct or ADT member of pattern members `tms` as a forgery of it
+;; (`xa-mty-forge-p`, every variant of an ADT considered), which no exactness of the pattern decides, or the test of a
+;; record member holding such a field (`xa-mty-rec-fld-bad-p`).
+(def xa-mty-tms-forge-p (tms m cls cx)
+  (cond
+    ((null tms) nil)
+    ((xa-mty-tm-forge-p (car tms) m cls cx) t)
+    (t (xa-mty-tms-forge-p (cdr tms) m cls cx))))
+
+;; `xa-mty-tms-forge-p` for one pattern member `tm` whose test the atom may pass: a nominal (no newtype), or a record.
+(def xa-mty-tm-forge-p (tm m cls cx)
+  (let ((nm (xa-mty-nom tm)))
+    (cond
+      ((xa-mty-nt-member-p tm (nth 1 cx)) nil)
+      ((null (xa-mty-tm-may-p tm m cls cx)) nil)
+      ((not (null nm)) (xa-mty-forge-p nm nil m cls cx))
+      ((and (pairp tm) (equal (car tm) "g") (xa-gtrec-name-p (nth 1 tm))) (xa-mty-rec-fld-bad-p tm m cx))
+      (t nil))))
+
+;; True when the record type pattern member `tm` (exact, so every field type is) would read a field of member `m` its
+;; test does not decide: the field's type is not admissible (`xa-mty-adm-bad-p`) against the type `m` gives the key
+;; (`xa-mty-key-type`), so `(: r (record (:d DO)))` cannot read a forging `(tuple i64 UserId)`, a type parameter or a
+;; newtype over `DO` under `:d` as a `DO`, exactly as `(record (:d (: d DO)))` cannot.
+(def xa-mty-rec-fld-bad-p (tm m cx)
+  (xa-mty-rec-fld-loop (xa-gtrec-f-fields (xa-gtrec-flat tm (nth 0 cx))) m cx))
+
+;; Worker of `xa-mty-rec-fld-bad-p` over the pattern's fields `(key required type)`.
+(def xa-mty-rec-fld-loop (fs m cx)
+  (cond
+    ((null fs) nil)
+    ((let ((kt (xa-mty-key-type m (car (car fs)) cx)))
+       (and (not (eq kt 'none)) (xa-mty-type-adm-bad-p (nth 2 (car fs)) kt cx)))
+     t)
+    (t (xa-mty-rec-fld-loop (cdr fs) m cx))))
+
+;; Value type member `m` gives key `k` under a record test: a record's declared field type (`'none` when a closed one
+;; lacks the key or `m` is a length-indexed vector, never a map), a typed map's value type, a rigid member itself, and
+;; for a key an open record does not declare a rigid unknown (its value may be anything, as `xa-mty-open-field` has
+;; it, never a gradual `any`), else `any`.
+(def xa-mty-key-type (m k cx)
+  (cond
+    ((null m) nil)
+    ((and (pairp m) (equal (car m) "g") (xa-gtrec-name-p (nth 1 m)))
+     (let* ((fv (xa-gtrec-flat m (nth 0 cx)))
+            (rf (xa-gtrec-field (xa-gtrec-f-fields fv) k)))
+       (cond ((not (null rf)) (nth 2 rf)) ((xa-gtrec-f-open fv) (list "tp" "__xa_open_key")) (t 'none))))
+    ((and (pairp m) (xa-str-in (car m) "g" "m") (equal (nth 1 m) "map") (pairp (cdr (nth 2 m))))
+     (if (equal (xa-gtyp-deref (nth 1 (nth 2 m)) (nth 0 cx)) "__het__") nil (nth 1 (nth 2 m))))
+    ((and (pairp m) (equal (car m) "vn")) 'none)
+    ((xa-mty-rigid-p m) m)
+    (t nil)))
+
+;; True when pattern type `tk` is not admissible against some atom of type `kt` (`xa-mty-adm-bad-p`).
+(def xa-mty-type-adm-bad-p (tk kt cx)
+  (let ((ms (xa-mty-members kt (nth 0 cx))))
+    (xa-mty-atoms-adm-bad-p (xa-mty-atoms ms 0 (nth 1 cx) nil) ms (xa-mty-members tk (nth 0 cx)) tk
+      (xa-mty-exact-p tk nil cx) cx)))
+
+;; Worker of `xa-mty-type-adm-bad-p` over the atoms of `ms`.
+(def xa-mty-atoms-adm-bad-p (atoms ms tms tk ex cx)
+  (cond
+    ((null atoms) nil)
+    ((xa-mty-adm-bad-p (nth (car (car atoms)) ms) (cdr (car atoms)) tms tk ex cx) t)
+    (t (xa-mty-atoms-adm-bad-p (cdr atoms) ms tms tk ex cx))))
+
 ;; Advice closing an admissibility diagnostic for member `m`: a newtype on either side (`nt`) shares its base's
-;; representation, so no runtime test separates them; otherwise an earlier arm or an element test does.
+;; representation, so no runtime test separates them; a type parameter or a length-indexed vector may hold any
+;; representation (`xa-mty-rigid-p`); otherwise an earlier arm or an element test does.
 (def xa-mty-adm-hint (m nt cx)
-  (if nt
-    " (a newtype is erased to its base representation, so no runtime test tells them apart)"
-    (cat " (match " (cat (xa-mty-fmt m cx) " first or test the elements)"))))
+  (cond
+    (nt " (a newtype is erased to its base representation, so no runtime test tells them apart)")
+    ((xa-mty-rigid-p m) " (its values may have any representation, so no runtime test tells them apart)")
+    (t (cat " (match " (cat (xa-mty-fmt m cx) " first or test the elements)")))))
 
 ;; True when a newtype member of pattern members `tms` may accept atom `(m . cls)`.
 (def xa-mty-nt-tms-may-p (tms m cls cx)
@@ -307954,16 +308051,110 @@ PG U2 ^ !PG0 xA8w
         (car res)
         (xa-mty-nom-nt-atom s (cdr res) ms cx)))))
 
-;; True when atom `(m . cls)` may forge the nominal of struct or variant summary `s`, whose arm would then type the
-;; forged fields as declared: a plain vector that may hold the nominal's header (`xa-mty-vec-sym-p`) when the nominal is
-;; inexact (parameterized, or holding a refined newtype or an effect claim), or an unknown value when no unknown value
-;; may be cast to the nominal (`xa-gtyp-eff-cast-bad-p`), the rules type patterns and calls follow.
+;; True when atom `(m . cls)` may forge the nominal of struct or variant summary `s` (`xa-mty-forge-p`, for the
+;; summary's own variant).
 (def xa-mty-nom-forge-p (s m cls cx)
+  (xa-mty-forge-p (nth 1 s) (if (equal (car s) "var") (nth 2 s) nil) m cls cx))
+
+;; True when atom `(m . cls)` may pass the header test of struct or ADT `nm` (of its variant `v`, of any variant when
+;; `v` is nil) without being a value of it, so a pattern of `nm` would type what it reads as the declared fields: a
+;; plain vector that may hold the header (`xa-mty-vec-sym-p`) when `nm` is inexact (parameterized, or holding a refined
+;; newtype or an effect claim) or its slots do not soundly fill the fields (`xa-mty-vec-forge-bad-p`; the header test
+;; checks the tag and the length, never a field, while no plain vector passes the test of a raw unboxed struct,
+;; `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` value
+;; when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`), the rules type patterns and calls follow.
+(def xa-mty-forge-p (nm v m cls cx)
+  (let ((nt (xa-mty-open-adt (cat "struct:" nm) cx)))
+    (cond
+      ((equal cls "VEC")
+       (and (xa-mty-vec-sym-p m (xa-mty-hdr-kind nm cx) cx)
+            (or (null (xa-mty-exact-p nt nil cx))
+                (and (null (xa-mty-raw-struct-p nm cx)) (xa-mty-vec-forge-bad-p nm v m cx)))))
+      ((equal cls "ANY") (or (xa-mty-rigid-p m) (xa-gtyp-eff-cast-bad-p nt (nth 0 cx))))
+      (t nil))))
+
+;; True when struct `nm` has the unboxed raw `f64` or `i64` representation codegen picks (a monomorphic struct of one to
+;; six such fields, `xa-typ-all-f64-fields-p`, `xa-typ-all-i64-fields-p`), whose header test no plain vector passes.
+(def xa-mty-raw-struct-p (nm cx)
+  (let ((rec (xa-sb-get-val (cat "struct:" nm) (nth 1 cx))))
+    (and (pairp rec) (numberp (car rec)) (>= (car rec) 0)
+         (null (xa-typ-stypes-generic-p (cat "struct:" nm) (nth 1 cx)))
+         (or (xa-typ-all-f64-fields-p (cdr rec)) (xa-typ-all-i64-fields-p (cdr rec))))))
+
+;; True for a member of a known type whose runtime classes are unknown (a rigid type parameter `("tp" a)`, a
+;; length-indexed vector): unlike `any`, which casts gradually, its values are never values of a nominal, yet any of
+;; them may pass the nominal's test (a type parameter may stand for a forging tuple, or for the nominal at other type
+;; arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
+;; classes of their own (`xa-mty-classes`).
+(def xa-mty-rigid-p (m)
+  (and (pairp m) (not (xa-str-in (car m) "uv" "g" "m" "h" "fn"))))
+
+;; True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
+;; every variant when `v` is nil, of the struct itself) holding slots that do not soundly fill the variant's declared
+;; fields (`xa-mty-slots-ok-p`), which a pattern of it would read at their declared types; an unknown nominal fails
+;; closed.
+(def xa-mty-vec-forge-bad-p (nm v m cx)
+  (let ((tm (xa-sb-get-val (cat " ?typmeta:" nm) (nth 1 cx))))
+    (cond
+      ((null (pairp tm)) t)
+      ((nth 3 tm) (xa-mty-vars-bad-p (nth 2 tm) v (nth 1 tm) m cx nil))
+      (t (xa-mty-flds-bad-p (nth 2 tm) (nth 1 tm) m cx)))))
+
+;; Worker of `xa-mty-vec-forge-bad-p` over an ADT's raw variants `(name T ...)` (a nullary one lists no type); `hit`
+;; records that variant `v` was met, so a variant missing from the declaration fails closed.
+(def xa-mty-vars-bad-p (vs v tps m cx hit)
   (cond
-    ((equal cls "VEC")
-     (and (xa-mty-vec-sym-p m (nth 0 cx)) (null (xa-mty-exact-p (xa-mty-open-adt (cat "struct:" (nth 1 s)) cx) nil cx))))
-    ((equal cls "ANY") (xa-gtyp-eff-cast-bad-p (xa-mty-open-adt (cat "struct:" (nth 1 s)) cx) (nth 0 cx)))
+    ((null vs) (and (not (null v)) (null hit)))
+    ((and (pairp (car vs)) (or (null v) (equal (string-downcase (str (car (car vs)))) v)))
+     (if (xa-mty-flds-bad-p (cdr (car vs)) tps m cx) t (xa-mty-vars-bad-p (cdr vs) v tps m cx t)))
+    (t (xa-mty-vars-bad-p (cdr vs) v tps m cx hit))))
+
+;; True when vector member `m` may hold `n + 1` slots for the `n` raw field types `raws` (declared under parameters
+;; `tps`, read as the claim tables read declarations) and its slots do not soundly fill them.
+(def xa-mty-flds-bad-p (raws tps m cx)
+  (let ((ss (xa-mty-vec-slots m (xa-list-len raws) cx)))
+    (cond
+      ((eq ss 'none) nil)
+      ((eq ss 'bad) t)
+      (t (null (xa-mty-slots-ok-p ss (xa-gtyp-raw-list raws (xa-gtyp-claim-tmap tps nil) (nth 1 cx) nil) cx))))))
+
+;; Types of slots 1..`n` of a value of vector member `m` with the `n + 1` slots a header test for `n` fields requires:
+;; a `(vec T)` repeats `T`, a tuple or a heterogeneous vector gives its own slots (an unknown one, and every slot of a
+;; bare vector, is `any`); `'none` when no value of `m` has that length (a tuple of another arity), `'bad` for an erased
+;; newtype, whose base slots are not read here.
+(def xa-mty-vec-slots (m n cx)
+  (cond
+    ((xa-mty-nt-member-p m (nth 1 cx)) 'bad)
+    ((and (pairp m) (xa-str-in (car m) "g" "m") (equal (nth 1 m) "vec") (pairp (nth 2 m)))
+     (xa-mty-rep-n (car (nth 2 m)) n nil))
+    ((and (pairp m) (xa-str-in (car m) "g" "m") (equal (nth 1 m) "tuple") (pairp (nth 2 m)))
+     (if (equal (xa-list-len (nth 2 m)) (+ n 1)) (cdr (nth 2 m)) 'none))
+    ((and (pairp m) (equal (car m) "h"))
+     (xa-mty-het-slots (if (pairp (cdr (cdr m))) (nth 2 m) nil) 1 n nil))
+    (t (xa-mty-rep-n nil n nil))))
+
+;; A list of `n` copies of `x`.
+(def xa-mty-rep-n (x n acc)
+  (if (> n 0) (xa-mty-rep-n x (- n 1) (cons x acc)) acc))
+
+;; Slots `i`..`n` of heterogeneous slot types `ds` (`any` past its end).
+(def xa-mty-het-slots (ds i n acc)
+  (if (> i n) (reverse acc) (xa-mty-het-slots ds (+ i 1) n (cons (xa-nth-safe i ds) acc))))
+
+;; True when slot types `ss` soundly fill field types `fs`, position by position (`xa-mty-slot-ok-p`).
+(def xa-mty-slots-ok-p (ss fs cx)
+  (cond
+    ((or (null ss) (null fs)) t)
+    ((xa-mty-slot-ok-p (car ss) (car fs) cx) (xa-mty-slots-ok-p (cdr ss) (cdr fs) cx))
     (t nil)))
+
+;; True when every value of slot type `s` is a value of field type `f` (`xa-mty-sub-p`), or, outside `--strict-types`,
+;; `s` is unknown or holds an `any` hole and unifies with `f` gradually (refused for a field making a claim, as an `any`
+;; value cast to the nominal itself is).
+(def xa-mty-slot-ok-p (s f cx)
+  (or (xa-mty-sub-p s f cx)
+      (and (null (xa-gtyp-subst-strict-p (nth 0 cx))) (or (null s) (xa-mty-holes-p (list s) (nth 0 cx) 0))
+           (not (null (car (xa-gtyp-unify-one s f (nth 3 cx))))))))
 
 ;; Record members of `ms`.
 (def xa-mty-rec-members (ms acc)
