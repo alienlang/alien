@@ -288,9 +288,9 @@ def xa_run_tests_lib__xrt_fmt_check_bench_files() -> list[str]:
         "bench/textidx/run.aln"
     ]
 
-# Test sources and existing check descriptors formatter manifest, part 1.
+# Test source formatter manifest, part 1 (plain repository-relative paths only).
 # local
-def xa_run_tests_lib__xrt_fmt_check_test_files_a() -> list[Any]:
+def xa_run_tests_lib__xrt_fmt_check_test_files_a() -> list[str]:
     return [
         "tests/turbo_cycle_test.aln",
         "tests/turbo_cycle_edge_test.aln",
@@ -400,9 +400,9 @@ def xa_run_tests_lib__xrt_fmt_check_test_files_a() -> list[Any]:
         "tests/compiler/r16_f64vec_raw_entries_airl_test.aln",
         "tests/compiler/p13_simd_lane_emul_test.aln",
         "tests/compiler/x64_sib_vec_test.aln",
-        ["p12-typefacts", "tests/compiler/p12_typefacts_debug_compat_test.aln", "run", None],
-        ["p12-scalar-fp-los", "tests/compiler/p12_scalar_fp_los_test.aln", "run", None],
-        ["p12-compile-speed-inliner", "tests/compiler/p12_compile_speed_inliner_test.aln", "run", None],
+        "tests/compiler/p12_typefacts_debug_compat_test.aln",
+        "tests/compiler/p12_scalar_fp_los_test.aln",
+        "tests/compiler/p12_compile_speed_inliner_test.aln",
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/multi_target/p10_mt_apple_android_ml_test.aln",
         "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
@@ -522,9 +522,9 @@ def xa_run_tests_lib__xrt_fmt_check_test_files_a() -> list[Any]:
         "tests/diff_scale_test.aln"
     ]
 
-# Test sources and existing check descriptors formatter manifest, part 2.
+# Test source formatter manifest, part 2 (plain repository-relative paths only).
 # local
-def xa_run_tests_lib__xrt_fmt_check_test_files_b() -> list[Any]:
+def xa_run_tests_lib__xrt_fmt_check_test_files_b() -> list[str]:
     return [
         "tests/datetime_test.aln",
         "tests/datetime_cron_time.aln",
@@ -786,9 +786,9 @@ def xa_run_tests_lib__xrt_fmt_check_test_files_b() -> list[Any]:
         "tests/quant_regress_test.aln"
     ]
 
-# Test sources and existing check descriptors formatter manifest, part 3.
+# Test source formatter manifest, part 3 (plain repository-relative paths only).
 # local
-def xa_run_tests_lib__xrt_fmt_check_test_files_c() -> list[Any]:
+def xa_run_tests_lib__xrt_fmt_check_test_files_c() -> list[str]:
     return [
         "tests/html5_test.aln",
         "tests/html5_hostile_test.aln",
@@ -817,8 +817,8 @@ def xa_run_tests_lib__xrt_fmt_check_test_files_c() -> list[Any]:
         "tests/textidx_edge_test.aln"
     ]
 
-# Formatter manifest for test sources and existing check descriptors, in the runner's original order.
-def xa_run_tests_lib__xrt_fmt_check_test_files() -> list[Any]:
+# Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
+def xa_run_tests_lib__xrt_fmt_check_test_files() -> list[str]:
     return append(
         xa_run_tests_lib__xrt_fmt_check_test_files_a(),
         append(
@@ -883,7 +883,10 @@ def xa_run_tests_lib__xrt_wave1_lib_jobs_a() -> list[XaRunTestsLib__XrtLibJobSpe
         xa_run_tests_lib__pkg_job("lib-sqlite-test", ["sqlite"]),
         xa_run_tests_lib__pkg_job("lib-git-test", ["git"]),
         xa_run_tests_lib__pkg_job("lib-flatbuffers-test", ["flatbuffers"]),
-        xa_run_tests_lib__pkg_job("lib-cheb-test", ["cheb"])
+        xa_run_tests_lib__pkg_job("lib-cheb-test", ["cheb"]),
+        xa_run_tests_lib__pkg_job("lib-nurbs-test", ["nurbs"]),
+        xa_run_tests_lib__pkg_job("lib-optics-ray-test", ["optics_ray"]),
+        xa_run_tests_lib__pkg_job("lib-vector-test", ["vector"])
     ]
 
 # List the second group of library jobs in submission order.
