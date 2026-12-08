@@ -238,7 +238,7 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 <p class="badges">New in V10: Zero-Cap PDF Viewer &middot; Pure-Alien WAV PCM Audio &middot; Hover Preview &middot; Drag-to-Select Copy &middot; 386 Lean 4 Proofs</p>
 <details>
 <summary>AlienOS V10 Architecture (AOSN1 + AOSD1 + 386 Lean 4 Proofs)</summary>
-<p>20 isolated microkernel domains, 47 capability objects, AOSN1 network backend #3, AOSD1 tab SUB surface confinement, 603 security assertions, and pure-Alien PNG/GIF/WebP/BMP/SVG/WAV/PDF/Zstd/Brotli/Gzip codecs.</p>
+<p>20 isolated microkernel domains, 47 capability objects, AOSN1 network backend #3, AOSD1 tab SUB surface confinement, 605 security assertions, and pure-Alien JPEG/PNG/GIF/WebP/BMP/SVG/WAV/FLAC/PDF/Zstd/Brotli/Gzip codecs.</p>
 </details>
 <h2>V10 Media &amp; Built-in Demos</h2>
 <div class="grid">
@@ -1041,7 +1041,7 @@ export async function runPool(jobs, n, signal) {
   await Promise.all(Array.from({ length: Math.max(0, Math.min(n, jobs.length)) }, worker));
 }
 
-// True for JPEG bytes (SOI marker) or a JPEG content type: Wasm32 has no JPEG decoder, so the host transcodes.
+// True for JPEG bytes (SOI marker) or a JPEG content type: Sniff JPEG magic bytes (decoded natively inside Wasm32 via lib/jpeg.aln since R6).
 export function isJpeg(bytes, type) {
   return (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) || /image\/(?:jpe?g|pjpeg)/i.test(type || "");
 }
@@ -2337,7 +2337,7 @@ async function boot() {
       const { bytes, type } = await fetchSubBytes(url, st.ctl.signal, SUB_IMG_BYTES);
       if (!st.live()) return;
       const isSvg = /svg/i.test(type || "") || /^\s*(?:<\?xml|<svg)\b/i.test(TD.decode(bytes.subarray(0, 96)));
-      let rc = isJpeg(bytes, type) ? -1 : addImage(url, bytes);
+      let rc = addImage(url, bytes);
       if (rc !== 0 && !isSvg) {
         const png = await transcodeToPng(bytes, type, imagePxBudget(st.imgTotal)).catch(() => null);
         if (!st.live()) return;
@@ -2694,8 +2694,8 @@ async function boot() {
       S.osStatus = W.callJson("browser_os_status_json", []);
     }
     return S.osStatus || {
-      ok: true, lean4_theorems: 386, security_assertions: 603, aosn1_backend: 3, aosd1_confined: true,
-      codecs: ["png", "gif", "webp-lossless", "bmp", "svg", "wav-pcm", "pdf", "zstd", "brotli", "gzip"],
+      ok: true, lean4_theorems: 386, security_assertions: 605, aosn1_backend: 3, aosd1_confined: true,
+      codecs: ["jpeg", "png", "gif", "webp-lossless", "bmp", "svg", "wav-pcm", "flac-pcm", "pdf", "zstd", "brotli", "gzip"],
     };
   }
 
@@ -2705,9 +2705,9 @@ async function boot() {
       `AOSN1 Backend #${os.aosn1_backend ?? 3}`,
       os.aosd1_confined !== false ? "AOSD1 Tab SUB Confined" : "AOSD1 Unconfined",
       `${os.lean4_theorems ?? 386} Lean 4 Proofs`,
-      `${os.security_assertions ?? 603} Security Assertions`,
+      `${os.security_assertions ?? 605} Security Assertions`,
       "Zstd + Brotli",
-      "PDF + WAV PCM",
+      "JPEG + PDF + WAV/FLAC PCM",
     ];
     dtShield.innerHTML = chips.map((c) => `<span class="dt-chip">${escapeHtml(c)}</span>`).join("");
   }
