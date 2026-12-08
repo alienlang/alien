@@ -1,0 +1,667 @@
+#!/usr/bin/env alien-run
+;;; tests/run_alienhal_brokers_test.aln -- HW-HAL Time & Power Brokers suite (track ahal-4a)
+;;;
+;;; Model-first verification of lib/os_time.aln and lib/os_power.aln
+;;; (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 4.2, 4.3, 4.5, 5.1, 5.2, 5.4, 11 item 5, 13.1, B.3, C.6):
+;;;   1. Monotonic clock, counter wrap extension, coarse quantization and pure ClockSource transducers.
+;;;   2. Wall-time Roots 9-13 boundaries, C.6 golden vector, 500 us / 999 ppm edges, floor policy and holdover.
+;;;   3. AOSTP1 time page encode/decode, class isolation, seqlock torn-read retries and staleness.
+;;;   4. TimeCap READ-MONO/READ-WALL/SET, Root 28 consent binding and command-free pre-burn checks.
+;;;   5. Watchdog clients (Root 18), first-spawn grace once per boot, progress stall, trial boot and Root 19 pets.
+;;;   6. Power admission/commit (Roots 20-21) wired to os_hal_core's power-request latch, final pet, kernel-reset,
+;;;      and WatchdogOps/PlatformOps transducers.
+;;;   7. Deterministic 200-step fuzz over TimeBroker and PowerBroker + HalReg with step-by-step invariants.
+
+(import result :as res)
+(import os_dev_access :as acc)
+(import os_hal_types :as ht)
+(import os_hal_core :as hc)
+(import os_time :as tm)
+(import os_power :as pw)
+
+;; ---------------------------------------------------------------------------
+;; Check helpers
+;; ---------------------------------------------------------------------------
+
+;; One named check.
+(def- ck ((name str) (okp bool)) -> (pair str bool)
+  (cons name okp))
+
+;; Count failures of checks cs, printing each failing name.
+(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond ((null cs) fails)
+        ((cdr (car cs)) (tally sect (cdr cs) fails))
+        (t (progn (print-err (cat "[FAIL] " sect ": " (car (car cs)))) (tally sect (cdr cs) (fx+ fails 1))))))
+
+;; Run one section, print its summary line and return (checks fails).
+(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
+  (let ((f (tally name cs 0)))
+    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
+    (vec (length cs) f)))
+
+;; Linear congruential step modulo 2^31.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; True iff Result r is Err with code c.
+(def- err-code-p ((r (res/Result any str)) (c str)) -> bool
+  (match r ((res/Err e) (equal e c)) (_ nil)))
+
+;; Build a running HalReg with one device of class cls in group 1 and return (reg . ticket).
+(def- make-running-dev ((dev i64) (cls i64)) -> (pair hc/HalReg i64)
+  (let* ((g0 (hc/hal-reg-empty 7 1000 1 1 1))
+         (g1 (hc/halres-reg (hc/hal-add-device g0 dev cls 1)))
+         (g2 (hc/halres-reg (hc/hal-attach g1 1 33 1)))
+         (r3 (hc/hal-reserve g2 1))
+         (tk (hc/halact-a (car (hc/halres-acts r3)))))
+    (cons (hc/halres-reg r3) tk)))
+
+;; Drive a CMOS RTC transducer through a list of EvRead responses starting from EvStart.
+(def- drive-cmos ((g hc/HalReg) (dev i64) (tk i64) (src ht/ClockSource) (evs (list ht/DevEvent))) -> ht/DrvStep
+  (let* ((step (ht/clocksource-step src))
+         (s0 (hc/hal-drive g dev tk step (funcall (ht/clocksource-read-begin src)) (ht/EvStart))))
+    (drive-cmos-loop g dev tk step s0 evs)))
+
+;; Loop feeding events to a transducer until done or evs exhausted.
+(def- drive-cmos-loop ((g hc/HalReg) (dev i64) (tk i64) (step (fn (ht/DrvState ht/DevEvent) ht/DrvStep))
+                       (cur ht/DrvStep) (evs (list ht/DevEvent))) -> ht/DrvStep
+  (if (or (ht/drvstep-done cur) (null evs)) cur
+    (drive-cmos-loop g dev tk step (hc/hal-drive g dev tk step (ht/drvstep-state cur) (car evs)) (cdr evs))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Monotonic clock and ClockSource transducers
+;; ---------------------------------------------------------------------------
+
+;; Test MonoClock init, advance, wrap extension, quantization and PL031/CMOS/HPET transducers.
+(def- test-mono-and-transducers () -> (list (pair str bool))
+  (let* ((tsc (ht/make-clocksource (tm/CLK-TSC) 1000000000 64 50 t nil 0 100
+                                   (lambda () (ht/drv-idle-state)) (lambda (st _ev) (ht/drv-finish st (hc/hal-ok (ht/DvNone) 0)))))
+         (pm24 (ht/make-clocksource (tm/CLK-ACPI-PM) 1000000 24 200 nil nil 0 200
+                                    (lambda () (ht/drv-idle-state)) (lambda (st _ev) (ht/drv-finish st (hc/hal-ok (ht/DvNone) 0)))))
+         (pl031 (tm/time-pl031-source 500 200))
+         (cmos (tm/time-cmos-rtc-source 500 200))
+         (hpet (tm/time-hpet-source 10000000 100 100))
+         (mc-q (res/ok-val (tm/time-mono-init tsc 500 1000 4294967 32)))
+         (mc-u (res/ok-val (tm/time-mono-init pm24 0 999 888 12)))
+         (mc-adv (res/ok-val (tm/time-mono-advance mc-q 2500)))
+         ;; 24-bit counter wrap: 16777210 -> 10 => delta = 16 ticks at 1 MHz = 16 us
+         (mc-w1 (res/ok-val (tm/time-mono-extend-counter mc-u 16777210)))
+         (mc-w2 (res/ok-val (tm/time-mono-extend-counter mc-w1 10)))
+         ;; PL031 via hal-drive
+         (dr1 (make-running-dev 10 5))
+         (g1 (hc/halres-reg (hc/hal-wire-clock (car dr1) 10 pl031)))
+         (tk1 (cdr dr1))
+         (p-s1 (hc/hal-drive g1 10 tk1 (ht/clocksource-step pl031) (funcall (ht/clocksource-read-begin pl031)) (ht/EvStart)))
+         (p-s2 (hc/hal-drive g1 10 tk1 (ht/clocksource-step pl031) (ht/drvstep-state p-s1) (ht/EvRead 1 1796601600 0)))
+         (gq (hc/halres-reg (hc/hal-enter-quarantine g1 1 99 (hc/CAUSE-DEVICE-FATAL))))
+         (p-sq (hc/hal-drive gq 10 tk1 (ht/clocksource-step pl031) (ht/drvstep-state p-s1) (ht/EvRead 1 1796601600 0)))
+         ;; CMOS BCD 2026-12-07 00:00:00 (regB=2 -> 24h BCD; year=0x26, mon=0x12, day=0x07, hr=0, min=0, sec=0)
+         (cmos-ok (drive-cmos g1 10 tk1 cmos
+                              (list (ht/EvRead 1 0 0) (ht/EvRead 2 2 0) (ht/EvRead 3 0 0) (ht/EvRead 4 0 0)
+                                    (ht/EvRead 5 0 0) (ht/EvRead 6 7 0) (ht/EvRead 7 18 0) (ht/EvRead 8 38 0)
+                                    (ht/EvRead 9 0 0))))
+         ;; CMOS UIP busy retry once then binary mode 2024-02-29 12:30:45 (regB=6 -> 24h binary)
+         (cmos-uip (drive-cmos g1 10 tk1 cmos
+                               (list (ht/EvRead 1 128 0) (ht/EvRead 1 0 0) (ht/EvRead 2 6 0) (ht/EvRead 3 45 0)
+                                     (ht/EvRead 4 30 0) (ht/EvRead 5 12 0) (ht/EvRead 6 29 0) (ht/EvRead 7 2 0)
+                                     (ht/EvRead 8 24 0) (ht/EvRead 9 45 0))))
+         ;; CMOS stuck UIP -> ERR_DEV_TIMEOUT after 8 retries
+         (cmos-stuck (drive-cmos g1 10 tk1 cmos
+                                 (list (ht/EvRead 1 128 0) (ht/EvRead 1 128 0) (ht/EvRead 1 128 0) (ht/EvRead 1 128 0)
+                                       (ht/EvRead 1 128 0) (ht/EvRead 1 128 0) (ht/EvRead 1 128 0) (ht/EvRead 1 128 0)
+                                       (ht/EvRead 1 128 0))))
+         ;; HPET via hal-drive
+         (h-s1 (hc/hal-drive g1 10 tk1 (ht/clocksource-step hpet) (funcall (ht/clocksource-read-begin hpet)) (ht/EvStart)))
+         (h-s2 (hc/hal-drive g1 10 tk1 (ht/clocksource-step hpet) (ht/drvstep-state h-s1) (ht/EvRead 1 1000 2))))
+    (list
+      (ck "mono init rejects wall clock" (err-code-p (tm/time-mono-init pl031 0 0 0 0) "ERR_ARG"))
+      (ck "mono qualified preserves raw fields" (and (fx= (tm/monoclock-counter-base mc-q) 1000) (fx= (tm/monoclock-mult-q32 mc-q) 4294967)))
+      (ck "mono unqualified zeros raw fields" (and (fx= (tm/monoclock-counter-base mc-u) 0) (fx= (tm/monoclock-mult-q32 mc-u) 0) (fx= (tm/monoclock-shift mc-u) 0)))
+      (ck "mono now-ms floor at 1 ms" (and (fx= (tm/time-mono-now-ms mc-q) 1) (fx= (tm/time-mono-now-ms mc-adv) 2)))
+      (ck "mono regression refused" (err-code-p (tm/time-mono-advance mc-adv 2499) "ERR_ROLLBACK"))
+      (ck "mono overflow refused" (err-code-p (tm/time-mono-advance mc-adv (fx+ (acc/os-dev-max) 1)) "ERR_LIMIT"))
+      (ck "mono 24-bit wrap extension" (fx= (tm/monoclock-mono-us mc-w2) 16777226))
+      (ck "mono coarse 1 ms quantization" (and (fx= (tm/time-mono-coarse-us 2999) 2000) (fx= (tm/time-mono-coarse-us 0) 0)))
+      (ck "pl031 wired and returns 2026-12-07 ms" (and (ht/drvstep-done p-s2) (fx= (ht/dev-outcome-tag (ht/drvstep-out p-s2)) 0)
+                                                       (equal (ht/dev-outcome-value (ht/drvstep-out p-s2)) (ht/DvInt 1796601600000))))
+      (ck "pl031 quarantine gives DevErrClean fault" (and (ht/drvstep-done p-sq) (fx= (ht/dev-outcome-tag (ht/drvstep-out p-sq)) 1)
+                                                          (equal (ht/dev-outcome-token (ht/drvstep-out p-sq)) "ERR_DEV_FAULT")))
+      (ck "cmos BCD 2026-12-07 exact" (and (ht/drvstep-done cmos-ok) (equal (ht/dev-outcome-value (ht/drvstep-out cmos-ok)) (ht/DvInt 1796601600000))))
+      (ck "cmos UIP retry + leap day 2024-02-29" (and (ht/drvstep-done cmos-uip)
+                                                      (equal (ht/dev-outcome-value (ht/drvstep-out cmos-uip))
+                                                             (ht/DvInt (tm/time-gregorian-to-unix-ms 2024 2 29 12 30 45)))))
+      (ck "cmos stuck UIP times out cleanly" (and (ht/drvstep-done cmos-stuck) (fx= (ht/dev-outcome-tag (ht/drvstep-out cmos-stuck)) 1)
+                                                  (equal (ht/dev-outcome-token (ht/drvstep-out cmos-stuck)) "ERR_DEV_TIMEOUT")))
+      (ck "hpet 64-bit read combines lo/hi" (and (ht/drvstep-done h-s2)
+                                                 (equal (ht/dev-outcome-value (ht/drvstep-out h-s2)) (ht/DvInt (fx+ 1000 (fxshl 2 32)))))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Wall-time Roots 9-13, C.6 golden vector, floor policy and holdover
+;; ---------------------------------------------------------------------------
+
+;; Test widening, C.6 vector, 500 us / 999 ppm edges, advance-then-merge, floor policy and holdover.
+(def- test-wall-time-and-floor () -> (list (pair str bool))
+  (let* ((bf 1796601600000)
+         ;; C.6 golden vector: err_us=0, drift_ppm=100, e_us=3600000000
+         (cfg-c6 (tm/make-timeconfig 7 bf (tm/DEFAULT-FLOOR-JUMP-MAX-MS) (tm/DEFAULT-HOLDOVER-MS) 0 100 t))
+         (st-c6 (tm/make-timestate 7 (tm/TQ-AUTH) 0 1796682878000 1796682878500 1796682000000 100 2))
+         (iv-c6 (res/ok-val (tm/time-widen-interval st-c6 cfg-c6 3600000000)))
+         ;; 500 us err_us opposite-sign endpoint test
+         (cfg-500 (tm/make-timeconfig 7 bf (tm/DEFAULT-FLOOR-JUMP-MAX-MS) (tm/DEFAULT-HOLDOVER-MS) 500 0 t))
+         (st-500 (tm/make-timestate 7 (tm/TQ-UNAUTH) 0 1796602000000 1796602000000 bf 0 2))
+         (iv-500 (res/ok-val (tm/time-widen-interval st-500 cfg-500 1000)))
+         ;; Writable broker lifecycle
+         (cfg-wr (tm/make-timeconfig 7 bf 604800000 10000 100 100 t))
+         (tb0 (res/ok-val (tm/time-broker-init cfg-wr 1000000 bf bf)))
+         (iv0 (res/ok-val (tm/time-query-wall tb0)))
+         ;; Quality 1 sample: accepted, does NOT raise floor
+         (tb1 (res/ok-val (tm/time-apply-sample tb0 2000000 (tm/TQ-UNAUTH) 1796605000000 1796605001000 0 nil)))
+         ;; Quality 3 without quorum refused
+         (bad-noq (tm/time-apply-sample tb1 2500000 (tm/TQ-AUTH) 1796606000000 1796606000500 0 nil))
+         ;; Quality 3 with quorum: upgrades, raises floor and persists (count=1)
+         (tb2 (res/ok-val (tm/time-apply-sample tb1 3000000 (tm/TQ-AUTH) 1796606000000 1796606000500 1 t)))
+         ;; Downgrade 3 -> 1 refused
+         (bad-down (tm/time-apply-sample tb2 3500000 (tm/TQ-UNAUTH) 1796606000000 1796606002000 0 nil))
+         ;; Second AUTH sample 10 s later (advance-then-merge succeeds, within 60 s so NOT persisted again)
+         (tb3 (res/ok-val (tm/time-apply-sample tb2 13000000 (tm/TQ-AUTH) 1796606010000 1796606010500 1 nil)))
+         ;; Disjoint same-quality AUTH sample refused
+         (bad-disj (tm/time-apply-sample tb3 13000000 (tm/TQ-AUTH) 1796609000000 1796609000100 1 nil))
+         ;; Third AUTH sample 61 s after first persist -> persists again (count=2)
+         (tb4 (res/ok-val (tm/time-apply-sample tb3 65000000 (tm/TQ-AUTH) 1796606062000 1796606062500 1 nil)))
+         ;; Holdover expiry: holdover_ms = 10000 (10 s); advance +11 s from last auth (65000000 -> 76000000)
+         (tb-hold (res/ok-val (tm/time-broker-tick tb4 76000000)))
+         ;; Dynamic floor above true time does NOT clip AUTH sample, and holdover drops to FLOOR when floor > hi (A M4)
+         (tb-hi-fl (res/ok-val (tm/time-broker-init cfg-wr 1000000 1796700000000 1796700000000)))
+         (tb-auth-straddle (res/ok-val (tm/time-apply-sample tb-hi-fl 2000000 (tm/TQ-AUTH) 1796650000000 1796650000500 1 nil)))
+         (tb-hold-fl (res/ok-val (tm/time-broker-tick tb-auth-straddle 13000000)))
+         ;; Read-only T0/T1 broker never raises or persists floor
+         (cfg-ro (tm/make-timeconfig 7 bf 604800000 86400000 100 100 nil))
+         (tb-ro0 (res/ok-val (tm/time-broker-init cfg-ro 1000000 1796700000000 1796700000000)))
+         (tb-ro1 (res/ok-val (tm/time-apply-sample tb-ro0 2000000 (tm/TQ-AUTH) 1796650000000 1796650000500 1 t))))
+    (list
+      (ck "C.6 golden ppm_hi = 101" (fx= (tm/time-ppm-hi 100) 101))
+      (ck "C.6 golden lo_at and hi_at exact" (and (fx= (car iv-c6) 1796686477640) (fx= (cdr iv-c6) 1796686478864)))
+      (ck "999 ppm -> ppm_hi 1000, 1000 ppm rejected" (and (fx= (tm/time-ppm-hi 999) 1000) (fx= (tm/time-ppm-hi 1000) -1)))
+      (ck "500 us err_us opposite-sign bounds" (and (fx= (car iv-500) 1796602000000) (fx= (cdr iv-500) 1796602000002)))
+      (ck "quality 0 saturates [floor, ACC_MAX_ID]" (and (fx= (car iv0) bf) (fx= (cdr iv0) (acc/os-dev-max))))
+      (ck "quality 1 does not raise floor" (and (fx= (tm/timestate-quality (tm/timebroker-state tb1)) (tm/TQ-UNAUTH))
+                                                (fx= (tm/timestate-floor-ms (tm/timebroker-state tb1)) bf)
+                                                (fx= (tm/timebroker-persist-count tb1) 0)))
+      (ck "AUTH without quorum refused" (err-code-p bad-noq "ERR_ARG"))
+      (ck "AUTH with quorum raises floor & persists once" (and (fx= (tm/timestate-quality (tm/timebroker-state tb2)) (tm/TQ-AUTH))
+                                                               (fx= (tm/timestate-floor-ms (tm/timebroker-state tb2)) 1796606000000)
+                                                               (fx= (tm/timebroker-persist-count tb2) 1)))
+      (ck "downgrade 3 -> 1 refused ERR_ROLLBACK" (err-code-p bad-down "ERR_ROLLBACK"))
+      (ck "advance-then-merge within 60 s skips persist" (and (fx= (tm/timestate-quality (tm/timebroker-state tb3)) (tm/TQ-AUTH))
+                                                              (fx= (tm/timebroker-persist-count tb3) 1)))
+      (ck "disjoint same-quality sample refused" (err-code-p bad-disj "ERR_ARG"))
+      (ck "persist rate allows second write after 60 s" (fx= (tm/timebroker-persist-count tb4) 2))
+      (ck "holdover expiry drops AUTH -> UNAUTH" (fx= (tm/timestate-quality (tm/timebroker-state tb-hold)) (tm/TQ-UNAUTH)))
+      (ck "AUTH sample not clipped by dynamic floor" (and (fx= (tm/timestate-quality (tm/timebroker-state tb-auth-straddle)) (tm/TQ-AUTH))
+                                                          (fx= (tm/timestate-utc-lo-ms (tm/timebroker-state tb-auth-straddle)) 1796650000000)))
+      (ck "holdover with dynamic floor > hi drops to FLOOR (A M4)"
+          (and (fx= (tm/timestate-quality (tm/timebroker-state tb-hold-fl)) (tm/TQ-FLOOR))
+               (fx= (tm/timestate-utc-hi-ms (tm/timebroker-state tb-hold-fl)) (acc/os-dev-max))))
+      (ck "read-only T0/T1 keeps build floor only"
+          (and (fx= (tm/timestate-floor-ms (tm/timebroker-state tb-ro0)) bf)
+               (fx= (tm/timestate-floor-ms (tm/timebroker-state tb-ro1)) bf)
+               (fx= (tm/timebroker-persist-count tb-ro1) 0)))
+      (ck "Root 9 boundary: s_hi == floor ok, floor - 1 refused"
+          (and (res/ok-p (tm/time-apply-sample tb0 2000000 (tm/TQ-UNAUTH) (fx- bf 100) bf 0 nil))
+               (err-code-p (tm/time-apply-sample tb0 2000000 (tm/TQ-UNAUTH) (fx- bf 100) (fx- bf 1) 0 nil) "ERR_ARG")))
+      (ck "Root 12/13 overflow at ACC_MAX_ID returns ERR_LIMIT"
+          (let ((st-max (tm/make-timestate 7 (tm/TQ-UNAUTH) 0 (acc/os-dev-max) (acc/os-dev-max) bf 0 2)))
+            (err-code-p (tm/time-widen-interval st-max cfg-c6 2000) "ERR_LIMIT"))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. AOSTP1 time page encode/decode and seqlock torn-read cases
+;; ---------------------------------------------------------------------------
+
+;; Build a trace of n torn pairs followed by tail.
+(def- repeat-torn ((n i64) (p (pair str str)) (tail (list (pair str str)))) -> (list (pair str str))
+  (if (fx<= n 0) tail (cons p (repeat-torn (fx- n 1) p tail))))
+
+;; Test AOSTP1 codec, permission-class field isolation, seqlock retries, staleness and seq retirement.
+(def- test-time-page () -> (list (pair str bool))
+  (let* ((bf 1796601600000)
+         (cfg (tm/make-timeconfig 7 bf 604800000 86400000 50 100 t))
+         (tb0 (res/ok-val (tm/time-broker-init cfg 5001234 bf bf)))
+         (tb1 (res/ok-val (tm/time-apply-sample tb0 5001234 (tm/TQ-AUTH) 1796605000000 1796605000500 1 t)))
+         (tsc (ht/make-clocksource (tm/CLK-TSC) 1000000000 64 50 t nil 0 100
+                                   (lambda () (ht/drv-idle-state)) (lambda (st _ev) (ht/drv-finish st (hc/hal-ok (ht/DvNone) 0)))))
+         (mc (res/ok-val (tm/time-mono-init tsc 5001234 77777 4294967 32)))
+         ;; Publish all 4 classes
+         (sm (res/ok-val (tm/time-page-publish (res/ok-val (tm/time-page-slot-init (tm/TP-CLASS-MONO))) tb1 mc 9000000)))
+         (sw (res/ok-val (tm/time-page-publish (res/ok-val (tm/time-page-slot-init (tm/TP-CLASS-WALL))) tb1 mc 9000000)))
+         (scm (res/ok-val (tm/time-page-publish (res/ok-val (tm/time-page-slot-init (tm/TP-CLASS-COARSE-MONO))) tb1 mc 9000000)))
+         (scw (res/ok-val (tm/time-page-publish (res/ok-val (tm/time-page-slot-init (tm/TP-CLASS-COARSE-WALL))) tb1 mc 9000000)))
+         (pm (res/ok-val (tm/time-page-read-once sm 6000000)))
+         (pw-pg (res/ok-val (tm/time-page-read-once sw 6000000)))
+         (pcm (res/ok-val (tm/time-page-read-once scm 6000000)))
+         (pcw (res/ok-val (tm/time-page-read-once scw 6000000)))
+         ;; Mid-update odd seq
+         (sw-odd (res/ok-val (tm/time-page-begin-write sw)))
+         ;; Second publish for torn-read trace (seq 2 vs seq 4)
+         (sw2 (res/ok-val (tm/time-page-publish sw tb1 mc 9000000)))
+         (b-even1 (tm/timepageslot-bytes sw))
+         (b-odd (tm/timepageslot-bytes sw-odd))
+         (b-even2 (tm/timepageslot-bytes sw2))
+         (tr-ok (tm/time-page-read-with-trace (list (cons b-odd b-odd) (cons b-even1 b-even2) (cons b-even2 b-even2)) 6000000))
+         (tr-64 (tm/time-page-read-with-trace (repeat-torn 64 (cons b-even1 b-even2) (list (cons b-even2 b-even2))) 6000000))
+         ;; Sequence retirement near TP-SEQ-MAX
+         (s-max (tm/make-timepageslot (tm/TP-CLASS-WALL) (tm/TP-SEQ-MAX) b-even2 nil nil))
+         (s-ret (res/ok-val (tm/time-page-begin-write s-max)))
+         ;; Corrupt magic and truncated buffer
+         (bad-magic (cat "XXXX" (sub b-even1 4 120))))
+    (list
+      (ck "AOSTP1 wire size is 120 B with magic AOST" (and (fx= (len b-even1) 120) (equal (sub b-even1 0 4) "AOST")))
+      (ck "MONO page zeroes all wall fields" (and (fx= (tm/timepage-flags pm) 0) (fx= (tm/timepage-utc-lo-ms pm) 0)
+                                                  (fx= (tm/timepage-quality pm) 0) (fx= (tm/timepage-counter-base pm) 77777)))
+      (ck "WALL page preserves wall + counter fields" (and (fx= (tm/timepage-flags pw-pg) 1) (fx= (tm/timepage-quality pw-pg) 3)
+                                                           (fx= (tm/timepage-utc-lo-ms pw-pg) 1796605000000)))
+      (ck "COARSE-MONO zeroes counter & wall fields" (and (fx= (tm/timepage-flags pcm) 2) (fx= (tm/timepage-counter-base pcm) 0)
+                                                          (fx= (tm/timepage-mult pcm) 0) (fx= (tm/timepage-coarse-now-us pcm) 5001000)))
+      (ck "COARSE-WALL keeps wall, zeroes counter" (and (fx= (tm/timepage-flags pcw) 3) (fx= (tm/timepage-counter-base pcw) 0)
+                                                        (fx= (tm/timepage-coarse-now-us pcw) 5001000)
+                                                        (fx= (tm/timepage-utc-lo-ms pcw) 1796605000000)))
+      (ck "odd seq rejected by read-once" (err-code-p (tm/time-page-read-once sw-odd 6000000) "ERR_STALE"))
+      (ck "stale fine page rejected" (err-code-p (tm/time-page-read-once sw 9000001) "ERR_STALE"))
+      (ck "coarse page staleness checked against coarse_now_us"
+          (let ((scw-stale (res/ok-val (tm/time-page-publish (res/ok-val (tm/time-page-slot-init (tm/TP-CLASS-COARSE-WALL))) tb1 mc 5000000))))
+            (and (res/ok-p (tm/time-page-read-once scw 9999999))
+                 (err-code-p (tm/time-page-read-once scw-stale 4000000) "ERR_STALE"))))
+      (ck "trace reader retries odd & torn then succeeds" (and (res/ok-p tr-ok) (fx= (tm/timepage-seq (res/ok-val tr-ok)) 4)))
+      (ck "trace reader gives up after 64 retries" (err-code-p tr-64 "ERR_DEV_TIMEOUT"))
+      (ck "seq at TP-SEQ-MAX retires page instead of wrapping" (and (tm/timepageslot-retired s-ret)
+                                                                    (err-code-p (tm/time-page-read-once s-ret 6000000) "ERR_STALE")))
+      (ck "corrupt magic & short buffer rejected" (and (err-code-p (tm/time-page-decode bad-magic) "ERR_CORRUPT")
+                                                       (err-code-p (tm/time-page-decode "AOST") "ERR_CORRUPT"))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. TimeCap requests, Root 28 consent and command-free outcome rule
+;; ---------------------------------------------------------------------------
+
+;; Test READ-MONO/READ-WALL (fine vs coarse), SET consent checks before burn, floor-reset and post-burn veto.
+(def- test-time-caps-and-consent () -> (list (pair str bool))
+  (let* ((bf 1796601600000)
+         (cfg (tm/make-timeconfig 7 bf 604800000 86400000 100 100 t))
+         (tb0 (res/ok-val (tm/time-broker-init cfg 5001789 bf bf)))
+         (r-fine (tm/make-timecapreq 1 14 14 2 2 7 7 0 (tm/TIME-OP-READ-MONO)))
+         (r-coarse (tm/make-timecapreq 1 6 6 2 2 7 3 (tm/TIME-FLAG-COARSE) (tm/TIME-OP-READ-MONO)))
+         (r-wall (tm/make-timecapreq 1 14 14 2 2 7 7 0 (tm/TIME-OP-READ-WALL)))
+         (r-set (tm/make-timecapreq 1 14 14 2 2 7 7 (tm/TIME-FLAG-ONESHOT-REQUIRED) (tm/TIME-OP-SET)))
+         (r-bad-op (tm/make-timecapreq 1 6 6 2 2 7 3 0 (tm/TIME-OP-SET)))
+         (c-ok (tm/make-timeconsent 101 1 1 5 5 4 4 6 6 1 9000))
+         (c-exp (tm/make-timeconsent 102 1 1 5 5 4 4 6 6 1 5001))
+         (c-lock (tm/make-timeconsent 103 1 1 5 5 4 4 6 6 0 9000))
+         (res-mf (tm/time-handle-read-mono tb0 r-fine))
+         (res-mc (tm/time-handle-read-mono tb0 r-coarse))
+         (res-w (tm/time-handle-read-wall tb0 r-wall))
+         ;; SET failures before burn -> DevErrClean, burned = nil
+         (res-no-op (tm/time-handle-set tb0 r-bad-op c-ok 1796605000000 1796605001000 nil bf))
+         (res-exp (tm/time-handle-set tb0 r-set c-exp 1796605000000 1796605001000 nil bf))
+         (res-lock (tm/time-handle-set tb0 r-set c-lock 1796605000000 1796605001000 nil bf))
+         ;; Root 9 failure (s_hi < floor) before burn -> DevErrClean, burned = nil, consent 101 NOT burned!
+         (res-r9 (tm/time-handle-set tb0 r-set c-ok 1796600000000 1796601000000 nil bf))
+         ;; Now same consent 101 succeeds -> burned = t
+         (res-ok (tm/time-handle-set (tm/timereqres-broker res-r9) r-set c-ok 1796605000000 1796605001000 nil bf))
+         ;; Replay of burned consent 101 fails ERR_ONESHOT
+         (res-replay (tm/time-handle-set (tm/timereqres-broker res-ok) r-set c-ok 1796605000000 1796605001000 nil bf))
+         ;; Raise floor via AUTH then test floor-reset SET (lowering works, raising refused)
+         (tb-auth (res/ok-val (tm/time-apply-sample (tm/timereqres-broker res-ok) 6000000 (tm/TQ-AUTH) 1796610000000 1796610000500 1 t)))
+         (c-fr1 (tm/make-timeconsent 104 1 1 5 5 4 4 6 6 1 9000))
+         (res-fr-raise (tm/time-handle-set tb-auth r-set c-fr1 1796620000000 1796620001000 t 1796620000000))
+         (res-fr-below (tm/time-handle-set tb-auth r-set c-fr1 1796605000000 1796605001000 t (fx- bf 1)))
+         (res-fr-ok (tm/time-handle-set tb-auth r-set c-fr1 1796605000000 1796605001000 t 1796602000000))
+         (res-veto (tm/time-set-veto-after-burn (tm/timereqres-broker res-fr-ok) "ERR_STATE")))
+    (list
+      (ck "READ-MONO fine returns exact us" (equal (ht/dev-outcome-value (tm/timereqres-outcome res-mf)) (ht/DvInt 5001789)))
+      (ck "READ-MONO coarse quantizes to 1 ms" (equal (ht/dev-outcome-value (tm/timereqres-outcome res-mc)) (ht/DvInt 5001000)))
+      (ck "READ-WALL returns DvInterval" (equal (ht/dev-outcome-value (tm/timereqres-outcome res-w)) (ht/DvInterval bf (acc/os-dev-max))))
+      (ck "SET without op bit -> DevErrClean" (and (fx= (ht/dev-outcome-tag (tm/timereqres-outcome res-no-op)) 1) (not (tm/timereqres-burned res-no-op))))
+      (ck "SET expired consent -> DevErrClean" (and (fx= (ht/dev-outcome-tag (tm/timereqres-outcome res-exp)) 1) (not (tm/timereqres-burned res-exp))))
+      (ck "SET lock fence -> DevErrClean" (and (fx= (ht/dev-outcome-tag (tm/timereqres-outcome res-lock)) 1) (not (tm/timereqres-burned res-lock))))
+      (ck "Root 9 failure runs BEFORE burn" (and (fx= (ht/dev-outcome-tag (tm/timereqres-outcome res-r9)) 1) (not (tm/timereqres-burned res-r9))))
+      (ck "valid SET burns consent and updates to UNAUTH"
+          (and (fx= (ht/dev-outcome-tag (tm/timereqres-outcome res-ok)) 0) (tm/timereqres-burned res-ok)
+               (fx= (tm/timestate-quality (tm/timebroker-state (tm/timereqres-broker res-ok))) (tm/TQ-UNAUTH))))
+      (ck "burned consent replay refused ERR_ONESHOT"
+          (and (fx= (ht/dev-outcome-tag (tm/timereqres-outcome res-replay)) 1)
+               (equal (ht/dev-outcome-token (tm/timereqres-outcome res-replay)) "ERR_ONESHOT")))
+      (ck "floor-reset cannot raise floor or go below build floor"
+          (and (fx= (ht/dev-outcome-tag (tm/timereqres-outcome res-fr-raise)) 1) (not (tm/timereqres-burned res-fr-raise))
+               (fx= (ht/dev-outcome-tag (tm/timereqres-outcome res-fr-below)) 1) (not (tm/timereqres-burned res-fr-below))))
+      (ck "floor-reset lowers floor and rewrites anchor"
+          (and (fx= (ht/dev-outcome-tag (tm/timereqres-outcome res-fr-ok)) 0) (tm/timereqres-burned res-fr-ok)
+               (fx= (tm/timestate-floor-ms (tm/timebroker-state (tm/timereqres-broker res-fr-ok))) 1796602000000)
+               (fx= (tm/timebroker-anchor-floor-ms (tm/timereqres-broker res-fr-ok)) 1796602000000)))
+      (ck "post-burn veto returns DevErrReset" (and (fx= (ht/dev-outcome-tag (tm/timereqres-outcome res-veto)) 2)
+                                                    (tm/timereqres-burned res-veto))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Watchdog clients (Root 18), grace once per boot, trial boot & Root 19 pets
+;; ---------------------------------------------------------------------------
+
+;; Test watchdog clients, challenge-response, progress stall, trial confirmation and zombie-pet guards.
+(def- test-watchdog-and-trial () -> (list (pair str bool))
+  (let* ((cfg (pw/make-powerconfig 7 30000 10000 30000 60000 120000 5000 nil nil t))
+         (pb0 (res/ok-val (pw/power-broker-init cfg 1000)))
+         (pb1 (res/ok-val (pw/power-add-client pb0 2 1000 1000 t (pw/WDT-ACT-RESET))))
+         (pb2 (res/ok-val (pw/power-add-client pb1 33 1000 1000 t (pw/WDT-ACT-RESTART))))
+         (pb3 (res/ok-val (pw/power-add-client pb2 40 500 500 nil (pw/WDT-ACT-RESTART))))
+         ;; Arm hardware watchdog (SBSA)
+         (sbsa (pw/power-wdt-sbsa-ops 1000 30000))
+         (arm-bad (pw/power-wdt-arm pb3 sbsa 30001))
+         (arm-ok (res/ok-val (pw/power-wdt-arm pb3 sbsa 30000)))
+         (pb4 (car arm-ok))
+         ;; Spawn os_init (dom 2) at t=1000; dom 33 not yet spawned (first-spawn counting)
+         (pb5 (res/ok-val (pw/power-client-spawn pb4 2 1 1000)))
+         ;; Trial pet succeeds while trial progress is fresh (even without powerd-alive)
+         (pet-tr (pw/power-periodic-pet pb5 2000 1 nil nil t))
+         (pb6 (car pet-tr))
+         ;; Unconfirmed readback fails DevErrIndeterminate and does not advance last-confirmed-pet-ms
+         (pet-norb (pw/power-periodic-pet pb6 2500 2 nil nil nil))
+         ;; Trial confirm refused while dom 33 has not spawned/answered
+         (cfm-unsp (pw/power-trial-confirm pb6 t t 2500))
+         ;; Spawn dom 33 and dom 40, issue challenges and answer
+         (pb7 (res/ok-val (pw/power-client-spawn pb6 33 1 2500)))
+         (pb8 (res/ok-val (pw/power-client-spawn pb7 40 1 2500)))
+         (ch2 (res/ok-val (pw/power-issue-challenge pb8 2 2500 3500)))
+         (pb9 (res/ok-val (pw/power-heartbeat (car ch2) 2 1 (cdr ch2) 2600 1)))
+         ;; Duplicate echo of same challenge rejected
+         (hb-dup (pw/power-heartbeat pb9 2 1 (cdr ch2) 2650 2))
+         (ch33 (res/ok-val (pw/power-issue-challenge pb9 33 2600 3600)))
+         ;; Old generation rejected
+         (hb-oldg (pw/power-heartbeat (car ch33) 33 99 (cdr ch33) 2700 1))
+         (pb10 (res/ok-val (pw/power-heartbeat (car ch33) 33 1 (cdr ch33) 2700 1)))
+         ;; Forged GOOD without health token refused; missing C2 commit refused
+         (cfm-noht (pw/power-trial-confirm pb10 nil t 2700))
+         (cfm-noc2 (pw/power-trial-confirm pb10 t nil 2700))
+         ;; Valid trial confirm clears trial-pending
+         (pb11 (res/ok-val (pw/power-trial-confirm pb10 t t 2700)))
+         ;; After trial confirm: powerd-alive=nil refuses pet; powerd-alive=t succeeds
+         (pet-nopd (pw/power-periodic-pet pb11 2800 3 nil nil t))
+         (pet-ok (pw/power-periodic-pet pb11 2800 3 t nil t))
+         (pb12 (car pet-ok))
+         ;; Stalled kernel tick refuses pet
+         (pet-notk (pw/power-periodic-pet pb12 2900 3 t nil t))
+         ;; Watchdog quarantine refuses pet
+         (pet-wq (pw/power-periodic-pet pb12 2900 4 t t t))
+         ;; Critical client dom 33 restarted -> NO second grace! Pet refused until it answers
+         (pb13 (res/ok-val (pw/power-client-spawn pb12 33 2 2900)))
+         (pet-rst (pw/power-periodic-pet pb13 2950 4 t nil t))
+         ;; Driver dom 40 progress-counter stall test
+         (pb14 (res/ok-val (pw/power-set-work-outstanding pb13 40 t)))
+         (ch40a (res/ok-val (pw/power-issue-challenge pb14 40 2950 3450)))
+         (pb15 (res/ok-val (pw/power-heartbeat (car ch40a) 40 1 (cdr ch40a) 3000 5)))
+         (ch40b (res/ok-val (pw/power-issue-challenge pb15 40 3050 3550)))
+         (hb-stall (pw/power-heartbeat (car ch40b) 40 1 (cdr ch40b) 3100 5))
+         ;; Kernel-resident powerd rule (A M8): stalled tick stops pet even if powerd-alive=t
+         (cfg-kr (pw/make-powerconfig 7 30000 10000 30000 0 60000 5000 t t t))
+         (pkr0 (res/ok-val (pw/power-broker-init cfg-kr 1000)))
+         (pkr1 (res/ok-val (pw/power-trial-confirm pkr0 t nil 1100)))
+         (pkr-ok (pw/power-periodic-pet pkr1 1200 1 nil nil t))
+         (pkr-stall (pw/power-periodic-pet (car pkr-ok) 1300 1 t nil t)))
+    (list
+      (ck "every boot starts with trial-pending" (pw/powerbroker-trial-pending pb0))
+      (ck "wdt-arm rejects > hw max with ERR_ARG" (err-code-p arm-bad "ERR_ARG"))
+      (ck "wdt-arm emits valid SBSA BusOps" (ht/bus-ops-valid-p (ht/drvstep-ops (cdr arm-ok))))
+      (ck "trial pet succeeds with fresh progress" (fx= (ht/dev-outcome-tag (cdr pet-tr)) 0))
+      (ck "unconfirmed readback -> DevErrIndeterminate" (and (fx= (ht/dev-outcome-tag (cdr pet-norb)) 3)
+                                                             (fx= (pw/powerbroker-last-confirmed-pet-ms (car pet-norb)) 2000)))
+      (ck "trial confirm refused before all criticals answer" (err-code-p cfm-unsp "ERR_STATE"))
+      (ck "duplicate challenge echo refused ERR_STALE" (err-code-p hb-dup "ERR_STALE"))
+      (ck "old-gen heartbeat refused ERR_STALE" (err-code-p hb-oldg "ERR_STALE"))
+      (ck "forged GOOD without health token refused" (err-code-p cfm-noht "ERR_PERM"))
+      (ck "missing C2 commit refused on non-restricted boot" (err-code-p cfm-noc2 "ERR_STATE"))
+      (ck "valid trial confirm clears trial-pending" (not (pw/powerbroker-trial-pending pb11)))
+      (ck "post-trial pet requires powerd-alive" (and (fx= (ht/dev-outcome-tag (cdr pet-nopd)) 1)
+                                                      (fx= (ht/dev-outcome-tag (cdr pet-ok)) 0)))
+      (ck "stalled kernel tick stops pet" (fx= (ht/dev-outcome-tag (cdr pet-notk)) 1))
+      (ck "wdt broker quarantine stops pet" (fx= (ht/dev-outcome-tag (cdr pet-wq)) 1))
+      (ck "restarted critical client gets no second grace" (fx= (ht/dev-outcome-tag (cdr pet-rst)) 1))
+      (ck "driver progress-counter stall rejected" (err-code-p hb-stall "ERR_DEV_TIMEOUT"))
+      (ck "restricted boot confirms without C2, A M8 tick governs kernel powerd"
+          (and (not (pw/powerbroker-trial-pending pkr1))
+               (fx= (ht/dev-outcome-tag (cdr pkr-ok)) 0)
+               (fx= (ht/dev-outcome-tag (cdr pkr-stall)) 1)))
+      (ck "Root 18 boundary: first-spawn grace expires at period+grace+1"
+          (let ((c2 (res/some-val (pw/power-client-of pb5 2))))
+            (and (pw/power-client-alive-p c2 3000)
+                 (not (pw/power-client-alive-p c2 3001))
+                 (equal (pw/power-poll-clients pb5 3001) (list (cons 2 (pw/WDT-ACT-RESET)))))))
+      (ck "trial deadline exact boundary: handoff+deadline-1 ok, handoff+deadline refused"
+          (and (res/ok-p (pw/power-trial-progress pb5 120999))
+               (err-code-p (pw/power-trial-progress pb5 121000) "ERR_DEV_TIMEOUT")))
+      (ck "SBSA pet and readback transducers drive cleanly via hal-drive"
+          (let* ((drw (make-running-dev 30 7))
+                 (gw (hc/halres-reg (hc/hal-wire-watchdog (car drw) 30 sbsa)))
+                 (tkw (cdr drw))
+                 (ps1 (hc/hal-drive gw 30 tkw (ht/watchdogops-step sbsa) (funcall (ht/watchdogops-pet-begin sbsa)) (ht/EvStart)))
+                 (ps2 (hc/hal-drive gw 30 tkw (ht/watchdogops-step sbsa) (ht/drvstep-state ps1) (ht/EvComplete 1 0)))
+                 (rs1 (hc/hal-drive gw 30 tkw (ht/watchdogops-step sbsa) (funcall (ht/watchdogops-readback-begin sbsa)) (ht/EvStart)))
+                 (rs2 (hc/hal-drive gw 30 tkw (ht/watchdogops-step sbsa) (ht/drvstep-state rs1) (ht/EvRead 1 30000 0))))
+            (and (ht/drvstep-done ps2) (fx= (ht/dev-outcome-tag (ht/drvstep-out ps2)) 0)
+                 (ht/drvstep-done rs2) (equal (ht/dev-outcome-value (ht/drvstep-out rs2)) (ht/DvInt 30000))))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Power admission/commit (Roots 20-21), os_hal_core tickets, kernel-reset
+;; ---------------------------------------------------------------------------
+
+;; Test power-admit/final-pet/commit races against HalReg, kernel-reset and PlatformOps transducers.
+(def- test-power-admit-commit () -> (list (pair str bool))
+  (let* ((cfg (pw/make-powerconfig 7 30000 10000 30000 0 60000 5000 t nil t))
+         (pb0 (res/ok-val (pw/power-broker-init cfg 1000)))
+         (pb1 (res/ok-val (pw/power-trial-confirm pb0 t nil 1100)))
+         (dr (make-running-dev 20 8))
+         (plat-a64 (pw/power-plat-a64-psci-ops (ht/FW-HVC) 65536 t 4))
+         (plat-x64 (pw/power-plat-x64-ops 6 4 5 5 t 4))
+         (g0 (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-a64)))
+         (tk (cdr dr))
+         ;; Device-group quarantine on group 1 does NOT stop watchdog pets
+         (req-bad (pw/make-poweradmitreq 50 1 14 14 2 2 7 (pw/PWR-REBOOT) 3 1 1 0))
+         (req-ok (pw/make-poweradmitreq 50 1 14 14 2 2 7 (pw/PWR-REBOOT) 3 1 1 1))
+         (req-race (pw/make-poweradmitreq 51 1 14 14 2 2 7 (pw/PWR-POWEROFF) 3 1 1 1))
+         (r-bad (pw/power-admit pb1 g0 req-bad))
+         (r-adm (pw/power-admit pb1 g0 req-ok))
+         (pb2 (pw/powerres-broker r-adm))
+         (g2 (pw/powerres-reg r-adm))
+         ;; Concurrent second power request fails ERR_STATE
+         (r-race (pw/power-admit pb2 g2 req-race))
+         ;; Periodic pet stopped once latched
+         (pet-post (pw/power-periodic-pet pb2 2000 1 t nil t))
+         ;; HalReg ticket matches req 50 for hal-begin-drain and rejects wrong ticket 51
+         (drain-bad (hc/hal-begin-drain g2 1 51))
+         (drain-ok (hc/hal-begin-drain g2 1 50))
+         ;; Final pet: wrong req rejected, valid req succeeds, duplicate final pet rejected
+         (fp-wrong (pw/power-final-pet pb2 51 2000 t 5000))
+         (fp-ok (pw/power-final-pet pb2 50 2000 t 5000))
+         (pb3 (car fp-ok))
+         (fp-dup (pw/power-final-pet pb3 50 2100 t 5000))
+         ;; Final pet with budget smaller than worst-fence-ms sets needs-immediate-reset
+         (fp-tight (pw/power-final-pet pb2 50 2000 t 35000))
+         ;; Commit: unquiesced non-kernel refused, wrong ticket refused, quiesced succeeds, forced kernel succeeds
+         (cm-noq (pw/power-commit pb3 g2 plat-a64 50 1 0 1 1 14 1))
+         (cm-badtk (pw/power-commit pb3 g2 plat-a64 51 1 1 1 0 14 0))
+         (cm-ok (pw/power-commit pb3 g2 plat-a64 50 1 1 1 0 14 0))
+         (cm-dup (pw/power-commit (pw/powerres-broker cm-ok) g2 plat-a64 50 1 1 1 0 14 0))
+         ;; Forced kernel commit path
+         (cm-force (pw/power-commit pb3 g2 plat-a64 50 0 0 0 1 1 1))
+         ;; Consent-free kernel-reset(reason)
+         (kr-bad (pw/power-kernel-reset pb1 g0 99))
+         (kr-ok (pw/power-kernel-reset pb1 g0 (pw/RST-REASON-C2-REBOOT)))
+         ;; PlatformOps transducers via hal-drive
+         (psci-s1 (hc/hal-drive g0 20 tk (ht/platformops-step plat-a64) (funcall (ht/platformops-reset-begin plat-a64) 1) (ht/EvStart)))
+         (psci-s2 (hc/hal-drive g0 20 tk (ht/platformops-step plat-a64) (ht/drvstep-state psci-s1) (ht/EvRead 1 0 0)))
+         (x64-s1 (funcall (ht/platformops-step plat-x64) (funcall (ht/platformops-off-begin plat-x64) 2) (ht/EvStart))))
+    (list
+      (ck "admit without binding_ok refused cleanly" (and (fx= (ht/dev-outcome-tag (pw/powerres-outcome r-bad)) 1)
+                                                          (not (pw/powerres-burned r-bad))
+                                                          (fx= (hc/halreg-power-latch (pw/powerres-reg r-bad)) 0)))
+      (ck "admit latches HalReg power-request ticket" (and (fx= (ht/dev-outcome-tag (pw/powerres-outcome r-adm)) 0)
+                                                           (pw/powerres-burned r-adm)
+                                                           (fx= (hc/halreg-power-latch g2) 50)))
+      (ck "concurrent second admit refused ERR_STATE" (and (fx= (ht/dev-outcome-tag (pw/powerres-outcome r-race)) 1)
+                                                           (equal (ht/dev-outcome-token (pw/powerres-outcome r-race)) "ERR_STATE")))
+      (ck "periodic pet refused after latch" (fx= (ht/dev-outcome-tag (cdr pet-post)) 1))
+      (ck "hal-begin-drain honors admitted ticket" (and (not (hc/halres-ok drain-bad)) (hc/halres-ok drain-ok)))
+      (ck "final pet single-owner once-only" (and (fx= (ht/dev-outcome-tag (cdr fp-wrong)) 1)
+                                                  (fx= (ht/dev-outcome-tag (cdr fp-ok)) 0)
+                                                  (fx= (ht/dev-outcome-tag (cdr fp-dup)) 1)))
+      (ck "final pet small budget sets immediate reset" (and (fx= (ht/dev-outcome-tag (cdr fp-tight)) 3)
+                                                             (pw/powerbroker-needs-immediate-reset (car fp-tight))))
+      (ck "commit refuses non-kernel force & wrong ticket" (and (fx= (ht/dev-outcome-tag (pw/powerres-outcome cm-noq)) 1)
+                                                                (fx= (ht/dev-outcome-tag (pw/powerres-outcome cm-badtk)) 1)))
+      (ck "commit succeeds when quiesced, rejects duplicate" (and (fx= (ht/dev-outcome-tag (pw/powerres-outcome cm-ok)) 0)
+                                                                  (fx= (ht/dev-outcome-tag (pw/powerres-outcome cm-dup)) 1)))
+      (ck "forced kernel commit succeeds (caller_dom=1)" (fx= (ht/dev-outcome-tag (pw/powerres-outcome cm-force)) 0))
+      (ck "kernel-reset(reason) consent-free & latches HalReg"
+          (and (fx= (ht/dev-outcome-tag (pw/powerres-outcome kr-bad)) 1)
+               (fx= (ht/dev-outcome-tag (pw/powerres-outcome kr-ok)) 0)
+               (not (pw/powerres-burned kr-ok))
+               (fx> (hc/halreg-power-latch (pw/powerres-reg kr-ok)) 0)))
+      (ck "PSCI and x86-64 PlatformOps emit valid BusOps"
+          (and (ht/bus-ops-valid-p (ht/drvstep-ops psci-s1)) (ht/drvstep-done psci-s2)
+               (fx= (ht/dev-outcome-tag (ht/drvstep-out psci-s2)) 0)
+               (ht/bus-ops-valid-p (ht/drvstep-ops x64-s1))))
+      (ck "pre-latched HalReg blocks power-admit without burn"
+          (let* ((g-pre (hc/halres-reg (hc/hal-power-latch g0 99)))
+                 (r-pre (pw/power-admit pb1 g-pre req-ok)))
+            (and (fx= (ht/dev-outcome-tag (pw/powerres-outcome r-pre)) 1)
+                 (equal (ht/dev-outcome-token (pw/powerres-outcome r-pre)) "ERR_STATE")
+                 (not (pw/powerres-burned r-pre)))))
+      (ck "unconfirmed final pet sets immediate reset and keeps last-confirmed-pet-ms"
+          (let ((fp-nr (pw/power-final-pet pb2 50 2000 nil 1000)))
+            (and (fx= (ht/dev-outcome-tag (cdr fp-nr)) 3)
+                 (pw/powerbroker-needs-immediate-reset (car fp-nr))
+                 (fx= (pw/powerbroker-last-confirmed-pet-ms (car fp-nr)) 1000))))
+      (ck "device-group quarantine in HalReg does not stop watchdog pets"
+          (let* ((gq (hc/halres-reg (hc/hal-enter-quarantine g0 1 77 (hc/CAUSE-IOMMU-FAULT))))
+                 (pet-q (pw/power-periodic-pet pb1 2000 1 t nil t)))
+            (and (fx= (hc/halgroup-state (hc/hal-group gq 1)) (hc/GS-QUARANTINING))
+                 (fx= (ht/dev-outcome-tag (cdr pet-q)) 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Deterministic fuzz with step-by-step invariants
+;; ---------------------------------------------------------------------------
+
+;; Check TimeBroker invariants after one fuzz step.
+(def- time-inv-p ((tb tm/TimeBroker) (mc tm/MonoClock) (prev-mono i64)) -> bool
+  (let* ((cfg (tm/timebroker-cfg tb)) (st (tm/timebroker-state tb))
+         (bf (tm/timeconfig-build-floor-ms cfg)) (fl (tm/timestate-floor-ms st))
+         (anc (tm/timebroker-anchor-floor-ms tb)) (q (tm/timestate-quality st))
+         (pg-r (tm/time-page-from-broker (tm/TP-CLASS-WALL) 2 tb mc (fx+ (tm/timebroker-mono-us tb) 1000000)))
+         (codec-ok (match pg-r
+                     ((res/Ok pg) (match (tm/time-page-encode pg)
+                                    ((res/Ok raw) (match (tm/time-page-decode raw)
+                                                    ((res/Ok pg2) (equal pg pg2))
+                                                    (_ nil)))
+                                    (_ nil)))
+                     (_ nil))))
+    (and (fx>= (tm/timebroker-mono-us tb) prev-mono)
+         (fx= (fxmod (tm/timebroker-coarse-now-us tb) 1000) 0)
+         (fx<= (tm/timestate-utc-lo-ms st) (tm/timestate-utc-hi-ms st))
+         (fx>= fl bf)
+         (fx<= fl (fx+ anc (tm/timeconfig-floor-jump-max-ms cfg)))
+         (fx<= (tm/timebroker-persisted-floor-ms tb) fl)
+         (or (not (fx= q 0)) (fx= (tm/timestate-utc-hi-ms st) (acc/os-dev-max)))
+         codec-ok)))
+
+;; Run n deterministic fuzz steps over TimeBroker.
+(def- fuzz-time-loop ((n i64) (seed i64) (tb tm/TimeBroker) (mc tm/MonoClock)) -> bool
+  (if (fx<= n 0) t
+    (let* ((s1 (lcg seed)) (op (fxmod s1 5)) (dt (fx* (fx+ (fxmod (lcg s1) 5000) 1) 1000))
+           (prev-m (tm/timebroker-mono-us tb)) (nm (fx+ prev-m dt))
+           (tb1 (cond
+                  ((fx= op 0)
+                   (match (tm/time-broker-tick tb nm) ((res/Ok x) x) (_ tb)))
+                  ((fx= op 1)
+                   (let ((sq (fx+ (fxmod (lcg (lcg s1)) 3) 1))
+                         (base (fx+ (tm/timestate-floor-ms (tm/timebroker-state tb)) (fx/ nm 1000))))
+                     (match (tm/time-apply-sample tb nm sq base (fx+ base 500) (if (fx= sq 3) 1 0) (fx= sq 3))
+                       ((res/Ok x) x) (_ tb))))
+                  ((fx= op 2)
+                   (let ((req (tm/make-timecapreq 1 14 14 2 2 7 7 1 (tm/TIME-OP-SET)))
+                         (con (tm/make-timeconsent (fx+ 500 n) 1 1 5 5 4 4 6 6 1 (fx+ (fx/ nm 1000) 5000)))
+                         (lo (fx+ (tm/timestate-floor-ms (tm/timebroker-state tb)) (fx/ nm 1000))))
+                     (tm/timereqres-broker (tm/time-handle-set tb req con lo (fx+ lo 200) nil (tm/timestate-floor-ms (tm/timebroker-state tb))))))
+                  ((fx= op 3)
+                   (let ((req (tm/make-timecapreq 1 6 6 2 2 7 3 32 (tm/TIME-OP-READ-WALL))))
+                     (tm/timereqres-broker (tm/time-handle-read-wall tb req))))
+                  (t (tm/time-check-holdover tb nm)))))
+      (if (not (time-inv-p tb1 mc prev-m)) nil
+        (fuzz-time-loop (fx- n 1) (lcg s1) tb1 mc)))))
+
+;; Check PowerBroker + HalReg invariants after one fuzz step.
+(def- power-inv-p ((pb pw/PowerBroker) (reg hc/HalReg) (prev-req i64) (prev-pets i64)) -> bool
+  (let* ((req (pw/powerbroker-transition-req pb))
+         (latch (hc/halreg-power-latch reg))
+         (no-pet-when-latched
+           (or (fx= req 0)
+               (fx= (ht/dev-outcome-tag (cdr (pw/power-periodic-pet pb 50000 (fx+ (pw/powerbroker-last-tick-seq pb) 1) t nil t))) 1))))
+    (and (fx= req latch)
+         (or (fx= prev-req 0) (fx= req prev-req))
+         (fx>= (pw/powerbroker-pet-count pb) prev-pets)
+         no-pet-when-latched)))
+
+;; Run n deterministic fuzz steps over PowerBroker + HalReg.
+(def- fuzz-power-loop ((n i64) (seed i64) (pb pw/PowerBroker) (reg hc/HalReg) (plat ht/PlatformOps) (now-ms i64) (tk i64)) -> bool
+  (if (fx<= n 0) t
+    (let* ((s1 (lcg seed)) (op (fxmod s1 6)) (nnow (fx+ now-ms 200)) (ntk (fx+ tk 1))
+           (prev-req (pw/powerbroker-transition-req pb)) (prev-pets (pw/powerbroker-pet-count pb))
+           (pr (cond
+                 ((fx= op 0)
+                  (match (pw/power-client-spawn pb 2 ntk nnow) ((res/Ok p1) (cons p1 reg)) (_ (cons pb reg))))
+                 ((fx= op 1)
+                  (match (pw/power-issue-challenge pb 2 nnow (fx+ nnow 1000))
+                    ((res/Ok ch) (match (pw/power-heartbeat (car ch) 2 (pw/wdtclient-gen (res/some-val (pw/power-client-of (car ch) 2))) (cdr ch) nnow ntk)
+                                   ((res/Ok p2) (cons p2 reg)) (_ (cons (car ch) reg))))
+                    (_ (cons pb reg))))
+                 ((fx= op 2)
+                  (cons (car (pw/power-periodic-pet pb nnow ntk t nil t)) reg))
+                 ((fx= op 3)
+                  (match (pw/power-trial-progress pb nnow) ((res/Ok p1) (cons p1 reg)) (_ (cons pb reg))))
+                 ((fx= op 4)
+                  (let* ((req (pw/make-poweradmitreq (fx+ 100 ntk) 1 14 14 2 2 7 (pw/PWR-REBOOT) 3 1 1 (fxmod (lcg s1) 2)))
+                         (r (pw/power-admit pb reg req)))
+                    (cons (pw/powerres-broker r) (pw/powerres-reg r))))
+                 (t
+                  (let ((r (pw/power-commit pb reg plat (pw/powerbroker-transition-req pb) 1 1 1 0 14 0)))
+                    (cons (pw/powerres-broker r) (pw/powerres-reg r)))))))
+      (if (not (power-inv-p (car pr) (cdr pr) prev-req prev-pets)) nil
+        (fuzz-power-loop (fx- n 1) (lcg s1) (car pr) (cdr pr) plat nnow ntk)))))
+
+;; Run deterministic fuzz checks for both brokers.
+(def- test-fuzz () -> (list (pair str bool))
+  (let* ((bf 1796601600000)
+         (tcfg (tm/make-timeconfig 7 bf 604800000 50000 100 100 t))
+         (tb0 (res/ok-val (tm/time-broker-init tcfg 1000000 bf bf)))
+         (tsc (ht/make-clocksource (tm/CLK-TSC) 1000000000 64 100 t nil 0 100
+                                   (lambda () (ht/drv-idle-state)) (lambda (st _ev) (ht/drv-finish st (hc/hal-ok (ht/DvNone) 0)))))
+         (mc0 (res/ok-val (tm/time-mono-init tsc 1000000 0 0 0)))
+         (pcfg (pw/make-powerconfig 7 30000 10000 30000 0 120000 5000 t nil t))
+         (pb0 (res/ok-val (pw/power-broker-init pcfg 1000)))
+         (pb1 (res/ok-val (pw/power-add-client pb0 2 1000 1000 t (pw/WDT-ACT-RESET))))
+         (reg0 (hc/hal-reg-empty 7 1000 1 1 1))
+         (plat (pw/power-plat-a64-psci-ops (ht/FW-HVC) 65536 t 4)))
+    (list
+      (ck "200-step TimeBroker deterministic fuzz invariants" (fuzz-time-loop 200 424242 tb0 mc0))
+      (ck "200-step PowerBroker+HalReg deterministic fuzz invariants" (fuzz-power-loop 200 987654 pb1 reg0 plat 1000 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Run all sections and exit non-zero on any failure.
+(def xa-cli-main () -> i64 !io
+  (let* ((r1 (section "1. mono & transducers" (test-mono-and-transducers)))
+         (r2 (section "2. wall time, floor & holdover" (test-wall-time-and-floor)))
+         (r3 (section "3. AOSTP1 time page & seqlock" (test-time-page)))
+         (r4 (section "4. TimeCap & Root 28 consent" (test-time-caps-and-consent)))
+         (r5 (section "5. watchdog, trial & Root 19" (test-watchdog-and-trial)))
+         (r6 (section "6. power admit/commit & kernel-reset" (test-power-admit-commit)))
+         (r7 (section "7. deterministic fuzz" (test-fuzz)))
+         (tot (fx+ (at r1 0) (fx+ (at r2 0) (fx+ (at r3 0) (fx+ (at r4 0) (fx+ (at r5 0) (fx+ (at r6 0) (at r7 0))))))))
+         (fail (fx+ (at r1 1) (fx+ (at r2 1) (fx+ (at r3 1) (fx+ (at r4 1) (fx+ (at r5 1) (fx+ (at r6 1) (at r7 1)))))))))
+    (print (cat "=== run_alienhal_brokers_test: " (str tot) " checks, " (str fail) " failed ==="))
+    (if (fx= fail 0) 0 1)))
