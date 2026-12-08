@@ -436,16 +436,17 @@ def _broadcast_strides(src_shape: Tuple[int, ...], src_strides: Tuple[int, ...],
 
 def _match_batched_last2_transpose(
     shape: Tuple[int, ...], strides: Tuple[int, ...], offset: int
-) -> Optional[Tuple[int, int, int]]:
-    """Matches a contiguous-batch last-2-dim transpose [B, W, H] viewed as [..., H, W]."""
+) -> Optional[Tuple[int, int, int, int]]:
+    """Matches a contiguous-batch (possibly row-padded) last-2-dim transpose [B, W, Hin] viewed as [..., H, W]."""
     if offset != 0 or len(shape) < 2:
         return None
     H, W = shape[-2], shape[-1]
     if H < 16 or W < 16:
         return None
-    if strides[-2] != 1 or strides[-1] != H:
+    Hin = strides[-1]
+    if strides[-2] != 1 or Hin < H:
         return None
-    exp = H * W
+    exp = Hin * W
     B = 1
     for d in range(len(shape) - 3, -1, -1):
         dim_sz = shape[d]
@@ -453,15 +454,15 @@ def _match_batched_last2_transpose(
             return None
         B *= dim_sz
         exp *= dim_sz
-    # Guard u32 tile/dimension indexing inside the 64x64 SMEM transpose kernel.
     if (
         B >= (1 << 31)
         or H >= (1 << 31)
         or W >= (1 << 31)
+        or Hin >= (1 << 31)
         or B * ((H + 63) // 64) * ((W + 63) // 64) >= (1 << 31)
     ):
         return None
-    return (B, H, W)
+    return (B, H, W, Hin)
 
 
 def _pad_or_slice_2d(
@@ -525,10 +526,10 @@ class PlanBuilder:
                 same_size = False
         if t.is_contiguous and same_size:
             return t
-        if t.dtype == torch.bfloat16 and t.numel >= 65536 and same_size:
+        if t.dtype == torch.bfloat16 and t.numel >= 65536:
             tr_m = _match_batched_last2_transpose(t.shape, t.strides, t.offset)
             if tr_m is not None:
-                B, H, W = tr_m
+                B, H, W, Hin = tr_m
                 out = self.alloc(t.dtype, t.shape)
                 kname, kptx = ptx.emit_transpose_smem64_bf16_ptx("copy")
                 kid = self.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
@@ -536,9 +537,31 @@ class PlanBuilder:
                 gx = max(1, min(16384, tot_t))
                 self.launch(
                     kid, gx, 256,
-                    [f"r:bf16:{t.ref}", f"w:bf16:{out.ref}", f"s:i64:{B}", f"s:i64:{H}", f"s:i64:{W}", f"s:i64:{W}"],
+                    [f"r:bf16:{t.ref}", f"w:bf16:{out.ref}", f"s:i64:{B}", f"s:i64:{H}", f"s:i64:{W}", f"s:i64:{W}", f"s:i64:{Hin}"],
                 )
                 return out
+        # Fast warp-per-row slice for right-padded 2D/ND views (e.g., zero-copy pad_mm output [M, N] stride (pN, 1)).
+        if (
+            t.offset == 0
+            and len(t.shape) >= 2
+            and t.strides[-1] == 1
+            and t.strides[-2] > t.shape[-1]
+            and t.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            c_out = t.shape[-1]
+            c_in = t.strides[-2]
+            exp_s = c_in
+            outer_ok = True
+            rows = 1
+            for d in range(len(t.shape) - 2, -1, -1):
+                if t.shape[d] > 1 and t.strides[d] != exp_s:
+                    outer_ok = False
+                    break
+                rows *= t.shape[d]
+                exp_s *= t.shape[d]
+            if outer_ok:
+                sl = _pad_or_slice_2d(self, t, rows, c_in, rows, c_out)
+                return PlanTensor(sl.ref, t.shape, _contig_strides(t.shape), 0, t.dtype)
         out = self.alloc(t.dtype, t.shape)
         kname, kptx = ptx.emit_strided_copy_ptx(t.rt_dtype, t.shape, t.strides, t.offset)
         kid = self.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
@@ -802,16 +825,17 @@ def _lower_ew_group(
         if len(in_tensors) == 1 and ops_out == [("load", 0, 0)]:
             tr_m = _match_batched_last2_transpose(out_shape, in_specs[0][1], in_tensors[0].offset)
             if tr_m is not None:
-                B, H, W = tr_m
+                B, H, W, Hin = tr_m
                 kname, kptx = ptx.emit_transpose_smem64_bf16_ptx("copy")
                 kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
                 gx = max(1, min(16384, B * ((H + 63) // 64) * ((W + 63) // 64)))
                 alloc_idx = int(opt.ref[2:])
                 launch_idx = pb.launch(
                     kid, gx, 256,
-                    [f"r:bf16:{in_tensors[0].ref}", f"w:bf16:{opt.ref}", f"s:i64:{B}", f"s:i64:{H}", f"s:i64:{W}", f"s:i64:{W}"],
+                    [f"r:bf16:{in_tensors[0].ref}", f"w:bf16:{opt.ref}", f"s:i64:{B}", f"s:i64:{H}", f"s:i64:{W}", f"s:i64:{W}", f"s:i64:{Hin}"],
                 )
-                pb.tr64_copy_info[alloc_idx] = (alloc_idx, launch_idx, kid, in_tensors[0].ref, B, H, W, external_outputs[0])
+                if Hin == H:
+                    pb.tr64_copy_info[alloc_idx] = (alloc_idx, launch_idx, kid, in_tensors[0].ref, B, H, W, external_outputs[0])
                 return
         elif (
             len(in_tensors) == 2
@@ -827,7 +851,7 @@ def _lower_ew_group(
                 tr_m = _match_batched_last2_transpose(out_shape, in_specs[tr_i][1], in_tensors[tr_i].offset)
                 if tr_m is None or in_tensors[aux_i].offset != 0:
                     continue
-                B, H, W = tr_m
+                B, H, W, Hin = tr_m
                 aux_st = in_specs[aux_i][1]
                 mode_hit = None
                 if list(aux_st) == list(_c_st):
@@ -848,6 +872,7 @@ def _lower_ew_group(
                             f"s:i64:{H}",
                             f"s:i64:{W}",
                             f"s:i64:{W}",
+                            f"s:i64:{Hin}",
                         ],
                     )
                     if len(group) > 1:
@@ -886,6 +911,22 @@ def _lower_view_or_layout(
 
     if t in _VIEW_OPS:
         if t in (aten.view.default, aten._unsafe_view.default, aten.reshape.default):
+            # Zero-copy view propagation for right-padded 2D tensors (e.g. pad_mm [M, N] stride (pN, 1) -> [B, W, N] stride (W*pN, pN, 1)).
+            if (
+                not src.is_contiguous
+                and src.offset == 0
+                and len(src.shape) == 2
+                and src.strides[1] == 1
+                and src.strides[0] > src.shape[1]
+                and len(out_shape) >= 2
+                and out_shape[-1] == src.shape[1]
+                and math.prod(out_shape[:-1]) == src.shape[0]
+            ):
+                pN = src.strides[0]
+                outer_cs = _contig_strides(out_shape[:-1])
+                new_st = tuple(s * pN for s in outer_cs) + (1,)
+                env[node] = PlanTensor(src.ref, out_shape, new_st, 0, out_meta.dtype)
+                return
             base = pb.ensure_contiguous(src)
             env[node] = PlanTensor(base.ref, out_shape, _contig_strides(out_shape), 0, out_meta.dtype)
             return
@@ -1113,7 +1154,7 @@ def _lower_gemm_like(
                         new_gx = max(1, min(16384, tr_B * ((tr_H + 63) // 64) * ((pK + 63) // 64)))
                         tr_args = [
                             f"r:bf16:{tr_src}", f"w:bf16:r:{alloc_idx}",
-                            f"s:i64:{tr_B}", f"s:i64:{tr_H}", f"s:i64:{tr_W}", f"s:i64:{pK}",
+                            f"s:i64:{tr_B}", f"s:i64:{tr_H}", f"s:i64:{tr_W}", f"s:i64:{pK}", f"s:i64:{tr_H}",
                         ]
                         pb.ops[launch_idx] = f"KERNEL_LAUNCH {tr_kid} {new_gx} 1 1 256 1 1 0 {len(tr_args)} " + " ".join(tr_args)
                         pb.tr64_copy_info.pop(reg_a, None)
@@ -1145,11 +1186,18 @@ def _lower_gemm_like(
         if dt == torch.float32 and bool(torch.backends.cuda.matmul.allow_tf32):
             ep = f"{ep}_tf32"
         reg = pb.add_op(f"LT_GEMM {ep} {a_base.ref} {b_base.ref} {b_ref} {pM} {pN} {pK} {int(ta)} {int(tb)}", numel=pM * pN)
-        raw_out = PlanTensor(f"r:{reg}", (pM, pN), _contig_strides((pM, pN)), 0, dt)
         if pad_applied and (pM != M or pN != N):
-            raw_out = _pad_or_slice_2d(pb, raw_out, pM, pN, M, N)
-        out_pt_2d = PlanTensor(raw_out.ref, (M, N), _contig_strides((M, N)), 0, dt)
-        out_pt_fin = PlanTensor(raw_out.ref, final_shape, _contig_strides(final_shape), 0, dt)
+            if mid_view_node is None and tail_node not in gouts and pM == M:
+                # Zero-copy right-padded strided view: lets downstream SMEM64 transpose read [M, pN] directly!
+                out_pt_2d = PlanTensor(f"r:{reg}", (M, N), (pN, 1), 0, dt)
+                out_pt_fin = out_pt_2d
+            else:
+                raw_out = _pad_or_slice_2d(pb, PlanTensor(f"r:{reg}", (pM, pN), _contig_strides((pM, pN)), 0, dt), pM, pN, M, N)
+                out_pt_2d = PlanTensor(raw_out.ref, (M, N), _contig_strides((M, N)), 0, dt)
+                out_pt_fin = PlanTensor(raw_out.ref, final_shape, _contig_strides(final_shape), 0, dt)
+        else:
+            out_pt_2d = PlanTensor(f"r:{reg}", (M, N), _contig_strides((M, N)), 0, dt)
+            out_pt_fin = PlanTensor(f"r:{reg}", final_shape, _contig_strides(final_shape), 0, dt)
         env[tail_node] = out_pt_fin
         if mid_view_node is not None:
             env[mid_view_node] = out_pt_fin
@@ -1160,9 +1208,14 @@ def _lower_gemm_like(
 
     # Plain cuBLASLt GEMM (FP32 / BF16 / FP16)
     gemm_reg = pb.add_op(f"GEMM {a_base.ref} {b_base.ref} {pM} {pN} {pK} {int(ta)} {int(tb)}", numel=pM * pN)
-    gemm_pt = PlanTensor(f"r:{gemm_reg}", (pM, pN), _contig_strides((pM, pN)), 0, dt)
     if pad_applied and (pM != M or pN != N):
-        gemm_pt = _pad_or_slice_2d(pb, gemm_pt, pM, pN, M, N)
+        if bias_pt is None and act_name == "none" and res_pt is None and node not in gouts and pM == M:
+            # Zero-copy right-padded strided view: eliminates pad_or_slice_2d whenever downstream is SMEM64 transpose!
+            gemm_pt = PlanTensor(f"r:{gemm_reg}", (M, N), (pN, 1), 0, dt)
+        else:
+            gemm_pt = _pad_or_slice_2d(pb, PlanTensor(f"r:{gemm_reg}", (pM, pN), _contig_strides((pM, pN)), 0, dt), pM, pN, M, N)
+    else:
+        gemm_pt = PlanTensor(f"r:{gemm_reg}", (M, N), _contig_strides((M, N)), 0, dt)
 
     # Handle non-1D addmm bias (rare 2D bias) via residual add
     if t == aten.addmm.default and bias_pt is None:
