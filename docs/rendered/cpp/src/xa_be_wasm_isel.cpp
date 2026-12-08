@@ -4421,7 +4421,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
                                                                     (!al_is_null(xa_air_op_info(op))) &&
                                                                     (!(al_equal(op, "l.alloca.dyn"))) &&
                                                                     (!(al_equal(op, "l.load.vol"))) &&
-                                                                    (!(al_equal(op, "l.store.vol"))));
+                                                                    (!(al_equal(op, "l.store.vol"))) &&
+                                                                    (!(al_equal(op, "l.isa"))));
                                                                 }
                                                               );
                                                             }

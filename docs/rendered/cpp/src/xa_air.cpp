@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 262 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 269 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2364,6 +2364,8 @@ template <typename A = AlVal, typename B = AlVal>
     return sexp("l", "op", int64_t{1}, int64_t{1}, int64_t{0}, int64_t{1024});
   } else if (al_equal(op, "l.icache.flush")) {
     return sexp("l", "op", int64_t{2}, int64_t{2}, int64_t{128}, int64_t{1024});
+  } else if (al_equal(op, "l.isa")) {
+    return sexp("l", "op", int64_t{0}, int64_t{4}, int64_t{131}, int64_t{1552});
   } else if (al_equal(op, "l.le")) {
     return sexp("l", "op", int64_t{2}, int64_t{2}, int64_t{0}, int64_t{0});
   } else if (al_equal(op, "l.lt")) {
@@ -5144,5 +5146,288 @@ template <typename A = AlVal>
     al_equal(nm, "rt_ffi_write_zigzag_array") ||
     al_equal(nm, "rt_ffi_write_bytes") ||
     al_equal(nm, "rt_ffi_write_i64_dec"));
+}
+
+/// Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.
+[[nodiscard]] AlVal xa_air_isa_info(auto kind) {
+  if (al_equal(kind, "x64-in8") ||
+    al_equal(kind, "x64-in16") ||
+    al_equal(kind, "x64-in32") ||
+    al_equal(kind, "x64-rdmsr")) {
+    return sexp("x64", int64_t{1}, int64_t{1}, nullptr);
+  } else if (al_equal(kind, "x64-out8") ||
+    al_equal(kind, "x64-out16") ||
+    al_equal(kind, "x64-out32") ||
+    al_equal(kind, "x64-wrmsr")) {
+    return sexp("x64", int64_t{2}, int64_t{0}, nullptr);
+  } else if (al_equal(kind, "x64-cpuid")) {
+    return sexp("x64", int64_t{2}, int64_t{4}, nullptr);
+  } else if (al_equal(kind, "x64-rdtsc")) {
+    return sexp("x64", int64_t{0}, int64_t{1}, nullptr);
+  } else if (al_equal(kind, "x64-rdrand") || al_equal(kind, "x64-rdseed")) {
+    return sexp("x64", int64_t{0}, int64_t{2}, nullptr);
+  } else if (al_equal(kind, "x64-hlt")) {
+    return sexp("x64", int64_t{0}, int64_t{0}, nullptr);
+  } else if (al_equal(kind, "a64-mrs")) {
+    return sexp("a64", int64_t{0}, int64_t{1}, "r");
+  } else if (al_equal(kind, "a64-msr")) {
+    return sexp("a64", int64_t{1}, int64_t{0}, "w");
+  } else if (al_equal(kind, "a64-rndr") || al_equal(kind, "a64-rndrrs")) {
+    return sexp("a64", int64_t{0}, int64_t{2}, nullptr);
+  } else if (al_equal(kind, "a64-hvc0") || al_equal(kind, "a64-smc0")) {
+    return sexp("a64", int64_t{4}, int64_t{4}, nullptr);
+  } else if (al_equal(kind, "a64-wfi") ||
+    al_equal(kind, "a64-dsb-sy") ||
+    al_equal(kind, "a64-dsb-ish") ||
+    al_equal(kind, "a64-dsb-ishst") ||
+    al_equal(kind, "a64-isb")) {
+    return sexp("a64", int64_t{0}, int64_t{0}, nullptr);
+  } else if (al_equal(kind, "a64-dc-cvac") ||
+    al_equal(kind, "a64-dc-civac") ||
+    al_equal(kind, "a64-dc-ivac") ||
+    al_equal(kind, "a64-ic-ivau")) {
+    return sexp("a64", int64_t{1}, int64_t{0}, nullptr);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Tail-recursively compares two strings of equal length ASCII case-insensitively.
+// local
+[[nodiscard]] AlVal xa_air_ascii_eq_ci_loop(auto a, auto b, auto i, auto n) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto ca = al_at(a, i);
+    const auto cb = al_at(b, i);
+    const auto ua = al_if(((ca >= int64_t{97}) && (ca <= int64_t{122})), [&]() { return al_fx_sub(ca, int64_t{32}); }, [&]() { return ca; });
+    const auto ub = al_if(((cb >= int64_t{97}) && (cb <= int64_t{122})), [&]() { return al_fx_sub(cb, int64_t{32}); }, [&]() { return cb; });
+    if (ua == ub) {
+      return xa_air_ascii_eq_ci_loop(a, b, al_fx_add(i, int64_t{1}), n);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// True when string `a` equals ASCII uppercase string `b` case-insensitively.
+// local
+[[nodiscard]] AlVal xa_air_ascii_eq_ci(auto a, auto b) {
+  return al_and(
+    al_is_str(a),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(a) == al_len(b)),
+        [&]() -> AlVal {
+          return xa_air_ascii_eq_ci_loop(a, b, int64_t{0}, al_len(b));
+        }
+      );
+    }
+  );
+}
+
+/// Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
+[[nodiscard]] AlVal xa_air_a64_sysreg_info(auto name) {
+  if (al_truthy(xa_air_ascii_eq_ci(name, "CNTVCT_EL0"))) {
+    return sexp(int64_t{24322}, "ro");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "CNTFRQ_EL0"))) {
+    return sexp(int64_t{24320}, "ro");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "CNTV_CTL_EL0"))) {
+    return sexp(int64_t{24345}, "rw");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "CNTV_CVAL_EL0"))) {
+    return sexp(int64_t{24346}, "rw");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "CNTV_TVAL_EL0"))) {
+    return sexp(int64_t{24344}, "rw");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "MPIDR_EL1"))) {
+    return sexp(int64_t{16389}, "ro");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ID_AA64ISAR0_EL1"))) {
+    return sexp(int64_t{16432}, "ro");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "RNDR"))) {
+    return sexp(int64_t{22816}, "ro");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "RNDRRS"))) {
+    return sexp(int64_t{22817}, "ro");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_PMR_EL1"))) {
+    return sexp(int64_t{16944}, "rw");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_IAR0_EL1"))) {
+    return sexp(int64_t{17984}, "ro");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_EOIR0_EL1"))) {
+    return sexp(int64_t{17985}, "wo");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_HPPIR0_EL1"))) {
+    return sexp(int64_t{17986}, "ro");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_BPR0_EL1"))) {
+    return sexp(int64_t{17987}, "rw");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_DIR_EL1"))) {
+    return sexp(int64_t{18009}, "wo");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_RPR_EL1"))) {
+    return sexp(int64_t{18011}, "ro");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_SGI1R_EL1"))) {
+    return sexp(int64_t{18013}, "wo");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_ASGI1R_EL1"))) {
+    return sexp(int64_t{18014}, "wo");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_SGI0R_EL1"))) {
+    return sexp(int64_t{18015}, "wo");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_IAR1_EL1"))) {
+    return sexp(int64_t{18016}, "ro");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_EOIR1_EL1"))) {
+    return sexp(int64_t{18017}, "wo");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_HPPIR1_EL1"))) {
+    return sexp(int64_t{18018}, "ro");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_BPR1_EL1"))) {
+    return sexp(int64_t{18019}, "rw");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_CTLR_EL1"))) {
+    return sexp(int64_t{18020}, "rw");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_SRE_EL1"))) {
+    return sexp(int64_t{18021}, "rw");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_IGRPEN0_EL1"))) {
+    return sexp(int64_t{18022}, "rw");
+  } else if (al_truthy(xa_air_ascii_eq_ci(name, "ICC_IGRPEN1_EL1"))) {
+    return sexp(int64_t{18023}, "rw");
+  } else {
+    return nullptr;
+  }
+}
+
+/// Checks that every operand in `args` has type `i64` for `l.isa`.
+// local
+[[nodiscard]] AlVal xa_air_v_check_isa_args(auto args, auto valtbl, auto fn_name, auto blk_name, auto src, auto errs) {
+  if (al_is_null(args)) {
+    return errs;
+  } else {
+    const auto ty = xa_air_v_op_type(al_head(args), valtbl);
+    const auto e1 = [&]() -> AlVal {
+      if ((!al_is_null(ty)) && al_truthy(xa_air_v_type_is_p(ty, "i64"))) {
+        return errs;
+      } else {
+        return xa_air_v_push_err(
+          al_narrow<XaAirStrList>(errs),
+          fn_name,
+          blk_name,
+          src,
+          "l.isa operands must have type i64"
+        );
+      }
+    }();
+    return xa_air_v_check_isa_args(al_tail(args), valtbl, fn_name, blk_name, src, e1);
+  }
+}
+
+/// Checks that every destination in `dsts` has type `i64` for `l.isa`.
+// local
+[[nodiscard]] AlVal xa_air_v_check_isa_dsts(auto dsts, auto fn_name, auto blk_name, auto src, auto errs) {
+  if (al_is_null(dsts)) {
+    return errs;
+  } else {
+    const auto ty = xa_air_v_dst_type(al_head(dsts));
+    const auto e1 = [&]() -> AlVal {
+      if (al_truthy(xa_air_v_type_is_p(ty, "i64"))) {
+        return errs;
+      } else {
+        return xa_air_v_push_err(
+          al_narrow<XaAirStrList>(errs),
+          fn_name,
+          blk_name,
+          src,
+          "l.isa destinations must have type i64"
+        );
+      }
+    }();
+    return xa_air_v_check_isa_dsts(al_tail(dsts), fn_name, blk_name, src, e1);
+  }
+}
+
+/// Fail-closed AIR verifier check for privileged `l.isa` instructions (kind, arity, i64 types, and sysreg allowlist).
+[[nodiscard]] AlVal xa_air_v_check_isa_inst(auto inst, auto valtbl, auto fn_name, auto blk_name, auto errs) {
+  const auto attrs = xa_air_inst_attrs(inst);
+  const auto args = xa_air_inst_args(inst);
+  const auto dsts = xa_air_inst_dsts(inst);
+  const auto src = xa_air_inst_src(inst);
+  const auto ka = xa_air_v_get_attr(attrs, "isa");
+  const auto kind = al_if(((!al_is_null(ka)) && al_is_str(al_tail(ka))), [&]() { return al_tail(ka); }, [&]() { return nullptr; });
+  const auto info = al_if(al_is_null(kind), [&]() { return nullptr; }, [&]() { return xa_air_isa_info(kind); });
+  if (al_is_null(info)) {
+    return xa_air_v_push_err(
+      al_narrow<XaAirStrList>(errs),
+      fn_name,
+      blk_name,
+      src,
+      "l.isa requires valid (attr isa ...) kind"
+    );
+  } else {
+    const auto nargs = al_nth(int64_t{1}, info);
+    const auto ndsts = al_nth(int64_t{2}, info);
+    const auto sdir = al_nth(int64_t{3}, info);
+    const auto e1 = [&]() -> AlVal {
+      if (xa_list_len(args) == nargs) {
+        return errs;
+      } else {
+        return xa_air_v_push_err(
+          al_narrow<XaAirStrList>(errs),
+          fn_name,
+          blk_name,
+          src,
+          al_cat("l.isa wrong arg count for ", kind)
+        );
+      }
+    }();
+    const auto e2 = [&]() -> AlVal {
+      if (xa_list_len(dsts) == ndsts) {
+        return e1;
+      } else {
+        return xa_air_v_push_err(
+          e1,
+          fn_name,
+          blk_name,
+          src,
+          al_cat("l.isa wrong dst count for ", kind)
+        );
+      }
+    }();
+    const auto e3 = xa_air_v_check_isa_args(args, valtbl, fn_name, blk_name, src, e2);
+    const auto e4 = xa_air_v_check_isa_dsts(dsts, fn_name, blk_name, src, e3);
+    const auto sa = xa_air_v_get_attr(attrs, "sysreg");
+    if (al_is_null(sdir)) {
+      if (al_is_null(sa)) {
+        return e4;
+      } else {
+        return xa_air_v_push_err(
+          e4,
+          fn_name,
+          blk_name,
+          src,
+          al_cat("l.isa unexpected sysreg attr for ", kind)
+        );
+      }
+    } else {
+      const auto sname = al_if(((!al_is_null(sa)) && al_is_str(al_tail(sa))), [&]() { return al_tail(sa); }, [&]() { return nullptr; });
+      const auto sinfo = al_if(al_is_null(sname), [&]() { return nullptr; }, [&]() { return xa_air_a64_sysreg_info(sname); });
+      if (al_is_null(sinfo)) {
+        return xa_air_v_push_err(
+          e4,
+          fn_name,
+          blk_name,
+          src,
+          "l.isa unknown or disallowed AArch64 sysreg"
+        );
+      } else if (al_equal(sdir, "r") && al_equal(al_nth(int64_t{1}, sinfo), "wo")) {
+        return xa_air_v_push_err(
+          e4,
+          fn_name,
+          blk_name,
+          src,
+          al_cat("l.isa cannot read write-only sysreg ", sname)
+        );
+      } else if (al_equal(sdir, "w") && al_equal(al_nth(int64_t{1}, sinfo), "ro")) {
+        return xa_air_v_push_err(
+          e4,
+          fn_name,
+          blk_name,
+          src,
+          al_cat("l.isa cannot write read-only sysreg ", sname)
+        );
+      } else {
+        return e4;
+      }
+    }
+  }
 }
 

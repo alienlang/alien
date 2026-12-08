@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 154 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1198,6 +1198,24 @@ template <typename V = AlVal>
   }
 }
 
+/// Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`).
+// local
+[[nodiscard]] std::optional<std::string> xav_amir_check_d4a_isa(auto ins, std::string fn_name, int64_t idx, bool strict_p, int64_t op, int64_t alen) {
+  if ((op == int64_t{235}) || (op == int64_t{236})) {
+    if ((alen == int64_t{2}) && al_truthy(xav_reg_ok_p(xav_i1(ins)))) {
+      return std::nullopt;
+    } else {
+      return al_cat(fn_name, "@", al_str(idx), ": invalid rdrand/rdseed operand in op ", al_str(op));
+    }
+  } else if (strict_p) {
+    return al_cat(fn_name, "@", al_str(idx), ": forbidden privileged ISA op under --strict-unpriv: ", al_str(op));
+  } else if (!(alen == int64_t{1})) {
+    return al_cat(fn_name, "@", al_str(idx), ": unexpected operands on 0-arg op ", al_str(op));
+  } else {
+    return std::nullopt;
+  }
+}
+
 /// Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 /// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 /// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
@@ -1212,12 +1230,12 @@ template <typename V = AlVal>
     const auto alen = xav_list_len(ins);
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{226}) ||
+      (op > int64_t{237}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..226: ", al_str(op));
+      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..237: ", al_str(op));
     } else {
       const auto xar_case_k = op;
       if (al_is_int(xar_case_k)) {
@@ -1580,6 +1598,20 @@ template <typename V = AlVal>
             } else {
               return xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries);
             }
+          }
+          case int64_t{227}:
+          case int64_t{228}:
+          case int64_t{229}:
+          case int64_t{230}:
+          case int64_t{231}:
+          case int64_t{232}:
+          case int64_t{233}:
+          case int64_t{234}:
+          case int64_t{235}:
+          case int64_t{236}:
+          case int64_t{237}:
+          {
+            return xav_amir_check_d4a_isa(ins, fn_name, idx, strict_p, op, alen);
           }
           case int64_t{183}:
           {
@@ -2742,7 +2774,7 @@ template <typename V = AlVal>
     }();
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{226}) ||
+      (op > int64_t{237}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||

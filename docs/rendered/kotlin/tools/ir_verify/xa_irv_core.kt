@@ -2313,7 +2313,7 @@ private fun xavCheckInstOperands(ins: Any?, fnName: String, idx: Long, op: Any?,
                 return fnName + "@" + idx.toString() + ": invalid mov-ripr operand"
             }
         }
-        18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 138L, 207L -> {
+        18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 138L, 207L, 235L, 236L -> {
             if (alen == 2L && xavRegOkP(xavI1(ins))) {
                 return null
             } else {
@@ -2327,7 +2327,7 @@ private fun xavCheckInstOperands(ins: Any?, fnName: String, idx: Long, op: Any?,
                 return fnName + "@" + idx.toString() + ": invalid push-i imm32"
             }
         }
-        21L, 50L, 51L, 52L, 53L, 54L, 55L, 68L, 75L, 103L, 104L, 105L -> {
+        21L, 50L, 51L, 52L, 53L, 54L, 55L, 68L, 75L, 103L, 104L, 105L, 227L, 228L, 229L, 230L, 231L, 232L, 233L, 234L, 237L -> {
             if (alen == 1L) {
                 return null
             } else {
