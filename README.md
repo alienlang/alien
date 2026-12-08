@@ -48,7 +48,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#2-database-aliendb">2. Database (AlienDB)</a></strong> (<a href="docs/ALIEN-DB-GUIDE.md">Guide</a>)<br>
       • An embedded-to-distributed AlienQL database scaling from mobile apps to Raft clusters.<br>
-      • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>3.72x</strong> RocksDB 10M WAL ingest, <strong>84.25 KiB</strong> Wasm (48x-66x sql.js), <strong>396</strong> public Lean proofs.
+      • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>3.72x</strong> RocksDB 10M WAL ingest, <strong>84.25 KiB</strong> Wasm (48x-66x faster lookups than sql.js), <strong>396</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -78,7 +78,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#5-machine-learning-alien-ml">5. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
-      • Up to <strong>4.18x</strong> faster than PyTorch on A100 Llama-3 inference, <strong>1.01x-1.06x</strong> vs PyTorch/JAX GPT pre-training, <strong>352</strong> Lean proofs.
+      • Up to <strong>4.18x</strong> faster than PyTorch on A100 Llama-3 inference, <strong>1.01x-1.06x</strong> vs PyTorch/JAX GPT pre-training, <strong>352</strong> public Lean proofs (209 extracted + 143 hand-modeled).
     </td>
   </tr>
   <tr>
