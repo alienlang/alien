@@ -957,6 +957,7 @@
       (cond
         ((dead-p sess) (dead-err "rtf-plan-run-handles"))
         ((or (fx<= plan-id 0) (fx> plan-id 2147483647)) (cons 'err "rtf-plan-run-handles: invalid plan id"))
+        ((or (fx< flags 0) (fx> flags 7)) (cons 'err "rtf-plan-run-handles: invalid flags"))
         ((or (fx> ni cap) (fx> ocap cap)) (cons 'err "rtf-plan-run-handles: too many handles"))
         ((and reuse-p (fx< nr max-outs))
          (cons 'err "rtf-plan-run-handles: REUSE_OUTS requires at least max-outs reuse handles"))
@@ -991,8 +992,9 @@
            (ocap (cond ((fx> nr max-outs) nr) ((fx< max-outs 1) 1) (t max-outs))))
       (cond
         ((dead-p sess) (dead-err "rtf-plan-run-repeat"))
-        ((or (fx<= plan-id 0) (fx> plan-id 2147483647) (fx<= n-steps 0))
+        ((or (fx<= plan-id 0) (fx> plan-id 2147483647) (fx<= n-steps 0) (fx> n-steps 1000000))
          (cons 'err "rtf-plan-run-repeat: invalid plan id or n-steps"))
+        ((or (fx< flags 0) (fx> flags 7)) (cons 'err "rtf-plan-run-repeat: invalid flags"))
         ((or (fx< n-in 0) (fx> n-in cap) (fx> ocap cap) (not (fx= ntab (if per-step (fx* n-steps n-in) n-in))))
          (cons 'err "rtf-plan-run-repeat: handle count or table length mismatch"))
         ((and reuse-p (fx< nr max-outs))
