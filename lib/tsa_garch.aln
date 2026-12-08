@@ -608,8 +608,8 @@
              (hi1 (if (f64> h hi) h hi)))
         (fill-h! y (f64-vec-set hs j h) off (fx+ j 1) m om a g b hn lo1 hi1 (f64+ fin (f64- h h))))))
 
-  ;; Combined-coefficient variant of fill-h! for gamma < 0 or alpha == 0, selecting ag = alpha + gamma on e < 0
-  ;; and skipping 0*Inf while keeping one-lag models on the 128-lane SIMD fast path.
+  ;; Combined-coefficient variant of fill-h! for gamma < 0 or alpha == 0, selecting ag = alpha + gamma on e < 0;
+  ;; any 0*Inf yields NaN in hs[128] and routes the chunk to chunk-fallback, which preserves the 0*Inf guard.
   (def- fill-h-comb! ((y f64-vec) (hs !f64-vec) (off i64) (j i64) (m i64)
                       (om f64) (a f64) (ag f64) (b f64) (h f64) (lo f64) (hi f64) (fin f64)) -> !f64-vec
     (if (fx>= j m)
@@ -617,7 +617,7 @@
         (f64-vec-set (f64-vec-set (f64-vec-set hs 128 (if ok h (f64/ 0.0 0.0))) 129 lo) 130 hi))
       (let* ((e (f64-vec-ref y (fx+ off j)))
              (c (if (f64< e 0.0) ag a))
-             (hn (f64+ (f64+ om (if (f64= c 0.0) 0.0 (f64* c (f64* e e)))) (f64* b h)))
+             (hn (f64+ (f64+ om (f64* c (f64* e e))) (f64* b h)))
              (lo1 (if (f64< h lo) h lo))
              (hi1 (if (f64> h hi) h hi)))
         (fill-h-comb! y (f64-vec-set hs j h) off (fx+ j 1) m om a ag b hn lo1 hi1 (f64+ fin (f64- h h))))))
@@ -640,7 +640,8 @@
         (fill-h-kahan! y ds (f64-vec-set hs j h) off (fx+ j 1) m om a g b hn lo1 hi1
           (f64+ fin (f64- h h)) sn (f64- (f64- sn s) z)))))
 
-  ;; Combined-coefficient variant of fill-h-kahan! for gamma < 0 or alpha == 0, factoring ag = alpha + gamma on e < 0.
+  ;; Combined-coefficient variant of fill-h-kahan! for gamma < 0 or alpha == 0, factoring ag = alpha + gamma on e < 0;
+  ;; any 0*Inf yields NaN in hs[128] and routes the chunk to chunk-fallback, which preserves the 0*Inf guard.
   (def- fill-h-kahan-comb! ((y f64-vec) (ds &f64-vec) (hs !f64-vec) (off i64) (j i64) (m i64)
                             (om f64) (a f64) (ag f64) (b f64) (h f64) (lo f64) (hi f64) (fin f64) (s f64) (sc f64)) -> !f64-vec
     (if (fx>= j m)
@@ -649,7 +650,7 @@
         (f64-vec-set (f64-vec-set h1 131 s) 132 sc))
       (let* ((e (f64-vec-ref y (fx+ off j)))
              (c (if (f64< e 0.0) ag a))
-             (hn (f64+ (f64+ om (if (f64= c 0.0) 0.0 (f64* c (f64* e e)))) (f64* b h)))
+             (hn (f64+ (f64+ om (f64* c (f64* e e))) (f64* b h)))
              (lo1 (if (f64< h lo) h lo))
              (hi1 (if (f64> h hi) h hi))
              (z (f64- (f64-vec-ref ds j) sc))
