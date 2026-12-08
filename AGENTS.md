@@ -80,6 +80,7 @@ Each worker gets an isolated git worktree/branch, a disjoint file scope where po
 
 ## Documentation & Docblock Best Practices
 
+- **Follow & Maintain the Writing Style Guide (`docs/WRITING-STYLE-GUIDE.md`)**: Every agent editing `README.md`, `docs/*.md`, or visual assets MUST follow [`docs/WRITING-STYLE-GUIDE.md`](docs/WRITING-STYLE-GUIDE.md) (voice, timelessness, big-picture developer metrics, 1-metric-per-line sub-bullets, uniform 8-section README layout, live Wasm demo links, guide banners, and uniform equal-height SVG grids). Whenever the maintainer requests a new writing, framing, formatting, or visual-layout preference, update `docs/WRITING-STYLE-GUIDE.md` alongside the edit so future docs agents stay aligned.
 - **Keep `README.md` Concise & Human-Friendly**: `README.md` is the landing page for humans discovering Alien. Lead with highlights, short verified runnable examples, quickstart commands, the headline benchmark table, a documentation map, and an accurate repository layout. Do not dump raw compiler specs, opcode lists, TLS offsets, edge-case paragraphs, or bug lists onto `README.md`.
 - **Minimize Em Dashes**: Avoid em dashes (`U+2014`) in prose, headings, list items, chart titles, and docblocks. Use periods, commas, colons, parentheses, or shorter sentences. An em dash may be used as an empty-value placeholder in Markdown tables.
 - **Route Detailed Documentation to `docs/`**:
