@@ -595,8 +595,8 @@
                                                          r0 r1 r2 r3)))
                                   (run-meta-cmds cfg run out)))))))))))))))))))))
 
-  ;; Skip an RFC 7932 metadata meta-block (ISLAST must be 0), charging empty-blocks and work.
-  (def- decode-metadata-meta ((st bh/BrBits) (dict str) (window i64) (max-out i64) (empty-left i64)
+  ;; Skip an RFC 7932 metadata meta-block, charging empty-blocks and work; with ISLAST set it ends the stream (§10).
+  (def- decode-metadata-meta ((st bh/BrBits) (dict str) (window i64) (max-out i64) (is-last bool) (empty-left i64)
                               (olen i64) (r0 i64) (r1 i64) (r2 i64) (r3 i64) (out !u8-vec)) -> BrotliOutcome
     (if (fx<= empty-left 0)
       (BrotliWorkBudget)
@@ -627,8 +627,10 @@
                                  (let ((st3 (bh/make-brbits (bh/brbits-src st2) (bh/brbits-slen st2)
                                                             (fx+ p skiplen) 0 0 (bh/brbits-work st2)
                                                             0 (bh/brbits-max-aux st2))))
-                                   (meta-loop st3 dict window max-out (fx- empty-left 1) olen
-                                              r0 r1 r2 r3 out))))))))))))))))))))
+                                   (if is-last
+                                     (finish-stream st3 out olen)
+                                     (meta-loop st3 dict window max-out (fx- empty-left 1) olen
+                                                r0 r1 r2 r3 out)))))))))))))))))))))
 
   ;; Decode an RFC 7932 uncompressed meta-block (ISLAST == 0) with exact stream-order fault precedence.
   (def- decode-uncomp-meta ((st bh/BrBits) (dict str) (window i64) (max-out i64) (empty-left i64)
@@ -674,9 +676,7 @@
                   ((res/Ok p-mn)
                    (let ((mnc (car p-mn)))
                      (if (fx= mnc 3)
-                       (if is-last
-                         (BrotliCorrupt "metadata-in-last")
-                         (decode-metadata-meta (cdr p-mn) dict window max-out empty-left olen r0 r1 r2 r3 out))
+                       (decode-metadata-meta (cdr p-mn) dict window max-out is-last empty-left olen r0 r1 r2 r3 out)
                        (let ((mn (fx+ 4 mnc)))
                          (match (bh/br-read-bits (cdr p-mn) (fxshl mn 2))
                            ((res/Err e) (map-huff-err e))
