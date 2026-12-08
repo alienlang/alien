@@ -4,6 +4,10 @@
 
 static const ampk_tier *const ampk_tiers[] = {
     &ampk_tier_scalar,
+#if defined(__aarch64__)
+    &ampk_tier_neon,
+    &ampk_tier_dotprod,
+#endif
 };
 
 static int ampk_name_eq(const char *a, const char *b) {
