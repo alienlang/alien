@@ -25,12 +25,13 @@
 ;; header, and a claim-free monomorphic nominal is forged too unless the vector's slots fill its declared fields (a
 ;; struct, variant or type pattern beside `(tuple i64 UserId)` reading an `OrderId`). A catch-all binder, and the
 ;; binder of `(: p vec)`, `(: p map)` or `(: p any)`, keeps the closed union of residual members a gradual join would
-;; widen to `any` (or to a record with an `any` field), a struct pattern nested in another pattern is decided like a
-;; nested variant pattern, and under `--strict-types` an `any` value never passes a pattern of a nominal with a
-;; declared field. Each case compiles one program with ./build/alien (with `--strict-types` for the `st_` cases, the
-;; R157 and R179 strict tags and every R218 case, which passed it before) and must fail with the diagnostic named
-;; beside it (lib/rational's RatLimits included, which forged 10^12 before); the accepted cases must build and print
-;; their value.
+;; widen to `any` (or to a record with an `any` field) or narrow to an inferred length-indexed vector (a bare `vec`
+;; given another member's element type and length, at any step of the join), a struct pattern nested in another
+;; pattern is decided like a nested variant pattern, and under `--strict-types` an `any` value never passes a pattern of
+;; a nominal with a declared field. Each case compiles one program with ./build/alien (with `--strict-types` for the
+;; `st_` cases, the R157 and R179 strict tags, every R218 case and every R232 case not over a bare `vec` parameter,
+;; which passed it before) and must fail with the diagnostic named beside it (lib/rational's RatLimits included, which
+;; forged 10^12 before); the accepted cases must build and print their value.
 
 ;; Compiles `src` (as `dir/tag.aln`) with ./build/alien, returning t when the build fails with `want` in its output.
 (def- tf-expect ((dir str) (tag str) (src str) (want str)) -> bool (!io !fs !exec !try)
@@ -2152,6 +2153,130 @@
         "(def main () -> i64 (+ (f (map (quote :a) 40)) (f (map (quote :a) 2 (quote :b) \"x\")) (f (quote q))))\n")
       "42")))
 
+;; The R232 binder cases: a join of `(vec T N)` (or `(i64-vec N)`) with its bare kind no longer hands the bare member
+;; the other's element type and length (the inferred index of `xa-gtyp-join-vn-one`), nor does a later join step wash
+;; that mark out (`(vec T 3)` or `(vec T)` widening it to a plain `(vec T)`): the `(: v vec)` binder over a type
+;; parameter, an `or` binder, a record field and a catch-all over a bare `i64-vec` keep the closed union.
+(def- tf-r232-cases () -> (list (list str))
+  (let ((uo "(newtype UserId i64)\n(newtype OrderId i64)\n")
+        (t2 "(def- take-ord-v2 ((v (vec OrderId 2))) -> i64 (orderid-val (vec-ref v 0)))\n")
+        (iv2 "(def- take-iv2 ((v (i64-vec 2))) -> i64 (+ (i64-vec-ref v 0) (i64-vec-ref v 1)))\n")
+        (um "(def main () -> i64 (forge (vec (make-userid 42) (make-userid 43))))\n")
+        (inner "(match v ((: w (vec OrderId)) (orderid-val (vec-ref w 0))))")
+        (tpv "type pattern (vec orderid) cannot be decided against (or (vec orderid 2) vec (vec orderid")
+        (pt " passes the same runtime test"))
+    (list
+      (list "r232_typat_vec_ordid"
+        (cat uo t2 "(def- (forge a) ((x (or (vec OrderId 2) a str))) -> i64 "
+          "(match x ((: s str) 0) ((: v vec) (take-ord-v2 v)) (_ 0)))\n" um)
+        "argument to take-ord-v2 expected (vec orderid 2), got (or (vec orderid 2) vec)")
+      (list "r232_typat_vec_str_len"
+        (cat "(def- take-str-v2 ((v (vec str 2))) -> i64 (len (vec-ref v 0)))\n"
+          "(def- (forge a) ((x (or (vec str 2) a str))) -> i64 (match x ((: s str) 0) ((: v vec) (take-str-v2 v)) (_ 0)))\n"
+          "(def main () -> i64 (forge (vec 42 43)))\n")
+        "argument to take-str-v2 expected (vec str 2), got (or (vec str 2) vec)")
+      (list "r232_typat_vec_pid"
+        (cat "(def- send-bad ((v (vec (pid str) 2))) -> i64 (!actors) (progn (send (vec-ref v 0) \"bad\") 1))\n"
+          "(def- (forge a) ((x (or (vec (pid str) 2) a str))) -> i64 (!actors) "
+          "(match x ((: s str) 0) ((: v vec) (send-bad v)) (_ 0)))\n"
+          "(def- mk () -> (vec (pid i64) 2) (!actors) (vec (self) (self)))\n(def main () -> i64 (!actors) (forge (mk)))\n")
+        "argument to send-bad expected (vec (pid str) 2), got (or (vec (pid str) 2) vec)")
+      (list "r232_typat_vec_do"
+        (cat uo "(data DO (MkO (o OrderId)) (EO))\n"
+          "(def- take-do-v2 ((v (vec DO 2))) -> i64 (match (vec-ref v 0) ((MkO o) (orderid-val o)) (_ 0)))\n"
+          "(def- (forge a) ((x (or (vec DO 2) a str))) -> i64 (match x ((: s str) 0) ((: v vec) (take-do-v2 v)) (_ 0)))\n"
+          "(def- mk ((tag i64) (x UserId)) -> (tuple i64 UserId) (vec tag x))\n"
+          "(def main () -> i64 (let ((t (mk (vec-ref (MkO (make-orderid 1)) 0) (make-userid 42)))) (forge (vec t t))))\n")
+        "argument to take-do-v2 expected (vec struct:do 2), got (or (vec struct:do 2) vec)")
+      (list "r232_or_rec_vec"
+        (cat uo t2 "(def- (forge a) ((x (or (record (:a (vec OrderId 2))) (record (:b a)) str))) -> i64 "
+          "(match x ((: s str) 0) ((or (record (:a v)) (record (:b (: v vec)))) (take-ord-v2 v)) (_ 0)))\n"
+          "(def main () -> i64 (forge (map (quote :b) (vec (make-userid 42) (make-userid 43)))))\n")
+        "argument to take-ord-v2 expected (vec orderid 2), got (or (vec orderid 2) vec)")
+      (list "r232_catchall_iv"
+        (cat iv2 "(def- forge ((x (or (i64-vec 2) i64-vec str))) -> i64 (match x ((: s str) 0) (v (take-iv2 v))))\n"
+          "(def main () -> i64 (forge (i64-vec-from-list nil)))\n")
+        "argument to take-iv2 expected (i64-vec 2), got (or (i64-vec 2) i64-vec)")
+      (list "r232_catchall_rec_iv"
+        (cat iv2 "(def- forge ((x (or (record (:v (i64-vec 2))) (record (:v i64-vec)) str))) -> i64 "
+          "(match x ((: s str) 0) (r (take-iv2 (get r (quote :v))))))\n"
+          "(def main () -> i64 (forge (map (quote :v) (i64-vec-from-list nil))))\n")
+        "got (or (record (:v (i64-vec 2))) (record (:v i64-vec)))")
+      (list "r232_field_rec_iv"
+        (cat iv2 "(def- forge ((x (or (record (:v (i64-vec 2))) (record (:v i64-vec)) str))) -> i64 "
+          "(match x ((: s str) 0) ((record (:v v)) (take-iv2 v))))\n"
+          "(def main () -> i64 (forge (map (quote :v) (i64-vec-from-list nil))))\n")
+        "argument to take-iv2 expected (i64-vec 2), got (or (i64-vec 2) i64-vec)")
+      (list "r232_fold_len_typat"
+        (cat uo "(def- (forge a) ((x (or (vec OrderId 2) a (vec OrderId 3) str))) -> i64 "
+          "(match x ((: s str) 0) ((: v vec) " inner ") (_ 0)))\n" um)
+        (cat tpv " 3)): (vec orderid 2)" pt))
+      (list "r232_fold_unidx_typat"
+        (cat uo "(def- (forge a) ((x (or (vec OrderId 2) a (vec OrderId) str))) -> i64 "
+          "(match x ((: s str) 0) ((: v vec) " inner ") (_ 0)))\n" um)
+        (cat tpv ")): (vec orderid 2)" pt))
+      (list "r232_fold_rec_typat"
+        (cat uo "(def- (forge a) ((x (or (record (:v (vec OrderId 2))) (record (:v a)) (record (:v (vec OrderId 3))) str))) "
+          "-> i64 (match x ((: s str) 0) ((record (:v (: v vec))) " inner ") (_ 0)))\n"
+          "(def main () -> i64 (forge (map (quote :v) (vec (make-userid 42) (make-userid 43)))))\n")
+        (cat tpv " 3)): (vec orderid 2)" pt)))))
+
+;; The R232 cases over a bare `vec` parameter, which `--strict-types` refuses on its own (default mode only): a record
+;; field binder, a catch-all read with `get`, and a catch-all joining three members.
+(def- tf-r232-dflt-cases () -> (list (list str))
+  (let ((uo (cat "(newtype UserId i64)\n(newtype OrderId i64)\n"
+              "(def- take-ord-v2 ((v (vec OrderId 2))) -> i64 (orderid-val (vec-ref v 0)))\n"))
+        (rx "(def- forge ((x (or (record (:v (vec OrderId 2))) (record (:v vec)) str))) -> i64 (match x ((: s str) 0) ")
+        (rm "(def main () -> i64 (forge (map (quote :v) (vec (make-userid 42) (make-userid 43)))))\n"))
+    (list
+      (list "r232_field_rec_vec" (cat uo rx "((record (:v v)) (take-ord-v2 v))))\n" rm)
+        "argument to take-ord-v2 expected (vec orderid 2), got (or (vec orderid 2) vec)")
+      (list "r232_catchall_rec_vec" (cat uo rx "(r (take-ord-v2 (get r (quote :v))))))\n" rm)
+        "got (or (record (:v (vec orderid 2))) (record (:v vec)))")
+      (list "r232_catchall_fold_typat"
+        (cat uo "(def- forge ((x (or (vec OrderId 2) vec (vec OrderId 3) str))) -> i64 "
+          "(match x ((: s str) 0) (v (match v ((: w (vec OrderId)) (orderid-val (vec-ref w 0)))))))\n"
+          "(def main () -> i64 (forge (vec (make-userid 42) (make-userid 43))))\n")
+        (cat "type pattern (vec orderid) cannot be decided against (or (vec orderid 2) vec (vec orderid 3)): (vec orderid 2)"
+          " passes the same runtime test")))))
+
+;; The `(tag source printed)` programs the R232 seal keeps accepting: binders joining length-indexed vectors of one
+;; element type and different lengths (a plain `(vec T)` or `i64-vec`, in a record field too), the closed union of a
+;; `(: v vec)` binder read by `vec-len`, and a single inferred `(i64-vec 2)` member.
+(def- tf-ok-r232-cases () -> (list (list str))
+  (let ((sv "(newtype OrderId i64)\n(def- sum-v ((v (vec OrderId))) -> i64 (+ (orderid-val (vec-ref v 0)) (vec-len v)))\n")
+        (om (cat "(def main () -> i64 (+ (f (vec (make-orderid 10) (make-orderid 1))) "
+              "(f (vec (make-orderid 20) (make-orderid 1) (make-orderid 2))) (f \"abcdefg\")))\n")))
+    (list
+      (list "ok_r232_vecn_lengths"
+        (cat sv "(def- f ((x (or (vec OrderId 2) (vec OrderId 3) str))) -> i64 (match x ((: s str) (len s)) (v (sum-v v))))\n" om)
+        "42")
+      (list "ok_r232_vecn_lengths3"
+        (cat sv "(def- f ((x (or (vec OrderId 2) (vec OrderId 3) (vec OrderId 4) str))) -> i64 "
+          "(match x ((: s str) (len s)) (v (sum-v v))))\n" om)
+        "42")
+      (list "ok_r232_iv_lengths"
+        (cat "(def- f ((x (or (i64-vec 2) (i64-vec 3) str))) -> i64 "
+          "(match x ((: s str) (len s)) (v (+ (i64-vec-ref v 0) (i64-vec-len v)))))\n"
+          "(def main () -> i64 (+ (f (i64-vec-from-list (list 10 1))) (f (i64-vec-from-list (list 20 1 2))) (f \"abcdefg\")))\n")
+        "42")
+      (list "ok_r232_rec_iv_lengths"
+        (cat "(def- f ((x (or (record (:v (i64-vec 2))) (record (:v (i64-vec 3))) str))) -> i64 "
+          "(match x ((: s str) (len s)) ((record (:v v)) (+ (i64-vec-ref v 0) (i64-vec-len v)))))\n"
+          "(def main () -> i64 (+ (f (map (quote :v) (i64-vec-from-list (list 10 1)))) "
+          "(f (map (quote :v) (i64-vec-from-list (list 20 1 2)))) (f \"abcdefg\")))\n")
+        "42")
+      (list "ok_r232_union_len"
+        (cat "(newtype OrderId i64)\n"
+          "(def- (f a) ((x (or (vec OrderId 2) a str))) -> i64 (match x ((: s str) (len s)) ((: v vec) (vec-len v)) (_ 0)))\n"
+          "(def main () -> i64 (+ (f (vec (make-orderid 1) (make-orderid 2))) (f (vec 1 2 3)) (f \"ab\") (f 5)))\n")
+        "7")
+      (list "ok_r232_iv_inferred"
+        (cat "(def- g ((c bool)) -> i64 (let ((x (if c (i64-vec-make 2 20) \"abc\"))) "
+          "(match x ((: s str) (len s)) (v (+ (i64-vec-ref v 1) (i64-vec-len v))))))\n"
+          "(def main () -> i64 (+ (g t) (g nil) (g t)))\n")
+        "47"))))
+
 ;; Runs every case of `cs` with `--strict-types`, prepending one boolean per case onto `acc` (results in reverse case
 ;; order).
 (def- tf-run-all-st ((dir str) (cs (list (list str))) (acc (list bool))) -> (list bool) (!io !fs !exec !try)
@@ -2174,8 +2299,8 @@
     (let ((c (car cs)))
       (tf-run-all dir (cdr cs) (cons (tf-expect dir (nth 0 c) (nth 1 c) (nth 2 c)) acc)))))
 
-;; Runs the Port and RatLimits cases, then the accepted ones, then the R127, the R133, the R157, the R179 and the R218
-;; cases (default, `--strict-types`, accepted); every element of the result is t.
+;; Runs the Port and RatLimits cases, then the accepted ones, then the R127, the R133, the R157, the R179, the R218 and
+;; the R232 cases (default, `--strict-types`, accepted); every element of the result is t.
 (def main () -> (list bool) (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien_t21a_forge_live_" (str (sys-time-ns))))
          (_mk (sys-mkdir dir))
@@ -2205,6 +2330,9 @@
          (cs6 (append (append (tf-r218-bind-cases) (tf-r218-bind2-cases)) (append (tf-r218-typat-cases) (tf-r218-typat2-cases))))
          (rej6 (tf-run-all dir cs6 ok5))
          (st6 (tf-run-all-st dir (append cs6 (tf-r218-strict-cases)) rej6))
-         (res (reverse (tf-accept-all dir (tf-ok-r218-cases) st6)))
+         (ok6 (tf-accept-all dir (tf-ok-r218-cases) st6))
+         (rej7 (tf-run-all dir (append (tf-r232-cases) (tf-r232-dflt-cases)) ok6))
+         (st7 (tf-run-all-st dir (tf-r232-cases) rej7))
+         (res (reverse (tf-accept-all dir (tf-ok-r232-cases) st7)))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
     res))

@@ -236,7 +236,8 @@
     (t (not (null (car (xa-gtyp-unify-one m tm (nth 3 cx))))))))
 
 ;; True when a type term holds an `any` (nil), heterogeneous (`"__het__"`) or unresolved variable slot below its top
-;; level, or is a bare container (`vec`, `list`, `map`, `fn`, ...) whose elements are unknown.
+;; level (a length-indexed vector's element included), or is a bare container (`vec`, `list`, `map`, `fn`, ...)
+;; whose elements are unknown.
 (def xa-mty-holes-p (stk subst n)
   (if (or (null stk) (> n 4096))
     nil
@@ -249,6 +250,9 @@
         ((and (pairp d) (equal (car d) "fn"))
          (if (or (xa-mpat-member-equal-p nil (nth 1 d)) (null (nth 2 d))) t
            (xa-mty-holes-p (cons (nth 2 d) (xa-append-fast (nth 1 d) rem)) subst (+ n 1))))
+        ((xa-gtyp-vn-p d)
+         (if (or (null (xa-gtyp-deref (nth 2 d) subst)) (equal (nth 2 d) "__het__")) t
+           (xa-mty-holes-p (cons (nth 2 d) rem) subst (+ n 1))))
         ((and (pairp d) (xa-str-in (car d) "?" "or" "u"))
          (xa-mty-holes-p (xa-append-fast (xa-mty-members d subst) rem) subst (+ n 1)))
         ((and (pairp d) (equal (car d) "uv")) t)
@@ -1093,17 +1097,22 @@
     (t (let ((r (xa-mty-join-fold ts dyn)))
          (if (xa-mty-join-lossy-p (car r) ts (car (cdr r))) (cons (xa-gtyp-mk-or ts) dyn) r)))))
 
-;; Gradual join (`xa-gtyp-join2`) of two or more candidates, left to right; returns `(type . dyn)`.
+;; Gradual join (`xa-gtyp-join2`) of two or more candidates, left to right; returns `(type . dyn)`. A loose partial join
+;; (`xa-mty-loose-p`) with candidates left gives `any`, so the caller keeps their closed union: a later step can drop
+;; the mark that made it loose (an inferred `(vec T 2)` joined with `(vec T 3)` or `(vec T)` is a plain `(vec T)`).
 (def xa-mty-join-fold (ts dyn)
   (if (null (cdr ts))
     (cons (car ts) dyn)
     (let ((r (xa-gtyp-join2 (car ts) (nth 1 ts) dyn)))
-      (xa-mty-join-fold (cons (car r) (cdr (cdr ts))) (cdr r)))))
+      (if (and (pairp (cdr (cdr ts))) (xa-mty-loose-p (car r) (car (cdr r))))
+        (cons nil (cdr r))
+        (xa-mty-join-fold (cons (car r) (cdr (cdr ts))) (cdr r))))))
 
 ;; True when the gradual join `r` of candidates `ts`, none of them `any`, loses precision: `r` is `any`, or is loose
-;; (`xa-mty-loose-p`: an `any` slot or field, a bare container, an open record tail) while some candidate is not that
-;; same type (`(tuple i64 UserId)` with `DO` is `any`, `(record (:d UserId))` with `(record (:d i64))` is
-;; `(record (:d any))`, `(vec i64)` with a bare `vec` is `any`).
+;; (`xa-mty-loose-p`: an `any` slot or field, a bare container, an open record tail, an inferred vector index) while
+;; some candidate is not that same type (`(tuple i64 UserId)` with `DO` is `any`, `(record (:d UserId))` with
+;; `(record (:d i64))` is `(record (:d any))`, `(vec i64)` with a bare `vec` is `any`, `(vec OrderId 2)` with a bare
+;; `vec` is the inferred `(vec OrderId 2)` the bare member never promised).
 (def xa-mty-join-lossy-p (r ts subst)
   (cond
     ((xa-mty-any-cand-p ts subst) nil)
@@ -1125,26 +1134,31 @@
     ((equal (xa-gtyp-resolve-eval (car ts) subst nil) rr) (xa-mty-all-same-p (cdr ts) rr subst))
     (t nil)))
 
-;; True when type `t0` is loose: it holds a hole (`xa-mty-holes-p`) or an open record at any depth.
+;; True when type `t0` is loose: it holds a hole (`xa-mty-holes-p`), an open record or an inferred vector index at any
+;; depth (`xa-mty-open-or-inf-p`).
 (def xa-mty-loose-p (t0 subst)
-  (or (xa-mty-holes-p (list t0) subst 0) (xa-mty-open-rec-p (list t0) subst 0)))
+  (or (xa-mty-holes-p (list t0) subst 0) (xa-mty-open-or-inf-p (list t0) subst 0)))
 
-;; True when a type term holds an open record (an anonymous tail or a row variable): a record join with an open side
-;; drops into the tail every key one side alone declares (`xa-gtrec-join-common`), and a later pattern reads it untyped.
-(def xa-mty-open-rec-p (stk subst n)
+;; True when a type term holds an open record (an anonymous tail or a row variable) or an inferred length-indexed
+;; vector (`("vn" kind elem len 'inf)`): a record join with an open side drops into the tail every key one side alone
+;; declares (`xa-gtrec-join-common`), and a later pattern reads it untyped; a join of `(vec T N)` with its bare kind
+;; gives the bare side `T` and `N` (`xa-gtyp-join-vn-one`), which no runtime test checks for an erased `T`.
+(def xa-mty-open-or-inf-p (stk subst n)
   (if (or (null stk) (> n 4096))
     nil
     (let ((d (xa-gtyp-deref (car stk) subst))
           (rem (cdr stk)))
       (cond
         ((and (xa-gtrec-term-p d) (xa-gtrec-f-open (xa-gtrec-flat d subst))) t)
+        ((xa-gtyp-vn-p d)
+         (if (xa-gtyp-vn-inferred-p d) t (xa-mty-open-or-inf-p (cons (nth 2 d) rem) subst (+ n 1))))
         ((and (pairp d) (xa-str-in (car d) "g" "h" "m") (pairp (cdr d)) (pairp (cdr (cdr d))) (pairp (nth 2 d)))
-         (xa-mty-open-rec-p (xa-append-fast (nth 2 d) rem) subst (+ n 1)))
+         (xa-mty-open-or-inf-p (xa-append-fast (nth 2 d) rem) subst (+ n 1)))
         ((and (pairp d) (equal (car d) "fn") (pairp (cdr d)) (pairp (cdr (cdr d))))
-         (xa-mty-open-rec-p (cons (nth 2 d) (xa-append-fast (nth 1 d) rem)) subst (+ n 1)))
+         (xa-mty-open-or-inf-p (cons (nth 2 d) (xa-append-fast (nth 1 d) rem)) subst (+ n 1)))
         ((and (pairp d) (xa-str-in (car d) "?" "or" "u"))
-         (xa-mty-open-rec-p (xa-append-fast (xa-mty-members d subst) rem) subst (+ n 1)))
-        (t (xa-mty-open-rec-p rem subst (+ n 1)))))))
+         (xa-mty-open-or-inf-p (xa-append-fast (xa-mty-members d subst) rem) subst (+ n 1)))
+        (t (xa-mty-open-or-inf-p rem subst (+ n 1)))))))
 
 ;; Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
 ;; must keep every obligation the member owes (`xa-mty-chk-widen`).
