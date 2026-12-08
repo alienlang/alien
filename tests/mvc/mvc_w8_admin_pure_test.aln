@@ -1,0 +1,447 @@
+;;; tests/mvc/mvc_w8_admin_pure_test.aln -- Wave 8 W8.4 pure admin core (docs/ALIEN-WEB-WAVE8-DESIGN.md §5.9, §10.1)
+;;; Covers: registry validation (secret, pk, tenant and unique columns in :edit, non-permitted and unknown columns,
+;;; secrets and keys in :list / :search, unindexed and tenant-table search, :edit only on <n>-pk-auto-p tables with
+;;; caller-keyed tables read-only, tenant-column shape, duplicates, audit id, user-epoch columns, and for direct
+;;; callers API fields absent from the schema, system table ids and a non-i64 row-ver), the live schema
+;;; comparison, input allowlist filtering with _csrf / _method / _if_match exempt, :edit-only validation with a required
+;;; secret at its default, projection never reading a secret index, fixed error texts, names-only summaries, the
+;;; 403 / 404 / 405 / 428 / 400 / 412 / no-op planning order (If-Match: *, lists, weak and mismatched tags, a stale tag
+;;; on a no-op), the pre / pins split, step-up assertions first in ops, row-ver = observed + 1 refused at DB-I61-MAX,
+;;; the exact RepoErr table, keyset reads and bounded pages, the audit row codec, and noninterference on row pairs.
+;;; Run with:
+;;;   build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_admin_pure_test.aln --run main
+;;;   build/alien --caps none --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_w8_admin_pure_test.aln --run main
+;;;   build/alien --caps none --strict-types -O2 --gc-size 65536 --lib-dir lib --file tests/mvc/mvc_w8_admin_pure_test.aln --run main
+;;; main returns 42 when every check passes (each failing check raises "FAIL: <label>").
+
+(import result :as res)
+(import db.types :as dbt)
+(import web.http_cond :as hc)
+(import mvc.core :as core)
+(import mvc.changeset :as chg)
+(import mvc.schema :as sc)
+(import mvc.admin_core :as ac)
+
+;; Tenant documents with a required secret token (sequence pk).
+(sc/defschema Doc
+  (:table-id 40)
+  (:pk id i64 :auto t :expose t)
+  (:col ws i64 :permit (create) :expose t :index :ordered)
+  (:col title str :permit (create update) :expose t :validate ((length 1 40)))
+  (:col body str :permit (create update) :expose t :default "")
+  (:col token str :permit (create update) :expose nil :secret t :validate ((required)) :default "")
+  (:col slug str :permit (create update) :expose t :default "")
+  (:col locked str :permit (create) :expose t :default "")
+  (:col ws2 i64 :permit (create) :expose t :default 0)
+  (:unique-index slug))
+
+;; Global plans with a non-unique ordered name, a unique code and an unindexed note.
+(sc/defschema Plan
+  (:table-id 41)
+  (:pk id i64 :auto t :expose t)
+  (:col name str :permit (create) :expose t :index :ordered)
+  (:col code str :permit (create update) :expose t)
+  (:col price i64 :permit (create update) :expose t :validate ((range 0 1000)))
+  (:col note str :permit (create update) :expose t)
+  (:unique-index code))
+
+;; Caller-keyed invites.
+(sc/defschema Invite
+  (:table-id 42)
+  (:pk code i64 :expose t)
+  (:col ws i64 :permit (create) :expose t :index :ordered)
+  (:col email str :permit (create update) :expose t))
+
+;; Fail loudly with a descriptive message if ok is nil.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Unwrap an Ok or fail with the label and the error text.
+(def- (must a b) ((label str) (r (res/Result a b))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
+
+;; True iff needle occurs in s.
+(def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+;; The framework user-epoch schema (uid, epoch, role).
+(def- ep-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 7 "_mvc_user_epochs" 1 "uid"
+    (list (dbt/make-coldef "uid" 'i64 nil "") (dbt/make-coldef "epoch" 'i64 nil "") (dbt/make-coldef "role" 'str nil "")) nil 'raft))
+
+;; Doc spec with the given :list, :search and :edit columns and tenant column.
+(def- doc-spec ((l (list str)) (s (list str)) (e (list str)) (tc str)) -> ac/AdminTableSpec
+  (ac/make-admintablespec "doc" (doc-table-id) l s e tc (equal tc "") (doc-pk-auto-p) (doc-api-fields) (doc-api-secret-names) (doc-unique-cols)))
+
+;; Plan spec (global).
+(def- plan-spec ((l (list str)) (s (list str)) (e (list str))) -> ac/AdminTableSpec
+  (ac/make-admintablespec "plan" (plan-table-id) l s e "" t (plan-pk-auto-p) (plan-api-fields) (plan-api-secret-names) (plan-unique-cols)))
+
+;; Invite spec (caller-keyed).
+(def- invite-spec ((e (list str))) -> ac/AdminTableSpec
+  (ac/make-admintablespec "invite" (invite-table-id) (list "email") nil e "ws" nil (invite-pk-auto-p) (invite-api-fields)
+    (invite-api-secret-names) (invite-unique-cols)))
+
+;; Validate one spec against its schema.
+(def- v1 ((sp ac/AdminTableSpec) (schema dbt/TableSchema)) -> (res/Result ac/AdminRegistry str)
+  (ac/admin-registry-validate 'operator 90 (list sp) (list schema) (ep-schema)))
+
+;; Doc schema with table id tid, its columns filtered by keep and row-ver retyped to rv.
+(def- doc-schema-as ((tid i64) (keep (fn (str) bool)) (rv sym)) -> dbt/TableSchema
+  (let ((ds (doc-schema)))
+    (dbt/make-tableschema tid "doc" 1 "id" (retype (dbt/tableschema-cols ds) keep rv nil) (dbt/tableschema-indexes ds) 'raft)))
+
+;; Columns of cs kept by keep, with row-ver retyped to rv.
+(def- retype ((cs (list dbt/ColDef)) (keep (fn (str) bool)) (rv sym) (acc (list dbt/ColDef))) -> (list dbt/ColDef)
+  (cond ((null cs) (reverse acc))
+        ((not (funcall keep (dbt/coldef-name (car cs)))) (retype (cdr cs) keep rv acc))
+        ((equal (dbt/coldef-name (car cs)) "row-ver") (retype (cdr cs) keep rv (cons (dbt/make-coldef "row-ver" rv nil "") acc)))
+        (t (retype (cdr cs) keep rv (cons (car cs) acc)))))
+
+;; Direct-caller checks: API fields absent from the schema, system table ids, a non-i64 row-ver, pk / row-ver tenant.
+(def- test-registry-direct () -> bool
+  (let ((all (lambda ((_n str)) -> bool t)) (ds (doc-schema)))
+    (chk "API field absent from the schema"
+      (err-has-p (v1 (doc-spec (list "title") nil nil "ws") (doc-schema-as 40 (lambda ((n str)) -> bool (not (equal n "title"))) 'i64)) "not a schema column"))
+    (chk "system table id"
+      (err-has-p (v1 (ac/make-admintablespec "doc" 5 nil nil nil "ws" nil t (doc-api-fields) (doc-api-secret-names) nil) (doc-schema-as 5 all 'i64)) "system table id"))
+    (chk "non-i64 row-ver" (err-has-p (v1 (doc-spec nil nil nil "ws") (doc-schema-as 40 all 'str)) "no i64 row-ver"))
+    (chk "tenant column is the pk" (err-has-p (v1 (doc-spec nil nil nil "id") ds) "cannot be the pk or row-ver"))
+    (chk "tenant column is row-ver" (err-has-p (v1 (doc-spec nil nil nil "row-ver") ds) "cannot be the pk or row-ver"))))
+
+;; True iff r is Err containing needle.
+(def- (err-has-p a) ((r (res/Result a str)) (needle str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (has-p e needle))))
+
+;; The full fixture registry: doc (tenant), plan (global, searchable), invite (caller-keyed, read-only).
+(def- registry () -> ac/AdminRegistry
+  (must "registry" (ac/admin-registry-validate 'operator 90
+                     (list (doc-spec (list "title") nil (list "title" "body") "ws") (plan-spec (list "name" "price") (list "name") (list "price" "code"))
+                           (invite-spec nil))
+                     (list (doc-schema) (plan-schema) (invite-schema)) (ep-schema))))
+
+;; Table of the registry by name.
+(def- tbl ((reg ac/AdminRegistry) (name str)) -> ac/AdminTable
+  (let ((t0 (ac/admin-table-find reg name))) (if (null t0) (error (cat "FAIL: table " name)) t0)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Registry validation
+;; ---------------------------------------------------------------------------
+
+;; Every refusal rule of §5.9 and the accepted shapes.
+(def- test-registry () -> bool
+  (let ((ds (doc-schema)) (ps (plan-schema)) (is (invite-schema)))
+    (chk "accepted tenant table" (res/ok-p (v1 (doc-spec (list "title") nil (list "title" "body") "ws") ds)))
+    (chk "secret in :edit" (err-has-p (v1 (doc-spec nil nil (list "token") "ws") ds) "token is a :secret column"))
+    (chk "secret in :list" (err-has-p (v1 (doc-spec (list "token") nil nil "ws") ds) ":secret"))
+    (chk "pk in :edit" (err-has-p (v1 (doc-spec nil nil (list "id") "ws") ds) "primary key"))
+    (chk "pk in :list" (err-has-p (v1 (doc-spec (list "id") nil nil "ws") ds) "primary key"))
+    (chk "tenant column in :edit" (err-has-p (v1 (doc-spec nil nil (list "ws") "ws") ds) ":tenant-col"))
+    (chk "tenant column in :list" (err-has-p (v1 (doc-spec (list "ws") nil nil "ws") ds) ":tenant-col"))
+    (chk "unique column in :edit on a tenant table" (err-has-p (v1 (doc-spec nil nil (list "slug") "ws") ds) "unique"))
+    (chk "unique column in :edit on a :global table" (res/ok-p (v1 (plan-spec nil nil (list "code")) ps)))
+    (chk "non-permitted :edit column" (err-has-p (v1 (doc-spec nil nil (list "locked") "ws") ds) "not update-permitted"))
+    (chk "unknown column" (err-has-p (v1 (doc-spec (list "nope") nil nil "ws") ds) "not an API field"))
+    (chk "row-ver is not an API field" (err-has-p (v1 (doc-spec nil nil (list "row-ver") "ws") ds) "not an API field"))
+    (chk "unindexed :search" (err-has-p (v1 (plan-spec nil (list "note") nil) ps) "no ordered index"))
+    (chk "hash-only :search" (err-has-p (v1 (plan-spec nil (list "code") nil) ps) "no ordered index"))
+    (chk "ordered :search on a :global table" (res/ok-p (v1 (plan-spec nil (list "name") nil) ps)))
+    (chk ":search on a tenant table" (err-has-p (v1 (doc-spec nil (list "title") nil "ws") ds) ":global"))
+    (chk ":edit on a caller-keyed table" (err-has-p (v1 (invite-spec (list "email")) is) "read-only"))
+    (chk "caller-keyed table accepted read-only" (res/ok-p (v1 (invite-spec nil) is)))
+    (chk "caller-keyed table is not mutable" (not (ac/admintable-mutable (tbl (registry) "invite"))))
+    (chk "missing tenant column and :global" (err-has-p (v1 (ac/make-admintablespec "doc" 40 nil nil nil "" nil t (doc-api-fields) (doc-api-secret-names) nil) ds) "exactly one"))
+    (chk "tenant column and :global" (err-has-p (v1 (ac/make-admintablespec "doc" 40 nil nil nil "ws" t t (doc-api-fields) (doc-api-secret-names) nil) ds) "exactly one"))
+    (chk "unindexed tenant column" (err-has-p (v1 (doc-spec nil nil nil "ws2") ds) ":tenant-col needs"))
+    (chk "text tenant column" (err-has-p (v1 (doc-spec nil nil nil "title") ds) ":tenant-col needs"))
+    (chk "repeated column" (err-has-p (v1 (doc-spec (list "title" "title") nil nil "ws") ds) "repeats"))
+    (chk "schema id mismatch" (err-has-p (v1 (doc-spec nil nil nil "ws") ps) "schema id mismatch"))
+    (chk "invalid route name" (err-has-p (v1 (ac/make-admintablespec "_audit" 40 nil nil nil "ws" nil t (doc-api-fields) nil nil) ds) "invalid table name"))
+    (chk "audit id used by a table" (err-has-p (ac/admin-registry-validate 'operator 40 (list (doc-spec nil nil nil "ws")) (list ds) (ep-schema)) "audit table id"))
+    (chk "system audit id" (err-has-p (ac/admin-registry-validate 'operator 7 (list (doc-spec nil nil nil "ws")) (list ds) (ep-schema)) ">= 10"))
+    (chk "duplicate table" (err-has-p (ac/admin-registry-validate 'operator 90 (list (doc-spec nil nil nil "ws") (doc-spec nil nil nil "ws")) (list ds ds) (ep-schema)) "duplicate"))
+    (chk "no tables" (err-has-p (ac/admin-registry-validate 'operator 90 nil nil (ep-schema)) "no :table"))
+    (chk "schema count mismatch" (err-has-p (ac/admin-registry-validate 'operator 90 (list (doc-spec nil nil nil "ws")) nil (ep-schema)) "counts differ"))
+    (chk "user-epoch columns required"
+      (err-has-p (ac/admin-registry-validate 'operator 90 (list (doc-spec nil nil nil "ws")) (list ds) (dbt/make-tableschema 7 "x" 1 "uid" nil nil 'raft)) "epoch"))
+    (chk "user-epoch indices resolved" (let ((r (registry))) (and (fx= (ac/adminregistry-ep-epoch-idx r) 1) (fx= (ac/adminregistry-ep-role-idx r) 2))))
+    (chk "live schema accepted" (equal (ac/admin-schema-mismatch ds ds) ""))
+    (chk "live schema missing" (has-p (ac/admin-schema-mismatch ds nil) "not installed"))
+    (chk "live schema id differs" (has-p (ac/admin-schema-mismatch ds (plan-schema)) "id mismatch"))
+    (chk "live schema columns differ"
+      (has-p (ac/admin-schema-mismatch ds (dbt/make-tableschema 40 "doc" 1 "id" (dbt/tableschema-cols (plan-schema)) nil 'raft)) "columns differ"))
+    (chk "live schema without an index"
+      (has-p (ac/admin-schema-mismatch ds (dbt/make-tableschema 40 "doc" 1 "id" (dbt/tableschema-cols ds) nil 'raft)) "lacks an index"))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Projection, filtering, validation texts and summaries
+;; ---------------------------------------------------------------------------
+
+;; Doc row with token secret and row-ver ver.
+(def- doc-row ((pk i64) (ws i64) (title str) (secret str) (ver i64)) -> dbt/DbRow
+  (doc->dbrow (make-doc pk ws title "b" secret "s" "l" 0 ver)))
+
+;; Index of the secret column in the doc schema.
+(def- token-idx () -> i64 4)
+
+;; True iff no projection of t0 names or indexes the secret column.
+(def- proj-clean-p ((ps (list (pair str i64)))) -> bool
+  (or (null ps) (and (not (fx= (cdr (car ps)) (token-idx))) (not (equal (car (car ps)) "token")) (proj-clean-p (cdr ps)))))
+
+;; Projection, the field allowlist with exempt framework fields, fixed texts, names-only summaries, :edit-only edits.
+(def- test-projection () -> bool
+  (let* ((t0 (tbl (registry) "doc")) (row (doc-row 5 1 "t" "SECRET" 1))
+         (cells (ac/admin-project-row (ac/admintable-show-proj t0) row))
+         (raw (core/rawparams-from-pairs (list (cons "_csrf" "x") (cons "_method" "PUT") (cons "_if_match" "\"40-5-1\"") (cons "title" "n"))))
+         (long (cat (rep "a" 255) (bytes-byte 195) (bytes-byte 169) "xyz")))
+    (chk "projections never index the secret" (and (proj-clean-p (ac/admintable-list-proj t0)) (proj-clean-p (ac/admintable-show-proj t0))
+                                                   (proj-clean-p (ac/admintable-edit-proj t0))))
+    (chk "projected cells hold no secret" (and (equal (car (car cells)) "id") (not (has-p (string-join (map-cells cells nil) "|") "SECRET"))))
+    (chk "framework fields exempt" (match (ac/admin-filter-params t0 raw t) ((res/Ok p) (equal (core/rawparams-keys p) (list "title"))) (_ nil)))
+    (chk "framework fields exempt on delete" (res/ok-p (ac/admin-filter-params t0 (core/rawparams-from-pairs (list (cons "_csrf" "x"))) nil)))
+    (chk "edit field refused on delete" (not (res/ok-p (ac/admin-filter-params t0 (core/rawparams-from-pairs (list (cons "title" "x"))) nil))))
+    (chk "foreign fields refused"
+      (and (not (res/ok-p (ac/admin-filter-params t0 (core/rawparams-from-pairs (list (cons "token" "x"))) t)))
+           (not (res/ok-p (ac/admin-filter-params t0 (core/rawparams-from-pairs (list (cons "ws" "2"))) t)))
+           (not (res/ok-p (ac/admin-filter-params t0 (core/rawparams-from-pairs (list (cons "id" "2"))) t)))
+           (not (res/ok-p (ac/admin-filter-params t0 (core/rawparams-from-pairs (list (cons "title" "a") (cons "title" "b"))) t)))))
+    (chk "fixed texts" (and (equal (ac/admin-error-text "title" "length") "title has an invalid length")
+                            (equal (ac/admin-error-text "title" "custom-code") "title is invalid")
+                            (equal (ac/admin-error-text "price" "range") "price is out of range")))
+    (chk "errors on non-:edit fields dropped"
+      (equal (ac/admin-errors-fixed t0 (list (core/make-fielderr "token" "required" "leaky") (core/make-fielderr "title" "length" "between 1 and 40")))
+             (list (cons "title" "title has an invalid length"))))
+    (chk "names-only sorted summary"
+      (equal (ac/admin-summary (ac/admin-changed-cols t0 row (doc->dbrow (make-doc 5 1 "t2" "b2" "SECRET2" "s" "l" 0 1)))) "body,title"))
+    (chk "cell cut to 256 bytes at a UTF-8 boundary"
+      (let ((c (ac/admin-cell-text (dbt/DbText long)))) (and (fx= (len c) 255) (equal (sub c 0 120) (sub long 0 120)))))
+    (chk "edit-only validation ignores a required secret at its default"
+      (match (ac/mvc__admin-edit (dbrow->doc (doc-row 5 1 "t" "" 1)) (doc-permit-update (core/rawparams-from-pairs (list (cons "title" "ok"))))
+               doc-changeset-update-only doc->dbrow (list "title" "body"))
+        ((ac/AdminEditRow r) (fx= (len (dbt/dbrow-vals r)) 9)) (_ nil)))
+    (chk "edit-only validation reports :edit errors"
+      (match (ac/mvc__admin-edit (dbrow->doc row) (doc-permit-update (core/rawparams-from-pairs (list (cons "title" ""))))
+               doc-changeset-update-only doc->dbrow (list "title"))
+        ((ac/AdminEditErrors es) (equal (core/fielderr-field (car es)) "title")) (_ nil)))))
+
+;; s repeated n times.
+(def- rep ((s str) (n i64)) -> str (rep-acc s n ""))
+
+;; Accumulating repeat loop.
+(def- rep-acc ((s str) (n i64) (acc str)) -> str (if (fx<= n 0) acc (rep-acc s (fx- n 1) (cat acc s))))
+
+;; Text of every cell.
+(def- map-cells ((cs (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null cs) (reverse acc) (map-cells (cdr cs) (cons (cdr (car cs)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; 3. The conditional write planner
+;; ---------------------------------------------------------------------------
+
+;; Operator actor of uid.
+(def- op ((uid i64)) -> ac/AdminActor (ac/make-adminactor uid 'operator 3 t))
+
+;; Step-up pins with one assertion.
+(def- su () -> ac/AdminStepUp
+  (ac/StepUpPins (list (ac/make-adminpin 43 10 2 -1 (dbt/DbNull))) (list (ac/AdmAssert 43 10 1))))
+
+;; Update request on row with If-Match header lines and body pairs.
+(def- upd ((row (? dbt/DbRow)) (pk i64) (hdr (list str)) (body (list (pair str str)))) -> ac/AdminMutReq
+  (ac/make-adminmutreq 'update pk row hdr (core/rawparams-from-pairs body) 1700000000))
+
+;; Typed edit of a doc row over fields and cols.
+(def- doc-edit ((row dbt/DbRow) (p core/RawParams) (cols (list str))) -> ac/AdminEdit
+  (ac/mvc__admin-edit (dbrow->doc row) (doc-permit-update p) doc-changeset-update-only doc->dbrow cols))
+
+;; Status of a planner outcome (200 write, 201 no-op, 422 invalid).
+(def- status-of ((o ac/AdminPlanOut)) -> i64
+  (match o ((ac/AdminStop s _) s) ((ac/AdminInvalid _) 422) ((ac/AdminNoop _) 201) ((ac/AdminWrite _) 200)))
+
+;; Plan on the doc table under scope s with actor a and step-up u.
+(def- plan ((a ac/AdminActor) (s ac/TenantScope) (u ac/AdminStepUp) (req ac/AdminMutReq)) -> ac/AdminPlanOut
+  (let ((reg (registry))) (ac/admin-plan-write reg (tbl reg "doc") a s u req doc-edit)))
+
+;; The fixed planning order 403, 404, 405, 428, 400, 412, 503, 422, no-op.
+(def- test-order () -> bool
+  (let* ((row (doc-row 5 1 "t" "S" 2)) (tag "\"40-5-2\"") (f (list (cons "title" "n"))) (t1 (ac/TenantOnly 1)) (reg (registry)))
+    (chk "non-operator 403" (fx= (status-of (plan (ac/make-adminactor 10 'member 3 t) t1 (su) (upd row 5 (list tag) f))) 403))
+    (chk "unverified session 403" (fx= (status-of (plan (ac/make-adminactor 10 'operator 3 nil) t1 (su) (upd row 5 (list tag) f))) 403))
+    (chk "anonymous 403" (fx= (status-of (plan (ac/make-adminactor 0 'operator 0 t) t1 (su) (upd row 5 (list tag) f))) 403))
+    (chk "TenantNone 403" (fx= (status-of (plan (op 10) (ac/TenantNone) (su) (upd row 5 (list tag) f))) 403))
+    (chk "TenantOnly 0 403" (fx= (status-of (plan (op 10) (ac/TenantOnly 0) (su) (upd row 5 (list tag) f))) 403))
+    (chk "refused step-up 403 before 404" (fx= (status-of (plan (op 10) t1 (ac/StepUpRefused) (upd nil 5 nil f))) 403))
+    (chk "missing row 404 before 428" (fx= (status-of (plan (op 10) t1 (su) (upd nil 5 nil f))) 404))
+    (chk "cross-tenant 404 before 428" (fx= (status-of (plan (op 10) (ac/TenantOnly 2) (su) (upd row 5 nil f))) 404))
+    (chk "cross-tenant 404 before 412" (fx= (status-of (plan (op 10) (ac/TenantOnly 2) (su) (upd row 5 (list "\"40-5-9\"") f))) 404))
+    (chk "pk mismatch 404" (fx= (status-of (plan (op 10) t1 (su) (upd row 6 (list tag) f))) 404))
+    (chk "caller-keyed 405 before 428"
+      (fx= (status-of (ac/admin-plan-write reg (tbl reg "invite") (op 10) t1 (su)
+                        (upd (invite->dbrow (make-invite 7 1 "e" 1)) 7 nil f) doc-edit)) 405))
+    (chk "428" (fx= (status-of (plan (op 10) t1 (su) (upd row 5 nil f))) 428))
+    (chk "If-Match: * 400" (fx= (status-of (plan (op 10) t1 (su) (upd row 5 (list "*") f))) 400))
+    (chk "_if_match * 400" (fx= (status-of (plan (op 10) t1 (su) (upd row 5 nil (cons (cons "_if_match" "*") f)))) 400))
+    (chk "two tags 400" (fx= (status-of (plan (op 10) t1 (su) (upd row 5 (list (cat tag ", \"40-5-3\"")) f))) 400))
+    (chk "weak tag 400" (fx= (status-of (plan (op 10) t1 (su) (upd row 5 (list (cat "W/" tag)) f))) 400))
+    (chk "malformed 400" (fx= (status-of (plan (op 10) t1 (su) (upd row 5 (list "40-5-2") f))) 400))
+    (chk "header and form differ 400" (fx= (status-of (plan (op 10) t1 (su) (upd row 5 (list tag) (cons (cons "_if_match" "\"40-5-3\"") f)))) 400))
+    (chk "header and form agree" (fx= (status-of (plan (op 10) t1 (su) (upd row 5 (list tag) (cons (cons "_if_match" tag) f)))) 200))
+    (chk "foreign field 400 before 412" (fx= (status-of (plan (op 10) t1 (su) (upd row 5 (list "\"40-5-9\"") (list (cons "token" "x"))))) 400))
+    (chk "stale 412" (fx= (status-of (plan (op 10) t1 (su) (upd row 5 (list "\"40-5-1\"") f))) 412))
+    (chk "stale on a no-op 412" (fx= (status-of (plan (op 10) t1 (su) (upd row 5 (list "\"40-5-1\"") (list (cons "title" "t"))))) 412))
+    (chk "row-ver at DB-I61-MAX 503"
+      (fx= (status-of (plan (op 10) t1 (su) (upd (doc-row 5 1 "t" "S" (dbt/DB-I61-MAX)) 5 (list (cat "\"40-5-" (str (dbt/DB-I61-MAX)) "\"")) f))) 503))
+    (chk "invalid :edit 422" (match (plan (op 10) t1 (su) (upd row 5 (list tag) (list (cons "title" ""))))
+                               ((ac/AdminInvalid es) (equal es (list (cons "title" "title has an invalid length")))) (_ nil)))
+    (chk "no-op is unaudited" (match (plan (op 10) t1 (su) (upd row 5 (list tag) (list (cons "title" "t")))) ((ac/AdminNoop tg) (equal tg "40-5-2")) (_ nil)))
+    (chk "global operator writes tenant rows" (fx= (status-of (plan (op 12) (ac/TenantGlobal) (su) (upd row 5 (list tag) f))) 200))
+    (chk "tenant operator refused on a :global table"
+      (fx= (status-of (ac/admin-plan-write reg (tbl reg "plan") (op 10) t1 (su) (upd row 5 (list tag) f) doc-edit)) 403))))
+
+;; The planned batch: pre (operator fence ++ step-up pins), pins (target version and tenant), assertions first,
+;; row-ver = observed + 1, a names-only audit row, and a delete batch.
+(def- test-batch () -> bool
+  (let* ((row (doc-row 5 1 "t" "S" 2)) (t1 (ac/TenantOnly 1))
+         (w (plan (op 10) t1 (su) (upd row 5 (list "\"40-5-2\"") (list (cons "title" "n") (cons "_csrf" "c") (cons "_method" "PUT")))))
+         (dw (plan (op 12) (ac/TenantGlobal) (ac/StepUpNone) (ac/make-adminmutreq 'delete 5 row (list "\"40-5-2\"") (core/rawparams-empty) 1700000001))))
+    (match w
+      ((ac/AdminWrite p)
+       (let ((ops (ac/adminwriteplan-ops p)) (pre (ac/adminwriteplan-pre p)) (pins (ac/adminwriteplan-pins p)))
+         (chk "pre: epoch pin, role pin, step-up pin"
+           (and (fx= (len pre) 3) (pin-p (car pre) 7 10 -1 1 (dbt/DbInt 3)) (pin-p (car (cdr pre)) 7 10 -1 2 (dbt/DbText "operator"))
+                (pin-p (car (cdr (cdr pre))) 43 10 2 -1 (dbt/DbNull))))
+         (chk "pins: target version and tenant" (and (fx= (len pins) 1) (pin-p (car pins) 40 5 2 1 (dbt/DbInt 1))))
+         (chk "assertion first, then change, then audit" (and (fx= (len ops) 3) (op-kind-p (car ops) 'assert) (op-kind-p (car (cdr ops)) 'put)
+                                                              (op-kind-p (car (cdr (cdr ops))) 'audit)))
+         (chk "row-ver observed + 1 and new validator" (and (new-ver-p (car (cdr ops)) 3) (equal (ac/adminwriteplan-new-tag p) "40-5-3")))
+         (chk "secret, pk and tenant preserved" (match (car (cdr ops)) ((ac/AdmPut _ r _) (and (equal (at (dbt/dbrow-vals r) (token-idx)) (dbt/DbText "S"))
+                                                                                                (fx= (dbt/dbrow-pk r) 5) (equal (at (dbt/dbrow-vals r) 1) (dbt/DbInt 1)))) (_ nil)))
+         (chk "audit entry names only" (let ((e (ac/adminwriteplan-audit p)))
+                                         (and (equal (ac/adminauditentry-summary e) "title") (equal (ac/adminauditentry-scope-kind e) "tenant")
+                                              (fx= (ac/adminauditentry-tenant-id e) 1) (fx= (ac/adminauditentry-target-pk e) 5))))))
+      (_ (chk "update planned" nil)))
+    (match dw
+      ((ac/AdminWrite p)
+       (chk "delete batch: change then audit, global scope, pins without tenant on TenantGlobal"
+         (and (fx= (len (ac/adminwriteplan-ops p)) 2) (match (car (ac/adminwriteplan-ops p)) ((ac/AdmDel tid pk) (and (fx= tid 40) (fx= pk 5))) (_ nil))
+              (equal (ac/adminauditentry-summary (ac/adminwriteplan-audit p)) "delete") (equal (ac/adminauditentry-scope-kind (ac/adminwriteplan-audit p)) "global")
+              (pin-p (car (ac/adminwriteplan-pins p)) 40 5 2 1 (dbt/DbInt 1)) (fx= (len (ac/adminwriteplan-pre p)) 2))))
+      (_ (chk "delete planned" nil)))))
+
+;; True iff pin p is (tid pk ver idx val).
+(def- pin-p ((p ac/AdminPin) (tid i64) (pk i64) (ver i64) (idx i64) (v dbt/DbVal)) -> bool
+  (and (fx= (ac/adminpin-table-id p) tid) (fx= (ac/adminpin-pk p) pk) (fx= (ac/adminpin-expected-ver p) ver) (fx= (ac/adminpin-owner-col-idx p) idx)
+       (dbt/dbval-eq (ac/adminpin-owner-val p) v)))
+
+;; True iff o is of kind k ('assert, 'put on a data table, 'audit put on table 90).
+(def- op-kind-p ((o ac/AdminOp) (k sym)) -> bool
+  (match o
+    ((ac/AdmAssert _ _ _) (eq k 'assert))
+    ((ac/AdmPut tid _ alloc) (if (fx= tid 90) (and (eq k 'audit) (fx= alloc 90)) (and (eq k 'put) (fx= alloc 0))))
+    ((ac/AdmDel _ _) (eq k 'del))))
+
+;; True iff the put o writes row-ver v (last column).
+(def- new-ver-p ((o ac/AdminOp) (v i64)) -> bool
+  (match o ((ac/AdmPut _ r _) (let ((vs (dbt/dbrow-vals r))) (dbt/dbval-eq (at vs (fx- (len vs) 1)) (dbt/DbInt v)))) (_ nil)))
+
+;; The exact RepoErr table.
+(def- test-errors () -> bool
+  (chk "RepoErr mapping"
+    (and (fx= (ac/admin-repo-err-status (core/RepoErrPrecondFailed "pin")) 412)
+         (fx= (ac/admin-repo-err-status (core/RepoErrConflict "unique constraint violated on index plan_code")) 409)
+         (fx= (ac/admin-repo-err-status (core/RepoErrConflict "expired pk=10")) 403)
+         (fx= (ac/admin-repo-err-status (core/RepoErrConflict "row-ver mismatch")) 403)
+         (fx= (ac/admin-repo-err-status (core/RepoErrConflict "unique")) 403)
+         (fx= (ac/admin-repo-err-status (core/RepoErrNotFound "pre")) 403)
+         (fx= (ac/admin-repo-err-status (core/RepoErrTimeout "t")) 503)
+         (fx= (ac/admin-repo-err-status (core/RepoErrFenced "f")) 503)
+         (fx= (ac/admin-repo-err-status (core/RepoErrValidation "v")) 500)
+         (equal (ac/admin-status-text 412) "precondition failed"))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Keyset reads, bounded pages and the audit codec
+;; ---------------------------------------------------------------------------
+
+;; Tenant-first and search keyset reads, cursor parsing, page accumulation under limit and byte cap, audit codec.
+(def- test-pages () -> bool
+  (let* ((reg (registry)) (d (tbl reg "doc")) (p (tbl reg "plan")))
+    (chk "tenant first page" (match (ac/admin-list-read d (ac/TenantOnly 3) 0 4)
+                               ((ac/ReadIdxFirst tid ix lo hi n) (and (fx= tid 40) (equal ix "doc_ws") (dbt/dbval-eq lo (dbt/DbInt 3)) (dbt/dbval-eq hi (dbt/DbInt 3)) (fx= n 4))) (_ nil)))
+    (chk "tenant keyset page" (match (ac/admin-list-read d (ac/TenantOnly 3) 17 4)
+                                ((ac/ReadIdxAfter _ _ lo hi av a _) (and (dbt/dbval-eq lo (dbt/DbInt 3)) (dbt/dbval-eq hi (dbt/DbInt 3)) (dbt/dbval-eq av (dbt/DbInt 3)) (fx= a 17))) (_ nil)))
+    (chk "global list by pk" (match (ac/admin-list-read d (ac/TenantGlobal) 9 4) ((ac/ReadPkAfter tid a n) (and (fx= tid 40) (fx= a 9) (fx= n 4))) (_ nil)))
+    (chk "search continuation (v, pk)" (match (ac/admin-search-read p "plan_name" (dbt/DbText "basic") 12 4)
+                                         ((ac/ReadIdxAfter _ ix lo hi av a _) (and (equal ix "plan_name") (dbt/dbval-eq lo (dbt/DbText "basic")) (dbt/dbval-eq av (dbt/DbText "basic")) (fx= a 12))) (_ nil)))
+    (chk "audit read scoped before limit" (match (ac/admin-audit-read reg (ac/TenantOnly 3) 0 4)
+                                            ((ac/ReadIdxFirst tid ix lo _ _) (and (fx= tid 90) (equal ix (ac/admin-audit-index-name)) (dbt/dbval-eq lo (dbt/DbInt 3)))) (_ nil)))
+    (chk "global audit by pk" (match (ac/admin-audit-read reg (ac/TenantGlobal) 5 4) ((ac/ReadPkAfter tid a _) (and (fx= tid 90) (fx= a 5))) (_ nil)))
+    (chk "page limits" (and (fx= (or (ac/admin-page-limit nil) 0) 50) (fx= (or (ac/admin-page-limit "100") 0) 100) (null (ac/admin-page-limit "0"))
+                            (null (ac/admin-page-limit "101")) (null (ac/admin-page-limit "x")) (null (ac/admin-page-limit "+5"))))
+    (chk "cursors" (and (fx= (or (ac/admin-parse-cursor nil) -1) 0) (fx= (or (ac/admin-parse-cursor "42") -1) 42) (null (ac/admin-parse-cursor "-1"))
+                        (null (ac/admin-parse-cursor "1e3"))))
+    (test-page-step)
+    (let* ((e (ac/make-adminauditentry 0 10 "tenant" 3 "update" 40 5 1700000000 "body,title")) (r (ac/admin-audit-row e))
+           (back (ac/admin-audit-decode (dbt/make-dbrow 77 (dbt/dbrow-vals r)))))
+      (chk "audit codec" (and (not (null back)) (fx= (ac/adminauditentry-id back) 77) (equal (ac/adminauditentry-summary back) "body,title")
+                              (fx= (ac/adminauditentry-tenant-id back) 3) (fx= (len (dbt/dbrow-vals r)) 10)))
+      (chk "audit schema has the ordered tenant index"
+        (let ((ix (car (dbt/tableschema-indexes (ac/admin-audit-schema 90))))) (and (equal (dbt/indexdef-col ix) "tenant-id") (dbt/indexdef-ordered ix)))))))
+
+;; (pk . cells) rows a..b with one 10-byte cell each.
+(def- prows ((a i64) (b i64) (acc (list (pair i64 (? (list (pair str str))))))) -> (list (pair i64 (? (list (pair str str)))))
+  (if (fx> a b) (reverse acc) (prows (fx+ a 1) b (cons (cons a (list (cons "c" "0123456789"))) acc))))
+
+;; Page accumulation: limit, short reads, dropped rows advancing the scan cursor, and the byte cap.
+(def- test-page-step () -> bool
+  (let* ((p1 (ac/admin-page-step (ac/admin-page-empty 0) (prows 1 4 nil) 4 6 524288))
+         (p2 (ac/admin-page-step p1 (prows 5 6 nil) 2 6 524288))
+         (p3 (ac/admin-page-step (ac/admin-page-empty 0) (prows 1 2 nil) 4 6 524288))
+         (p4 (ac/admin-page-step (ac/admin-page-empty 0) (list (cons 1 nil) (cons 2 nil)) 2 6 524288))
+         (p5 (ac/admin-page-step (ac/admin-page-empty 0) (prows 1 4 nil) 4 6 30)))
+    (chk "limit reached keeps a cursor" (and (fx= (ac/adminpage-count p2) 6) (not (ac/admin-page-more-p p2 6)) (equal (ac/admin-page-next p2) 6)))
+    (chk "more while below the limit" (ac/admin-page-more-p p1 6))
+    (chk "short read ends the range" (and (ac/adminpage-done p3) (null (ac/admin-page-next p3)) (fx= (ac/adminpage-count p3) 2)))
+    (chk "dropped rows advance the scan, not the cursor" (and (fx= (ac/adminpage-scan-pk p4) 2) (fx= (ac/adminpage-count p4) 0) (ac/admin-page-more-p p4 6)))
+    (chk "byte cap cuts with a cursor after the last returned row"
+      (and (ac/adminpage-cut p5) (fx= (ac/adminpage-count p5) 1) (equal (ac/admin-page-next p5) 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Noninterference on generated row pairs
+;; ---------------------------------------------------------------------------
+
+;; Every response-relevant pure output for row: projections, validator and the plans of three requests.
+(def- observe ((row dbt/DbRow)) -> str
+  (let* ((reg (registry)) (t0 (tbl reg "doc")) (tag (cat "\"" (ac/admin-row-tag t0 row) "\"")) (t1 (ac/TenantOnly 1))
+         (outs (list (plan (op 10) t1 (su) (upd row 5 (list tag) (list (cons "title" "x"))))
+                     (plan (op 10) t1 (su) (upd row 5 (list tag) (list (cons "title" ""))))
+                     (plan (op 10) t1 (su) (upd row 5 (list "\"40-5-0\"") (list (cons "title" "x"))))
+                     (plan (op 10) t1 (su) (upd row 5 (list tag) (list (cons "title" (match (at (dbt/dbrow-vals row) 2) ((dbt/DbText s) s) (_ "")))))))))
+    (cat (string-join (map-cells (ac/admin-project-row (ac/admintable-show-proj t0) row) nil) "|") "#" tag "#" (outs-text outs ""))))
+
+;; Public text of planner outcomes (statuses, fixed texts, validators and audit summaries; never row cells).
+(def- outs-text ((os (list ac/AdminPlanOut)) (acc str)) -> str
+  (if (null os) acc
+    (outs-text (cdr os)
+      (cat acc ";" (match (car os)
+                     ((ac/AdminStop s t0) (cat (str s) t0))
+                     ((ac/AdminInvalid es) (string-join (map-cells es nil) ","))
+                     ((ac/AdminNoop tg) (cat "noop" tg))
+                     ((ac/AdminWrite p) (cat (ac/adminwriteplan-new-tag p) (ac/adminwriteplan-summary p))))))))
+
+;; Pairs differing only in the secret (64 generated variants) observe identically.
+(def- test-noninterference ((i i64)) -> bool
+  (if (fx>= i 64) t
+    (let* ((title (sub "abcdefghijklmnop" 0 (fx+ 1 (fxmod i 16)))) (ver (fx+ 1 (fxmod i 5)))
+           (a (doc-row 5 1 title (cat "secret-a-" (str i)) ver)) (b (doc-row 5 1 title (sub "zzzzzzzzzzzzzzzzzzzzzz" 0 (fxmod i 20)) ver)))
+      (and (chk (cat "noninterference pair " (str i)) (equal (observe a) (observe b)))
+           (test-noninterference (fx+ i 1))))))
+
+;; Run every section; 42 on success.
+(def main () -> i64
+  (test-registry)
+  (test-registry-direct)
+  (test-projection)
+  (test-order)
+  (test-batch)
+  (test-errors)
+  (test-pages)
+  (test-noninterference 0)
+  42)
