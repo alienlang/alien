@@ -155,12 +155,13 @@
 ;;; Integer data processing
 ;;; ---------------------------------------------------------------------------
 
-;; Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant.
+;; Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant. A
+;; shifted stack address loses its offset, so its region set becomes unattributed (xct-mem-rs).
 (def xca-shift-av (av (kind str) (k i64))
   (cond
     ((fx= k 0) av)
-    ((and (xct-known-p av) (equal kind "lsl") (fx< (fx+ k 16) 60)) (xct-with-rs (xct-const (fxshl (xct-ko av) k)) (xct-rs av) nil))
-    ((and (xct-known-p av) (not (equal kind "lsl"))) (xct-with-rs (xct-const (fxshr (xct-ko av) k)) (xct-rs av) nil))
+    ((and (xct-known-p av) (equal kind "lsl") (fx< (fx+ k 16) 60)) (xct-with-rs (xct-const (fxshl (xct-ko av) k)) (xct-mem-rs av) nil))
+    ((and (xct-known-p av) (not (equal kind "lsl"))) (xct-with-rs (xct-const (fxshr (xct-ko av) k)) (xct-mem-rs av) nil))
     ((equal kind "lsl") (xct-shl-k av k))
     ((equal kind "lsr") (xct-with-nn (xct-shr-k av k nil)))
     (t (xct-shr-k av k t))))
@@ -286,11 +287,12 @@
          (st1 (xca-wz st d r nvn)))
     (values c (if (and (fx= lsl-k 3) (xct-fx a) (not (null vn)) (not (fx= d 31))) (xcb-set-sh3 st1 nvn vn) st1) 0 nil)))
 
-;; Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60.
+;; Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60; a stack address
+;; loses its offset (xct-mem-rs).
 (def xca-ubfx (a (w i64))
   (let ((r (cond
              ((fx<= w 16) (xct-and a (xct-const (fx- (fxshl 1 w) 1))))
-             (t (xct-mk (xct-s a) (xct-kz a) (xct-ko a) nil (fx<= w 60) (xct-rs a) nil)))))
+             (t (xct-mk (xct-s a) (xct-kz a) (xct-ko a) nil (fx<= w 60) (xct-mem-rs a) nil)))))
     (xct-with-nn r)))
 
 ;; Signed bitfield extract: sxtb/sxth/sxtw (immr = 0) keep the low imms+1 known bits; the result of a field no wider
@@ -522,7 +524,7 @@
          (tco (if (fx< ix 0) (xca-tc-off base disp) nil))
          (tc-p (or (xca-tc-p base) (and (fx>= ix 0) (xca-tc-p (xcb-reg st ix)))))
          (fix-ok (and (not (null tco)) (fx= w 8) (or (xct-tc-fix-slot-p tco v) (and (xct-tc-val-slot-p tco) (not (xct-s v))))))
-         (c1 (if (and tc-p (or (xct-s v) (xct-store-taint c v)) (not fix-ok))
+         (c1 (if (and tc-p (xct-reach-taint c v) (not fix-ok))
                (xct-viol c (cat (xcb-where c idx) ": secret store into the thread control block"))
                c)))
     (cond
