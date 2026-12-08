@@ -1053,8 +1053,7 @@ function xaAirOptLSrOverflow(insts: readonly unknown[], i: bigint, n: bigint, va
  * Intra-block AIR-L strength reduction and simplification: constant folding, algebraic identities, tag0/fit61
  * tracking, val.bits/fix.word and sar/shl round-trips, add/sub reassociation, f64 box forwarding, and div/rem lowering.
  */
-// local
-function xaAirOptLSrInsts(insts: readonly unknown[], i: bigint, n: bigint, valtbl: unknown, blocks: unknown, tag0M: unknown, ci64M: unknown, cb1M: unknown, notB1M: unknown, defM: unknown, subst: unknown, ext: unknown, tmpId: unknown, acc: unknown, chg: unknown): unknown {
+export function xaAirOptLSrInsts(insts: readonly unknown[], i: bigint, n: bigint, valtbl: unknown, blocks: unknown, tag0M: unknown, ci64M: unknown, cb1M: unknown, notB1M: unknown, defM: unknown, subst: unknown, ext: unknown, tmpId: unknown, acc: unknown, chg: unknown): unknown {
   if ((i >= n)) {
     return [
       (al_truthy(chg) ? xaAirListToVec(reverse(acc)) : insts),

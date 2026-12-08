@@ -114989,7 +114989,7 @@ NG U2 ^ !NG0 xA8w
     (t nil)))
 
 ;; True when `from-b -> tid` is the unique non-backedge entry into natural loop header `tid`.
-(def- xa-air-opt-l-dp-loop-entry-p (from-b tid preds-m idom)
+(def xa-air-opt-l-dp-loop-entry-p (from-b tid preds-m idom)
   (let ((ps (get preds-m tid)))
     (and (pairp ps) (not (xa-air-v-dom-p tid from-b idom))
          (xa-air-opt-l-dp-all-entry-or-be-p ps from-b tid idom))))
@@ -124708,7 +124708,7 @@ NG U2 ^ !NG0 xA8w
 
 ;; Intra-block AIR-L strength reduction and simplification: constant folding, algebraic identities, tag0/fit61
 ;; tracking, val.bits/fix.word and sar/shl round-trips, add/sub reassociation, f64 box forwarding, and div/rem lowering.
-(def- xa-air-opt-l-sr-insts ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext tmp-id acc chg)
+(def xa-air-opt-l-sr-insts ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext tmp-id acc chg)
   (if (fx>= i n)
     (list (if chg (xa-air-list-to-vec (reverse acc)) insts) tag0-m ci64-m cb1-m not-b1-m def-m subst (nth 0 ext) tmp-id chg
       (and (not (null (nth 1 ext))) (has (nth 1 ext) "__hcase__")))
@@ -264894,7 +264894,7 @@ NG U2 ^ !NG0 xA8w
   (cond
     ((equal t1 "__het__") (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t2)) nil subst) n))
     ((xa-gtyp-occurs-p (nth 1 t2) (list t1) subst) (cons nil subst))
-    (t (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t2)) (xa-gtrec-bind-widen (xa-sym-widen-elem (xa-gtyp-strip-vec-tp t1)) subst) subst) n))))
+    (t (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t2)) (xa-gtrec-bind-widen (xa-sym-widen-deep (xa-gtyp-strip-vec-tp t1)) subst) subst) n))))
 
 ;; `unify-loop-n` `nil`-left arm: `nil` accepts `nil`/`bool`/`list`/`(? T)`/`list`-head generic/`(u ...)` union/`(or ...)` carrying nil; fails otherwise.
 (def- xa-gtyp-unify-nil-t1 (t2 rem subst n)
@@ -293998,18 +293998,19 @@ NG U2 ^ !NG0 xA8w
 
 ;; Records a proven `(subtag . len)` pair for SSA value `v` (globally when `dom` is nil, else dominated by block `dom`).
 (def xa-vlin-sv-put-vs-dom (v sub n dom st)
-  (if (or (not (stringp v)) (not (numberp sub)) (not (numberp n)) (f64p n)
-          (< n 0) (> n (xa-vlin-sv-max-len sub)) (xa-vlin-sv-notc-p st))
-    st
-    (if (null dom)
-      (xa-vlin-sv-put-km (xa-vlin-sv-vs-key v) (cons sub n) st)
-      (let* ((km (xa-vlin-sv-km st))
-             (k (xa-vlin-sv-vs-key v))
-             (old (if (null km) nil (xa-sb-get-val k km)))
-             (ent (list sub n dom)))
-        (if (and (pairp old) (numberp (car old)))
-          st
-          (xa-vlin-sv-put-km k (cons ent (xa-air-opt-kb-sp-take old 7 nil)) st))))))
+  (cond
+    ((or (not (stringp v)) (not (numberp sub)) (not (numberp n)) (f64p n)
+         (< n 0) (> n (xa-vlin-sv-max-len sub)) (xa-vlin-sv-notc-p st))
+     st)
+    ((null dom) (xa-vlin-sv-put-km (xa-vlin-sv-vs-key v) (cons sub n) st))
+    (t
+     (let* ((km (xa-vlin-sv-km st))
+            (k (xa-vlin-sv-vs-key v))
+            (old (if (null km) nil (xa-sb-get-val k km)))
+            (ent (list sub n dom)))
+       (if (and (pairp old) (numberp (car old)))
+         st
+         (xa-vlin-sv-put-km k (cons ent (xa-air-opt-kb-sp-take old 7 nil)) st))))))
 
 ;; Records a globally proven `(subtag . len)` pair for SSA value `v` when typechecking is active.
 (def xa-vlin-sv-put-vs (v sub n st)
@@ -294253,45 +294254,44 @@ NG U2 ^ !NG0 xA8w
 
 ;; Attempts inline AIR-H lowering for small constant-length `vec-append`, `vec-sub`, `vec-take`, `vec-drop`, `vec-tail`.
 (def xa-vlin-sv-try-call-rt (rt-name vnames st)
-  (if (or (xa-vlin-sv-notc-p st) (null vnames))
-    nil
-    (cond
-      ((and (equal rt-name "rt_b_vecx_append") (fx= (xa-list-len vnames) 2))
-       (let* ((va (nth 0 vnames))
-              (vb (nth 1 vnames))
-              (sa (xa-vlin-sv-get-vs va st))
-              (sb (xa-vlin-sv-get-vs vb st)))
-         (if (and (pairp sa) (pairp sb) (fx= (car sa) (car sb))
-                  (fx<= (fx+ (cdr sa) (cdr sb)) 12))
-           (let* ((sub (car sa)) (m (cdr sa)) (n (cdr sb)) (out (fx+ m n)))
-             (if (fx= sub 104)
-               (xa-vlin-sv-emit-boxed-segs out (list (list va 0 m) (list vb 0 n)) nil st)
-               (let ((stride (xa-vlin-sv-subtag-stride sub)))
-                 (xa-vlin-sv-emit-packed-segs sub out
-                   (list (list va 11 (fx* m stride)) (list vb 11 (fx* n stride))) st))))
-           nil)))
-      ((and (equal rt-name "rt_b_vecx_sub") (fx= (xa-list-len vnames) 3))
-       (let ((sv (xa-vlin-sv-get-vs (nth 0 vnames) st)))
-         (if (pairp sv)
-           (xa-vlin-sv-try-slice (nth 0 vnames) (car sv) (cdr sv)
-             (xa-vlin-sv-get-ci (nth 1 vnames) st) (xa-vlin-sv-get-ci (nth 2 vnames) st) st)
-           nil)))
-      ((and (equal rt-name "rt_b_vecx_take") (fx= (xa-list-len vnames) 2))
-       (let ((sv (xa-vlin-sv-get-vs (nth 0 vnames) st)))
-         (if (pairp sv)
-           (xa-vlin-sv-try-slice (nth 0 vnames) (car sv) (cdr sv) 0 (xa-vlin-sv-get-ci (nth 1 vnames) st) st)
-           nil)))
-      ((and (equal rt-name "rt_b_vecx_drop") (fx= (xa-list-len vnames) 2))
-       (let ((sv (xa-vlin-sv-get-vs (nth 0 vnames) st)))
-         (if (pairp sv)
-           (xa-vlin-sv-try-slice (nth 0 vnames) (car sv) (cdr sv) (xa-vlin-sv-get-ci (nth 1 vnames) st) (cdr sv) st)
-           nil)))
-      ((and (equal rt-name "rt_b_vecx_tail") (fx= (xa-list-len vnames) 1))
-       (let ((sv (xa-vlin-sv-get-vs (nth 0 vnames) st)))
-         (if (pairp sv)
-           (xa-vlin-sv-try-slice (nth 0 vnames) (car sv) (cdr sv) 1 (cdr sv) st)
-           nil)))
-      (t nil))))
+  (cond
+    ((or (xa-vlin-sv-notc-p st) (null vnames)) nil)
+    ((and (equal rt-name "rt_b_vecx_append") (fx= (xa-list-len vnames) 2))
+     (let* ((va (nth 0 vnames))
+            (vb (nth 1 vnames))
+            (sa (xa-vlin-sv-get-vs va st))
+            (sb (xa-vlin-sv-get-vs vb st)))
+       (if (and (pairp sa) (pairp sb) (fx= (car sa) (car sb))
+                (fx<= (fx+ (cdr sa) (cdr sb)) 12))
+         (let* ((sub (car sa)) (m (cdr sa)) (n (cdr sb)) (out (fx+ m n)))
+           (if (fx= sub 104)
+             (xa-vlin-sv-emit-boxed-segs out (list (list va 0 m) (list vb 0 n)) nil st)
+             (let ((stride (xa-vlin-sv-subtag-stride sub)))
+               (xa-vlin-sv-emit-packed-segs sub out
+                 (list (list va 11 (fx* m stride)) (list vb 11 (fx* n stride))) st))))
+         nil)))
+    ((and (equal rt-name "rt_b_vecx_sub") (fx= (xa-list-len vnames) 3))
+     (let ((sv (xa-vlin-sv-get-vs (nth 0 vnames) st)))
+       (if (pairp sv)
+         (xa-vlin-sv-try-slice (nth 0 vnames) (car sv) (cdr sv)
+           (xa-vlin-sv-get-ci (nth 1 vnames) st) (xa-vlin-sv-get-ci (nth 2 vnames) st) st)
+         nil)))
+    ((and (equal rt-name "rt_b_vecx_take") (fx= (xa-list-len vnames) 2))
+     (let ((sv (xa-vlin-sv-get-vs (nth 0 vnames) st)))
+       (if (pairp sv)
+         (xa-vlin-sv-try-slice (nth 0 vnames) (car sv) (cdr sv) 0 (xa-vlin-sv-get-ci (nth 1 vnames) st) st)
+         nil)))
+    ((and (equal rt-name "rt_b_vecx_drop") (fx= (xa-list-len vnames) 2))
+     (let ((sv (xa-vlin-sv-get-vs (nth 0 vnames) st)))
+       (if (pairp sv)
+         (xa-vlin-sv-try-slice (nth 0 vnames) (car sv) (cdr sv) (xa-vlin-sv-get-ci (nth 1 vnames) st) (cdr sv) st)
+         nil)))
+    ((and (equal rt-name "rt_b_vecx_tail") (fx= (xa-list-len vnames) 1))
+     (let ((sv (xa-vlin-sv-get-vs (nth 0 vnames) st)))
+       (if (pairp sv)
+         (xa-vlin-sv-try-slice (nth 0 vnames) (car sv) (cdr sv) 1 (cdr sv) st)
+         nil)))
+    (t nil)))
 
 ;; Builds a closed-world frame `'vop` for constant-length vector append/slice builtins, or nil for other builtins.
 (def xa-vlin-sv-cw-frame (bn args argc)
@@ -359213,7 +359213,7 @@ NG U2 ^ !NG0 xA8w
 
 ;; Fused parallel front half for a parallel-size stage 1 (see the section comment); raises on any error, which
 ;; xa-acr-front answers by replaying the canonical front half.
-(def- xa-acr-fr-fast (cmod0 top-fn fn-lbl-map0 preempt-p jit-msg)
+(def xa-acr-fr-fast (cmod0 top-fn fn-lbl-map0 preempt-p jit-msg)
   (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
     (if (xa-air-err-p sr)
       (error (cdr sr))
@@ -359254,7 +359254,7 @@ NG U2 ^ !NG0 xA8w
 ;; Canonical front half from a prepared module: the stock stage-1 body after frontend preparation (parallel
 ;; 8-chunk or sequential lowering exactly as xa-air-m4b-stage1-user), the JIT-host rejection with jit-msg, and
 ;; xa-acr-audit-and-rewrite-mod. Returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
-(def- xa-acr-fr-seq (cmod0 top-fn fn-lbl-map0 par-p preempt-p jit-msg)
+(def xa-acr-fr-seq (cmod0 top-fn fn-lbl-map0 par-p preempt-p jit-msg)
   (let* ((res-pr
            (if par-p
              (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))

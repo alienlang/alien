@@ -4885,7 +4885,6 @@ func xaAirOptLDpAllEntryOrBeP(ps any, fromB any, tid any, idom any) any {
 }
 
 // True when `from-b -> tid` is the unique non-backedge entry into natural loop header `tid`.
-// local
 func xaAirOptLDpLoopEntryP(fromB any, tid any, predsM any, idom any) any {
 	ps := alGet(predsM, tid)
 	return alAnd(

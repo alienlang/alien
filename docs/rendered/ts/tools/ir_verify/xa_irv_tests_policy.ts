@@ -3826,6 +3826,96 @@ function xavPolPosS1Cases(): readonly unknown[] {
       ])
     ],
     [
+      "s1-pos-guarded-framed-nhr-calls-guarded-framed-nhr",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1p4b",
+          0n,
+          112n,
+          null,
+          [
+            [0n, "xfn_s1p4b"],
+            [70n, 11n, 504n],
+            [22n, 4n, 11n],
+            [5n, "be", "rt_sb_stack_err"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 1515870752n],
+            [12n, 4n, 24n],
+            [3n, 5n, -16n, 12n],
+            [4n, 12n, 40n],
+            [9n, "xfn_s1p4b_sub"],
+            [23n, 0n, 12n],
+            [2n, 12n, 5n, -16n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [
+          "xfn_s1p4b_sub",
+          0n,
+          112n,
+          null,
+          [
+            [0n, "xfn_s1p4b_sub"],
+            [70n, 11n, 504n],
+            [22n, 4n, 11n],
+            [5n, "be", "rt_sb_stack_err"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 1515870755n],
+            [12n, 4n, 24n],
+            [3n, 5n, -16n, 12n],
+            [3n, 5n, -24n, 13n],
+            [4n, 12n, 1n],
+            [4n, 13n, 2n],
+            [1n, 0n, 12n],
+            [23n, 0n, 13n],
+            [2n, 12n, 5n, -16n],
+            [2n, 13n, 5n, -24n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ]
+      ])
+    ],
+    [
+      "s1-pos-guarded-framed-nhr-setcc-zext",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1p4c",
+          0n,
+          112n,
+          null,
+          [
+            [0n, "xfn_s1p4c"],
+            [70n, 11n, 504n],
+            [22n, 4n, 11n],
+            [5n, "be", "rt_sb_stack_err"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 1515870755n],
+            [12n, 4n, 24n],
+            [3n, 5n, -16n, 12n],
+            [3n, 5n, -24n, 13n],
+            [28n, 7n, 7n],
+            [140n, "e", 13n],
+            [141n, 13n],
+            [1n, 0n, 13n],
+            [2n, 12n, 5n, -16n],
+            [2n, 13n, 5n, -24n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ]
+      ])
+    ],
+    [
       "s1-pos-ipra-clean-preserves-r8-load",
       true,
       xavPolFnsDump([
@@ -4104,6 +4194,75 @@ function xavPolNegS1NhrCases(): readonly unknown[] {
       true,
       xavPolDump("xfn_s1n25", 0n, [[0n, "xfn_s1n25"], [18n, 12n], [1n, 0n, 12n], [19n, 12n], [21n]]),
       "R4 violation: read of unsaved/uninitialized heap reg r12"
+    ],
+    [
+      "s1-neg-nhr-setcc-leak-upper-r13",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n25b",
+          0n,
+          112n,
+          null,
+          [
+            [0n, "xfn_s1n25b"],
+            [70n, 11n, 504n],
+            [22n, 4n, 11n],
+            [5n, "be", "rt_sb_stack_err"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 1515870755n],
+            [12n, 4n, 24n],
+            [3n, 5n, -16n, 12n],
+            [3n, 5n, -24n, 13n],
+            [28n, 7n, 7n],
+            [140n, "e", 13n],
+            [1n, 0n, 13n],
+            [2n, 12n, 5n, -16n],
+            [2n, 13n, 5n, -24n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ]
+      ]),
+      "R4 violation: read of unsaved/uninitialized heap reg r13"
+    ],
+    [
+      "s1-neg-nhr-setcc-cross-label-zext",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_s1n25c",
+          0n,
+          112n,
+          null,
+          [
+            [0n, "xfn_s1n25c"],
+            [70n, 11n, 504n],
+            [22n, 4n, 11n],
+            [5n, "be", "rt_sb_stack_err"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 1515870755n],
+            [12n, 4n, 24n],
+            [3n, 5n, -16n, 12n],
+            [3n, 5n, -24n, 13n],
+            [28n, 7n, 7n],
+            [5n, "e", 90n],
+            [140n, "e", 13n],
+            [0n, 90n],
+            [141n, 13n],
+            [1n, 0n, 13n],
+            [2n, 12n, 5n, -16n],
+            [2n, 13n, 5n, -24n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ]
+      ]),
+      "R4 violation: read of unsaved/uninitialized heap reg r13"
     ],
     [
       "s1-neg-nhr-branch-skipped-restore",

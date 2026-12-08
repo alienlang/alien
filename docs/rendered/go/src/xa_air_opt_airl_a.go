@@ -1229,7 +1229,6 @@ func xaAirOptLSrOverflow(insts []any, i int64, n int64, valtbl any, blocks any, 
 
 // Intra-block AIR-L strength reduction and simplification: constant folding, algebraic identities, tag0/fit61
 // tracking, val.bits/fix.word and sar/shl round-trips, add/sub reassociation, f64 box forwarding, and div/rem lowering.
-// local
 func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag0M any, ci64M any, cb1M any, notB1M any, defM any, subst any, ext any, tmpId any, acc any, chg any) any {
 	if (i >= n) {
 		return []any{

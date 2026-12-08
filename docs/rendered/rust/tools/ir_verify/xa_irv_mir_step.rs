@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 76 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 77 fns, 0 structs | 4 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -585,7 +585,51 @@ fn xav_amir_step_regs_err(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, l2b: XaiS
 /// in its own save instruction (framed `[rbp-k]` store or compact `push`) or after it has been both saved and
 /// written (`dirty == 1`), blocking dead-block push/pop and unsaved/pre-init `r12`/`r13` observation.
 // local
-fn xav_amir_nhr_read_err(ins: Vec<Val>, st: XaiAmirSt, fn_name: String, idx: i64, meta_ngc: Val, rt_tbls: Vec<Val>, rmask: i64, is_uncounted_cs_save: bool) -> String {
+fn xav_amir_nhr_read_ok_p(ins: Vec<Val>, prev_ins: Val, op: i64, r: i64, framed: bool, rbp_saved: bool, meta_ngc: i64, flags: i64, fpm: XaiFpMap, soffs: Val, is_uncounted_cs_save: bool) -> bool {
+    al_or(
+        (if al_truthy(&(is_uncounted_cs_save)) { (xav_i3(ins) == r) } else { None }),
+        || al_or(
+            if (op == 18) {
+                if (xav_i1(ins) == r) {
+                    xav_amir_compact_push_cs_p(r, framed, rbp_saved, meta_ngc, flags, fpm, soffs, true)
+                } else {
+                    None
+                }
+            } else {
+                None
+            },
+            || al_or(
+                if (op == 140) {
+                    (if (xav_i2(ins) == r) { xav_amir_nhr_saved_p(fpm, r) } else { None })
+                } else {
+                    None
+                },
+                || al_or(
+                    if al_truthy(&(xav_amir_setcc_zext_p(ins, prev_ins))) {
+                        (if (xav_i1(ins) == r) { xav_amir_nhr_saved_p(fpm, r) } else { None })
+                    } else {
+                        None
+                    },
+                    || if al_truthy(&(xav_amir_nhr_saved_p(fpm, r))) {
+                        if al_truthy(&(xav_amir_nhr_reg_dirty_p(fpm, r))) {
+                            (!(al_truthy(&(xav_amir_nhr_reg_partial_p(fpm, r)))))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                )
+            )
+        )
+    )
+}
+
+/// Path-sensitive read guard for `r12`/`r13` inside `mir-nhr` functions: reading `r12` or `r13` is allowed ONLY
+/// in its own save instruction, a saved `setcc` (`op 140`, writes bits 0..7 from flags) or its immediately following
+/// same-block `movzx-rb` (`op 141`), or after it has been both saved and fully 64-bit written (`dirty == 1, partial == 0`).
+// local
+fn xav_amir_nhr_read_err(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, fn_name: String, idx: i64, meta_ngc: Val, rt_tbls: Vec<Val>, rmask: i64, is_uncounted_cs_save: bool) -> String {
     if ((rmask & 12288) == 0) {
         ""
     } else {
@@ -601,27 +645,11 @@ fn xav_amir_nhr_read_err(ins: Vec<Val>, st: XaiAmirSt, fn_name: String, idx: i64
             let soffs = al_at(st, 7);
             let bad12 = (
                 (!((rmask & 4096) == 0)) &&
-                (
-                    (!(al_truthy(&(is_uncounted_cs_save)) && (xav_i3(ins) == 12))) &&
-                    (
-                        (!((op == 18) &&
-                            (xav_i1(ins) == 12) &&
-                            al_truthy(&(xav_amir_compact_push_cs_p(12, framed, rbp_saved, meta_ngc, flags, fpm, soffs, true))))) &&
-                        (!(al_truthy(&(xav_amir_nhr_saved_p(fpm, 12))) && al_truthy(&(xav_amir_nhr_reg_dirty_p(fpm, 12)))))
-                    )
-                )
+                (!(al_truthy(&(xav_amir_nhr_read_ok_p(ins, prev_ins, op, 12, framed, rbp_saved, meta_ngc, flags, fpm, soffs, is_uncounted_cs_save)))))
             );
             let bad13 = (
                 (!((rmask & 8192) == 0)) &&
-                (
-                    (!(al_truthy(&(is_uncounted_cs_save)) && (xav_i3(ins) == 13))) &&
-                    (
-                        (!((op == 18) &&
-                            (xav_i1(ins) == 13) &&
-                            al_truthy(&(xav_amir_compact_push_cs_p(13, framed, rbp_saved, meta_ngc, flags, fpm, soffs, true))))) &&
-                        (!(al_truthy(&(xav_amir_nhr_saved_p(fpm, 13))) && al_truthy(&(xav_amir_nhr_reg_dirty_p(fpm, 13)))))
-                    )
-                )
+                (!(al_truthy(&(xav_amir_nhr_read_ok_p(ins, prev_ins, op, 13, framed, rbp_saved, meta_ngc, flags, fpm, soffs, is_uncounted_cs_save)))))
             );
             if al_truthy(&(bad12)) {
                 concat(fn_name, "@", idx.to_string(), ": R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function")
@@ -669,7 +697,7 @@ fn xav_amir_step_regs(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64,
         xav_amir_step_regs_err(ins, prev_ins, st, l2b, mkind, base, disp, width, be)
     };
     let nhr_rerr = if (rerr == "") {
-        xav_amir_nhr_read_err(ins, st, fn_name, idx, meta_ngc, rt_tbls, rmask, is_uncounted_cs_save)
+        xav_amir_nhr_read_err(ins, prev_ins, st, fn_name, idx, meta_ngc, rt_tbls, rmask, is_uncounted_cs_save)
     } else {
         ""
     };
@@ -806,13 +834,21 @@ fn xav_amir_nhr_step_cs(nhr_cs0: i64, op: i64, ins: Vec<Val>, is_uncounted_cs_sa
     } else {
         None
     };
-    let c2 = (if al_truthy(&(r12_pop)) { (c1 & (5 ^ -1)) } else { (if al_truthy(&(r12_rm)) { (c1 & (4 ^ -1)) } else { (if (al_truthy(&(w12)) && (!((c1 & 1) == 0))) { (c1 | 4) } else { c1 }) }) });
+    let c2 = (if al_truthy(&(r12_pop)) { (c1 & (21 ^ -1)) } else { (if al_truthy(&(r12_rm)) { (c1 & (20 ^ -1)) } else { (if (al_truthy(&(w12)) && (!((c1 & 1) == 0))) { if ((op == 140) && (((c1 & 4) == 0) || (!((c1 & 16) == 0)))) {
+        (c1 | 20)
+    } else {
+        ((c1 | 4) & (16 ^ -1))
+    } } else { c1 }) }) });
     if al_truthy(&(r13_pop)) {
-        (c2 & (10 ^ -1))
+        (c2 & (42 ^ -1))
     } else if al_truthy(&(r13_rm)) {
-        (c2 & (8 ^ -1))
+        (c2 & (40 ^ -1))
     } else if (al_truthy(&(w13)) && (!((c2 & 2) == 0))) {
-        (c2 | 8)
+        if ((op == 140) && (((c2 & 8) == 0) || (!((c2 & 32) == 0)))) {
+            (c2 | 40)
+        } else {
+            ((c2 | 8) & (32 ^ -1))
+        }
     } else {
         c2
     }

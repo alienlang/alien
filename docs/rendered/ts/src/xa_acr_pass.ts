@@ -2007,8 +2007,7 @@ function xaAcrFrFold(rm: unknown, i: unknown, n: unknown, accRev: unknown, nFns:
  * Fused parallel front half for a parallel-size stage 1 (see the section comment); raises on any error, which
  * xa-acr-front answers by replaying the canonical front half.
  */
-// local
-function xaAcrFrFast(cmod0: unknown, topFn: unknown, fnLblMap0: unknown, preemptP: unknown, jitMsg: unknown): unknown {
+export function xaAcrFrFast(cmod0: unknown, topFn: unknown, fnLblMap0: unknown, preemptP: unknown, jitMsg: unknown): unknown {
   const sr = xaAirLScanCmod(cmod0, topFn, null);
   if (al_truthy(xaAirErrP(sr))) {
     throw new Error(tail(sr));
@@ -2070,8 +2069,7 @@ function xaAcrFrFast(cmod0: unknown, topFn: unknown, fnLblMap0: unknown, preempt
  * 8-chunk or sequential lowering exactly as xa-air-m4b-stage1-user), the JIT-host rejection with jit-msg, and
  * xa-acr-audit-and-rewrite-mod. Returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
  */
-// local
-function xaAcrFrSeq(cmod0: unknown, topFn: unknown, fnLblMap0: unknown, parP: unknown, preemptP: unknown, jitMsg: unknown): unknown {
+export function xaAcrFrSeq(cmod0: unknown, topFn: unknown, fnLblMap0: unknown, parP: unknown, preemptP: unknown, jitMsg: unknown): unknown {
   const resPr = (
     al_truthy(parP)
       ? (() => {

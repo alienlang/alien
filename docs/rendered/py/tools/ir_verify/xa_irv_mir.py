@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1585,6 +1585,14 @@ def xav_amir_nhr_reg_dirty_p(fpm: XaiFpMap, r: int) -> bool:
         al_bool((not al_num_eq((al_map_get_or(fpm, 39, 0) & (4 if al_num_eq(r, 12) else 8)), 0)))
     )
 
+# True when `r` (`12` or `13`) only received a partial 8-bit `setcc` write before full initialization (bits 8..63
+# may still hold the caller's raw nursery heap pointer; cleared by full 64-bit write, `(141 r)` zext, or restore).
+def xav_amir_nhr_reg_partial_p(fpm: XaiFpMap, r: int) -> bool:
+    return (
+        al_bool((al_len(fpm) > 0)) and
+        al_bool((not al_num_eq((al_map_get_or(fpm, 39, 0) & (16 if al_num_eq(r, 12) else 32)), 0)))
+    )
+
 # True when `fpm` declares an `r12` or `r13` no-heap-regs save slot (`fpm` key 38) that has not yet been saved.
 def xav_amir_nhr_unsaved_decl_p(fpm: XaiFpMap) -> bool:
     return (
@@ -1834,15 +1842,112 @@ def xav_amir_jtbl_meta_local_p(jtbls, tlbl, l2b) -> bool:
 # position `push rbp; mov rbp, rsp; push-i imm` (never mid-stream). Back-edges to leading entry labels with a live
 # frame are rejected by `xav-amir-st-merge` and `xav-amir-step-push-pop`. Returns `0` when absent or non-canonical.
 # local
+def xav_amir_ins2_p(ins, op: int, a1) -> bool:
+    return (
+        pairp(ins) and
+        (
+            al_bool(al_num_eq(head(ins), op)) and
+            (pairp(tail(ins)) and (al_equal(nth(1, ins), a1) and al_bool((tail(tail(ins)) is None))))
+        )
+    )
+
+# Exact 3-element instruction predicate `(op a1 a2)` for canonical prologue guard matching.
+# local
+def xav_amir_ins3_p(ins, op: int, a1, a2) -> bool:
+    return (
+        pairp(ins) and
+        (
+            al_bool(al_num_eq(head(ins), op)) and
+            (
+                pairp(tail(ins)) and
+                (
+                    pairp(tail(tail(ins))) and
+                    (
+                        al_equal(nth(1, ins), a1) and
+                        (al_equal(nth(2, ins), a2) and al_bool((tail(tail(tail(ins))) is None)))
+                    )
+                )
+            )
+        )
+    )
+
+# Drop leading `(0 lbl)` entry labels before inspecting the canonical entry guard and frame header.
+# local
+def xav_amir_nhr_skip_lbls(insts: list[Any]) -> list[Any]:
+    if (pairp(insts) and pairp(head(insts)) and al_num_eq(head(head(insts)), 0)):
+        return xav_amir_nhr_skip_lbls(tail(insts))
+    else:
+        return insts
+
+# Skip at most one canonical `xa-be-x64-emit-stack-guard` sequence (fast <=4 KiB, large i32, or huge) at entry.
+# local
+def xav_amir_nhr_skip_stack_guard(insts: list[Any]) -> list[Any]:
+    n = xav_list_len(insts)
+    if ((n >= 3) and
+        al_truthy(xav_amir_ins3_p(nth(0, insts), 70, 11, 504)) and
+        al_truthy(xav_amir_ins3_p(nth(1, insts), 22, 4, 11)) and
+        al_truthy(xav_amir_ins3_p(nth(2, insts), 5, "be", "rt_sb_stack_err"))):
+        return tail(tail(tail(insts)))
+    elif ((n >= 8) and
+        al_truthy(xav_amir_ins3_p(nth(0, insts), 70, 11, 504)) and
+        al_truthy(xav_amir_ins3_p(nth(1, insts), 28, 11, 11)) and
+        pairp(nth(2, insts)) and
+        al_num_eq(head(nth(2, insts)), 5) and
+        pairp(tail(nth(2, insts))) and
+        pairp(tail(tail(nth(2, insts)))) and
+        al_equal(nth(1, nth(2, insts)), "e") and
+        stringp(nth(2, nth(2, insts))) and
+        (tail(tail(tail(nth(2, insts)))) is None) and
+        pairp(nth(3, insts)) and
+        al_num_eq(head(nth(3, insts)), 11) and
+        pairp(tail(nth(3, insts))) and
+        pairp(tail(tail(nth(3, insts)))) and
+        al_equal(nth(1, nth(3, insts)), 11) and
+        al_truthy(fixnump(nth(2, nth(3, insts)))) and
+        (nth(2, nth(3, insts)) > 4096) and
+        (tail(tail(tail(nth(3, insts)))) is None) and
+        al_truthy(xav_amir_ins3_p(nth(4, insts), 5, "b", "rt_sb_stack_err")) and
+        al_truthy(xav_amir_ins3_p(nth(5, insts), 22, 4, 11)) and
+        al_truthy(xav_amir_ins3_p(nth(6, insts), 5, "be", "rt_sb_stack_err")) and
+        al_truthy(xav_amir_ins2_p(nth(7, insts), 0, nth(2, nth(2, insts))))):
+        return tail(tail(tail(tail(tail(tail(tail(tail(insts))))))))
+    elif ((n >= 5) and
+        al_truthy(xav_amir_ins3_p(nth(0, insts), 70, 11, 504)) and
+        al_truthy(xav_amir_ins3_p(nth(1, insts), 28, 11, 11)) and
+        pairp(nth(2, insts)) and
+        al_num_eq(head(nth(2, insts)), 5) and
+        pairp(tail(nth(2, insts))) and
+        pairp(tail(tail(nth(2, insts)))) and
+        al_equal(nth(1, nth(2, insts)), "e") and
+        stringp(nth(2, nth(2, insts))) and
+        (tail(tail(tail(nth(2, insts)))) is None) and
+        al_truthy(xav_amir_ins2_p(nth(3, insts), 7, "rt_sb_stack_err")) and
+        al_truthy(xav_amir_ins2_p(nth(4, insts), 0, nth(2, nth(2, insts))))):
+        return tail(tail(tail(tail(tail(insts)))))
+    else:
+        return insts
+
+# Skip at most one canonical `xa-be-x64-emit-sb-fuel` entry fuel tick sequence before `push rbp`.
+# local
+def xav_amir_nhr_skip_sb_fuel(insts: list[Any]) -> list[Any]:
+    if ((xav_list_len(insts) >= 4) and
+        al_truthy(xav_amir_ins3_p(nth(0, insts), 70, 11, 328)) and
+        al_truthy(xav_amir_ins3_p(nth(1, insts), 12, 11, 1)) and
+        al_truthy(xav_amir_ins3_p(nth(2, insts), 71, 328, 11)) and
+        al_truthy(xav_amir_ins3_p(nth(3, insts), 5, "l", "rt_sandbox_fuel_err"))):
+        return tail(tail(tail(tail(insts))))
+    else:
+        return insts
+
+# Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, optional
+# canonical entry stack/fuel guard, then `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
+# local
 def xav_amir_nhr_pro_hdr(insts: list[Any]) -> int:
-    if (not pairp(insts)):
-        return 0
-    elif (pairp(head(insts)) and al_num_eq(head(head(insts)), 0)):
-        return xav_amir_nhr_pro_hdr(tail(insts))
-    elif (pairp(tail(insts)) and pairp(tail(tail(insts)))):
-        i0 = head(insts)
-        i1 = head(tail(insts))
-        i2 = head(tail(tail(insts)))
+    body = xav_amir_nhr_skip_sb_fuel(xav_amir_nhr_skip_stack_guard(xav_amir_nhr_skip_lbls(insts)))
+    if (pairp(body) and pairp(tail(body)) and pairp(tail(tail(body)))):
+        i0 = head(body)
+        i1 = head(tail(body))
+        i2 = head(tail(tail(body)))
         if (pairp(i0) and
             al_num_eq(head(i0), 18) and
             pairp(tail(i0)) and
