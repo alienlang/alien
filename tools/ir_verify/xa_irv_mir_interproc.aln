@@ -1477,21 +1477,23 @@
 ;; AArch64 argument registers x0..x7 a direct call to `tgt` may read: the arguments of a runtime routine (its SysV
 ;; mask, xav-amir-rt-use-mask, mapped to x0..x5; a rax or r11 operand stands for all eight), else all eight.
 (def- xav-env-a-use-mask (tgt) -> i64
-  (if (not (and (stringp tgt) (string-eq-at tgt 0 "rt_")))
-    255
-    (let ((m (xav-amir-rt-use-mask tgt)))
-      (if (not (fx= (fxand m 2049) 0))
-        255
-        (fxor (fxor (if (fx= (fxand m 128) 0) 0 1) (if (fx= (fxand m 64) 0) 0 2))
-              (fxor (fxor (if (fx= (fxand m 4) 0) 0 4) (if (fx= (fxand m 2) 0) 0 8))
-                    (fxor (if (fx= (fxand m 256) 0) 0 16) (if (fx= (fxand m 512) 0) 0 32))))))))
+  (cond
+    ((not (and (stringp tgt) (string-eq-at tgt 0 "rt_"))) 255)
+    ((equal tgt "rt_tail_guard_chk") 1)
+    (t
+     (let ((m (xav-amir-rt-use-mask tgt)))
+       (if (not (fx= (fxand m 2049) 0))
+         255
+         (fxor (fxor (if (fx= (fxand m 128) 0) 0 1) (if (fx= (fxand m 64) 0) 0 2))
+               (fxor (fxor (if (fx= (fxand m 4) 0) 0 4) (if (fx= (fxand m 2) 0) 0 8))
+                     (fxor (if (fx= (fxand m 256) 0) 0 16) (if (fx= (fxand m 512) 0) 0 32)))))))))
 
 ;; Argument registers x0..x(K-1) of the closure call through `r` (code word phase `code`) before `imap[i + 1]`, the
 ;; analog of xav-amir-clo-arity-mask: `r` last written by the code-word load `ldur-x r c 4`, then `c` (followed through
 ;; `mov-rr` copies) past the arity guard `ldur-x t c 12; cmp-i t K; bcond ne` (K 0..8) or the zero-arity guard
 ;; `ldur-x t c 12; cbnz t` proves K arguments; a label, call, other write or the scan limit `rem` first leaves all
 ;; eight (255).
-(def- xav-env-a-clo-use ((imap vec) (i i64) (rem i64) (r i64) (code bool)) -> i64
+(def xav-env-a-clo-use ((imap vec) (i i64) (rem i64) (r i64) (code bool)) -> i64
   (if (or (fx< i 0) (fx< rem 0))
     255
     (let* ((ins (at imap i))
@@ -1616,7 +1618,7 @@
 ;; The value the last same-block write of GPR `r` before `imap[i]` gave it (scanning back at most `rem` instructions,
 ;; following `mov-rr` copies): the label of an `adr-lbl` (`want-lbl`) or the constant of a `movz`, else nil (a label,
 ;; branch, call, any other write or the limit first).
-(def- xav-a64-blk-reg-src ((imap vec) (i i64) (r i64) (rem i64) (want-lbl bool))
+(def xav-a64-blk-reg-src ((imap vec) (i i64) (r i64) (rem i64) (want-lbl bool))
   (if (or (fx< i 0) (fx< rem 0))
     nil
     (let* ((ins (at imap i))
@@ -1647,10 +1649,41 @@
       (fxor (xav-a64-gpr-val-read-mask ins)
             (fxor (if (and (fx>= base 0) (fx< base 31)) (xav-bit base) 0) (if (and (fx>= di 0) (fx< di 31)) (xav-bit di) 0))))))
 
+;; True when `imap[i..i+13)` (inside `[i, e)`) is the exact AArch64 `h.catch-ret` save/restore bracket around
+;; `rt_arena_unwind_to` (`stp-pre` x0..x7 + x9/x30, `ldr-x 0 9 8; mov-rr 1 9; bl rt_arena_unwind_to`, `ldp-post` back),
+;; which preserves `x0..x7` identically without consuming dead argument lanes.
+(def- xav-a64-arena-uw-bracket-p ((imap vec) (i i64) (e i64)) -> bool
+  (and (fx<= (fx+ i 13) e)
+       (equal (at imap i) '(stp-pre 0 1 31 -2))
+       (equal (at imap (fx+ i 1)) '(stp-pre 2 3 31 -2))
+       (equal (at imap (fx+ i 2)) '(stp-pre 4 5 31 -2))
+       (equal (at imap (fx+ i 3)) '(stp-pre 6 7 31 -2))
+       (equal (at imap (fx+ i 4)) '(stp-pre 9 30 31 -2))
+       (equal (at imap (fx+ i 5)) '(ldr-x 0 9 8))
+       (equal (at imap (fx+ i 6)) '(mov-rr 1 9))
+       (equal (at imap (fx+ i 7)) '(bl "rt_arena_unwind_to"))
+       (equal (at imap (fx+ i 8)) '(ldp-post 9 30 31 2))
+       (equal (at imap (fx+ i 9)) '(ldp-post 6 7 31 2))
+       (equal (at imap (fx+ i 10)) '(ldp-post 4 5 31 2))
+       (equal (at imap (fx+ i 11)) '(ldp-post 2 3 31 2))
+       (equal (at imap (fx+ i 12)) '(ldp-post 0 1 31 2))))
+
+;; True when `imap[s..i)` contains a multi-value count store `[x28 + 216]` (whose delivered lanes `x1..x(K-1)` were
+;; already recorded by `xav-a64-arg-xfer-use`).
+(def- xav-a64-blk-has-mv-cnt-store-p ((imap vec) (s i64) (i i64)) -> bool
+  (if (fx>= s i)
+    nil
+    (let ((ins (at imap s)))
+      (if (and (pairp ins) (or (eq (car ins) 'str-x) (eq (car ins) 'stur-x))
+               (equal (xav-i2 ins) 28) (equal (xav-i3 ins) 216))
+        t
+        (xav-a64-blk-has-mv-cnt-store-p imap (fx+ s 1) i)))))
+
 ;; Argument registers (x0..x7 mask) the transfer `ins` = `imap[i]` of the block starting at `s` passes beyond its value
 ;; operands to a non-user target: a runtime routine's arguments (rt_tail_guard: the arity guard of the code word in
-;; x10), a closure call or tail its guarded arity (a verified jump-table `br` none), `ret` x0, a multi-value count
-;; store [x28 + 216] of an adjacent `movz` count K x1..x(K-1) (else x1..x7); 0 for anything else.
+;; x10), a closure call or tail its guarded arity (a verified jump-table `br` none; an inline catch unwind tail `x0`
+;; once `[x28 + 216]` was stored in the block, else all eight), `ret` x0, a multi-value count store [x28 + 216] of an
+;; adjacent `movz` count K x1..x(K-1) (else x1..x7); 0 for anything else.
 (def- xav-a64-arg-xfer-use ((imap vec) (s i64) (i i64) (ins list) (op any) (tgt any) (rt bool)) -> i64
   (cond
     ((and rt (equal tgt "rt_tail_guard")) (xav-env-a-clo-use imap (fx- i 1) 32 10 t))
@@ -1658,36 +1691,43 @@
     ((eq op 'blr) (if (fixnump (xav-i1 ins)) (xav-env-a-clo-use imap (fx- i 1) 32 (xav-i1 ins) t) 255))
     ((eq op 'br)
      (bind (jt _l _r) (xav-a64-match-jtbl-br imap s i (xav-i1 ins))
-       (cond (jt 0) ((fixnump (xav-i1 ins)) (xav-env-a-clo-use imap (fx- i 1) 32 (xav-i1 ins) t)) (t 255))))
+       (cond
+         (jt 0)
+         ((fx> (xav-a64-catch-unwind-len imap s (fx+ i 1)) 0)
+          (if (xav-a64-blk-has-mv-cnt-store-p imap s i) 1 255))
+         ((fixnump (xav-i1 ins)) (xav-env-a-clo-use imap (fx- i 1) 32 (xav-i1 ins) t))
+         (t 255))))
     ((eq op 'ret) 1)
     ((and (or (eq op 'str-x) (eq op 'stur-x)) (equal (xav-i2 ins) 28) (equal (xav-i3 ins) 216))
-     (let ((pv (if (fx> i 0) (at imap (fx- i 1)) nil)))
-       (if (and (pairp pv) (eq (car pv) 'movz) (equal (xav-i1 pv) (xav-i1 ins)) (equal (xav-i3 pv) 0) (fixnump (xav-i2 pv))
-                (fx>= (xav-i2 pv) 1) (fx<= (xav-i2 pv) 8))
-         (fx- (xav-bit (xav-i2 pv)) 2)
+     (let ((k (if (fx> i 0) (xav-a64-blk-reg-src imap (fx- i 1) (xav-i1 ins) 64 nil) nil)))
+       (if (and (fixnump k) (fx>= k 1) (fx<= k 8))
+         (fx- (xav-bit k) 2)
          254)))
     (t 0)))
 
 ;; Argument summary of AArch64 block `imap[i..e)` (start `s`): (values use def callees), `use` the x0..x7 it reads before
 ;; writing them, `def` those it writes (a call all eight) and `callees` its `(user-target . available-mask)` calls and
-;; tail transfers (an `rt_tail_guard` to a same-block `adr-lbl x10` of a user function counts as one).
+;; tail transfers (an `rt_tail_guard` to a same-block `adr-lbl x10` of a user function counts as one; a verified
+;; `rt_arena_unwind_to` save/restore bracket is a transparent identity on `x0..x7`).
 (def- xav-a64-arg-blk ((imap vec) (s i64) (i i64) (e i64) (l2b xai-str-int-map) (use i64) (def i64) (cs list))
   -> (values i64 i64 list)
   (if (fx>= i e)
     (values use def cs)
     (let* ((ins (at imap i))
-           (op (car ins))
-           (avail (fxand 255 (fxxor def -1)))
-           (tgt (case op ((b bl) (xav-i1 ins)) ((bcond cbz cbnz) (xav-i2 ins)) ((tbz tbnz) (xav-i3 ins)) (else nil)))
-           (far (and (stringp tgt) (not (has l2b (xav-lbl-key tgt)))))
-           (rt (and far (string-eq-at tgt 0 "rt_")))
-           (tg (if (and rt (equal tgt "rt_tail_guard")) (xav-a64-blk-reg-src imap (fx- i 1) 10 256 t) nil))
-           (tgu (and (stringp tg) (not (string-eq-at tg 0 "rt_"))))
-           (xu (if tgu 0 (xav-a64-arg-xfer-use imap s i ins op tgt rt)))
-           (u1 (fxor use (fxand (fxor (fxand (xav-a64-arg-read-mask ins) 255) xu) avail))))
-      (xav-a64-arg-blk imap s (fx+ i 1) e l2b u1
-        (if (or (eq op 'bl) (eq op 'blr)) (fxor def 255) (fxor def (fxand (xav-a64-gpr-write-mask ins) 255)))
-        (cond (tgu (cons (cons tg avail) cs)) ((and far (not rt)) (cons (cons tgt avail) cs)) (t cs))))))
+           (op (car ins)))
+      (if (and (eq op 'stp-pre) (xav-a64-arena-uw-bracket-p imap i e))
+        (xav-a64-arg-blk imap s (fx+ i 13) e l2b use def cs)
+        (let* ((avail (fxand 255 (fxxor def -1)))
+               (tgt (case op ((b bl) (xav-i1 ins)) ((bcond cbz cbnz) (xav-i2 ins)) ((tbz tbnz) (xav-i3 ins)) (else nil)))
+               (far (and (stringp tgt) (not (has l2b (xav-lbl-key tgt)))))
+               (rt (and far (string-eq-at tgt 0 "rt_")))
+               (tg (if (and rt (equal tgt "rt_tail_guard")) (xav-a64-blk-reg-src imap (fx- i 1) 10 256 t) nil))
+               (tgu (and (stringp tg) (not (string-eq-at tg 0 "rt_"))))
+               (xu (if tgu 0 (xav-a64-arg-xfer-use imap s i ins op tgt rt)))
+               (u1 (fxor use (fxand (fxor (fxand (xav-a64-arg-read-mask ins) 255) xu) avail))))
+          (xav-a64-arg-blk imap s (fx+ i 1) e l2b u1
+            (if (or (eq op 'bl) (eq op 'blr)) (fxor def 255) (fxor def (fxand (xav-a64-gpr-write-mask ins) 255)))
+            (cond (tgu (cons (cons tg avail) cs)) ((and far (not rt)) (cons (cons tgt avail) cs)) (t cs))))))))
 
 ;; Block summaries `(vec use def succs callees)` of liveness CFG `cfg` (xav-a64-x9-cfg) from block `b` up, consed onto
 ;; `acc` in reverse block order.
@@ -1805,14 +1845,45 @@
 
 ;; Environment roots `roots` (xav-a64-env-roots) plus every function of `cfgs` whose rt_alloc_clo under-declares the
 ;; arity or the captured slots of its closure body (xav-a64-alloc-first-err), mapped to the diagnostic suffix; reported
-;; like a root once the function's own body verifies (xav-a64-verify-fns-loop). The argument masks are computed only
-;; for a dump with an rt_alloc_clo site.
-(def xav-a64-alloc-roots ((cfgs list) (env xai-str-set) (ext xai-str-int-map) (strict-p bool) roots) -> map
+;; like a root once the function's own body verifies (xav-a64-verify-fns-loop). Reuses precomputed argument masks `am`
+;; when non-nil, else computes them only for a dump with an rt_alloc_clo site.
+(def xav-a64-alloc-roots-with-am ((cfgs list) (env xai-str-set) (ext xai-str-int-map) (am any) (strict-p bool) roots) -> map
   (if (not (xav-list-fold (lambda ((acc bool) c) -> bool
                             (or acc (and (pairp (cdr c)) (xav-list-fold (lambda ((a bool) x) -> bool (or a (fixnump x))) nil (nth 8 (cdr c))))))
              nil cfgs))
     roots
-    (xav-a64-alloc-roots-loop cfgs env ext (xav-a64-arg-masks cfgs) strict-p roots)))
+    (xav-a64-alloc-roots-loop cfgs env ext (if (null am) (xav-a64-arg-masks cfgs) am) strict-p roots)))
+
+;; Compatibility wrapper for `xav-a64-alloc-roots-with-am` computing argument masks lazily only when `rt_alloc_clo` is present.
+(def xav-a64-alloc-roots ((cfgs list) (env xai-str-set) (ext xai-str-int-map) (strict-p bool) roots) -> map
+  (xav-a64-alloc-roots-with-am cfgs env ext nil strict-p roots))
+
+;; Compute `(values roots am)` where `am` is the dump's entry argument-mask map when `rt_alloc_clo` is present, else nil.
+(def xav-a64-alloc-roots-am ((cfgs list) (env xai-str-set) (ext xai-str-int-map) (strict-p bool) roots) -> (values map any)
+  (if (not (xav-list-fold (lambda ((acc bool) c) -> bool
+                            (or acc (and (pairp (cdr c)) (xav-list-fold (lambda ((a bool) x) -> bool (or a (fixnump x))) nil (nth 8 (cdr c))))))
+             nil cfgs))
+    (values roots nil)
+    (let ((am (xav-a64-arg-masks cfgs)))
+      (values (xav-a64-alloc-roots-loop cfgs env ext am strict-p roots) am))))
+
+;; Collect the `(name . cfg)` subgraph of `cfgm` reachable from worklist `wl` via each CFG's `tgts` (slot 6).
+(def- xav-a64-reach-cfgs ((wl list) (cfgm map) (seen xai-str-set) (acc list)) -> list
+  (if (null wl)
+    acc
+    (let ((nm (car wl)))
+      (if (or (not (stringp nm)) (has seen nm) (not (has cfgm nm)))
+        (xav-a64-reach-cfgs (cdr wl) cfgm seen acc)
+        (let ((cfg (get cfgm nm)))
+          (if (not (pairp cfg))
+            (xav-a64-reach-cfgs (cdr wl) cfgm (put seen nm t) acc)
+            (xav-a64-reach-cfgs (append (nth 6 cfg) (cdr wl)) cfgm (put seen nm t) (cons (cons nm cfg) acc))))))))
+
+;; Exact entry `x0..x7` live-in bitmask of `tgt` on demand over the reachable subgraph of `cfgm` (255 if absent).
+(def xav-a64-arg-mask-for ((tgt str) (cfgm map)) -> i64
+  (if (not (has cfgm tgt))
+    255
+    (get-or (xav-a64-arg-masks (xav-a64-reach-cfgs (list tgt) cfgm (map) nil)) tgt 255)))
 
 ;; True when function label `lbl` must name a function of the dump itself: a lifted lambda (`xfn_lam_*`, private to
 ;; its unit behind any object prefix) or an unprefixed `xfn_*` function; only another unit's exports may be missing.
