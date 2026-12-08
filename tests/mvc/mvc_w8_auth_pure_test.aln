@@ -317,6 +317,8 @@
     (chk "lp8 clamps oversized inputs cleanly without mod-256 wraparound"
          (let ((over (fill 65 260)) (p8 (ac/lp8 (fill 65 260))))
            (and (fx= (len p8) 256) (fx= (byte p8 0) 255) (not (fx= (ac/auth-chal-pk ks over "s") (ac/auth-chal-pk ks "" (cat (sub over 0 4) "s")))))))
+    (chk "lp-read refuses negative offsets cleanly without trapping"
+         (and (null (ac/lp-read (ac/lp16 "abc") -2)) (null (ac/lp-read "xy" -1))))
     (chk "rv is positive" (and (fx>= (ac/auth-rv-from-bytes (fill 255 7)) 1) (fx= (ac/auth-rv-from-bytes (fill 0 7)) 1) (fx= (ac/auth-rv-from-bytes "") 0)))
     (chk "shards 1..16" (and (fx= (ac/auth-shard 16) 1) (fx= (ac/auth-shard 15) 16)))
     (chk "challenge digest" (ac/auth-chal-hash-ok-p "c" (ac/auth-chal-hash "c")))
@@ -497,8 +499,14 @@
     (chk "non-authoritative issuer never links" (match (ao/oidc-link-decision 'login nil 0 nil t t t) ((ao/LnCreate) t) (_ nil)))
     (chk "host outside the allowlist never links" (match (ao/oidc-link-decision 'login nil 0 t t nil t) ((ao/LnCreate) t) (_ nil)))
     (chk "authoritative verified email in an allowlisted tenant" (match (ao/oidc-link-decision 'login nil 0 t t t t) ((ao/LnTryEmail) t) (_ nil)))
+    (chk "login intent on an authenticated session is refused (409)"
+         (and (match (ao/oidc-link-decision 'login 5 7 nil nil nil t) ((ao/LnRefuse 409) t) (_ nil))
+              (match (ao/oidc-link-decision 'login nil 7 t t t t) ((ao/LnRefuse 409) t) (_ nil))))
     (chk "tenant hosts" (and (equal (ao/oidc-host-tenant (list (cons "a.example" "t1")) "a.example") "t1") (null (ao/oidc-host-tenant (list (cons "a.example" "t1")) "b.example"))))
-    (chk "JWKS kid lookup" (and (ao/oidc-jwks-has-kid "{\"keys\":[{\"kid\":\"k1\"},{\"kid\":\"k2\"}]}" "k2") (not (ao/oidc-jwks-has-kid "{\"keys\":[]}" "k1"))))
+    (chk "JWKS kid lookup"
+         (and (ao/oidc-jwks-has-kid "{\"keys\":[{\"kid\":\"k1\"},{\"kid\":\"k2\"}]}" "k2")
+              (not (ao/oidc-jwks-has-kid "{\"keys\":[]}" "k1"))
+              (not (ao/oidc-jwks-has-kid "{\"keys\":[{\"kty\":\"OKP\"}]}" ""))))
     (chk "token kid" (equal (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"k9\"}") ".e30.sig")) "k9"))
     (let* ((pol (whc/make-ssrfpolicy nil (list 443) nil 0 nil))
            (cli (must "oidc client" (oidc/oidc-client-cfg-build "cid" "https://app.example/auth/oidc/idp/callback" nil)))
