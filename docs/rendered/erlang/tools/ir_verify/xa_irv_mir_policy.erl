@@ -1973,7 +1973,7 @@ xav_amir_rt_arity(Tgt) ->
 % local
 % -spec xav_amir_check_ind_tgt(integer(), xai_fp_map(), integer(), string(), integer()) -> string().
 xav_amir_check_ind_tgt(Treg, Fpm, Dm, FnName, Idx) ->
-    case ((al_len(Fpm) =:= 0) andalso (Dm =:= 0)) of
+    case (al_truthy(xav_fpm_bare_p(Fpm)) andalso (Dm =:= 0)) of
         true -> "";
         false -> case maps:is_key(al_wrap((Treg + 16)), Fpm) of
             true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden indirect transfer to thread-context pointer in " ++ xav_reg_name(Treg));
@@ -2140,7 +2140,7 @@ xav_amir_vec_scratch_err(St, Sz, Tgt, FnName, Idx) ->
 xav_amir_call_prov_err(Op, Tgt, St, RtTbls, FnName, Idx) ->
     Fpm = al_at(St, 10),
     Dm = xav_cd_dead(al_at(St, 13)),
-    Clean = ((al_len(Fpm) =:= 0) andalso (Dm =:= 0)),
+    Clean = case al_truthy(xav_fpm_bare_p(Fpm)) of true -> (Dm =:= 0); false -> nil end,
     case ((Op =:= 59) orelse (Op =:= 60)) of
         true -> case al_truthy(Clean) of
             true -> "";
@@ -2255,7 +2255,7 @@ xav_amir_ret_prov_err(St, FnName, Idx) ->
     Fpm = al_at(St, 10),
     Cd = al_at(St, 13),
     Dm = xav_cd_dead(Cd),
-    case ((al_len(Fpm) =:= 0) andalso (Cd =:= 0)) of
+    case (al_truthy(xav_fpm_bare_p(Fpm)) andalso (Cd =:= 0)) of
         true -> "";
         false ->
             Mvraw = xav_cd_mv(Cd),

@@ -84,28 +84,6 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
-func alLen(v any) int64 {
-	switch x := v.(type) {
-	case string:
-		return int64(len(x))
-	case []any:
-		return int64(len(x))
-	case []float64:
-		return int64(len(x))
-	case []int64:
-		return int64(len(x))
-	case []float32:
-		return int64(len(x))
-	case []int32:
-		return int64(len(x))
-	case []uint8:
-		return int64(len(x))
-	case map[any]any:
-		return int64(len(x))
-	default:
-		return 0
-	}
-}
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
@@ -184,7 +162,7 @@ func xavCdClrPtr60(cd any, mask any) any {
 // (`fpm` key 39 bit 0) and r13(8192) when not saved (`fpm` key 39 bit 1). Saving r12/r13 seeds their bit into `cd.adr`
 // so they stay tracked as addresses until overwritten with a non-address, and monotone joins preserve one-arm paths.
 func xavAmirFixedAdrMask(fpm XaiFpMap) int64 {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return 12336
 	} else {
 		nhr := alMapGetOr(fpm, 39, 0)
@@ -197,7 +175,7 @@ func xavAmirFixedAdrMask(fpm XaiFpMap) int64 {
 // local
 func xavAmirAdrRegP(r int64, amask int64, aux int64, fpm XaiFpMap, cd int64) bool {
 	b := xavBitm(r)
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return (!(((12336 | (amask | ((alShr(aux, 32) & 65535) | xavCdAdr(cd)))) & b) == 0))
 	} else {
 		return ((!(((xavAmirFixedAdrMask(fpm) | (amask | ((alShr(aux, 32) & 65535) | xavCdAdr(cd)))) & b) == 0)) ||
@@ -225,7 +203,7 @@ func xavAmirAdrAnyP(mask int64, amask int64, aux int64, fpm XaiFpMap, cd int64, 
 	if (mask == 0) {
 		return nil
 	} else {
-		emptyP := (alLen(fpm) == 0)
+		emptyP := xavFpmBareP(fpm)
 		fastMask := (func() any { if alTruthy(emptyP) { return 12336 }; return xavAmirFixedAdrMask(fpm) }() | (amask | ((alShr(aux, 32) & 65535) | (xavCdAdr(cd) | func() any { if alTruthy(emptyP) { return 0 }; return (alMapGetOr(fpm, 36, 0) | alMapGetOr(fpm, 37, 0)) }()))))
 		if (!((mask & fastMask) == 0)) {
 			return true
@@ -365,7 +343,7 @@ func xavAmirAdrCdLoad(ins []any, op int64, st XaiAmirSt, cd int64, wmask int64) 
 				return 8
 			}
 		}()
-		if ((alLen(fpm) > 0) && alTruthy(xavAmirTcbAnyWordP(xavI2(ins), xavI3(ins), w, fpm))) {
+		if ((!alTruthy(xavFpmBareP(fpm))) && alTruthy(xavAmirTcbAnyWordP(xavI2(ins), xavI3(ins), w, fpm))) {
 			return ((cd & (clr ^ -1)) | alWrap(alShl((wmask & 65487), 21)))
 		} else if ((cd & clr) == 0) {
 			return cd
@@ -481,7 +459,7 @@ func xavAmirAdrCdRmw(ins []any, op int64, st XaiAmirSt, cd int64, wmask int64) i
 					)
 				},
 			)
-		} else if (alTruthy(xavCdK59P(cd)) && (alLen(fpm) > 0)) {
+		} else if (alTruthy(xavCdK59P(cd)) && (!alTruthy(xavFpmBareP(fpm)))) {
 			return xavAmirTcbAnyWordP(base, off, 8, fpm)
 		} else {
 			return nil
@@ -492,7 +470,7 @@ func xavAmirAdrCdRmw(ins []any, op int64, st XaiAmirSt, cd int64, wmask int64) i
 	setP60 := func() any { if ((op == 74) && (!((xavCdPtr60(cd) & 1) == 0))) { return alWrap(alShl(1, 37)) }; return 0 }()
 	setK59 := func() any {
 		if ((!alTruthy(xavCdK59P(cd))) &&
-			(alLen(fpm) > 0) &&
+			(!alTruthy(xavFpmBareP(fpm))) &&
 			alTruthy(xavAmirTcbAnyWordP(base, off, 8, fpm)) &&
 			alTruthy(xavAmirAdrTaintSrcP(src, rsp, framed, amask, aux, nfx, fpm, cd))) {
 			return 36028797018963968
@@ -655,7 +633,7 @@ func xavAmirAdrCdXmmLd(ins []any, op int64, st XaiAmirSt, cd int64) int64 {
 	}()
 	if (alTruthy(xavAmirAdrXmmLdBeP(be, xavI3(ins), w, framed, rslots)) ||
 		(alTruthy(xavCdK59P(cd)) &&
-			(alLen(fpm) > 0) &&
+			(!alTruthy(xavFpmBareP(fpm))) &&
 			alTruthy(xavAmirTcbAnyWordP(xavI2(ins), xavI3(ins), w, fpm)))) {
 		return (cd | 9007199254740992)
 	} else {
@@ -702,7 +680,7 @@ func xavAmirAdrCdStep(ins []any, prevIns any, st XaiAmirSt, cd int64, rw int64, 
 		return cd
 	case 3, 39, 136, 144:
 		fpm := alAt(st, 10)
-		if ((alLen(fpm) == 0) || alTruthy(xavCdK59P(cd))) {
+		if (alTruthy(xavFpmBareP(fpm)) || alTruthy(xavCdK59P(cd))) {
 			return cd
 		} else if (alTruthy(xavAmirTcbAnyWordP(
 				xavI1(ins),
@@ -880,7 +858,7 @@ func xavAmirAdrCdStep(ins []any, prevIns any, st XaiAmirSt, cd int64, rw int64, 
 		fpm := alAt(st, 10)
 		if (alTruthy(xavCdK57P(cd)) &&
 			(!alTruthy(xavCdK59P(cd))) &&
-			(alLen(fpm) > 0) &&
+			(!alTruthy(xavFpmBareP(fpm))) &&
 			alTruthy(xavAmirTcbAnyWordP(xavI1(ins), xavI2(ins), 1, fpm))) {
 			return (cd | 36028797018963968)
 		} else {

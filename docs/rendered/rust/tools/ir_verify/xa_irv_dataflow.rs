@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 112 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -39,7 +39,7 @@ pub fn xav_fp_base_ea(base: i64, rsp: i64, framed: bool, fpm: XaiFpMap) -> Val {
 /// 16-bit mask of the GPRs holding a frame address: rsp and rbp (this frame's or, unframed, the caller's) always, plus
 /// every register `fpm` tracks as rbp/rsp-derived (keys 0..15; keys 16..31 carry catch-record provenance instead).
 pub fn xav_fp_mask(fpm: XaiFpMap) -> i64 {
-    if (fpm.len() == 0) {
+    if al_truthy(&(xav_fpm_bare_p(fpm))) {
         48
     } else {
         xav_fp_mask_loop(fpm, 0, 48)
@@ -57,7 +57,7 @@ pub fn xav_fp_mask_loop(fpm: XaiFpMap, r: i64, acc: i64) -> i64 {
 
 /// Delete a single register `r`'s frame (`r`) and TC (`r+16`) provenance from `fpm` in O(1) without looping.
 pub fn xav_fpm_del_reg(fpm: XaiFpMap, r: i64) -> XaiFpMap {
-    if (fpm.len() == 0) {
+    if al_truthy(&(xav_fpm_bare_p(fpm))) {
         fpm
     } else {
         let f1 = (if fpm.contains_key(r) { map_del(fpm, r) } else { fpm });
@@ -86,7 +86,7 @@ pub fn xav_fpm_del_mask_loop(fpm: XaiFpMap, mask: i64, r: i64) -> XaiFpMap {
 /// Clear every GPR in bitmask `mask` (bits 0..15) from the rbp/rsp-derived pointer map `fpm`. When bit 16 (`65536`) is
 /// set (vector scratch helpers that return their `rdi` buffer pointer in `rax`), copy `fpm[7]` onto `fpm[0]`.
 pub fn xav_fpm_del_mask(fpm: XaiFpMap, mask: i64) -> XaiFpMap {
-    if ((mask == 0) || (fpm.len() == 0)) {
+    if ((mask == 0) || al_truthy(&(xav_fpm_bare_p(fpm)))) {
         fpm
     } else {
         let ret_rdi_fp = (!((mask & 65536) == 0));
@@ -117,7 +117,7 @@ pub fn xav_fpm_taint_mask(fpm: XaiFpMap, mask: i64, r: i64) -> XaiFpMap {
 /// offset, or nil. Kinds: 'tcb (the TC base, gs:[0]), 'ctop (the innermost catch record, gs:[208]), 'cslot (the free
 /// record slot h.catch.enter fills: gs:[208] + 32 or gs:[0] + 8704) and 'cprev (the previous record, `[ctop+0]`).
 pub fn xav_fpm_tc_prov(fpm: XaiFpMap, r: i64) -> Val {
-    if (fpm.len() == 0) {
+    if al_truthy(&(xav_fpm_bare_p(fpm))) {
         None
     } else {
         al_map_get_or(fpm, al_wrap((r + 16)), None)
@@ -128,7 +128,7 @@ pub fn xav_fpm_tc_prov(fpm: XaiFpMap, r: i64) -> Val {
 /// offset pointers included). Only an exact 'cslot base may receive rbp and rsp (xav-amir-escape-allowed-p), and only an
 /// exact 'cslot or 'cprev value may become gs:[208] (xav-amir-implicit-mem-err).
 pub fn xav_fpm_tc_kind(fpm: XaiFpMap, r: i64) -> Val {
-    if (fpm.len() == 0) {
+    if al_truthy(&(xav_fpm_bare_p(fpm))) {
         None
     } else {
         let p = al_map_get_or(fpm, al_wrap((r + 16)), None);
@@ -215,7 +215,7 @@ pub fn xav_tc_join(a: Val, b: Val) -> Val {
 
 /// True when some GPR of bitmask `mask`, from `r` up, carries TC provenance (keys 16..31 of `fpm`).
 pub fn xav_tc_any_p(fpm: XaiFpMap, mask: i64, r: i64) -> bool {
-    if ((r >= 16) || ((mask >> (r & 63)) == 0) || (fpm.len() == 0)) {
+    if ((r >= 16) || ((mask >> (r & 63)) == 0) || al_truthy(&(xav_fpm_bare_p(fpm)))) {
         None
     } else if ((!((mask & xav_bit(r)) == 0)) && fpm.contains_key(al_wrap((r + 16)))) {
         true
@@ -616,7 +616,7 @@ pub fn xav_step_fpm(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap, rmask:
 /// still holding a pointer relative to the old chain top ('ctop, 'cslot or 'cprev, any offset) becomes a TC pointer of
 /// unknown offset, so no stale record pointer proves the chain empty, fills a record or becomes gs:[208] again.
 pub fn xav_fpm_catch_changed(fpm: XaiFpMap) -> XaiFpMap {
-    if (fpm.len() == 0) {
+    if al_truthy(&(xav_fpm_bare_p(fpm))) {
         fpm
     } else {
         xav_fpm_catch_changed_loop(xav_fpm_drop_catch_facts(fpm), 0)
@@ -637,6 +637,143 @@ pub fn xav_fpm_catch_changed_loop(fpm: XaiFpMap, r: i64) -> XaiFpMap {
     }
 }
 
+/// Allocated but unwritten stack bytes of a function (fpm key 40, xav-amir-us-step): an ascending list of disjoint,
+/// non-adjacent entry_rsp-relative byte ranges `(lo . hi)`, nil when empty, so equal sets are `equal` lists.
+pub fn xav_fpm_us(fpm: XaiFpMap) -> Val {
+    if (fpm.len() == 0) {
+        None
+    } else {
+        al_map_get_or(fpm, 40, None)
+    }
+}
+
+/// `fpm` with its uninitialized stack byte set (key 40) replaced by `u`; the key is absent when `u` is empty.
+pub fn xav_fpm_us_put(fpm: XaiFpMap, u: Val) -> XaiFpMap {
+    if (!u.is_none()) {
+        map_put(fpm, 40, u)
+    } else if fpm.contains_key(40) {
+        map_del(fpm, 40)
+    } else {
+        fpm
+    }
+}
+
+/// True when `fpm` holds at most the unwritten stack byte set (key 40), which no provenance, label, catch or
+/// no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact for it.
+pub fn xav_fpm_bare_p(fpm: XaiFpMap) -> bool {
+    let n = fpm.len();
+    ((n == 0) || ((n == 1) && fpm.contains_key(40)))
+}
+
+/// The reversed range list `acc` prepended onto `tail`.
+// local
+fn xav_us_revapp(acc: Val, tail_2: Val) -> Val {
+    if acc.is_none() {
+        tail_2
+    } else {
+        xav_us_revapp(tail(acc), cons(head(acc), tail_2))
+    }
+}
+
+/// Byte range set `u` with `[a, b)` added, overlapping and adjacent ranges coalesced; `acc` holds the kept ranges
+/// below `a`, reversed.
+pub fn xav_us_add(u: Val, a: i64, b: i64, acc: Val) -> Val {
+    if (a >= b) {
+        xav_us_revapp(acc, u)
+    } else if u.is_none() {
+        xav_us_revapp(acc, vec![cons(a, b)])
+    } else if (tail(head(u)) < a) {
+        xav_us_add(tail(u), a, b, cons(head(u), acc))
+    } else if (b < head(head(u))) {
+        xav_us_revapp(acc, cons(cons(a, b), u))
+    } else {
+        xav_us_add(tail(u), (if (head(head(u)) < a) { head(head(u)) } else { a }), (if (tail(head(u)) > b) { tail(head(u)) } else { b }), acc)
+    }
+}
+
+/// Byte range set `u` with `[a, b)` removed; `acc` holds the kept ranges below `a`, reversed.
+pub fn xav_us_sub(u: Val, a: i64, b: i64, acc: Val) -> Val {
+    if (u.is_none() || (a >= b)) {
+        xav_us_revapp(acc, u)
+    } else if (tail(head(u)) <= a) {
+        xav_us_sub(tail(u), a, b, cons(head(u), acc))
+    } else if (b <= head(head(u))) {
+        xav_us_revapp(acc, u)
+    } else {
+        let lo = head(head(u));
+        let hi = tail(head(u));
+        let acc1 = (if (lo < a) { cons(cons(lo, a), acc) } else { acc });
+        if (b < hi) {
+            xav_us_revapp(acc1, cons(cons(b, hi), tail(u)))
+        } else {
+            xav_us_sub(tail(u), a, b, acc1)
+        }
+    }
+}
+
+/// Byte range set `u` without `[a, b)`, `u` itself (no allocation) when the two do not meet.
+pub fn xav_us_cut(u: Val, a: i64, b: i64) -> Val {
+    if al_truthy(&(xav_us_hit_p(u, a, b))) {
+        xav_us_sub(u, a, b, None)
+    } else {
+        u
+    }
+}
+
+/// True when byte range set `u` meets the non-empty byte range `[a, b)`.
+pub fn xav_us_hit_p(u: Val, a: i64, b: i64) -> bool {
+    (xav_us_first_hit(u, a, b) >= 0)
+}
+
+/// Offset from `a` of the first byte of `[a, b)` in byte range set `u`, or -1 when none is.
+pub fn xav_us_first_hit(u: Val, a: i64, b: i64) -> i64 {
+    if (u.is_none() || (a >= b) || (b <= head(head(u)))) {
+        -1
+    } else if (a < tail(head(u))) {
+        if (head(head(u)) > a) {
+            al_wrap((head(head(u)) - a))
+        } else {
+            0
+        }
+    } else {
+        xav_us_first_hit(tail(u), a, b)
+    }
+}
+
+/// Byte range set `u` without its bytes below `r`: the bytes an rsp increase to `r` frees.
+pub fn xav_us_drop_below(u: Val, r: i64) -> Val {
+    if u.is_none() {
+        None
+    } else if (tail(head(u)) <= r) {
+        xav_us_drop_below(tail(u), r)
+    } else if (head(head(u)) < r) {
+        cons(cons(r, tail(head(u))), tail(u))
+    } else {
+        u
+    }
+}
+
+/// Union of byte range sets `u` and `v`, the CFG join of fpm key 40: a byte left unwritten on some path stays so.
+pub fn xav_us_union(u: Val, v: Val) -> Val {
+    if v.is_none() {
+        u
+    } else if (u.is_none() || (u == v)) {
+        v
+    } else {
+        xav_us_union_loop(u, v)
+    }
+}
+
+/// Loop of xav-us-union adding the ranges of `v` one by one.
+// local
+fn xav_us_union_loop(u: Val, v: Val) -> Val {
+    if v.is_none() {
+        u
+    } else {
+        xav_us_union_loop(xav_us_add(u, head(head(v)), tail(head(v)), None), tail(v))
+    }
+}
+
 /// Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
 // local
 fn xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap {
@@ -654,7 +791,14 @@ fn xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap {
             } else {
                 map_put(a, k, m)
             }
-        } } else { (if (b.contains_key(k) && (va == b.get(k))) { a } else { (if (k >= 32) { map_del(a, k) } else { (if al_eq(va, sym("raw")) { a } else { map_put(a, k, sym("raw")) }) }) }) });
+        } } else { (if (k == 40) { {
+            let m = xav_us_union(va, al_map_get_or(b, k, None));
+            if (m == va) {
+                a
+            } else {
+                map_put(a, k, m)
+            }
+        } } else { (if (b.contains_key(k) && (va == b.get(k))) { a } else { (if (k >= 32) { map_del(a, k) } else { (if al_eq(va, sym("raw")) { a } else { map_put(a, k, sym("raw")) }) }) }) }) });
         xav_fpm_merge_left(tail(ks), a1, b)
     }
 }
@@ -676,7 +820,7 @@ fn xav_fpm_merge_right(ks: XaiIntList, orig_a: XaiFpMap, b: XaiFpMap, acc: XaiFp
                 } else {
                     map_put(acc, k, vb)
                 }
-            } } else { (if (k >= 32) { acc } else { map_put(acc, k, sym("raw")) }) });
+            } } else { (if (k == 40) { map_put(acc, k, b.get(k)) } else { (if (k >= 32) { acc } else { map_put(acc, k, sym("raw")) }) }) });
             xav_fpm_merge_right(tail(ks), orig_a, b, acc1)
         }
     }

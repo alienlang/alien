@@ -2092,7 +2092,7 @@ func xavAmirRtArity(tgt string) int64 {
 // (local code labels in `treg` are already rejected by xav-amir-step-call / xav-amir-step-ctl).
 // local
 func xavAmirCheckIndTgt(treg int64, fpm XaiFpMap, dm int64, fnName string, idx int64) string {
-	if ((alLen(fpm) == 0) && (dm == 0)) {
+	if (alTruthy(xavFpmBareP(fpm)) && (dm == 0)) {
 		return ""
 	} else if alHas(fpm, alWrap((treg + 16))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden indirect transfer to thread-context pointer in ", xavRegName(treg))
@@ -2239,7 +2239,7 @@ func xavAmirVecScratchErr(st XaiAmirSt, sz int64, tgt string, fnName string, idx
 func xavAmirCallProvErr(op int64, tgt any, st XaiAmirSt, rtTbls []any, fnName string, idx int64) string {
 	fpm := alAt(st, 10)
 	dm := xavCdDead(alAt(st, 13))
-	clean := ((alLen(fpm) == 0) && (dm == 0))
+	clean := alAnd(xavFpmBareP(fpm), func() any { return (dm == 0) })
 	if ((op == 59) || (op == 60)) {
 		if alTruthy(clean) {
 			return ""
@@ -2339,7 +2339,7 @@ func xavAmirRetProvErr(st XaiAmirSt, fnName string, idx int64) string {
 	fpm := alAt(st, 10)
 	cd := alAt(st, 13)
 	dm := xavCdDead(cd)
-	if ((alLen(fpm) == 0) && (cd == 0)) {
+	if (alTruthy(xavFpmBareP(fpm)) && (cd == 0)) {
 		return ""
 	} else {
 		mvraw := xavCdMv(cd)
