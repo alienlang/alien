@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 75 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 81 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_run_v1_policy_tests/1]).
 
@@ -7262,6 +7262,487 @@ xav_pol_pos_tsv_all() ->
 xav_pol_neg_tsv_all() ->
     (xav_pol_neg_tsv_cases() ++ (xav_pol_neg_tsv_r2_cases() ++ xav_pol_neg_tsv_r3_cases())).
 
+%% Framed GC-capable fixture of the frame-link cases: `push rbp; mov rbp, rsp; push-i 1; push-i nil` (one counted GC slot,
+%% rsp = -24, `body` from index 5), then a `rt_b_cons` safepoint and the epilogue.
+% local
+% -spec xav_pol_link_gc_dump(string(), list()) -> list().
+xav_pol_link_gc_dump(Fname, Body) ->
+    xav_pol_dump(
+        Fname,
+        1,
+        ([[0, Fname], [18, 5], [1, 5, 4], [20, 1], [20, 7]] ++ (Body ++ [[4, 7, 7], [4, 6, 7], [9, "rt_b_cons"], [1, 4, 5], [19, 5], [21]]))
+    ).
+
+%% Frame-link taint, first half: a load that may read the saved rbp (through rbp, its rsp alias, any width, partial or
+%% misaligned), a SIB frame base or index, or a caller-frame word through XMM is a frame address of unknown offset, so the
+%% store through it into the caller's frame (its return address included) is refused, and its XMM load is refused outright.
+% local
+% -spec xav_pol_neg_link_cases_a() -> list().
+xav_pol_neg_link_cases_a() ->
+    St = "store through frame-derived address of unknown offset",
+    Xm = "saved frame link escapes into an XMM register",
+    [
+        [
+            "link-neg-saved-rbp-store-retaddr",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk01", [[2, 9, 5, 0], [4, 0, 4096], [3, 9, 8, 0]]),
+            ("xfn_lnk01@7: " ++ St)
+        ],
+        [
+            "link-neg-saved-rbp-store-caller-slot",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk02", [[2, 9, 5, 0], [3, 9, -16, 7]]),
+            ("xfn_lnk02@6: " ++ St)
+        ],
+        [
+            "link-neg-saved-rbp-rsp-alias",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk03", [[12, 4, 16], [2, 9, 4, 32], [3, 9, 8, 7], [11, 4, 16]]),
+            ("xfn_lnk03@7: " ++ St)
+        ],
+        [
+            "link-neg-saved-rbp-partial-halves",
+            true,
+            xav_pol_link_gc_dump(
+                "xfn_lnk04",
+                [[135, 9, 5, 0], [135, 10, 5, 4], [34, 10, 32], [25, 10, 9], [3, 10, 8, 7]]
+            ),
+            ("xfn_lnk04@9: " ++ St)
+        ],
+        [
+            "link-neg-saved-rbp-movzx8",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk05", [[38, 9, 5, 0], [3, 9, 8, 7]]),
+            ("xfn_lnk05@6: " ++ St)
+        ],
+        [
+            "link-neg-saved-rbp-movsx16",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk06", [[143, 9, 5, 0], [3, 9, 8, 7]]),
+            ("xfn_lnk06@6: " ++ St)
+        ],
+        [
+            "link-neg-saved-rbp-misaligned",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk07", [[2, 9, 5, -4], [3, 9, 8, 7]]),
+            ("xfn_lnk07@6: " ++ St)
+        ],
+        [
+            "link-neg-sib-frame-base",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk08", [[4, 10, 0], [44, 9, 5, 10], [3, 9, 8, 7]]),
+            ("xfn_lnk08@7: " ++ St)
+        ],
+        [
+            "link-neg-sib-frame-index",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk09", [[14, 11, 5, 0], [4, 10, 0], [44, 9, 10, 11], [3, 9, 8, 7]]),
+            ("xfn_lnk09@8: " ++ St)
+        ],
+        [
+            "link-neg-sib32-frame-base",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk10", [[4, 10, 0], [42, 9, 5, 10], [3, 9, 8, 7]]),
+            ("xfn_lnk10@7: " ++ St)
+        ],
+        [
+            "link-neg-xmm-saved-rbp",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk11", [[95, 0, 5, 0], [80, 9, 0], [3, 9, 8, 7]]),
+            ("xfn_lnk11@5: " ++ Xm)
+        ],
+        [
+            "link-neg-ymm-span-saved-rbp",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk12", [[106, 0, 5, -8]]),
+            ("xfn_lnk12@5: " ++ Xm)
+        ],
+        [
+            "link-neg-xmm16-retaddr-caller-word",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk13", [[97, 0, 5, 8]]),
+            ("xfn_lnk13@5: " ++ Xm)
+        ],
+        [
+            "link-neg-xmm-caller-word",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk14", [[95, 0, 5, 16]]),
+            ("xfn_lnk14@5: " ++ Xm)
+        ]
+    ].
+
+%% Frame-link taint, second half: caller-frame words read by an unframed function (through rsp or the caller's rbp,
+%% directly or through a copy) or deep in the frame, two-hop, copy, lea and cmov chains stay frame addresses of unknown
+%% offset, and the loaded link can be neither stored (xchg), returned, passed, pushed, moved into an XMM register nor used
+%% by rep movs. The unframed cases tail-call rt_b_cons, so none is a no-heap-regs leaf with stack-read rules of its own.
+% local
+% -spec xav_pol_neg_link_cases_b() -> list().
+xav_pol_neg_link_cases_b() ->
+    St = "store through frame-derived address of unknown offset",
+    [
+        [
+            "link-neg-unframed-caller-word",
+            true,
+            xav_pol_dump(
+                "xfn_lnk15",
+                0,
+                [[0, "xfn_lnk15"], [2, 9, 4, 8], [3, 9, 8, 7], [4, 7, 7], [4, 6, 7], [7, "rt_b_cons"]]
+            ),
+            ("xfn_lnk15@2: " ++ St)
+        ],
+        [
+            "link-neg-unframed-caller-rbp",
+            true,
+            xav_pol_dump(
+                "xfn_lnk16",
+                0,
+                [[0, "xfn_lnk16"], [2, 9, 5, 0], [3, 9, 8, 7], [4, 7, 7], [4, 6, 7], [7, "rt_b_cons"]]
+            ),
+            ("xfn_lnk16@2: " ++ St)
+        ],
+        [
+            "link-neg-unframed-rbp-copy",
+            true,
+            xav_pol_dump(
+                "xfn_lnk17",
+                0,
+                [[0, "xfn_lnk17"], [1, 9, 5], [2, 10, 9, 16], [3, 10, 0, 7], [4, 7, 7], [4, 6, 7], [7, "rt_b_cons"]]
+            ),
+            ("xfn_lnk17@3: " ++ St)
+        ],
+        [
+            "link-neg-caller-frame-deep",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk18", [[2, 9, 5, 64], [3, 9, 0, 7]]),
+            ("xfn_lnk18@6: " ++ St)
+        ],
+        [
+            "link-neg-two-hop",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk19", [[2, 9, 5, 0], [2, 10, 9, 0], [3, 10, 8, 7]]),
+            ("xfn_lnk19@7: " ++ St)
+        ],
+        [
+            "link-neg-copy-add",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk20", [[2, 9, 5, 0], [1, 10, 9], [11, 10, 8], [3, 10, 0, 7]]),
+            ("xfn_lnk20@8: " ++ St)
+        ],
+        [
+            "link-neg-lea-copy",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk21", [[14, 11, 5, 8], [2, 9, 11, -8], [3, 9, 8, 7]]),
+            ("xfn_lnk21@7: " ++ St)
+        ],
+        [
+            "link-neg-cmov-join",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk22", [[2, 9, 5, 0], [4, 10, 0], [76, "e", 10, 9], [3, 10, 8, 7]]),
+            ("xfn_lnk22@8: " ++ St)
+        ],
+        [
+            "link-neg-xchg-escape",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk23", [[2, 9, 5, 0], [2, 10, 7, 0], [73, 7, 0, 9]]),
+            "xfn_lnk23@7: frame-derived address escapes through a memory store"
+        ],
+        [
+            "link-neg-return-saved-rbp",
+            true,
+            xav_pol_dump(
+                "xfn_lnk24",
+                1,
+                [
+                    [0, "xfn_lnk24"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [20, 7],
+                    [4, 7, 7],
+                    [4, 6, 7],
+                    [9, "rt_b_cons"],
+                    [2, 0, 5, 0],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "xfn_lnk24@11: frame pointer passed in rax to <return>"
+        ],
+        [
+            "link-neg-arg-saved-rbp",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk25", [[2, 7, 5, 0], [4, 6, 7], [9, "rt_b_cons"]]),
+            "xfn_lnk25@7: frame pointer passed in rdi to rt_b_cons"
+        ],
+        [
+            "link-neg-push-saved-rbp",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk26", [[2, 9, 5, 0], [18, 9], [19, 9]]),
+            "xfn_lnk26@6: frame-derived address escapes through push"
+        ],
+        [
+            "link-neg-movq-saved-rbp",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk27", [[2, 9, 5, 0], [79, 0, 9]]),
+            "xfn_lnk27@6: frame-derived address escapes into an XMM register"
+        ],
+        [
+            "link-neg-rep-movs-saved-rbp",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk28", [[2, 6, 5, 0], [1, 7, 12], [4, 1, 1], [54]]),
+            "xfn_lnk28@8: rep movs through a frame-derived rsi/rdi"
+        ]
+    ].
+
+%% R2-03 fixture of the frame-link companions (the rbx-saving frame of the R2-03 negatives: push-i 2, push rbx, push-i nil,
+%% sub rsp 64; `body` from index 7), then a `rt_b_cons` safepoint (followed by the label 9 for the register-root cases,
+%% `reg-p`) and the epilogue reloading rbx.
+% local
+% -spec xav_pol_link_r2_dump(string(), boolean(), list()) -> list().
+xav_pol_link_r2_dump(Fname, RegP, Body) ->
+    xav_pol_dump(
+        Fname,
+        2,
+        ([[0, Fname], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64]] ++ (Body ++ (case al_truthy(RegP) of
+            true -> [[9, "rt_b_cons"], [0, 9]];
+            false -> [[9, "rt_b_cons"]]
+        end ++ [[2, 3, 5, -16], [1, 4, 5], [19, 5], [21]])))
+    ).
+
+%% R2-03 twins of the 20 address-provenance negatives that the frame-link taint now refuses before their R1 check (the
+%% saved rbp, a caller word, a SIB frame load and any load through a frame address of unknown offset are frame links):
+%% each repeats its laundering route from a raw frame word that is no link (the return address, own frame bytes or the
+%% push-i header), so the R1 slot and register-root rules stay covered.
+% local
+% -spec xav_pol_neg_link_adr_cases() -> list().
+xav_pol_neg_link_adr_cases() ->
+    Sl = "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons",
+    Rg = "R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons",
+    [
+        [
+            "link-adr-hdr-mask-frame-bytes",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac28", nil, [[2, 0, 5, -17], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0]]),
+            ("xfn_lnac28@11: " ++ Sl)
+        ],
+        [
+            "link-adr-untag-frame-bytes",
+            true,
+            xav_pol_link_r2_dump(
+                "xfn_lnac55",
+                nil,
+                [[14, 11, 5, -17], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0]]
+            ),
+            ("xfn_lnac55@12: " ++ Sl)
+        ],
+        [
+            "link-adr-untag-frame-copy",
+            true,
+            xav_pol_link_r2_dump(
+                "xfn_lnac58",
+                nil,
+                [[1, 11, 5], [14, 11, 11, -17], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0]]
+            ),
+            ("xfn_lnac58@13: " ++ Sl)
+        ],
+        [
+            "link-adr-retaddr-header-launder",
+            true,
+            xav_pol_link_r2_dump(
+                "xfn_lnac76",
+                nil,
+                [[2, 11, 5, 8], [14, 11, 11, -1], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0]]
+            ),
+            ("xfn_lnac76@13: " ++ Sl)
+        ],
+        [
+            "link-adr-chain-retaddr",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac105", nil, [[1, 0, 5], [1, 1, 0], [2, 0, 1, 8], [3, 5, -24, 0]]),
+            ("xfn_lnac105@11: " ++ Sl)
+        ],
+        [
+            "link-adr-sib-frame-retaddr-reg",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac81", true, [[4, 1, 1], [44, 0, 5, 1], [1, 3, 0]]),
+            ("xfn_lnac81@10: " ++ Rg)
+        ],
+        [
+            "link-adr-cmov-copy-reg",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac106", true, [[13, 7, 7], [76, "e", 0, 5], [2, 0, 0, 8], [1, 3, 0]]),
+            ("xfn_lnac106@11: " ++ Rg)
+        ],
+        [
+            "link-adr-add-rr-reg",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac107", true, [[1, 0, 5], [23, 0, 7], [2, 0, 0, 0], [1, 3, 0]]),
+            ("xfn_lnac107@11: " ++ Rg)
+        ],
+        [
+            "link-adr-and-raw-reg",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac108", true, [[1, 0, 5], [31, 0, -8], [2, 0, 0, 0], [1, 3, 0]]),
+            ("xfn_lnac108@11: " ++ Rg)
+        ],
+        [
+            "link-adr-lea-sib-reg",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac109", true, [[148, 0, 5, 7, 3, 0], [2, 0, 0, 0], [1, 3, 0]]),
+            ("xfn_lnac109@10: " ++ Rg)
+        ],
+        [
+            "link-adr-sib-fp-idx-reg",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac440", true, [[4, 1, 0], [1, 2, 5], [44, 0, 1, 2], [1, 3, 0]]),
+            ("xfn_lnac440@11: " ++ Rg)
+        ],
+        [
+            "link-adr-unframed-retaddr-launder",
+            true,
+            xav_pol_dump(
+                "xfn_lnac126",
+                2,
+                [
+                    [0, "xfn_lnac126"],
+                    [18, 5],
+                    [2, 10, 4, 8],
+                    [1, 5, 4],
+                    [20, 2],
+                    [18, 3],
+                    [20, 7],
+                    [12, 4, 64],
+                    [3, 5, -24, 10],
+                    [9, "rt_b_cons"],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            ("xfn_lnac126@9: " ++ Sl)
+        ],
+        [
+            "link-adr-unframed-caller-word-reg",
+            true,
+            xav_pol_dump(
+                "xfn_lnac135",
+                2,
+                [
+                    [0, "xfn_lnac135"],
+                    [2, 10, 4, 8],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 2],
+                    [18, 3],
+                    [20, 7],
+                    [12, 4, 64],
+                    [1, 3, 10],
+                    [9, "rt_b_cons"],
+                    [0, 9],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            ("xfn_lnac135@9: " ++ Rg)
+        ],
+        [
+            "link-adr-xmm95-retaddr-andrr",
+            true,
+            xav_pol_link_r2_dump(
+                "xfn_lnac698",
+                true,
+                [[95, 0, 5, 8], [80, 0, 0], [4, 2, -8], [26, 0, 2], [1, 3, 0]]
+            ),
+            ("xfn_lnac698@12: " ++ Rg)
+        ],
+        [
+            "link-adr-xmm97-header-andrr",
+            true,
+            xav_pol_link_r2_dump(
+                "xfn_lnac709",
+                true,
+                [[97, 0, 5, -16], [80, 0, 0], [4, 2, -8], [26, 0, 2], [1, 3, 0]]
+            ),
+            ("xfn_lnac709@12: " ++ Rg)
+        ],
+        [
+            "link-adr-xmm114-retaddr-shl3",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac710", true, [[114, 0, 5, 8], [80, 0, 0], [34, 0, 3], [1, 3, 0]]),
+            ("xfn_lnac710@11: " ++ Rg)
+        ],
+        [
+            "link-adr-cvt92-93-retaddr-andri",
+            true,
+            xav_pol_link_r2_dump(
+                "xfn_lnac715",
+                true,
+                [[2, 0, 5, 8], [92, 1, 0], [93, 0, 1], [31, 0, -8], [1, 3, 0]]
+            ),
+            ("xfn_lnac715@12: " ++ Rg)
+        ],
+        [
+            "link-adr-ymm127-header-span-hi",
+            true,
+            xav_pol_link_r2_dump(
+                "xfn_lnac721",
+                true,
+                [[127, 0, 5, -32], [112, 1, 0, 1], [80, 2, 1], [35, 2, 3], [34, 2, 3], [1, 3, 2]]
+            ),
+            ("xfn_lnac721@13: " ++ Rg)
+        ],
+        [
+            "link-adr-ymm106-header-lane3",
+            true,
+            xav_pol_link_r2_dump(
+                "xfn_lnac722",
+                true,
+                [[106, 0, 5, -32], [112, 1, 0, 1], [153, 1, 1], [80, 2, 1], [35, 2, 3], [34, 2, 3], [1, 3, 2]]
+            ),
+            ("xfn_lnac722@14: " ++ Rg)
+        ]
+    ].
+
+%% Positive twins of the frame-link negatives: the own return address word and push-i header, own slots (GPR and XMM),
+%% heap loads (plain and SIB) and a saved rbp only compared with rbp (no store, pass, return or escape) still verify.
+% local
+% -spec xav_pol_pos_link_cases() -> list().
+xav_pol_pos_link_cases() ->
+    [
+        ["link-pos-own-retaddr-load", true, xav_pol_link_gc_dump("xfn_lnkp1", [[2, 9, 5, 8], [10, 9, 0]])],
+        [
+            "link-pos-own-slot-reload",
+            true,
+            xav_pol_link_gc_dump("xfn_lnkp2", [[3, 5, -16, 7], [2, 9, 5, -16], [1, 7, 9]])
+        ],
+        ["link-pos-heap-load-store", true, xav_pol_link_gc_dump("xfn_lnkp3", [[2, 9, 7, 0], [3, 9, 8, 7]])],
+        [
+            "link-pos-saved-rbp-compare-only",
+            true,
+            xav_pol_link_gc_dump("xfn_lnkp4", [[2, 9, 5, 0], [22, 9, 5], [4, 9, 0]])
+        ],
+        ["link-pos-header-word-load", true, xav_pol_link_gc_dump("xfn_lnkp5", [[2, 9, 5, -8], [10, 9, 0]])],
+        [
+            "link-pos-unframed-retaddr-load",
+            true,
+            xav_pol_dump("xfn_lnkp6", 0, [[0, "xfn_lnkp6"], [2, 9, 4, 0], [10, 9, 0], [4, 0, 7], [21]])
+        ],
+        [
+            "link-pos-sib-heap-load",
+            true,
+            xav_pol_link_gc_dump("xfn_lnkp7", [[4, 10, 2], [44, 9, 7, 10], [1, 7, 9]])
+        ],
+        [
+            "link-pos-xmm-own-slot",
+            true,
+            xav_pol_link_gc_dump("xfn_lnkp8", [[3, 5, -16, 7], [95, 0, 5, -16]])
+        ]
+    ].
+
 %% Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 %% the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 % -spec xav_run_v1_policy_tests(list()) -> any().
@@ -7269,11 +7750,11 @@ xav_run_v1_policy_tests(RtA) ->
     RtB = xav_make_rt_tables_opts(true),
     Poss = xav_pol_acr_pos(
         xav_pol_acr_public(),
-        (xav_pol_pos_cases() ++ (xav_pol_pos_v2_cases() ++ (xav_pol_pos_v3_cases() ++ (xav_pol_pos_arity_cases() ++ (xav_pol_pos_clo_cases() ++ (xav_pol_pos_s1_cases() ++ (xav_pol_pos_jtbl_copy_cases() ++ (xav_pol_pos_isr_cases() ++ ((xav_pol_pos_tsv_all() ++ xav_pol_pos_fp3_cases()) ++ xav_pol_pos_bsx_cases())))))))))
+        (xav_pol_pos_cases() ++ (xav_pol_pos_v2_cases() ++ (xav_pol_pos_v3_cases() ++ (xav_pol_pos_arity_cases() ++ (xav_pol_pos_clo_cases() ++ (xav_pol_pos_s1_cases() ++ (xav_pol_pos_jtbl_copy_cases() ++ (xav_pol_pos_isr_cases() ++ ((xav_pol_pos_tsv_all() ++ xav_pol_pos_fp3_cases()) ++ (xav_pol_pos_bsx_cases() ++ xav_pol_pos_link_cases()))))))))))
     ),
     Negs = xav_pol_acr_neg(
         xav_pol_acr_internal(),
-        (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ (xav_pol_neg_arity_cases() ++ (xav_pol_neg_clo_cases() ++ (xav_pol_neg_s1_frame_cases() ++ (xav_pol_neg_s1_nhr_cases() ++ (xav_pol_neg_s1_ipra_cases() ++ (xav_pol_neg_s1_r2_cases() ++ (xav_pol_neg_isr_cases() ++ ((xav_pol_neg_tsv_all() ++ xav_pol_neg_fp3_cases()) ++ xav_pol_neg_bsx_cases())))))))))))))
+        (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ (xav_pol_neg_arity_cases() ++ (xav_pol_neg_clo_cases() ++ (xav_pol_neg_s1_frame_cases() ++ (xav_pol_neg_s1_nhr_cases() ++ (xav_pol_neg_s1_ipra_cases() ++ (xav_pol_neg_s1_r2_cases() ++ (xav_pol_neg_isr_cases() ++ ((xav_pol_neg_tsv_all() ++ xav_pol_neg_fp3_cases()) ++ (xav_pol_neg_bsx_cases() ++ ((xav_pol_neg_link_cases_a() ++ xav_pol_neg_link_cases_b()) ++ xav_pol_neg_link_adr_cases())))))))))))))))
     ),
     {values, Oku, Erru} = xav_run_rslots_ubnd_unit_tests(RtA),
     case (Oku =:= nil orelse Oku =:= []) of
