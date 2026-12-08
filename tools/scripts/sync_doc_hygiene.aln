@@ -521,10 +521,19 @@
                    e8))
              (e10 (if (sdh-ci-contains line "exp-mobile.md")
                     (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'EXP-MOBILE.md' (use 'TOUCH.md')") e9)
-                    e9)))
-        (if (sdh-has-non-mobile-lib-exp-loop line 0)
-          (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-flattening path 'lib/exp/' (use 'lib/')") e10)
-          e10))))
+                    e9))
+             (e11 (if (sdh-has-non-mobile-lib-exp-loop line 0)
+                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-flattening path 'lib/exp/' (use 'lib/')") e10)
+                    e10))
+             (e12 (if (sdh-ci-contains line "alien-crypto-design.md")
+                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": retired doc 'ALIEN-CRYPTO-DESIGN.md' (use 'CRYPTOGRAPHY.md' or 'CRYPTO-AUDIT-SCOPE.md')") e11)
+                    e11))
+             (e13 (if (sdh-ci-contains line "audit-all-ptx-sass.py")
+                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": retired script 'audit-all-ptx-sass.py' (use 'tools/scripts/audit-all-ptx-sass.aln')") e12)
+                    e12)))
+        (if (sdh-ci-contains line "verify-ptx-repro.py")
+          (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": retired script 'verify-ptx-repro.py' (use 'tools/scripts/verify-ptx-repro.aln')") e13)
+          e13))))
 
   ;; Scans line[i..n) to check whether every byte is a Markdown table separator char (| - : space tab CR) with at least one | and -.
   (def- sdh-md-table-sep-loop ((line str) (i i64) (n i64) (has-pipe bool) (has-dash bool)) -> bool
