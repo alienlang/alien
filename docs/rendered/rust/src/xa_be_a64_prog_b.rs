@@ -1074,7 +1074,10 @@ pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let sb = xa_cmod_sandbox_p(cmod0);
     let bclo_tbl = xa_air_rt_bclo_table();
-    if (verify_ir.is_none() && sb.is_none() && (n_f0 >= 64)) {
+    if (verify_ir.is_none() &&
+        sb.is_none() &&
+        (n_f0 >= 64) &&
+        xa_air_wproof_module_proposals_p(cmod0).is_none()) {
         let sr = xa_air_l_scan_cmod(cmod0, top_fn, None);
         if al_truthy(&(xa_air_err_p(sr))) {
             panic!("{}", tail(sr));

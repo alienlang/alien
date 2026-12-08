@@ -1,7 +1,7 @@
 
 ;; Return the single-line CLI usage string for alien-link.
 (def xal-usage-line () -> str
-  "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--json] | --self-test | --help")
+  "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help")
 
 ;; Check whether the leading CLI argument requests help (--help or -h).
 (def xal-help-arg-p ((cli-args xal-StrList)) -> bool
@@ -44,7 +44,7 @@
                   (workers (at opts 4))
                   (bss-sz (at opts 5))
                   (as-json (at opts 6))
-                  (mode (xal-compiler-build-mode (at opts 9) (at opts 10)))
+                  (mode (xal-compiler-build-mode (at opts 9) (at opts 10) (vec-get-or opts 11 "")))
                   (target (at opts 8)))
              (cond
                ((or (equal man "") (equal out-elf "") (equal comp ""))

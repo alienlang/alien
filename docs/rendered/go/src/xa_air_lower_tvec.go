@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 28 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -926,5 +926,28 @@ func xaAirH2lEmitPackedSet(ek any, args any, knownV any, knownI any, knownX any,
 	}()
 	s10 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(ret)}, src), alTail(ret))
 	return xaAirH2lOpenBlk(alHead(join), []any{[]any{dst, "val", nil}}, nil, s10)
+}
+
+// Drop the entry guards a guard-eliding worker may skip; B calls this where `__air_lam_<name>_f64` is built.
+// The stub drops nothing and returns the function unchanged.
+func xaAirLWorkerDropGuards(fn any) any {
+	return fn
+}
+
+// Module-wide certifier on final AIR-H, run before any chunk split; returns `(fns . data-kinds)`. With no
+// proposals in the module (always, until W13-C) both inputs come back unchanged.
+func xaAirWproofCertifyFns(fns any, dataKinds any) any {
+	return alCons(fns, dataKinds)
+}
+
+// AIR-L revalidation of `wproof` call sites at the end of `xa-air-opt-l-fn`; the stub returns the function.
+func xaAirWproofLCheck(lfn any) any {
+	return lfn
+}
+
+// Sound over-approximation of "this module may carry W13-C proof proposals", which keeps chunk-local workers
+// (that never see a certificate table) off such modules. The stub reports none.
+func xaAirWproofModuleProposalsP(cmod any) any {
+	return nil
 }
 

@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 103 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 111 fns, 0 structs | 13 effectful]
 % effects: sys-exec=4
 -module(alien_mod).
--export([xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union/2, xav_set_eq_p/2, xav_rs_get/2, xav_rs_put/3, xav_rs_del/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/4, xav_rslots_eq_p/2, xav_rslots_merge/2, xav_rs_word_bad_p/5, xav_rs_word_drop_fx/3, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_rt_variadic_name_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_amir_nhr_hdr_meta/1, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_rt_tbl/3, xav_bit/1, xav_norm_callee_fn/1, xav_mv_user_call_p/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_is_term_inst_p/1, xav_index_fn_loop/11, xav_index_fn/1, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7]).
+-export([xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union/2, xav_set_eq_p/2, xav_rs_get/2, xav_rs_put/3, xav_rs_del/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/4, xav_rslots_eq_p/2, xav_rslots_merge/2, xav_rs_word_bad_p/5, xav_rs_word_drop_fx/3, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_rt_variadic_name_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_amir_nhr_hdr_meta/1, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_rt_tbl/3, xav_bit/1, xav_norm_callee_fn/1, xav_mv_user_call_p/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_is_term_inst_p/1, xav_index_fn_loop/11, xav_index_fn/1, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_x64_lower_edges/0, xav_x64_lower_edge_non_edges/0, xav_x64_lower_edge_data_syms/0, xav_x64_lower_edges_err/1, xav_x64_lower_edge_names/2]).
 -export_type([xai_str_list/0, xai_int_list/0, xai_str_set/0, xai_int_set/0, xai_str_int_map/0, xai_blk_meta_map/0, xai_int_int_map/0, xai_int_list_map/0, xai_jtbl_map/0, xai_fp_map/0, xai_dom_map/0, xai_str_str_map/0, xai_str_pair/0, xai_str_pair_list/0, xai_int_pair/0, xai_int_pair_list/0, xai_rslots_map/0, xai_rslots_ov/0, xai_blk_vec/0, xai_inst_map/0, xai_inst_vec/0, xai_amir_st/0, xai_state_map/0, xai_cfg_map/0, xai_sym_cache/0, xai_p1_state/0, xai_p1_state_map/0, xai_rpo_frame/0, xai_edge/0, xai_edge_list/0, xai_pred/1, xai_neg_checker/0, xai_neg_case_list/0]).
 
 %% Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
@@ -2550,6 +2550,179 @@ xav_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName) ->
                 end
             end
         end
+    end.
+
+%% Rows `(KEY PRED (add EDGE ...) (remove EDGE ...))`: KEY an AIR-L op or terminator, or `(fn KIND)` for a
+%% function-level emission owned by no occurrence; PRED names the backend predicate under which the row applies.
+% -spec xav_x64_lower_edges() -> list().
+xav_x64_lower_edges() ->
+    [
+        ["l.sdiv", always, [add, [call, "rt_div_zero"]], [remove]],
+        ["l.udiv", always, [add, [call, "rt_div_zero"]], [remove]],
+        ["l.srem", always, [add, [call, "rt_div_zero"]], [remove]],
+        ["l.urem", always, [add, [call, "rt_div_zero"]], [remove]],
+        ["l.alloc", always, [add, [call, "rt_alloc"]], [remove]],
+        ["l.alloc.fill", always, [add, [call, "rt_alloc"], [call, "rt_rem_slot"]], [remove]],
+        ["l.store.wb", always, [add, [call, "rt_rem_slot"]], [remove]],
+        ["h.clo.new", always, [add, [call, "rt_alloc_clo"], [call, "rt_rem_slot"]], [remove]],
+        ["call.clo", always, [add, [call, "rt_call_clo"]], [remove]],
+        ["h.mv.call", always, [add, [call, "rt_call_clo"]], [remove]],
+        ["h.arena.enter", always, [add, [call, "rt_arena_enter"]], [remove]],
+        ["h.arena.exit", 'one-value', [add, [call, "rt_arena_exit"]], [remove]],
+        ["h.arena.exit", 'multi-value', [add, [call, "rt_arena_exit_mv"]], [remove]],
+        ["h.catch.enter", always, [add, [call, "rt_err_catch_depth"]], [remove]],
+        ["call.rt", 'rt-in-nursery-1x1', [add], [remove, [call, "rt_w1d_in_nursery"]]],
+        ["call.rt", 'rt-vec-writable-1x1', [add], [remove, [call, "rt_w1d_vec_writable"]]],
+        [
+            "br",
+            'fused-writable-probe',
+            [add],
+            [remove, [call, "rt_w1d_in_nursery"], [call, "rt_w1d_vec_writable"]]
+        ],
+        ["tailcall.clo", unguarded, [add, [call, "rt_call_clo"]], [remove]],
+        [
+            "tailcall.clo",
+            guarded,
+            [add, [call, "rt_call_clo"], [tail, "rt_tail_guard"], [call, "rt_tail_guard_chk"]],
+            [remove]
+        ],
+        ["tailcall", 'self-unguarded', [add], [remove, [tail, "F"]]],
+        ["tailcall", guarded, [add, [addr, "F"], [tail, "rt_tail_guard"]], [remove, [tail, "F"]]],
+        ["tailcall.u", 'self-unguarded', [add], [remove, [tail, "F"]]],
+        ["tailcall.u", guarded, [add, [addr, "F"], [tail, "rt_tail_guard"]], [remove, [tail, "F"]]],
+        ["tailcall.rt", 'self-unguarded', [add], [remove, [tail, "F"]]],
+        ["tailcall.rt", guarded, [add, [addr, "F"], [tail, "rt_tail_guard"]], [remove, [tail, "F"]]],
+        ["tailcall.rt", variadic, [add, [call, "F"], [call, "rt_tail_guard_chk"]], [remove, [tail, "F"]]],
+        ["trap", type, [add, [call, "rt_err_type"]], [remove]],
+        ["trap", pair, [add, [call, "rt_err_pair"]], [remove]],
+        ["trap", int, [add, [call, "rt_err_not_num"]], [remove]],
+        ["trap", i64, [add, [call, "rt_err_i64_val"]], [remove]],
+        ["trap", bounds, [add, [call, "rt_prim_oob"]], [remove]],
+        ["trap", arity, [add, [call, "rt_err_arity"]], [remove]],
+        ["trap", overflow, [add, [call, "rt_err_i64raw_ovf"]], [remove]],
+        ["trap", cap, [add, [call, "rt_sb_cap_err"]], [remove]],
+        ["trap", stack, [add, [call, "rt_sb_stack_err"]], [remove]],
+        ["trap", fuel, [add, [call, "rt_sandbox_fuel_err"]], [remove]],
+        ["trap", oom, [add, [call, "rt_gc_oom"]], [remove]],
+        ["trap", user, [add, [call, "rt_b_error"]], [remove]],
+        ["unreachable", always, [add, [call, "rt_err_type"]], [remove]],
+        ["h.catch-ret", 'values-0-1', [add, [tail, "rt_unwind_return"]], [remove]],
+        [
+            "h.catch-ret",
+            'values-n',
+            [add, [cjmp, "rt_unwind_return"], [call, "rt_arena_unwind_to"]],
+            [remove]
+        ],
+        [[fn, prologue], 'stack-guard', [add, [cjmp, "rt_sb_stack_err"]], [remove]],
+        [[fn, prologue], 'frame-above-i32', [add, [tail, "rt_sb_stack_err"]], [remove]],
+        [[fn, prologue], 'sandbox-fuel', [add, [cjmp, "rt_sandbox_fuel_err"]], [remove]],
+        [[fn, 'loop-header'], 'sandbox-fuel-frameless', [add, [cjmp, "rt_sandbox_fuel_err"]], [remove]],
+        [[fn, 'loop-header'], 'sandbox-fuel-framed', [add, [call, "rt_sandbox_fuel_err"]], [remove]]
+    ].
+
+%% Runtime names the x86-64 selectors only compare and never emit as an edge: the syscall name table, the `nogc` /
+%% `nhr` whitelists, the noreturn-label predicate, the stack-guard matcher, name-prefix tests and the JIT-only init.
+% -spec xav_x64_lower_edge_non_edges() -> list().
+xav_x64_lower_edge_non_edges() ->
+    [
+        "rt_sigaction",
+        "rt_err_",
+        "rt_arena_",
+        "rt_fatal_str",
+        "rt_prim_oob_val",
+        "rt_map_get_str_range",
+        "rt_ffi_memset",
+        "rt_equal_bool",
+        "rt_b_recv_stash_put",
+        "rt_b_map_has_sym_raw",
+        "rt_b_map_has_raw",
+        "rt_b_map_has",
+        "rt_b_map_get_sym_raw",
+        "rt_b_map_get_raw",
+        "rt_b_map_get",
+        "rt_b_fx_sub",
+        "rt_b_fx_mul",
+        "rt_b_fx_mod",
+        "rt_b_fx_div",
+        "rt_b_fx_add",
+        "rt_b_equal",
+        "rt_w1d_strbuf_writable",
+        "rt_w2s_jit_init_freeze"
+    ].
+
+%% RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
+% -spec xav_x64_lower_edge_data_syms() -> list().
+xav_x64_lower_edge_data_syms() ->
+    ["rt_has_fsgsbase", "rt_has_avx2_fma"].
+
+%% True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
+% local
+% -spec xav_x64_edge_ok_p(any()) -> boolean().
+xav_x64_edge_ok_p(E) ->
+    ((is_list(E) andalso E =/= []) andalso
+        (xav_list_len(E) =:= 2) andalso
+        is_list(al_nth(1, E)) andalso
+        ((al_car(E) =:= call) orelse
+            (al_car(E) =:= tail) orelse
+            (al_car(E) =:= cjmp) orelse
+            (al_car(E) =:= addr))).
+
+%% True when every element of `es` is a well-formed edge.
+% local
+% -spec xav_x64_edges_ok_p(any()) -> boolean().
+xav_x64_edges_ok_p(Es) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> true;
+        false -> case al_truthy(xav_x64_edge_ok_p(al_car(Es))) of
+            true -> xav_x64_edges_ok_p(al_cdr(Es));
+            false -> nil
+        end
+    end.
+
+%% First malformed row of the lowering edge table as a diagnostic, or "" when every row is well formed.
+% -spec xav_x64_lower_edges_err(list()) -> string().
+xav_x64_lower_edges_err(Rows) ->
+    case (Rows =:= nil orelse Rows =:= []) of
+        true -> "";
+        false ->
+            R = al_car(Rows),
+            case ((is_list(R) andalso R =/= []) andalso
+                (xav_list_len(R) =:= 4) andalso
+                (is_list(al_nth(0, R)) orelse al_pairp(al_nth(0, R))) andalso
+                is_atom(al_nth(1, R)) andalso
+                al_pairp(al_nth(2, R)) andalso
+                (al_car(al_nth(2, R)) =:= add) andalso
+                al_truthy(xav_x64_edges_ok_p(al_cdr(al_nth(2, R)))) andalso
+                al_pairp(al_nth(3, R)) andalso
+                (al_car(al_nth(3, R)) =:= remove) andalso
+                al_truthy(xav_x64_edges_ok_p(al_cdr(al_nth(3, R)))) andalso
+                (al_pairp(al_cdr(al_nth(2, R))) orelse al_pairp(al_cdr(al_nth(3, R))))) of
+                true -> xav_x64_lower_edges_err(al_cdr(Rows));
+                false -> ("malformed x86-64 lowering edge row: " ++ al_str(R))
+            end
+    end.
+
+%% Callee names of every edge in `es` onto `acc`.
+% local
+xav_x64_edge_names(Es, Acc) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> Acc;
+        false -> xav_x64_edge_names(al_cdr(Es), al_cons(al_nth(1, al_car(Es)), Acc))
+    end.
+
+%% Every runtime name the table accounts for (row add / remove callees, non-edges, data symbols), for the static scan.
+% -spec xav_x64_lower_edge_names(list(), any()) -> list().
+xav_x64_lower_edge_names(Rows, Acc) ->
+    case (Rows =:= nil orelse Rows =:= []) of
+        true -> append(Acc, xav_x64_lower_edge_non_edges(), xav_x64_lower_edge_data_syms());
+        false ->
+            xav_x64_lower_edge_names(
+                al_cdr(Rows),
+                xav_x64_edge_names(
+                    al_cdr(al_nth(2, al_car(Rows))),
+                    xav_x64_edge_names(al_cdr(al_nth(3, al_car(Rows))), Acc)
+                )
+            )
     end.
 
 %% Alien semantics helpers

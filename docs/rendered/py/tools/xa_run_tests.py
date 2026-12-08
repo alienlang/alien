@@ -1516,6 +1516,7 @@ def xrt_compiler_modules():
         "src/xa_be_a64_selftest_b.aln",
         "src/xa_be_wasm.aln",
         "src/xa_be_wasm_isel.aln",
+        "src/xa_be_wasm_vec.aln",
         "src/xa_comp_mac.aln",
         "src/xa_comp_mac_struct.aln",
         "src/xa_comp_newtype.aln",
@@ -2559,6 +2560,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             need_cd,
             "avx2v4f64",
             xrt_aln_script(repo, "tests/compiler/avx2_v4f64_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "w13-x64-edge-table", "", [
+            repo,
+            need_cd,
+            "w13edge",
+            xrt_aln_script(repo, "tests/compiler/w13_x64_edge_table_test.aln", None),
             env_s
         ]),
         xrt_mk_job(sym("temp-cmd"), "p12-typefacts", "", [

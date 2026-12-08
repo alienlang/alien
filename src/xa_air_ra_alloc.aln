@@ -1109,9 +1109,9 @@
     nil))
 
 ;; Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
-;; argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
-;; A parameter whose representation is unknown stops the mapping (no guesses past it).
-(def xa-air-ra-param-prefs (params vregs target gidx fidx m)
+;; argument registers in order, FP/SIMD params the FP registers the function's layout `lay` assigns (the backends'
+;; entry ABI split). A parameter whose representation is unknown stops the mapping (no guesses past it).
+(def xa-air-ra-param-prefs (params vregs target lay gidx fidx m)
   (if (null params)
     m
     (let* ((vid (car params))
@@ -1122,10 +1122,10 @@
                (fp-p (or (eq rk 'fp) (eq rk 'simd)))
                (args (xa-air-ra-tgt-args target))
                (reg (cond
-                      (fp-p (if (fx< fidx 8) (nth fidx (xa-air-ra-tgt-fp target)) nil))
+                      (fp-p (if (xa-air-int-fp-arg-reg-p lay fidx) (nth fidx (xa-air-ra-tgt-fp target)) nil))
                       ((fx< gidx (xa-list-len args)) (nth gidx args))
                       (t nil))))
-          (xa-air-ra-param-prefs (cdr params) vregs target (if fp-p gidx (fx+ gidx 1)) (if fp-p (fx+ fidx 1) fidx)
+          (xa-air-ra-param-prefs (cdr params) vregs target lay (if fp-p gidx (fx+ gidx 1)) (if fp-p (fx+ fidx 1) fidx)
             (if (null reg) m (put m vid reg))))))))
 
 ;; Stores a soft register preference in slot 10 of the intervals in pref-m, copying only the list prefix
@@ -1144,7 +1144,7 @@
   (let* ((blks (vec-ref mfn 3))
          (params (if (fx> (vec-len blks) 0) (vec-ref (vec-ref blks 0) 3) nil))
          (pref-m (if (null params) nil
-                   (xa-air-ra-param-prefs params (vec-ref mfn 2) target 0 0 (map)))))
+                   (xa-air-ra-param-prefs params (vec-ref mfn 2) target (xa-air-int-fn-layout mfn target) 0 0 (map)))))
     (if (or (null pref-m) (fx= (map-len pref-m) 0)) ivs (xa-air-ra-add-prefs ivs pref-m (map-len pref-m) nil))))
 
 ;; Linear-scan context `(vec target clob-map allow-gc-p allow-raw-root-p names idx-map pools pool-masks csp-v pos-mask

@@ -73,6 +73,15 @@
 ;; Abort compilation with an explicit diagnostic when an unknown x86-64 IR mnemonic is encountered.
 (def xa-op-id-bad ((op str)) -> i64 (error (cat "Unknown IR opcode: " op)))
 
+;; True for the twelve x86-64 MIR opcodes 215..226 reserved for Wave 13 track D (FMA negate, int dot, FP16); the
+;; name table maps their mnemonics, but no encoder, sizer or GAS printer accepts them until W13-D lands.
+(def xa-x64-mir-w13-reserved-p (op) -> bool
+  (and (numberp op) (fx>= op 215) (fx<= op 226)))
+
+;; Fail closed on a reserved W13-D x86-64 MIR opcode reaching an encoder, sizer or printer.
+(def xa-x64-mir-w13-reserved-err (op)
+  (error (cat "Unsupported x86-64 MIR opcode (reserved for W13-D): " (str op))))
+
 ;; Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
 (def xa-op-id-a ((op str)) -> i64
   (cond
@@ -104,6 +113,7 @@
     ((equal op "cvttsd2si-rx") 93)
     ((equal op "cvtss2sd-xx") 116)
     ((equal op "cvtsd2ss-xx") 117)
+    ((equal op "cmpps-xxi") 223)
     (t (xa-op-id-bad op))))
 
 ;; Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
@@ -193,6 +203,12 @@
     ((equal op "pshufb-xx") 156)
     ((equal op "palignr-xxi") 157)
     ((equal op "pxor-xx") 168)
+    ((equal op "pmaddwd-xx") 217)
+    ((equal op "punpcklbw-xx") 218)
+    ((equal op "punpckhbw-xx") 219)
+    ((equal op "psraw-xi") 220)
+    ((equal op "packssdw-xx") 222)
+    ((equal op "pandn-xx") 224)
     (t (xa-op-id-bad op))))
 
 ;; Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
@@ -217,6 +233,7 @@
     ((equal op "sha256rnds2-xx") 158)
     ((equal op "sha256msg1-xx") 159)
     ((equal op "sha256msg2-xx") 160)
+    ((equal op "shufps-xxi") 221)
     (t (xa-op-id-bad op))))
 
 ;; Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
@@ -235,6 +252,10 @@
     ((equal op "vsubpd-yyy") 212)
     ((equal op "vdivpd-yyy") 213)
     ((equal op "vsqrtpd-yy") 214)
+    ((equal op "vfnmadd231sd-xxx") 215)
+    ((equal op "vfnmadd231ss-xxx") 216)
+    ((equal op "vcvtph2ps-xx") 225)
+    ((equal op "vcvtps2ph-xxi") 226)
     (t (xa-op-id-v2 op))))
 
 ;; Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
@@ -2601,6 +2622,7 @@
     (196 (xa-gas-xidx "  movsd " "qword ptr " ins))
     (197 (xa-gas-xidx "  movss " "dword ptr " ins))
     ((210 211) (xa-gas-vsib ins))
+    ((215 216 217 218 219 220 221 222 223 224 225 226) (xa-x64-mir-w13-reserved-err op))
     (191 (if (pairp (cdr ins)) (cat "  .skip " (str (nth 1 ins)) ", 0x90\n") "  .p2align 5\n"))
     (189 (xa-cat5 "  tzcnt " (xa-reg-name (nth 1 ins)) ", " (xa-reg-name (nth 2 ins)) "\n"))
     (190 (xa-gas-xr-disp (cat "  " (xa-gas-alu-op (nth 5 ins)) " qword ptr ") (nth 1 ins) (nth 2 ins) 1 (nth 4 ins)
@@ -2868,6 +2890,7 @@
     ((41 43 45 188 190) (fx+ 2 (xa-idx-disp-tail-len (nth 1 ins) (xa-idx-disp ins))))
     ((42 44 187) (fx+ 2 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
     ((196 197 210 211) (xa-xidx-size ins))
+    ((215 216 217 218 219 220 221 222 223 224 225 226) (xa-x64-mir-w13-reserved-err (car ins)))
     ((46 47) 8)
     (48 (len (nth 1 ins)))
     (49 (nth 1 ins))
@@ -3240,6 +3263,7 @@
     (197 (xa-enc-pfx-xidx-raw 243 16 (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 5 ins) (nth 4 ins) acc))
     ;; SIB vector moves: (210 x base idx disp sc kind) load / (211 base idx x disp sc kind) store, xa-enc-vsib-raw.
     ((210 211) (xa-enc-vsib-raw ins acc))
+    ((215 216 217 218 219 220 221 222 223 224 225 226) (xa-x64-mir-w13-reserved-err op))
     (189 (xa-enc-tzcnt-raw (nth 1 ins) (nth 2 ins) acc))
     (191 (xa-push-nops-raw (xa-align32-op-pad ins vaddr) acc))
     (190 (xa-enc-idxop-disp-raw 1 (xa-alu-rr-opcode (nth 5 ins)) (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (nth 4 ins) acc))
@@ -13369,15 +13393,48 @@
           (let ((k (nth 1 f))) (and (numberp k) (null (f64p k)) (>= k 0) (<= k 1048576))))
          ((and (equal hd "len-class") (equal n 2))
           (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
+         ((and (equal hd "len-lin") (fx>= n 2) (fx<= n 6)) (xa-air-fact-len-lin-ok-p (nth 1 f) (cdr (cdr f))))
+         ((and (equal hd "shape") (equal n 2))
+          (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
          (t nil))))
     (t nil)))
+
+;; True for one `(C P)` term of a `len-lin` fact: integer coefficient `1 <= C <= 2^16` over a named peer `P`.
+(def xa-air-fact-len-lin-term-ok-p (tm)
+  (and (pairp tm) (xa-air-proper-list-p tm) (fx= (xa-list-len tm) 2)
+       (let ((c (nth 0 tm)) (p (nth 1 tm)))
+         (and (numberp c) (null (f64p c)) (>= c 1) (<= c 65536) (stringp p) (fx> (len p) 0)))))
+
+;; Validates the `len-lin` schema of Section 7.2: integer `K` with `|K| < 2^40` (`K >= 0` without terms) and
+;; 0..4 well-formed peer terms.
+(def xa-air-fact-len-lin-ok-p (k terms)
+  (and (numberp k) (null (f64p k)) (< k 1099511627776) (> k -1099511627776)
+       (or (pairp terms) (>= k 0))
+       (fx<= (xa-list-len terms) 4)
+       (xa-air-fact-len-lin-terms-ok-p terms)))
+
+;; True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`.
+(def xa-air-fact-len-lin-terms-ok-p (terms)
+  (cond
+    ((null terms) t)
+    ((not (pairp terms)) nil)
+    ((xa-air-fact-len-lin-term-ok-p (car terms)) (xa-air-fact-len-lin-terms-ok-p (cdr terms)))
+    (t nil)))
+
+;; True for a valid fact that names another value of the same function (`len-of`, `len-lin` with peer terms);
+;; such facts must be dropped or renamed whenever their carrier is copied out of that function.
+(def xa-air-fact-peer-p (f)
+  (and (pairp f) (xa-air-fact-valid-p f)
+       (or (equal (car f) "len-of")
+           (and (equal (car f) "len-lin") (pairp (cdr (cdr f)))))))
 
 ;; Tests whether a valid AIR fact is dynamically checkable at runtime vs. static ownership metadata.
 (def xa-air-fact-dyn-p (f)
   (cond
     ((not (xa-air-fact-valid-p f)) nil)
     ((stringp f) (or (equal f "fix") (equal f "nonzero")))
-    ((or (equal (car f) "len-is") (equal (car f) "len-class")) nil)
+    ((or (equal (car f) "len-is") (equal (car f) "len-class") (equal (car f) "len-lin")) nil)
+    ((equal (car f) "shape") t)
     (t t)))
 
 ;;; ============================================================================
@@ -13520,6 +13577,8 @@
     ((equal op "l.fsqrt")        '("l" "op" 1 1 0   0))
     ((equal op "l.fma")          '("l" "op" 3 3 0   0))
     ((equal op "l.fmsub")        '("l" "op" 3 3 0   0))
+    ((equal op "l.f16.widen")    '("l" "op" 1 1 0   0))
+    ((equal op "l.f16.narrow")   '("l" "op" 1 1 0   0))
     ((equal op "l.fcmp")         '("l" "op" 2 3 0   0))
     ((equal op "l.fmin")         '("l" "op" 2 2 0   0))
     ((equal op "l.fmax")         '("l" "op" 2 2 0   0))
@@ -13624,6 +13683,7 @@
 ;; double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
 ;; `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
 ;; lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+;; `v.sdot` (signed i16/i8 dot into i32 lanes) and `v.f16.widen` / `v.f16.narrow` are typed but no backend lowers them yet.
 (def xa-air-op-info-v (op)
   (cond
     ((equal op "v.load")      '("l" "op" 3 3 1 16))
@@ -13639,6 +13699,9 @@
     ((equal op "v.and")       '("l" "op" 2 2 0 0))
     ((equal op "v.xor")       '("l" "op" 2 2 0 0))
     ((equal op "v.fma")       '("l" "op" 3 3 0 0))
+    ((equal op "v.sdot")      '("l" "op" 3 3 0 0))
+    ((equal op "v.f16.widen") '("l" "op" 2 2 0 0))
+    ((equal op "v.f16.narrow") '("l" "op" 2 2 0 0))
     ((equal op "v.broadcast") '("l" "op" 1 2 0 0))
     ((equal op "v.cmpeq")     '("l" "op" 2 2 0 0))
     ((equal op "v.cmpgt")     '("l" "op" 2 2 0 0))
@@ -14025,6 +14088,45 @@
 ;; Tests whether a type is a structured (vec elem lanes) SIMD vector type.
 (def xa-air-v-vec-type-p (ty)
   (and (pairp ty) (equal (car ty) 'vec) (pairp (cdr ty)) (pairp (cdr (cdr ty)))))
+
+;; True for the five W13-D ops (`v.sdot`, `v.f16.*`, `l.f16.*`): typed here, rejected by every backend until W13-D.
+(def xa-air-v-typing-w13-op-p (opstr) -> bool
+  (or (equal opstr "v.sdot") (equal opstr "v.f16.widen") (equal opstr "v.f16.narrow")
+      (equal opstr "l.f16.widen") (equal opstr "l.f16.narrow")))
+
+;; True when `ty` is exactly the vector type `(vec EL N)`.
+(def xa-air-v-vec-shape-p (ty (el str) (n i64)) -> bool
+  (and (xa-air-v-vec-type-p ty) (equal (str (nth 1 ty)) el) (equal (nth 2 ty) n)))
+
+;; Operand and result types of the W13-D ops (Section 8.1): `v.sdot` into `(vec i32 4)` from i16x8 or i8x16 pairs,
+;; the f16 widen/narrow lane forms between `(vec i16 8)` and `(vec f32 4)`, and the scalar `i64` <-> `f32` forms.
+(def xa-air-v-check-inst-typing-w13 (inst valtbl fn-name blk-name errs)
+  (let* ((opstr (str (xa-air-inst-op inst)))
+         (args (xa-air-inst-args inst))
+         (dsts (xa-air-inst-dsts inst))
+         (src (xa-air-inst-src inst))
+         (d0ty (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-type (car dsts)) nil))
+         (nargs (xa-list-len args))
+         (t0 (if (fx>= nargs 1) (xa-air-v-op-type (nth 0 args) valtbl) nil))
+         (t1 (if (fx>= nargs 2) (xa-air-v-op-type (nth 1 args) valtbl) nil))
+         (t2 (if (fx>= nargs 3) (xa-air-v-op-type (nth 2 args) valtbl) nil))
+         (ok (cond
+               ((equal opstr "v.sdot")
+                (and (fx= nargs 3) (xa-air-v-vec-shape-p d0ty "i32" 4) (xa-air-v-vec-shape-p t0 "i32" 4)
+                     (or (and (xa-air-v-vec-shape-p t1 "i16" 8) (xa-air-v-vec-shape-p t2 "i16" 8))
+                         (and (xa-air-v-vec-shape-p t1 "i8" 16) (xa-air-v-vec-shape-p t2 "i8" 16)))))
+               ((equal opstr "v.f16.widen")
+                (let ((h (nth 1 args)))
+                  (and (fx= nargs 2) (xa-air-v-vec-shape-p d0ty "f32" 4) (xa-air-v-vec-shape-p t0 "i16" 8)
+                       (eq (xa-air-v-op-tag h) 'imm-i)
+                       (or (equal (xa-air-v-op-arg1 h) 0) (equal (xa-air-v-op-arg1 h) 1)))))
+               ((equal opstr "v.f16.narrow")
+                (and (fx= nargs 2) (xa-air-v-vec-shape-p d0ty "i16" 8) (xa-air-v-vec-shape-p t0 "f32" 4)
+                     (xa-air-v-vec-shape-p t1 "f32" 4)))
+               ((equal opstr "l.f16.widen")
+                (and (fx= nargs 1) (xa-air-v-type-is-p d0ty "f32") (xa-air-v-type-is-p t0 "i64")))
+               (t (and (fx= nargs 1) (xa-air-v-type-is-p d0ty "i64") (xa-air-v-type-is-p t0 "f32"))))))
+    (if ok errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " has invalid operand or result types")))))
 
 ;; Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).
 (def xa-air-v-extract-part-bytes-ok-p (vty)
@@ -15272,8 +15374,23 @@
           (equal hd "reuse")
           (equal hd "cap")
           (equal hd "eff")
-          (equal hd "attr")))
+          (equal hd "attr")
+          (xa-air-reserved-clause-p hd)))
     nil))
+
+;; Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
+(def xa-air-reserved-clause-p (hd) -> bool
+  (or (equal hd "wproof") (equal hd "wproof-body") (equal hd "abi") (equal hd "fma3") (equal hd "f16c")
+      (equal hd "fpre")))
+
+;; Wave-13 internal function attributes (`wproof-body`, `fpre`, `h-final`), rejected in parsed input as atoms and as
+;; list heads since `xa-air-v-has-tag-p` matches both shapes.
+(def xa-air-reserved-fn-attr-p (x) -> bool
+  (let ((k (cond
+             ((and (pairp x) (xa-air-proper-list-p x)) (xa-air-ident-str (car x)))
+             ((or (symbolp x) (stringp x)) (xa-air-ident-str x))
+             (t nil))))
+    (or (equal k "h-final") (equal k "wproof-body") (equal k "fpre"))))
 
 ;; Rejects (attr k v) keys that have dedicated first-class clause syntax.
 (def xa-air-reserved-attr-key-p (k)
@@ -15282,7 +15399,8 @@
       (equal k "cap")
       (equal k "eff")
       (equal k "facts")
-      (equal k "src")))
+      (equal k "src")
+      (xa-air-reserved-clause-p k)))
 
 ;; Checks whether an attribute alist already contains a key to detect duplicate clauses.
 (def xa-air-attr-has-key-p (attrs k)
@@ -15307,6 +15425,7 @@
         (let ((hd (xa-air-ident-str (car cl)))
               (n (xa-list-len cl)))
           (cond
+            ((xa-air-reserved-clause-p hd) (xa-air-err (xa-cat3 "air-parse: reserved (" hd " ...) clause")))
             ((equal hd "facts")
              (let ((fr (xa-air-parse-facts-loop (cdr cl) nil)))
                (if (xa-air-err-p fr)
@@ -16049,6 +16168,8 @@
     (xa-air-ok (list effs caps (reverse attrs)))
     (let ((x (car xs)))
       (cond
+        ((xa-air-reserved-fn-attr-p x)
+         (xa-air-err (xa-cat3 "air-parse: reserved (" (xa-air-ident-str (if (pairp x) (car x) x)) " ...) clause")))
         ((and (pairp x) (xa-air-proper-list-p x) (equal (xa-air-ident-str (car x)) "effects"))
          (let ((er (xa-air-parse-effs-loop (cdr x) effs)))
            (if (xa-air-err-p er) er (xa-air-parse-fn-attrs-loop (cdr xs) (cdr er) caps attrs))))
@@ -18485,6 +18606,7 @@
        (xa-air-v-check-inst-typing-vec-b inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
       ((xa-air-v-typing-misc-op-p opstr)
        (xa-air-v-check-inst-typing-misc inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
+      ((xa-air-v-typing-w13-op-p opstr) (xa-air-v-check-inst-typing-w13 inst valtbl fn-name blk-name errs))
       ((or (equal opstr "l.tc.load") (equal opstr "l.tc.store"))
        (xa-air-v-check-tc-op opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl priv-p
          fn-name blk-name (xa-air-inst-src inst) errs))
@@ -24266,6 +24388,16 @@
     ((equal hn "map-put") "h.map.put")
     (t nil)))
 
+;; AIR-H name-map rows the W13-D float builtins will take, `(list min-args max-args rt-name cap-or-nil)`; inert until
+;; W13-D routes xa-air-l-rt-builtin through them (xa-w13-fp-builtin-reserved-p answers "not available" meanwhile).
+(def xa-air-l-w13-fp-builtin (hn)
+  (cond
+    ((equal hn "f64-fma")       (list 3 3 "rt_b_f64_fma" nil))
+    ((equal hn "f32-fma")       (list 3 3 "rt_b_f32_fma" nil))
+    ((equal hn "f16-bits->f32") (list 1 1 "rt_b_f16_bits_to_f32" nil))
+    ((equal hn "f32->f16-bits") (list 1 1 "rt_b_f32_to_f16_bits" nil))
+    (t nil)))
+
 ;; Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `< 109` (`_`..`l`), else nil.
 (def xa-air-l-rt-builtin-lo (hn)
   (cond
@@ -26508,7 +26640,7 @@
     (t
      ;; the unknown-function text for a name that is neither a user function nor a builtin; known builtins AIR cannot lower keep the AIR text
      (if (null (xa-builtin-info fn-name))
-       (xa-air-err (cat "Unbound variable: " fn-name))
+       (xa-air-err (if (xa-w13-fp-builtin-reserved-p fn-name) (cat fn-name ": not available in this build") (cat "Unbound variable: " fn-name)))
        (xa-air-err (cat "air-lower: unknown function " fn-name))))))
 
 ;; Plan a builtin call with `pure-clo-ok` disabled.
@@ -34369,7 +34501,7 @@
         (xa-sb-put nm (list (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (nth 4 sig) nil 'dual w) (xa-sb-put w sig fs))))))
 
 ;; Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
-;; its worker, so the worker's code directly follows the wrapper's.
+;; its worker, so the worker's code directly follows the wrapper's; the worker passes the shared W13-C guard-elision hook.
 (def xa-air-l-dual-split (defs rdefs duals cmod acc)
   (if (null defs)
     (reverse acc)
@@ -34377,7 +34509,8 @@
           (nd (car rdefs)))
       (xa-air-l-dual-split (cdr defs) (cdr rdefs) duals cmod
         (if (and (stringp (nth 0 d)) (xa-sb-has-p (nth 0 d) duals))
-          (cons (cons (xa-air-l-dual-wname (nth 0 d)) (cdr nd)) (cons (xa-air-l-dual-wrapper d cmod) acc))
+          (cons (xa-air-l-worker-drop-guards (cons (xa-air-l-dual-wname (nth 0 d)) (cdr nd)))
+                (cons (xa-air-l-dual-wrapper d cmod) acc))
           (cons nd acc))))))
 
 ;; Boxed wrapper of dual-entry definition `d`: its parameters and scalar guards, its struct guards (field 12) around one
@@ -34787,6 +34920,127 @@
 ;; Worklist `stk` plus the last form of `forms`.
 (def xa-air-l-dual-push-last (forms stk)
   (if (pairp forms) (cons (car (reverse forms)) stk) stk))
+
+;;; ============================================================================
+;;; Signature-Derived Argument and Result Layout (W13-0 stub; W13-B owns the body)
+;;; ============================================================================
+;;; One helper maps (target, convention, ordered param reps, ordered result reps) to the positions every consumer
+;;; (MIR use/def builders, entry and call splitters, RA preferences, frame hooks) uses. Until W13-B the layout is
+;;; exactly today's for every convention: GPR-class positions take the first 8 (AArch64) or 6 (x86-64) argument
+;;; registers, FP/SIMD-class positions the first 8 FP registers, the rest typed TC `extra-args` slots (a SIMD entry
+;;; holds two). A nil layout stands for that same convention, so a caller with no signature at hand passes nil.
+
+;; GPR argument registers the direct conventions fill before TC `extra-args` (8 on AArch64, 6 on x86-64).
+(def xa-air-int-gpr-arg-count (target)
+  (if (and (vecp target) (equal (xa-air-ra-tgt-name target) "aarch64")) 8 6))
+
+;; FP argument registers the direct conventions fill before TC `extra-args`: the first 8 FP registers of `target`, or
+;; all of them when it has fewer (6 on Win64).
+(def xa-air-int-fp-arg-count (target)
+  (let ((n (xa-list-len (xa-air-ra-tgt-fp target)))) (if (fx< n 8) n 8)))
+
+;; Argument entries `(gpr I)`, `(fp REG)` or `(extra E RK)` of the ordered reps `reps`, onto `acc` (reversed).
+(def xa-air-int-arg-entries (reps target gidx fidx eidx acc)
+  (if (null reps)
+    acc
+    (let* ((rk (xa-air-ra-rep-kind (xa-air-ra-norm-rep (car reps))))
+           (fp-p (or (eq rk 'fp) (eq rk 'simd))))
+      (cond
+        ((and fp-p (fx< fidx (xa-air-int-fp-arg-count target)))
+         (xa-air-int-arg-entries (cdr reps) target gidx (fx+ fidx 1) eidx
+           (cons (list 'fp (nth fidx (xa-air-ra-tgt-fp target))) acc)))
+        (fp-p
+         (xa-air-int-arg-entries (cdr reps) target gidx (fx+ fidx 1) (fx+ eidx (if (eq rk 'simd) 2 1))
+           (cons (list 'extra eidx rk) acc)))
+        ((fx< gidx (xa-air-int-gpr-arg-count target))
+         (xa-air-int-arg-entries (cdr reps) target (fx+ gidx 1) fidx eidx (cons (list 'gpr gidx) acc)))
+        (t (xa-air-int-arg-entries (cdr reps) target (fx+ gidx 1) fidx (fx+ eidx 1) (cons (list 'extra eidx 'gpr) acc)))))))
+
+;; Result entries `(gpr R)`, `(fp REG)` or `(mv-root K)` of the ordered result reps `reps`, onto `acc` (reversed).
+(def xa-air-int-ret-entries (reps target gidx fidx acc)
+  (if (null reps)
+    acc
+    (let* ((rk (xa-air-ra-rep-kind (xa-air-ra-norm-rep (car reps))))
+           (fp-p (or (eq rk 'fp) (eq rk 'simd)))
+           (trets (xa-air-ra-tgt-rets target)))
+      (cond
+        (fp-p
+         (xa-air-int-ret-entries (cdr reps) target gidx (fx+ fidx 1)
+           (cons (if (fx< fidx (xa-air-int-fp-arg-count target)) (list 'fp (nth fidx (xa-air-ra-tgt-fp target)))
+                   (list 'fp-overflow fidx))
+                 acc)))
+        ((fx< gidx (xa-list-len trets))
+         (xa-air-int-ret-entries (cdr reps) target (fx+ gidx 1) fidx (cons (list 'gpr (nth gidx trets)) acc)))
+        (t (xa-air-int-ret-entries (cdr reps) target (fx+ gidx 1) fidx
+             (cons (list 'mv-root (fx- gidx (xa-list-len trets))) acc)))))))
+
+;; Layout `(args-vec rets-vec (n-fp-reg m-tier2 n-fp-ret))` of a signature under convention `conv` (`legacy`,
+;; `raw-f64-v2`, `raw-mv`); the stub ignores `conv` and returns today's layout for every convention.
+(def xa-air-int-arg-layout (target conv preps rreps)
+  (list (xa-air-list-to-vec (reverse (xa-air-int-arg-entries preps target 0 0 0 nil)))
+        (xa-air-list-to-vec (reverse (xa-air-int-ret-entries rreps target 0 0 nil)))
+        (list 8 0 8)))
+
+;; Argument entry of position `pos` in layout `lay`.
+(def xa-air-int-arg-slot (lay pos) (vec-ref (nth 0 lay) pos))
+
+;; Result entry of position `pos` in layout `lay`.
+(def xa-air-int-ret-slot (lay pos) (vec-ref (nth 1 lay) pos))
+
+;; True when the `fidx`-th FP/SIMD-class argument travels in an FP register under layout `lay` (nil: today's rule).
+(def xa-air-int-fp-arg-reg-p (lay fidx) -> bool
+  (fx< fidx (if (null lay) 8 (nth 0 (nth 2 lay)))))
+
+;; True when the `fidx`-th FP/SIMD-class result returns in an FP register under layout `lay` (nil: today's rule).
+(def xa-air-int-fp-ret-reg-p (lay fidx) -> bool
+  (fx< fidx (if (null lay) 8 (nth 2 (nth 2 lay)))))
+
+;; Layout a call-side consumer derives from the call instruction `ins` alone (its reserved `(abi ...)` clause), or nil
+;; for today's convention. No instruction carries the clause until W13-B, so the stub always answers nil.
+(def xa-air-int-call-layout (ins target) nil)
+
+;; Declared types of the AIR parameters `params` (untyped ones as "val"), onto `acc` (reversed).
+(def xa-air-int-param-types (params acc)
+  (if (null params)
+    acc
+    (let ((pty (xa-air-v-param-type (car params))))
+      (xa-air-int-param-types (cdr params) (cons (if (null pty) "val" pty) acc)))))
+
+;; Representations of the entry-block parameter vreg ids `params` in `vregs` (unknown ones as "val"), onto `acc`.
+(def xa-air-int-mfn-param-reps (vregs params acc)
+  (if (null params)
+    acc
+    (let ((rep (xa-air-ra-vid-rep vregs (car params))))
+      (xa-air-int-mfn-param-reps vregs (cdr params) (cons (if (null rep) "val" rep) acc)))))
+
+;; Layout of the own signature of `fn` (an AIR function: parameters and results; an RA `ra-mfn`: its entry-block
+;; parameters) under `target`, read by entry, return and RA-preference consumers; nil without a function or target.
+;; The stub derives today's legacy layout, so every consumer keeps its current registers.
+(def xa-air-int-fn-layout (fn target)
+  (cond
+    ((not (vecp target)) nil)
+    ((and (pairp fn) (eq (car fn) 'air-fn))
+     (xa-air-int-arg-layout target 'legacy (reverse (xa-air-int-param-types (xa-air-fn-params fn) nil))
+       (xa-air-fn-rets fn)))
+    ((and (vecp fn) (fx> (vec-len fn) 3) (eq (vec-ref fn 0) 'ra-mfn))
+     (let ((blks (vec-ref fn 3)))
+       (xa-air-int-arg-layout target 'legacy
+         (if (fx> (vec-len blks) 0) (reverse (xa-air-int-mfn-param-reps (vec-ref fn 2) (vec-ref (vec-ref blks 0) 3) nil)) nil)
+         nil)))
+    (t nil)))
+
+;; Layout a block terminator `tm` (op `tm-op`) passes its operands under: the function's own layout `fn-lay` for `ret`,
+;; the call layout for `tailcall` / `tailcall.u`, else nil (today's convention).
+(def xa-air-int-term-layout (tm tm-op fn-lay target)
+  (cond
+    ((equal tm-op "ret") fn-lay)
+    ((or (equal tm-op "tailcall") (equal tm-op "tailcall.u")) (xa-air-int-call-layout tm target))
+    (t nil)))
+
+;; XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) of module `cmod` extended with one `(abi-desc ...)` record per
+;; finalized guard-eliding worker of the AIR-L module `lmod` (ordered params and rets with rep, class and location, and
+;; the dropped guards), called through xa-xao-abi-desc-emit. No worker exists yet, so `obj` is returned unchanged.
+(def xa-air-dual-abi-desc (cmod lmod xao7-p obj) obj)
 
 ;;; xa_air_lower_h2l.aln
 ;;; Maintain AIR-L emission state and legalize fixnum and generic arithmetic.
@@ -41632,8 +41886,8 @@
 ;; Legalize an entire AIR-H module into AIR-L and recompute exact interprocedural effect summaries on the
 ;; lowered functions.
 (def xa-air-h2l-mod (hmod)
-  (let* ((data-map (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod) (map)))
-         (fns1 (xa-air-h2l-fns-loop (xa-air-mod-funcs hmod) data-map nil))
+  (let* ((wcr (xa-air-wproof-certify-fns (xa-air-mod-funcs hmod) (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod) (map))))
+         (fns1 (xa-air-h2l-fns-loop (car wcr) (cdr wcr) nil))
          (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod) "privileged"))
          (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
     (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) fns (xa-air-mod-attrs hmod)))))
@@ -42073,6 +42327,25 @@
                 (xa-air-h2l-emit-fresh "val" "call.rt" args s9)))
          (s10 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car ret)) src) (cdr ret))))
     (xa-air-h2l-open-blk (car join) (list (list dst "val" nil)) nil s10)))
+
+;;; ============================================================================
+;;; Wave 13 track C hooks (stubs; W13-C fills in the proof checker)
+;;; ============================================================================
+
+;; Drop the entry guards a guard-eliding worker may skip; B calls this where `__air_lam_<name>_f64` is built.
+;; The stub drops nothing and returns the function unchanged.
+(def xa-air-l-worker-drop-guards (fn) fn)
+
+;; Module-wide certifier on final AIR-H, run before any chunk split; returns `(fns . data-kinds)`. With no
+;; proposals in the module (always, until W13-C) both inputs come back unchanged.
+(def xa-air-wproof-certify-fns (fns data-kinds) (cons fns data-kinds))
+
+;; AIR-L revalidation of `wproof` call sites at the end of `xa-air-opt-l-fn`; the stub returns the function.
+(def xa-air-wproof-l-check (lfn) lfn)
+
+;; Sound over-approximation of "this module may carry W13-C proof proposals", which keeps chunk-local workers
+;; (that never see a certificate table) off such modules. The stub reports none.
+(def xa-air-wproof-module-proposals-p (cmod) nil)
 
 ;;; src/xa_ffi_abi.aln -- C-ABI FFI Declarations, Validation, and C99 Header Generation
 ;;; Stage-0 compliant, pure Alien.
@@ -120314,13 +120587,16 @@ NG U2 ^ !NG0 xA8w
   (xa-air-opt-h-fn-dk-lit fn dk nil))
 
 ;; `xa-air-opt-h-fn-dk` with the module's literal vectors `literals` for AIR-H constant folding (the module optimizer
-;; `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits).
+;; `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits). A function the W13-C certifier
+;; already finalized (`h-final`) is returned unchanged, so the certified AIR-H text is exactly what H2L lowers.
 (def xa-air-opt-h-fn-dk-lit (fn dk literals)
-  (let ((h1 (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn-dk fn dk) literals)))
-    (if (not (xa-air-opt-licm-tag-p (xa-air-fn-attrs h1) "loop-opt"))
-      h1
-      (let ((t1 (xa-air-sroa-tt-clean h1)))
-        (if (eq t1 h1) h1 (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn-dk t1 dk) literals))))))
+  (if (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "h-final")
+    fn
+    (let ((h1 (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn-dk fn dk) literals)))
+      (if (not (xa-air-opt-licm-tag-p (xa-air-fn-attrs h1) "loop-opt"))
+        h1
+        (let ((t1 (xa-air-sroa-tt-clean h1)))
+          (if (eq t1 h1) h1 (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn-dk t1 dk) literals)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Self-test
@@ -157392,9 +157668,9 @@ NG U2 ^ !NG0 xA8w
     nil))
 
 ;; Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
-;; argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
-;; A parameter whose representation is unknown stops the mapping (no guesses past it).
-(def xa-air-ra-param-prefs (params vregs target gidx fidx m)
+;; argument registers in order, FP/SIMD params the FP registers the function's layout `lay` assigns (the backends'
+;; entry ABI split). A parameter whose representation is unknown stops the mapping (no guesses past it).
+(def xa-air-ra-param-prefs (params vregs target lay gidx fidx m)
   (if (null params)
     m
     (let* ((vid (car params))
@@ -157405,10 +157681,10 @@ NG U2 ^ !NG0 xA8w
                (fp-p (or (eq rk 'fp) (eq rk 'simd)))
                (args (xa-air-ra-tgt-args target))
                (reg (cond
-                      (fp-p (if (fx< fidx 8) (nth fidx (xa-air-ra-tgt-fp target)) nil))
+                      (fp-p (if (xa-air-int-fp-arg-reg-p lay fidx) (nth fidx (xa-air-ra-tgt-fp target)) nil))
                       ((fx< gidx (xa-list-len args)) (nth gidx args))
                       (t nil))))
-          (xa-air-ra-param-prefs (cdr params) vregs target (if fp-p gidx (fx+ gidx 1)) (if fp-p (fx+ fidx 1) fidx)
+          (xa-air-ra-param-prefs (cdr params) vregs target lay (if fp-p gidx (fx+ gidx 1)) (if fp-p (fx+ fidx 1) fidx)
             (if (null reg) m (put m vid reg))))))))
 
 ;; Stores a soft register preference in slot 10 of the intervals in pref-m, copying only the list prefix
@@ -157427,7 +157703,7 @@ NG U2 ^ !NG0 xA8w
   (let* ((blks (vec-ref mfn 3))
          (params (if (fx> (vec-len blks) 0) (vec-ref (vec-ref blks 0) 3) nil))
          (pref-m (if (null params) nil
-                   (xa-air-ra-param-prefs params (vec-ref mfn 2) target 0 0 (map)))))
+                   (xa-air-ra-param-prefs params (vec-ref mfn 2) target (xa-air-int-fn-layout mfn target) 0 0 (map)))))
     (if (or (null pref-m) (fx= (map-len pref-m) 0)) ivs (xa-air-ra-add-prefs ivs pref-m (map-len pref-m) nil))))
 
 ;; Linear-scan context `(vec target clob-map allow-gc-p allow-raw-root-p names idx-map pools pool-masks csp-v pos-mask
@@ -162561,7 +162837,7 @@ NG U2 ^ !NG0 xA8w
 ;;      stage-start saved-roots-regs saved-raw-offs raw-off-map
 ;;      tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
 ;;      prof-fid prof-off alloca-base alloca-map
-;;      pos-after-prof top-used xloc-map)
+;;      pos-after-prof top-used xloc-map fscan-fl tier2-out-bytes [xmm15-scratch-p])
 ;; Frame accessor: whether the prologue emits a GC-scanned counted slot header.
 (def xa-be-x64-fr-counted-p (fr) (vec-ref fr 1))
 ;; Frame accessor: whether the function omits push rbp / mov rbp, rsp completely.
@@ -162614,6 +162890,9 @@ NG U2 ^ !NG0 xA8w
 ;; Frame accessor: pre-resolved concrete x86-64 operands, a vector indexed by vreg id (xa-be-x64-build-xloc-vec) or an
 ;; AIR vreg name -> operand map; read them through xa-be-x64-vreg-loc.
 (def xa-be-x64-fr-xloc-map (fr) (vec-ref fr 25))
+;; Frame accessor: bytes of the Tier-2 outgoing argument area reserved below the frame (0 for hand-built frames), so
+;; frame trimming and compaction never shrink it.
+(def xa-be-x64-fr-tier2-out-bytes (fr) (if (fx> (vec-len fr) 27) (vec-ref fr 27) 0))
 
 ;; Test whether an AIR attribute list carries a truthy boolean flag (bare or (key val)).
 (def xa-be-x64-attr-flag-p (attrs key)
@@ -163170,7 +163449,10 @@ NG U2 ^ !NG0 xA8w
          (has-alloca (fx> total-alloca-bytes 0))
          (has-mv-extras (fx> (xa-list-len (xa-air-fn-rets air-fn)) 4))
          (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "isr"))
+         (t2-out (xa-be-x64-tier2-out-bytes air-fn))
          (can-frameless-base (and (not eff-counted)
+                                  (fx= t2-out 0)
+                                  (not (xa-be-x64-tier2-in-p air-fn))
                                   (not isr-p)
                                   (not has-call)
                                   (null saved-roots)
@@ -163234,8 +163516,8 @@ NG U2 ^ !NG0 xA8w
          (total-below
            (cond
              (frameless-p 0)
-             (has-alloca alloca-end-pos)
-             (t (xa-be-x64-align-up (fx+ tmp-base 64) 16))))
+             (has-alloca (fx+ alloca-end-pos t2-out))
+             (t (fx+ (xa-be-x64-align-up (fx+ tmp-base 64) 16) t2-out))))
          (raw-sub (if frameless-p 0 (fx- total-below top-used)))
          (xloc-v (xa-be-x64-build-xloc-vec vregs (fx- nv 1) (vec-ref rscan 2) rmap1 tmp0-off tmp1-off nil))
          (xloc-map (if (null xloc-v) (xa-be-x64-build-xloc-map vregs 0 nv loc-map rmap1 tmp0-off tmp1-off (map)) xloc-v)))
@@ -163244,7 +163526,7 @@ NG U2 ^ !NG0 xA8w
       saved-roots saved-raw-offs rmap1
       tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-below vrep-m has-simd live-m
       prof-fid prof-off alloca-base-rbp-off alloca-offs-map
-      pos-after-prof top-used xloc-map fscan-fl)))
+      pos-after-prof top-used xloc-map fscan-fl t2-out)))
 
 ;; Build the default x86-64 frame descriptor using conservative frameless eligibility.
 (def xa-be-x64-build-frame (air-fn mfn ra-res vrep-m)
@@ -163414,7 +163696,7 @@ NG U2 ^ !NG0 xA8w
 ;; True when XMM `x` is the target's reserved FP scratch (`xmm15` on SysV and Android x86-64: the allocator never
 ;; assigns it and no caller expects it preserved), so a lowering temporary there needs no save or restore.
 (def xa-be-x64-xmm-free-p (fr x)
-  (and (fx= x 15) (fx> (vec-len fr) 27) (not (null (vec-ref fr 27)))))
+  (and (fx= x 15) (fx> (vec-len fr) 28) (not (null (vec-ref fr 28)))))
 
 ;; Save XMM temporary `x` to `[base + disp]` before a lowering clobbers it, unless it is the free FP scratch.
 (def xa-be-x64-emit-xmm-tmp-save (fr base disp x st)
@@ -163432,11 +163714,14 @@ NG U2 ^ !NG0 xA8w
 (def xa-be-x64-emit-xmm-tmp-rest-op (fr op x disp st)
   (if (xa-be-x64-xmm-free-p fr x) st (xa-be-x64-emit (list op x 5 disp) st)))
 
-;; Frame `fr` extended with slot 27: whether the RA target reserves `xmm15` as the free FP scratch.
+;; Frame `fr` extended with slot 28: whether the RA target reserves `xmm15` as the free FP scratch (shorter
+;; hand-built frames are first padded with a nil `fscan-fl` and a 0 Tier-2 outgoing area).
 (def xa-be-x64-fr-with-scratch (fr target)
-  (if (fx> (vec-len fr) 27)
+  (if (fx> (vec-len fr) 28)
     fr
-    (xa-air-list-to-vec (append (xa-be-x64-vec-to-list fr) (list (xa-air-ra-tgt-is-reserved-p target "xmm15"))))))
+    (let ((pad (cond ((fx= (vec-len fr) 26) (list nil 0)) ((fx= (vec-len fr) 27) (list 0)) (t nil))))
+      (xa-air-list-to-vec
+       (append (xa-be-x64-vec-to-list fr) (append pad (list (xa-air-ra-tgt-is-reserved-p target "xmm15"))))))))
 
 ;; Store an XMM register into a resolved destination, preserving 128-bit SIMD lanes when active.
 (def xa-be-x64-store-xmm (xloc xreg fr st)
@@ -163896,10 +164181,11 @@ NG U2 ^ !NG0 xA8w
     (112 (if (equal op "l.ptr.add") 8 0))
     (else 0)))
 
-;; Cache the ABI register lists and GPR count for a fixed call or return's operand walk.
-(def- xa-be-x64-mir-call-use-cfg (target ret-p)
+;; Cache the ABI register lists and GPR count for a fixed call or return's operand walk, plus the layout `lay` (call
+;; or function layout, nil for today's convention) at element 6 and `ret-p` (read FP results, not arguments) at 7.
+(def- xa-be-x64-mir-call-use-cfg (target ret-p lay)
   (let ((regs (if ret-p (xa-air-ra-tgt-rets target) (xa-air-ra-tgt-args target))))
-    (list 0 regs (xa-air-ra-tgt-fp target) t 2 (xa-list-len regs))))
+    (list 0 regs (xa-air-ra-tgt-fp target) t 2 (xa-list-len regs) lay ret-p)))
 
 ;; Fast path when an instruction has NO fixed-register operand constraints (90%+ of MIR instructions).
 ;; When `has-fp-p` is nil, skips `vrep-m` lookup and 3 string comparisons per operand.
@@ -163965,7 +164251,9 @@ NG U2 ^ !NG0 xA8w
                        (fixed-call-p
                         (cond
                           (fp-or-simd
-                           (if (fx< fidx 8) (list 'fixed (nth fidx tfp)) 'fp))
+                           (if (if (nth 7 ucfg) (xa-air-int-fp-ret-reg-p (nth 6 ucfg) fidx) (xa-air-int-fp-arg-reg-p (nth 6 ucfg) fidx))
+                             (list 'fixed (nth fidx tfp))
+                             'fp))
                           (t
                            (if (fx< gidx n-targs) (list 'fixed (nth gidx targs)) 'any))))
                        ((and (fx= ukind 1) (fx= raw-idx 0)) (list 'fixed "rax"))
@@ -164031,7 +164319,7 @@ NG U2 ^ !NG0 xA8w
         (cons (xa-air-ra-mk-def vid con) acc)))))
 
 ;; Attach x86-64 RA definition constraints across both GPR and FP/SIMD vregs.
-(def xa-be-x64-mir-build-defs-loop (dvids idx vrep-m fixed0 trets n-trets tfp call-or-ret tied0-ok gidx fidx acc)
+(def xa-be-x64-mir-build-defs-loop (dvids idx vrep-m fixed0 trets n-trets tfp call-or-ret tied0-ok gidx fidx acc lay)
   (cond
     ((null vrep-m)
      (xa-be-x64-mir-build-defs-int dvids idx fixed0 trets n-trets call-or-ret tied0-ok gidx acc))
@@ -164047,7 +164335,7 @@ NG U2 ^ !NG0 xA8w
                 (call-or-ret
                  (cond
                    (fp-or-simd
-                    (if (fx< fidx 8) (list 'fixed (nth fidx tfp)) 'fp))
+                    (if (xa-air-int-fp-ret-reg-p lay fidx) (list 'fixed (nth fidx tfp)) 'fp))
                    (t
                     (if (fx< gidx n-trets) (list 'fixed (nth gidx trets)) 'any))))
                 (fp-or-simd 'fp)
@@ -164056,13 +164344,14 @@ NG U2 ^ !NG0 xA8w
             (fidx1 (if (and call-or-ret fp-or-simd) (fx+ fidx 1) fidx)))
        (xa-be-x64-mir-build-defs-loop
          (cdr dvids) (fx+ idx 1) vrep-m fixed0 trets n-trets tfp call-or-ret tied0-ok gidx1 fidx1
-         (cons (xa-air-ra-mk-def vid con) acc))))))
+         (cons (xa-air-ra-mk-def vid con) acc) lay)))))
 
-;; Attach result ABI constraints for calls, or default constraints for other non-l instructions.
-(def- xa-be-x64-mir-build-call-defs (dvids vrep-m target call-p)
+;; Attach result ABI constraints for calls (from the result half of the call's layout `lay`, nil for today's
+;; convention), or default constraints for other non-l instructions.
+(def- xa-be-x64-mir-build-call-defs (dvids vrep-m target call-p lay)
   (let ((trets (if call-p (xa-air-ra-tgt-rets target) nil)))
     (xa-be-x64-mir-build-defs-loop dvids 0 vrep-m nil trets (xa-list-len trets)
-      (if call-p (xa-air-ra-tgt-fp target) nil) call-p nil 0 0 nil)))
+      (if call-p (xa-air-ra-tgt-fp target) nil) call-p nil 0 0 nil lay)))
 
 ;; Lower one AIR instruction to an RA MIR instruction with exact safepoint/call/arena/catch
 ;; flags, hardware clobber sets, and fixed/tied operand constraints.
@@ -164123,14 +164412,14 @@ NG U2 ^ !NG0 xA8w
                   ((and (null vrep-m) (null (cdr def-vids)))
                    (list (xa-air-ra-mk-def (car def-vids)
                            (cond ((not (null fixed0)) (list 'fixed fixed0)) (tied0-ok '(tied 0)) (t 'any)))))
-                  (t (xa-be-x64-mir-build-defs-loop def-vids 0 vrep-m fixed0 nil 0 nil nil tied0-ok 0 0 nil)))))
+                  (t (xa-be-x64-mir-build-defs-loop def-vids 0 vrep-m fixed0 nil 0 nil nil tied0-ok 0 0 nil nil)))))
          (xa-air-ra-mk-minst opstr uses defs clobbers flags)))
       ((fx= c0 118) ;; 'v': SIMD ops
        (let* ((uses (xa-be-x64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
               (tie (if (and (pairp uses) (pairp def-vids))
                      (xa-be-x64-mir-v-tie-idx opstr raw-args (xa-air-inst-dsts ins))
                      nil))
-              (defs (if (null def-vids) nil (xa-be-x64-mir-build-defs-loop def-vids 0 vrep-m nil nil 0 nil nil tie 0 0 nil))))
+              (defs (if (null def-vids) nil (xa-be-x64-mir-build-defs-loop def-vids 0 vrep-m nil nil 0 nil nil tie 0 0 nil nil))))
          (xa-air-ra-mk-minst opstr uses defs nil 0)))
       (t
        (let* ((attrs (xa-air-inst-attrs ins))
@@ -164188,6 +164477,7 @@ NG U2 ^ !NG0 xA8w
                   (in-nurs-p (list "r10" "flags"))
                   (t nil)))
               (var-rt-p (and rt-call-p (not (null rt-callee)) (xa-be-x64-rt-variadic-p rt-callee)))
+              (lay (if call-p (xa-air-int-call-layout ins target) nil))
               (fixed-call-p (and call-p (not clo-call-p) (not var-rt-p)))
               (use-args (if (or ext-call-p ext-raw-p)
                           (if (and (pairp raw-args) (pairp (cdr raw-args))) (cdr (cdr raw-args)) nil)
@@ -164195,7 +164485,7 @@ NG U2 ^ !NG0 xA8w
               (uses
                 (cond
                   (fixed-call-p
-                   (let ((ucfg (xa-be-x64-mir-call-use-cfg target nil)))
+                   (let ((ucfg (xa-be-x64-mir-call-use-cfg target nil lay)))
                      (xa-be-x64-mir-add-uses-raw use-args 0 vmap vrep-m ucfg 0 0 nil nil)))
                   ((null vrep-m)
                    (xa-be-x64-mir-add-uses-nofixed-int use-args vmap nil))
@@ -164203,7 +164493,7 @@ NG U2 ^ !NG0 xA8w
                    (xa-be-x64-mir-add-uses-nofixed use-args vmap vrep-m nil))))
               (defs (if (null def-vids)
                       nil
-                      (xa-be-x64-mir-build-call-defs def-vids vrep-m target call-p))))
+                      (xa-be-x64-mir-build-call-defs def-vids vrep-m target call-p lay))))
          (xa-air-ra-mk-minst opstr uses defs clobbers flags))))))
 
 ;; Convert a block's AIR instructions into a list of RA MIR instructions.
@@ -164282,7 +164572,7 @@ NG U2 ^ !NG0 xA8w
 
 ;; Lower blocks and wire abnormal catch edges, then append all closure-self vregs to the entry parameters.
 ;; Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
-(def- xa-be-x64-mir-blocks-loop (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs nogc-fns clo-rev blk-acc sp-p catch-p csp-off)
+(def- xa-be-x64-mir-blocks-loop (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs nogc-fns clo-rev blk-acc sp-p catch-p csp-off fn-lay)
   (if (fx>= i n)
     (let* ((clo-vids (reverse clo-rev))
            (blks (xa-air-list-to-vec (reverse blk-acc)))
@@ -164324,7 +164614,7 @@ NG U2 ^ !NG0 xA8w
            (tm-uses
              (cond
                (tm-fixed-call-p
-                (let ((tm-ucfg (xa-be-x64-mir-call-use-cfg target ret-p)))
+                (let ((tm-ucfg (xa-be-x64-mir-call-use-cfg target ret-p (xa-air-int-term-layout tm tm-op fn-lay target))))
                   (xa-be-x64-mir-add-uses-raw tm-args 0 vmap vrep-m tm-ucfg 0 0 nil nil)))
                ((null vrep-m)
                 (xa-be-x64-mir-add-uses-nofixed-int tm-args vmap nil))
@@ -164358,7 +164648,7 @@ NG U2 ^ !NG0 xA8w
         (cons mblk blk-acc)
         (or sp-p blk-sp)
         (or catch-p blk-catch)
-        csp-off))))
+        csp-off fn-lay))))
 
 ;; Build the x86-64 MIR function, vreg/block maps, representation map, and closure-self
 ;; vreg list needed to drive register allocation.
@@ -164383,7 +164673,8 @@ NG U2 ^ !NG0 xA8w
                           blocks bmap (put (map) 0 nil) (map))))
          (mir-vrep-m (if (xa-be-x64-vregs-has-fp-p vregs 0 (vec-len vregs)) vrep-m nil))
          (csp-off (if (and (xa-air-ra-tgt-is-pinned-p target "r12") (xa-be-x64-cold-csp-ok-p blocks 0 nblks)) 0 4096))
-         (bres (xa-be-x64-mir-blocks-loop blocks 0 nblks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs nogc-fns nil nil nil nil csp-off)))
+         (bres (xa-be-x64-mir-blocks-loop blocks 0 nblks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs nogc-fns nil nil nil nil csp-off
+                 (xa-air-int-fn-layout air-fn target))))
     (list
       (xa-air-ra-mk-mfn
         (xa-air-fn-name air-fn)
@@ -164401,6 +164692,26 @@ NG U2 ^ !NG0 xA8w
 (def xa-be-x64-build-mir (air-fn target)
   (xa-be-x64-build-mir-nogc air-fn target nil))
 
+
+;;; ============================================================================
+;;; Wave 13 hooks (W13-D owns the bodies: FMA lowering and the `rt-air-v1` dump section)
+;;; ============================================================================
+
+;; Lower a scalar `l.fma` / `l.fmsub` instruction `ins` (the lower-blk-insts fast path), with the block codegen
+;; context `ctx` (data map, loc map, vmap, frame), onto codegen state `st`.
+(def xa-be-x64-lower-fma-op (ins opstr ctx st)
+  (let* ((args (xa-air-inst-args ins))
+         (d0 (car (xa-air-inst-dsts ins)))
+         (d0-xloc (xa-be-x64-vreg-loc (xa-air-v-dst-name d0) (at ctx 2) (at ctx 3) (at ctx 4))))
+    (if (equal opstr "l.fmsub")
+      (xa-be-x64-emit-fmsub d0-xloc (xa-air-v-dst-type d0) (nth 0 args) (nth 1 args) (nth 2 args)
+        (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st)
+      (xa-be-x64-emit-fma d0-xloc (xa-air-v-dst-type d0) (nth 0 args) (nth 1 args) (nth 2 args)
+        (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st))))
+
+;; Text of the `(rt-air-v1 ...)` section appended to an x86-64 MIR dump of the AIR-L module `lmod` (Section 8.2): the
+;; linked runtime routines, code stubs, roots and code-pointer data words. The stub appends nothing ("").
+(def xa-be-x64-mir-dump-rt-air (lmod) "")
 
 ;;; src/xa_be_x64_isel_a.aln -- x86-64 AIR-L Backend Kit: Instruction Selection Part A (section 5a: prologue, params, ALU, cmp, loads, stores, alloc, call setup)
 ;;; Shard of the x86-64 AIR-L backend kit (src/xa_be_x64.aln holds the module overview and shard list);
@@ -164716,7 +165027,7 @@ NG U2 ^ !NG0 xA8w
       (cond
         (fp-or-simd
          (cond
-           ((fx< fidx 8)
+           ((xa-air-int-fp-arg-reg-p nil fidx)
             (xa-be-x64-entry-param-split (cdr params) gidx (fx+ fidx 1) eidx loc-map vmap live-m target
               (if (null loc) reg-pairs (cons (cons loc (nth fidx tfp)) reg-pairs))
               extras))
@@ -166459,7 +166770,7 @@ NG U2 ^ !NG0 xA8w
       (cond
         (fp-or-simd
          (cond
-           ((fx< fidx 8)
+           ((xa-air-int-fp-arg-reg-p nil fidx)
             (let ((dst-reg (nth fidx tfp)))
               (if (eq tag 'var)
                 (let* ((loc0 (get loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op))))
@@ -172537,17 +172848,7 @@ NG U2 ^ !NG0 xA8w
                      (xa-be-x64-lower-blk-insts insts (fx+ i (car sam)) n bstart air-fn ctx (cdr sam))
                      (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                             (st1 (if (and (fx= c0 108) (fx= c2 102) (or (equal opstr "l.fma") (equal opstr "l.fmsub")))
-                                   (let* ((args (xa-air-inst-args ins))
-                                          (d0 (car (xa-air-inst-dsts ins)))
-                                          (d0-xloc (xa-be-x64-vreg-loc (xa-air-v-dst-name d0)
-                                                     (at ctx 2) (at ctx 3) (at ctx 4))))
-                                     (if (equal opstr "l.fmsub")
-                                       (xa-be-x64-emit-fmsub d0-xloc (xa-air-v-dst-type d0)
-                                         (nth 0 args) (nth 1 args) (nth 2 args)
-                                         (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st)
-                                       (xa-be-x64-emit-fma d0-xloc (xa-air-v-dst-type d0)
-                                         (nth 0 args) (nth 1 args) (nth 2 args)
-                                         (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st)))
+                                   (xa-be-x64-lower-fma-op ins opstr ctx st)
                                    (xa-be-x64-lower-inst-op ins ipos air-fn ctx st opstr c0 c2))))
                        (xa-be-x64-lower-blk-insts insts (fx+ i 1) n bstart air-fn ctx st1)))))))))))))
 
@@ -179444,7 +179745,7 @@ NG U2 ^ !NG0 xA8w
   (let ((pos-prof (xa-be-x64-fr-pos-after-prof fr))
         (top-used (xa-be-x64-fr-top-used fr)))
     (if (or (xa-be-x64-fr-frameless-p fr)
-            (fx< (xa-be-x64-fr-alloca-base fr) 0)
+            (fx< (xa-be-x64-fr-alloca-base fr) 0) (fx> (xa-be-x64-fr-tier2-out-bytes fr) 0)
             (null pos-prof) (null top-used))
       ir-list
       (let* ((old-raw-sub (xa-be-x64-fr-raw-sub fr))
@@ -179693,6 +179994,7 @@ NG U2 ^ !NG0 xA8w
     (let* ((ins (car xs))
            (op (car ins)))
       (cond
+        ((and (not seen-pro) (xa-be-x64-tier2-in-p xs)) nil)
         ((equal ins '(22 4 11)) (xa-be-x64-rcs-can-strip-frame-p (cdr xs) seen-pro))
         ((and (not seen-pro) (equal ins '(18 5)) (pairp (cdr xs)) (equal (nth 1 xs) '(1 5 4))
               (pairp (cdr (cdr xs))) (equal (nth 2 xs) '(20 0)))
@@ -181763,7 +182065,7 @@ NG U2 ^ !NG0 xA8w
          (is-rt-fn (and (stringp fname) (fx>= (len fname) 3) (string-eq-at fname 0 "rt_")))
          (single-ret-p (and noguard-p (xa-be-x64-single-ret-fn-p air-fn)))
          (ir1 (if single-ret-p (xa-be-x64-post-peep-raw-opts ir (and no-tc-p (not is-rt-fn)) t) ir)))
-    (if (or (null ir1) (not noguard-p) has-fp-get-p
+    (if (or (null ir1) (not noguard-p) has-fp-get-p (fx> (xa-be-x64-fr-tier2-out-bytes fr) 0) (xa-be-x64-tier2-in-p air-fn)
             (xa-be-x64-fr-counted-p fr) (xa-be-x64-fr-frameless-p fr)
             (not no-tc-p))
       ir1
@@ -191416,6 +191718,24 @@ NG U2 ^ !NG0 xA8w
                    acc))))
         (t (xa-be-x64-vsf-insts insts (fx+ i 1) n fm (cons ins acc)))))))
 
+;;; ============================================================================
+;;; Wave 13 track B hooks (stubs): Tier-2 raw f64 frame area and `-v2` dump evidence
+;;; ============================================================================
+
+;; Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
+;; rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`). None yet, so 0.
+(def xa-be-x64-tier2-out-bytes (x) 0)
+
+;; True when `x` (an AIR function or its IR) has incoming Tier-2 parameters and so must stay framed; none yet.
+(def xa-be-x64-tier2-in-p (x) nil)
+
+;; Root symbol of x86-64 MIR dumps: `xa-air-mir-dump` until W13-B switches to the `-v2` root with mandatory evidence.
+(def xa-be-x64-mir-dump-root () "xa-air-mir-dump")
+
+;; Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts` (the
+;; `imap` / `def` / `use` / `calls` binding and `tier2-v1` records); "" while dumps stay `-v1`.
+(def xa-be-x64-tier2-dump-ev (afn ninsts) "")
+
 ;;; xa_be_a64.aln -- AArch64 AIR-L Backend Kit (Encoder, ELF64, MIR, Isel, Frame, Emitter, Checker)
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-be-a64- namespace)
 ;;; Zero defvar/setq/while/lambda/macros, zero non-tail direct self-recursion, zero forward defmacro calls.
@@ -199533,11 +199853,11 @@ NG U2 ^ !NG0 xA8w
              (t -1))))
         (t -1)))))
 
-;; Frame descriptor (26-element vector, indices 0..25):
+;; Frame descriptor (27-element vector, indices 0..26):
 ;; (vec 'a64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
 ;;      stage-start saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs
 ;;      raw-off-map tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
-;;      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map)
+;;      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map tier2-out-bytes)
 ;; Frame accessor: whether the prologue writes a GC-scanned slot count at `[x29 - 8]`.
 (def xa-be-a64-fr-counted-p (fr) (at fr 1))
 ;; Frame accessor: whether the leaf function omits `stp x29, x30` and stack frame allocation.
@@ -199588,6 +199908,9 @@ NG U2 ^ !NG0 xA8w
 (def xa-be-a64-fr-pos-after-prof (fr) (at fr 24))
 ;; Frame accessor: pre-resolved `vname -> xloc` operand map built once per function.
 (def xa-be-a64-fr-xloc-map (fr) (at fr 25))
+;; Frame accessor: bytes of the Tier-2 outgoing argument area reserved below the frame (0 for hand-built frames), so
+;; frame trimming never shrinks it.
+(def xa-be-a64-fr-tier2-out-bytes (fr) (if (fx> (vec-len fr) 26) (at fr 26) 0))
 
 ;; Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
 (def xa-be-a64-attr-flag-p (attrs key)
@@ -200018,7 +200341,10 @@ NG U2 ^ !NG0 xA8w
          (alloca-offs-map (cdr alloca-scan))
          (has-alloca (fx> total-alloca-bytes 0))
          (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "isr"))
+         (t2-out (xa-be-a64-tier2-out-bytes air-fn))
          (can-frameless-base (and (not force-frame-p)
+                                  (fx= t2-out 0)
+                                  (not (xa-be-a64-tier2-in-p air-fn))
                                   (not eff-counted)
                                   (not isr-p)
                                   (not has-call)
@@ -200076,13 +200402,13 @@ NG U2 ^ !NG0 xA8w
          (total-below
            (cond
              (frameless-p 0)
-             (has-alloca alloca-end-pos)
-             (t (xa-be-a64-align-up (fx+ tmp-base 64) 16))))
+             (has-alloca (fx+ alloca-end-pos t2-out))
+             (t (fx+ (xa-be-a64-align-up (fx+ tmp-base 64) 16) t2-out))))
          (fr (vec 'a64-frame
              eff-counted frameless-p eff-ngc-ra max-stage n-tot stage-start
              saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs rmap1
              tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
-             prof-fid prof-off alloca-base-fp-off alloca-offs-map pos-after-prof nil)))
+             prof-fid prof-off alloca-base-fp-off alloca-offs-map pos-after-prof nil t2-out)))
     (put fr 25 (xa-be-a64-build-xlocs vregs 0 nv loc-map fr nil))))
 
 ;; Compute the complete 16B-aligned AArch64 stack frame layout: counted GC area, callee-saved
@@ -200656,12 +200982,12 @@ NG U2 ^ !NG0 xA8w
         (else 0)))))
 
 ;; Bundle per-instruction AArch64 RA use-constraint parameters (op name, arg/ret regs, FP regs, call flag).
-(def xa-be-a64-mir-mk-use-cfg (opstr target fixed-call-p ret-p)
+(def xa-be-a64-mir-mk-use-cfg (opstr target fixed-call-p ret-p lay)
   (let* ((ukind (if fixed-call-p 0 (xa-be-a64-mir-use-kind opstr)))
          (arg-regs (if fixed-call-p (if ret-p (xa-air-ra-tgt-rets target) (xa-air-ra-tgt-args target)) nil))
          (n-targs (if (null arg-regs) 0 (xa-list-len arg-regs)))
          (tfp (if fixed-call-p (xa-air-ra-tgt-fp target) nil)))
-    (list ukind arg-regs tfp fixed-call-p n-targs)))
+    (list ukind arg-regs tfp fixed-call-p n-targs lay ret-p)))
 
 ;; Fast O(1) first-byte check whether a normalized RA representation string is `"f64"`, `"f32"`, or `"simd"`.
 (def xa-be-a64-rep-fp-simd-p (rh)
@@ -200721,7 +201047,9 @@ NG U2 ^ !NG0 xA8w
                        (fixed-call-p
                         (cond
                           (fp-or-simd
-                           (if (fx< fidx 8) (list 'fixed (nth fidx tfp)) 'fp))
+                           (if (if (nth 6 ucfg) (xa-air-int-fp-ret-reg-p (nth 5 ucfg) fidx) (xa-air-int-fp-arg-reg-p (nth 5 ucfg) fidx))
+                             (list 'fixed (nth fidx tfp))
+                             'fp))
                           (t
                            (if (fx< gidx n-targs) (list 'fixed (nth gidx targs)) 'any))))
                        ((and (fx= ukind 1) (fx< raw-idx 3))
@@ -200743,7 +201071,7 @@ NG U2 ^ !NG0 xA8w
                 (cons (xa-air-ra-mk-use vid con) acc)))))))))
 
 ;; Attach AArch64 RA definition constraints (x0 for `l.sys`, x0..x7 / d0..d7 for calls/rets) to instruction defs.
-(def xa-be-a64-mir-build-defs-loop (dvids idx vrep-m sys-p trets n-trets tfp call-or-ret gidx fidx acc)
+(def xa-be-a64-mir-build-defs-loop (dvids idx vrep-m sys-p trets n-trets tfp call-or-ret gidx fidx acc lay)
   (if (null dvids)
     (reverse acc)
     (let* ((vid (car dvids))
@@ -200753,7 +201081,7 @@ NG U2 ^ !NG0 xA8w
                ((and (fx= idx 0) sys-p) (list 'fixed "x0"))
                (call-or-ret
                 (cond
-                  (fp-or-simd (if (fx< fidx 8) (list 'fixed (nth fidx tfp)) 'fp))
+                  (fp-or-simd (if (xa-air-int-fp-ret-reg-p lay fidx) (list 'fixed (nth fidx tfp)) 'fp))
                   (t (if (fx< gidx n-trets) (list 'fixed (nth gidx trets)) 'any))))
                (fp-or-simd 'fp)
                (t 'any)))
@@ -200761,16 +201089,17 @@ NG U2 ^ !NG0 xA8w
            (fidx1 (if (and call-or-ret fp-or-simd) (fx+ fidx 1) fidx)))
       (xa-be-a64-mir-build-defs-loop
         (cdr dvids) (fx+ idx 1) vrep-m sys-p trets n-trets tfp call-or-ret gidx1 fidx1
-        (cons (xa-air-ra-mk-def vid con) acc)))))
+        (cons (xa-air-ra-mk-def vid con) acc) lay))))
 
-;; Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers.
-(def xa-be-a64-mir-build-defs (dvids idx vrep-m opstr target call-p ret-p gidx fidx acc)
+;; Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers (the
+;; result half of the call's layout `lay`, nil for today's convention).
+(def xa-be-a64-mir-build-defs (dvids idx vrep-m opstr target call-p ret-p gidx fidx acc lay)
   (let* ((call-or-ret (or call-p ret-p))
          (sys-p (and (not call-or-ret) (equal opstr "l.sys")))
          (trets (if call-or-ret (xa-air-ra-tgt-rets target) nil))
          (n-trets (if call-or-ret (xa-list-len trets) 0))
          (tfp (if call-or-ret (xa-air-ra-tgt-fp target) nil)))
-    (xa-be-a64-mir-build-defs-loop dvids idx vrep-m sys-p trets n-trets tfp call-or-ret gidx fidx acc)))
+    (xa-be-a64-mir-build-defs-loop dvids idx vrep-m sys-p trets n-trets tfp call-or-ret gidx fidx acc lay)))
 
 ;; Check whether any vreg in a function carries an FP or SIMD representation so integer-only functions skip `vrep-m` lookups.
 (def- xa-be-a64-vregs-has-fp-p (vregs i n)
@@ -200805,7 +201134,7 @@ NG U2 ^ !NG0 xA8w
   (cond
     ((null def-vids) nil)
     ((and (null vrep-m) (null (cdr def-vids))) (list (xa-air-ra-mk-def (car def-vids) 'any)))
-    (t (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m nil nil 0 nil nil 0 0 nil))))
+    (t (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m nil nil 0 nil nil 0 0 nil nil))))
 
 ;; Lower one AIR instruction using its already-decoded opcode string and leading byte without symbol interning.
 (def- xa-be-a64-mir-inst-op (ins opstr c0 vmap vrep-m target all-caller-clobs)
@@ -200842,7 +201171,7 @@ NG U2 ^ !NG0 xA8w
               (xa-air-ra-mk-minst opstr uses nil clobbers 0)))
            ((and (fx= c2 115) (equal opstr "l.sys"))
             (let ((uses (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m '(2 nil nil nil 0) 0 0 nil nil))
-                  (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m t nil 0 nil nil 0 0 nil))))
+                  (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m t nil 0 nil nil 0 0 nil nil))))
               (xa-air-ra-mk-minst opstr uses defs '("x0" "x1" "x2" "x3" "x4" "x5" "x8") 0)))
            (t
             (let ((uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
@@ -200856,13 +201185,13 @@ NG U2 ^ !NG0 xA8w
       ((and (fx= c0 99) (equal opstr "call.ext"))
        (let* ((cargs (if (and (pairp raw-args) (pairp (cdr raw-args))) (cddr raw-args) nil))
               (uses (xa-be-a64-mir-add-uses-nofixed cargs vmap vrep-m nil))
-              (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target t nil 0 0 nil)))
+              (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target t nil 0 0 nil nil)))
               (clobs (xa-append-fast all-caller-clobs (xa-air-ra-tgt-root target))))
          (xa-air-ra-mk-minst opstr uses defs clobs 3)))
       ((and (fx= c0 99) (equal opstr "call.ext.raw"))
        (let* ((cargs (if (and (pairp raw-args) (pairp (cdr raw-args))) (cddr raw-args) nil))
               (uses (xa-be-a64-mir-add-uses-nofixed cargs vmap vrep-m nil))
-              (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target t nil 0 0 nil))))
+              (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target t nil 0 0 nil nil))))
          (xa-air-ra-mk-minst opstr uses defs all-caller-clobs 2)))
       (t
        (let* ((attrs (xa-air-inst-attrs ins))
@@ -200899,14 +201228,15 @@ NG U2 ^ !NG0 xA8w
               (flags (if catch-exit-p (fxor f6 128) f6))
               (clobbers (if (or call-p arena-exit-p safepoint-p arena-enter-p) all-caller-clobs nil))
               (var-rt-p (and rt-call-p (not (null rt-callee)) (xa-be-a64-rt-variadic-p rt-callee)))
+              (lay (if call-p (xa-air-int-call-layout ins target) nil))
               (fixed-call-p (and call-p (not clo-call-p) (not var-rt-p)))
               (uses (if fixed-call-p
-                      (let ((ucfg (xa-be-a64-mir-mk-use-cfg opstr target t nil)))
+                      (let ((ucfg (xa-be-a64-mir-mk-use-cfg opstr target t nil lay)))
                         (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m ucfg 0 0 nil nil))
                       (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil)))
               (defs (if (null def-vids)
                       nil
-                      (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target call-p nil 0 0 nil))))
+                      (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target call-p nil 0 0 nil lay))))
          (xa-air-ra-mk-minst opstr uses defs clobbers flags))))))
 
 ;; Collect `l.clo.self` destination vreg ids in one block so closure-self is captured from `x9` at entry.
@@ -200963,7 +201293,7 @@ NG U2 ^ !NG0 xA8w
 
 ;; Lower all AIR blocks and terminators into RA MIR blocks while collecting `l.clo.self` vreg ids,
 ;; `h.case` hints, frame-retaining tailcall safepoints, and abnormal catch edges in a single pass.
-(def- xa-be-a64-mir-blocks-loop-cs (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs blk-acc sp-p catch-p cs-acc)
+(def- xa-be-a64-mir-blocks-loop-cs (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs blk-acc sp-p catch-p cs-acc fn-lay)
   (if (fx>= i n)
     (let* ((cs-vids (if (null cs-acc) nil (reverse cs-acc)))
            (mblks0 (xa-air-list-to-vec (reverse blk-acc)))
@@ -200998,7 +201328,7 @@ NG U2 ^ !NG0 xA8w
                            (xa-be-a64-rt-variadic-p (xa-air-v-callee-name tm-args))))
            (tm-fixed-call-p (and (or ret-p tcall-p) (not clo-tcall-p) (not var-trt-p)))
            (tm-uses (if tm-fixed-call-p
-                      (let ((tm-ucfg (xa-be-a64-mir-mk-use-cfg tm-op target t ret-p)))
+                      (let ((tm-ucfg (xa-be-a64-mir-mk-use-cfg tm-op target t ret-p (xa-air-int-term-layout tm tm-op fn-lay target))))
                         (xa-be-a64-mir-add-uses-raw tm-args 0 vmap vrep-m tm-ucfg 0 0 nil nil))
                       (xa-be-a64-mir-add-uses-nofixed tm-args vmap vrep-m nil)))
            ;; Closure fallback and variadic RT dispatch call with this
@@ -201030,12 +201360,12 @@ NG U2 ^ !NG0 xA8w
         (cons mblk blk-acc)
         (or sp-p blk-sp)
         (or catch-p blk-catch)
-        cs-acc1))))
+        cs-acc1 fn-lay))))
 
 ;; Lower all AIR blocks and terminators into RA MIR blocks, marking frame-retaining tailcalls
 ;; (`tailcall.clo`, variadic `tailcall.rt`) as safepoints and attaching abnormal catch edges.
 (def xa-be-a64-mir-blocks-loop (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs clo-self-vids blk-acc sp-p catch-p)
-  (let* ((res (xa-be-a64-mir-blocks-loop-cs blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs blk-acc sp-p catch-p nil))
+  (let* ((res (xa-be-a64-mir-blocks-loop-cs blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs blk-acc sp-p catch-p nil nil))
          (mblks0 (nth 0 res))
          (mblks (if (and (pairp clo-self-vids) (null (nth 3 res)) (fx> (vec-len mblks0) 0))
                   (let ((b0 (vec-ref mblks0 0)))
@@ -201173,7 +201503,7 @@ NG U2 ^ !NG0 xA8w
     (t sc)))
 
 ;; Compact 7-arg fused MIR + frame/callee-mask instruction loop
-;; (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m)`).
+;; (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m fn-lay)`).
 (def- xa-be-a64-mir-insts-rev-scan (insts i n menv acc fmask cs-sc)
   (if (fx>= i n)
     (list acc fmask (car cs-sc) (cdr cs-sc))
@@ -201245,7 +201575,7 @@ NG U2 ^ !NG0 xA8w
                            (xa-be-a64-rt-variadic-p (xa-air-v-callee-name tm-args))))
            (tm-fixed-call-p (and (or ret-p tcall-p) (not clo-tcall-p) (not var-trt-p)))
            (tm-uses (if tm-fixed-call-p
-                      (let ((tm-ucfg (xa-be-a64-mir-mk-use-cfg tm-op target t ret-p)))
+                      (let ((tm-ucfg (xa-be-a64-mir-mk-use-cfg tm-op target t ret-p (xa-air-int-term-layout tm tm-op (at menv 11) target))))
                         (xa-be-a64-mir-add-uses-raw tm-args 0 vmap vrep-m tm-ucfg 0 0 nil nil))
                       (xa-be-a64-mir-add-uses-nofixed tm-args vmap vrep-m nil)))
            (tm-flags (fxor (if tcall-p 2 0)
@@ -201331,7 +201661,8 @@ NG U2 ^ !NG0 xA8w
                           blocks bmap (put (map) 0 nil) (map))))
          (all-caller-clobs (xa-air-ra-tgt-all-caller target))
          (mir-vrep-m (if (xa-be-a64-vregs-has-fp-p vregs 0 (vec-len vregs)) vrep-m nil))
-         (menv (vec blocks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs valtbl fn-lbl-map nhr-m))
+         (menv (vec blocks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs valtbl fn-lbl-map nhr-m
+                    (xa-air-int-fn-layout air-fn target)))
          (bres (xa-be-a64-mir-blocks-loop-scan 0 nblks menv nil 0 nil (list 0 nil nil (map)))))
     (list
       (xa-air-ra-mk-mfn
@@ -201369,7 +201700,8 @@ NG U2 ^ !NG0 xA8w
                           blocks bmap (put (map) 0 nil) (map))))
          (all-caller-clobs (xa-air-ra-tgt-all-caller target))
          (mir-vrep-m (if (xa-be-a64-vregs-has-fp-p vregs 0 (vec-len vregs)) vrep-m nil))
-         (bres (xa-be-a64-mir-blocks-loop-cs blocks 0 nblks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs nil nil nil nil)))
+         (bres (xa-be-a64-mir-blocks-loop-cs blocks 0 nblks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs nil nil nil nil
+                 (xa-air-int-fn-layout air-fn target))))
     (list
       (xa-air-ra-mk-mfn
         (xa-air-fn-name air-fn)
@@ -201382,6 +201714,58 @@ NG U2 ^ !NG0 xA8w
       vrep-m
       bmap
       (nth 3 bres))))
+
+;;; ============================================================================
+;;; Call lowering dispatch (moved from xa-be-a64-lower-inst-op; W13-A owns the cold-safepoint wrapping)
+;;; ============================================================================
+
+;; Lower one AIR `c` instruction (`call`, `call.u`, `call.rt`, `call.ext*`, `call.clo`); direct calls stage arguments and
+;; receive results only through the B-owned xa-be-a64-call-stage-args / xa-be-a64-call-recv protocol helpers.
+(def xa-be-a64-lower-inst-op-c (ins ctx st opstr args dsts valtbl)
+  (let ((fn-lbl-map (at ctx 0))
+        (data-map (at ctx 1))
+        (loc-map (at ctx 2))
+        (vmap (at ctx 3))
+        (fr (at ctx 4)))
+    (cond
+      ((or (equal opstr "call") (equal opstr "call.u"))
+       (let* ((cname (xa-air-v-callee-name args))
+              (flbl (xa-be-a64-fn-lbl cname fn-lbl-map))
+              (use-cnt-m (at ctx 8))
+              (st0 (if (xa-be-a64-dsts-need-mv-p dsts use-cnt-m nil)
+                     (xa-be-a64-emit (list 'str-x 31 28 224) st)
+                     st))
+              (st1 (->> st0
+                     (xa-be-a64-call-stage-args ins args valtbl loc-map vmap fr data-map)
+                     (xa-be-a64-emit (list 'bl flbl)))))
+         (xa-be-a64-call-recv ins dsts loc-map vmap fr use-cnt-m st1)))
+      ((equal opstr "call.rt")
+       (xa-be-a64-emit-call-rt-ex dsts args loc-map vmap fr valtbl data-map (at ctx 8) st))
+      ((or (equal opstr "call.ext") (equal opstr "call.ext.raw"))
+       (let* ((cmod-c (if (fx> (vec-len ctx) 13) (at ctx 13) nil))
+              (td (if (null cmod-c) nil (xa-cmod-target-desc cmod-c))))
+         (xa-be-a64-emit-call-ext (equal opstr "call.ext.raw") dsts args loc-map vmap fr valtbl data-map cmod-c td st)))
+      ((equal opstr "call.clo")
+       (xa-be-a64-emit-call-clo-ex dsts args loc-map vmap fr valtbl data-map (at ctx 8) st))
+      (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr))))))
+
+;;; ============================================================================
+;;; Wave 13 track A hooks (stubs): versioned AArch64 MIR dump root and evidence
+;;; ============================================================================
+
+;; Root symbol of AArch64 MIR dumps: `xa-air-a64-mir-dump` until W13-A switches to `xa-air-a64-mir-dump-v2`.
+(def xa-be-a64-mir-dump-root () "xa-air-a64-mir-dump")
+
+;; Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
+;; ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
+(def xa-be-a64-mir-dump-ev (afn ir-list)
+  (let ((t2 (xa-be-a64-tier2-dump-ev afn ir-list)))
+    (if (equal t2 "") "" (cat " (ev 1 " (cat t2 ")")))))
+
+;; Header of a Typed Alien-S AArch64 MIR dump in `mode`: today's `-v1` root with no AIR-H and no AIR-L (W13-A prints
+;; the `-v2` root with the verified AIR-L module `air-l`).
+(def xa-be-a64-mir-dump-head (mode air-h air-l)
+  (cat "(" (cat (xa-be-a64-mir-dump-root) (cat " \"" (cat mode "\" nil nil\n")))))
 
 ;;; src/xa_be_a64_isel_a.aln -- AArch64 Instruction Selection & Lowering, Part A: prologue, ALU, memory, allocation (section 5)
 ;;; Shard of the AArch64 AIR-L backend kit (src/xa_be_a64.aln holds the module overview and shard list);
@@ -201753,7 +202137,7 @@ NG U2 ^ !NG0 xA8w
       (cond
         (fp-or-simd
          (cond
-           ((fx< fidx 8)
+           ((xa-air-int-fp-arg-reg-p nil fidx)
             (xa-be-a64-entry-param-split (cdr params) gidx (fx+ fidx 1) eidx loc-map vmap live-m target
               (if (null loc) reg-pairs (cons (cons loc (nth fidx tfp)) reg-pairs))
               extras))
@@ -203278,7 +203662,7 @@ NG U2 ^ !NG0 xA8w
       (cond
         (fp-or-simd
          (cond
-           ((fx< fidx 8)
+           ((xa-air-int-fp-arg-reg-p nil fidx)
             (let ((dst-reg (nth fidx tfp)))
               (if (eq tag 'var)
                 (let* ((loc0 (xa-be-a64-ra-loc loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op))))
@@ -203613,12 +203997,8 @@ NG U2 ^ !NG0 xA8w
       (xa-be-a64-emit (list 'fcsel-d r-d ra rb (if (equal opstr "l.fmin") "mi" "gt")))
       (xa-be-a64-store-fpr dst-xloc r-d fr))))
 
-;;; src/xa_be_a64_isel_b.aln -- AArch64 Instruction Selection & Lowering, Part B: calls, FP, SIMD & per-instruction dispatch (section 5)
-;;; Shard of the AArch64 AIR-L backend kit (src/xa_be_a64.aln holds the module overview and shard list);
-;;; pure Stage-0, xa-be-a64- namespace.
-
 ;;; ============================================================================
-;;; 5. Instruction Selection & Lowering (continued): Calls, FP, SIMD & Dispatch
+;;; Call argument and result protocol (moved from src/xa_be_a64_isel_b.aln; W13-B owns it)
 ;;; ============================================================================
 
 ;; Lower single- or multi-value call return reception across FPR and GPR/TC lanes, skipping unused MV lanes.
@@ -203750,6 +204130,38 @@ NG U2 ^ !NG0 xA8w
 ;; Lower `call.rt` using conservative full-MV reception when use counts are absent.
 (def xa-be-a64-emit-call-rt (dsts args loc-map vmap fr valtbl data-map st)
   (xa-be-a64-emit-call-rt-ex dsts args loc-map vmap fr valtbl data-map nil st))
+
+;; Stage the arguments of a direct `call` / `call.u` instruction `ins` (operands `args`, callee first) into
+;; `x0..x7` / `d0..d7` and the TC `extra-args` area, with today's fixed convention.
+(def xa-be-a64-call-stage-args (ins args valtbl loc-map vmap fr data-map st)
+  (xa-be-a64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map st))
+
+;; Receive the results `dsts` of a direct call instruction `ins` from their ABI registers and the TC multi-value lanes.
+(def xa-be-a64-call-recv (ins dsts loc-map vmap fr use-cnt-m st)
+  (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m st))
+
+;;; ============================================================================
+;;; Wave 13 track B hooks (stubs): Tier-2 raw f64 frame area and `tier2-v1` dump evidence
+;;; ============================================================================
+
+;; Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
+;; rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`). None yet, so 0.
+(def xa-be-a64-tier2-out-bytes (x) 0)
+
+;; True when `x` (an AIR function or its IR) has incoming Tier-2 parameters and so must stay framed; none yet.
+(def xa-be-a64-tier2-in-p (x) nil)
+
+;; Text of the `(tier2-v1 ...)` section of one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`;
+;; "" while dumps stay `-v1`.
+(def xa-be-a64-tier2-dump-ev (afn ir-list) "")
+
+;;; src/xa_be_a64_isel_b.aln -- AArch64 Instruction Selection & Lowering, Part B: calls, FP, SIMD & per-instruction dispatch (section 5)
+;;; Shard of the AArch64 AIR-L backend kit (src/xa_be_a64.aln holds the module overview and shard list);
+;;; pure Stage-0, xa-be-a64- namespace.
+
+;;; ============================================================================
+;;; 5. Instruction Selection & Lowering (continued): Calls, FP, SIMD & Dispatch
+;;; ============================================================================
 
 ;; Materialize `sp + off` into GPR rd (using `add rd, sp, #0` for off 0 since `mov` from sp needs the add form).
 (def xa-be-a64-emit-sp-addr (rd off st)
@@ -205333,28 +205745,7 @@ NG U2 ^ !NG0 xA8w
     (cond
       ((fx= c0 108) ;; 'l': low-level ops
        (xa-be-a64-lower-inst-op-low ins ipos ctx st opstr args dsts data-map loc-map vmap fr valtbl d0 d0-ty d0-xloc))
-      ((fx= c0 99) ;; 'c': call, call.u, call.rt, call.clo
-       (cond
-         ((or (equal opstr "call") (equal opstr "call.u"))
-          (let* ((cname (xa-air-v-callee-name args))
-                 (flbl (xa-be-a64-fn-lbl cname fn-lbl-map))
-                 (use-cnt-m (at ctx 8))
-                 (st0 (if (xa-be-a64-dsts-need-mv-p dsts use-cnt-m nil)
-                        (xa-be-a64-emit (list 'str-x 31 28 224) st)
-                        st))
-                 (st1 (->> st0
-                        (xa-be-a64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map)
-                        (xa-be-a64-emit (list 'bl flbl)))))
-            (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m st1)))
-         ((equal opstr "call.rt")
-          (xa-be-a64-emit-call-rt-ex dsts args loc-map vmap fr valtbl data-map (at ctx 8) st))
-         ((or (equal opstr "call.ext") (equal opstr "call.ext.raw"))
-          (let* ((cmod-c (if (fx> (vec-len ctx) 13) (at ctx 13) nil))
-                 (td (if (null cmod-c) nil (xa-cmod-target-desc cmod-c))))
-            (xa-be-a64-emit-call-ext (equal opstr "call.ext.raw") dsts args loc-map vmap fr valtbl data-map cmod-c td st)))
-         ((equal opstr "call.clo")
-          (xa-be-a64-emit-call-clo-ex dsts args loc-map vmap fr valtbl data-map (at ctx 8) st))
-         (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
+      ((fx= c0 99) (xa-be-a64-lower-inst-op-c ins ctx st opstr args dsts valtbl)) ;; 'c': call, call.u, call.rt, call.clo
       ((fx= c0 104) ;; 'h': h.const, h.refine, h.mv.call, h.clo.new, h.arena.*, h.catch.*
        (cond
          ((equal opstr "h.const")
@@ -209137,7 +209528,7 @@ NG U2 ^ !NG0 xA8w
   (let ((pos-prof (xa-be-a64-fr-pos-after-prof fr))
         (old-tot (xa-be-a64-fr-tot-below fr)))
     (if (or (xa-be-a64-fr-frameless-p fr)
-            (fx< (xa-be-a64-fr-alloca-base fr) 0)
+            (fx< (xa-be-a64-fr-alloca-base fr) 0) (fx> (xa-be-a64-fr-tier2-out-bytes fr) 0)
             (null pos-prof) (fx> old-tot 4095))
       ir-list
       (let ((new-tot (xa-be-a64-align-up pos-prof 16)))
@@ -209880,6 +210271,7 @@ NG U2 ^ !NG0 xA8w
     seen-pro
     (let ((ins (car xs)))
       (cond
+        ((and (not seen-pro) (xa-be-a64-tier2-in-p xs)) nil)
         ((equal ins '(cmp-sp 31 16)) (xa-be-a64-rcs-can-strip-frame-p (cdr xs) seen-pro))
         ((and (not seen-pro) (equal ins '(stp-pre 29 30 31 -2))
               (pairp (cdr xs)) (equal (nth 1 xs) '(mov-rr 29 31)))
@@ -214207,7 +214599,7 @@ NG U2 ^ !NG0 xA8w
 ;; Elide unused `x29`/`x30` prologue/epilogue in pure zero-call `no-tc`+`noguard`+non-counted+non-fp-get leaves;
 ;; returns `ir` unchanged whenever any call, trap, or `x29`/`x30`/`sp` use exists (preserving all user backtraces).
 (def xa-be-a64-elide-pure-leaf-frame (ir no-tc-p noguard-p counted-p has-fp)
-  (if (and no-tc-p noguard-p (not counted-p) (not has-fp) (xa-be-a64-pure-leaf-scan ir 0))
+  (if (and no-tc-p noguard-p (not counted-p) (not has-fp) (not (xa-be-a64-tier2-in-p ir)) (xa-be-a64-pure-leaf-scan ir 0))
     (xa-be-a64-pure-leaf-strip ir nil)
     ir))
 
@@ -217950,7 +218342,7 @@ NG U2 ^ !NG0 xA8w
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (sb (xa-cmod-sandbox-p cmod0))
          (bclo-tbl (xa-air-rt-bclo-table)))
-    (if (and (null verify-ir) (null sb) (fx>= n-f0 64))
+    (if (and (null verify-ir) (null sb) (fx>= n-f0 64) (null (xa-air-wproof-module-proposals-p cmod0)))
       (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
         (if (xa-air-err-p sr)
           (error (cdr sr))
@@ -229091,6 +229483,14 @@ NG U2 ^ !NG0 xA8w
       ((xa-be-wasm-v-wide-ty-p ty) t)
       (t (xa-be-wasm-v-wide-dsts-p dsts)))))
 
+;;; src/xa_be_wasm_vec.aln -- wasm32 Backend SIMD128 Vector Lowering (W13-0 stub)
+;;; Shard of the wasm32 backend (src/xa_be_wasm.aln holds the module overview). Track W13-D moves the existing `v.*`
+;;; SIMD128 lowering here from src/xa_be_wasm_isel.aln and adds `v.sdot` and the FP16 conversion ops; until then the
+;;; shard only registers the module, and every SIMD op is still lowered by src/xa_be_wasm_isel.aln.
+
+;; True once this shard owns the wasm32 SIMD128 vector lowering; nil while src/xa_be_wasm_isel.aln still lowers it.
+(def xa-be-wasm-vec-ready-p () nil)
+
 ;;; xa_comp_mac.aln -- Compiler module/ctx structs, builtin table and arity ranges, gradual type representation
 ;;; and builtin signatures (macro expansion lives in the xa_comp_mac_*.aln sub-shards)
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
@@ -230218,6 +230618,11 @@ NG U2 ^ !NG0 xA8w
     ((equal name "__xa_par_ref") (list 2 "rt_b_vec_ref" "rt_clo_vec_ref"))
     ((equal name "__xa_future") (list 1 "rt_b_future" "rt_clo_future"))
     (t nil)))
+
+;; Exact float builtin names reserved for W13-D (`f64-fma`, `f32-fma`, `f16-bits->f32`, `f32->f16-bits`): until their
+;; runtime lands they are not builtins, and a call that resolves to no user function reports them as unavailable.
+(def xa-w13-fp-builtin-reserved-p (nm) -> bool
+  (or (equal nm "f64-fma") (equal nm "f32-fma") (equal nm "f16-bits->f32") (equal nm "f32->f16-bits")))
 
 ;; First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
 (def xa-builtin-info (name)
@@ -251766,11 +252171,12 @@ NG U2 ^ !NG0 xA8w
          (mod0 (if strict-p (xa-scan-pre-mark-gen mod) mod)))
     (xa-scan-pre-metas-loop forms (xa-nt-scan-seed forms mod0) nil 0 strict-p)))
 
-;; Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
+;; Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..11 (`mt-opts`, `acr-preempt`, fp-contract key).
 (def xa-cflags-drop-strict (cf)
   (let ((mt (xa-nth-safe 9 cf))
         (acr (xa-nth-safe 10 cf)))
-    (cond
+    (xa-cflags-keep11
+     (cond
       ((not (null acr))
        (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
              (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf)
@@ -251781,7 +252187,8 @@ NG U2 ^ !NG0 xA8w
              nil mt))
       (t
        (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
-             (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf))))))
+             (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf))))
+     cf)))
 
 ;; Full compiler scan entry point running pure/module/seeded-macro expansion before collecting functions and metadata.
 (def xa-scan-top-loop-if (forms mod ifm)
@@ -252138,7 +252545,7 @@ NG U2 ^ !NG0 xA8w
       (list ft)
       (xa-cmod-set-typtbl mod))))
 
-;; Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`).
+;; Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`) and slot 11.
 (def xa-scan-record-declared-retcnt (fname hasret rawret mod)
   (let* ((cf (xa-cmod-cflags mod))
          (declared (xa-nth-safe 5 cf))
@@ -252162,9 +252569,9 @@ NG U2 ^ !NG0 xA8w
                     (t
                      (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
                            nil updated (xa-nth-safe 6 cf))))))
-        (xa-cmod-set-cflags mod ncf)))))
+        (xa-cmod-set-cflags mod (xa-cflags-keep11 ncf cf))))))
 
-;; Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`).
+;; Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`) and slot 11.
 (def xa-scan-record-pending-contract (fname spec mod)
   (let* ((cf (xa-cmod-cflags mod))
          (pend (xa-nth-safe 7 cf))
@@ -252174,6 +252581,7 @@ NG U2 ^ !NG0 xA8w
       mod
       (let ((updated (xa-sb-put fname spec pend)))
         (xa-cmod-set-cflags mod
+         (xa-cflags-keep11
           (cond
             ((not (null mt))
              (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
@@ -252183,7 +252591,8 @@ NG U2 ^ !NG0 xA8w
                    (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) updated strict))
             (t
              (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
-                   (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) updated))))))))
+                   (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) updated)))
+          cf))))))
 
 ;; Builds AIR return-arity definition records from scanned module functions for deferred multi-value contract wrapping.
 (def xa-contract-retcnt-defs (names funs declarations acc)
@@ -252225,7 +252634,7 @@ NG U2 ^ !NG0 xA8w
                (nfrec (list (nth 0 frec) (nth 1 frec) params wbody)))
           (xa-wrap-pending-contracts-loop (cdr names) pend counts declarations state (xa-sb-put fname nfrec funs)))))))
 
-;; Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`).
+;; Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`) and slot 11.
 (def xa-scan-finish-pending-contracts (mod)
   (let* ((cf (xa-cmod-cflags mod))
          (pend (xa-nth-safe 7 cf))
@@ -252245,11 +252654,13 @@ NG U2 ^ !NG0 xA8w
              (v (cdr (cdr (cdr mod))))
              (mod1 (xa-cmod-with-v mod (put v 0 nfuns))))
         (xa-cmod-set-cflags mod1
+         (xa-cflags-keep11
           (if (not (null strict))
             (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
                   (xa-nth-safe 4 cf) declarations (xa-nth-safe 6 cf) nil strict)
             (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
-                  (xa-nth-safe 4 cf) declarations (xa-nth-safe 6 cf))))))))
+                  (xa-nth-safe 4 cf) declarations (xa-nth-safe 6 cf)))
+          cf))))))
 
 ;; Records pre-`-O2` compiler-generated raw-i64 struct accessors and constructors/updaters in `stypes` so
 ;; downstream `-O2` body rewrites on user wrapper functions never drop 61-bit `i64` runtime guards.
@@ -301816,63 +302227,74 @@ NG U2 ^ !NG0 xA8w
       (xa-cli-strict-types-loop (cdr (vec-ref r 1)))
       nil)))
 
-;; Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
+;; Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), slot 10 (`acr-preempt`), and slot 11.
 (def xa-cflags-with-tc (cflags no-tc strict-tc)
   (let ((pend (xa-nth-safe 7 cflags))
         (mt (xa-nth-safe 9 cflags))
         (acr (xa-nth-safe 10 cflags)))
-    (cond
-      ((and (null no-tc) (null strict-tc)) cflags)
-      ((not (null acr))
+    (if (and (null no-tc) (null strict-tc))
+      cflags
+      (xa-cflags-keep11 (xa-cflags-tc-core cflags no-tc strict-tc pend mt acr) cflags))))
+
+;; Slots 0..10 of `cflags` with `no-tc`/`strict-tc` applied (xa-cflags-with-tc re-attaches slot 11 afterwards).
+(def xa-cflags-tc-core (cflags no-tc strict-tc pend mt acr)
+  (cond
+    ((not (null acr))
+     (list (xa-nth-safe 0 cflags)
+           (xa-nth-safe 1 cflags)
+           (xa-nth-safe 2 cflags)
+           (xa-nth-safe 3 cflags)
+           (xa-nth-safe 4 cflags)
+           (xa-nth-safe 5 cflags)
+           (not (null no-tc))
+           pend
+           (not (null strict-tc))
+           mt
+           acr))
+    ((not (null mt))
+     (list (xa-nth-safe 0 cflags)
+           (xa-nth-safe 1 cflags)
+           (xa-nth-safe 2 cflags)
+           (xa-nth-safe 3 cflags)
+           (xa-nth-safe 4 cflags)
+           (xa-nth-safe 5 cflags)
+           (not (null no-tc))
+           pend
+           (not (null strict-tc))
+           mt))
+    ((null strict-tc)
+     (if (null pend)
        (list (xa-nth-safe 0 cflags)
              (xa-nth-safe 1 cflags)
              (xa-nth-safe 2 cflags)
              (xa-nth-safe 3 cflags)
              (xa-nth-safe 4 cflags)
              (xa-nth-safe 5 cflags)
-             (not (null no-tc))
-             pend
-             (not (null strict-tc))
-             mt
-             acr))
-      ((not (null mt))
+             t)
        (list (xa-nth-safe 0 cflags)
              (xa-nth-safe 1 cflags)
              (xa-nth-safe 2 cflags)
              (xa-nth-safe 3 cflags)
              (xa-nth-safe 4 cflags)
              (xa-nth-safe 5 cflags)
-             (not (null no-tc))
-             pend
-             (not (null strict-tc))
-             mt))
-      ((null strict-tc)
-       (if (null pend)
-         (list (xa-nth-safe 0 cflags)
-               (xa-nth-safe 1 cflags)
-               (xa-nth-safe 2 cflags)
-               (xa-nth-safe 3 cflags)
-               (xa-nth-safe 4 cflags)
-               (xa-nth-safe 5 cflags)
-               t)
-         (list (xa-nth-safe 0 cflags)
-               (xa-nth-safe 1 cflags)
-               (xa-nth-safe 2 cflags)
-               (xa-nth-safe 3 cflags)
-               (xa-nth-safe 4 cflags)
-               (xa-nth-safe 5 cflags)
-               t
-               pend)))
-      (t
-       (list (xa-nth-safe 0 cflags)
-             (xa-nth-safe 1 cflags)
-             (xa-nth-safe 2 cflags)
-             (xa-nth-safe 3 cflags)
-             (xa-nth-safe 4 cflags)
-             (xa-nth-safe 5 cflags)
-             (not (null no-tc))
-             pend
-             t)))))
+             t
+             pend)))
+    (t
+     (list (xa-nth-safe 0 cflags)
+           (xa-nth-safe 1 cflags)
+           (xa-nth-safe 2 cflags)
+           (xa-nth-safe 3 cflags)
+           (xa-nth-safe 4 cflags)
+           (xa-nth-safe 5 cflags)
+           (not (null no-tc))
+           pend
+           t))))
+
+;; `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
+;; `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+(def xa-cflags-keep11 (ncf cf)
+  (let ((k (xa-nth-safe 11 cf)))
+    (if (null k) ncf (xa-xao-cflags-put11 ncf 0 k nil))))
 
 ;; Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
 (def xa-cmod-no-typecheck-p (mod)
@@ -301923,12 +302345,13 @@ NG U2 ^ !NG0 xA8w
   (let ((mo (xa-cmod-mt-opts mod)))
     (if (and (pairp mo) (numberp (nth 5 mo))) (nth 5 mo) 0)))
 
-;; Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
+;; Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
 (def xa-cflags-with-mt (cflags mt-opts)
   (if (null mt-opts)
     cflags
     (let ((acr (xa-nth-safe 10 cflags)))
-      (if (not (null acr))
+      (xa-cflags-keep11
+       (if (not (null acr))
         (list (xa-nth-safe 0 cflags)
               (xa-nth-safe 1 cflags)
               (xa-nth-safe 2 cflags)
@@ -301949,17 +302372,19 @@ NG U2 ^ !NG0 xA8w
               (xa-nth-safe 6 cflags)
               (xa-nth-safe 7 cflags)
               (xa-nth-safe 8 cflags)
-              mt-opts)))))
+              mt-opts))
+       cflags))))
 
 ;; Report whether ACR preemption is active on `mod` (`cflags` slot 10).
 (def xa-cmod-acr-preempt-p (mod)
   (not (null (xa-nth-safe 10 (xa-cmod-cflags mod)))))
 
-;; Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+;; Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9 and slot 11.
 (def xa-cmod-with-acr-preempt (mod)
   (let ((cf (xa-cmod-cflags mod)))
     (xa-cmod-set-cflags mod
-      (list (xa-nth-safe 0 cf)
+      (xa-cflags-keep11
+       (list (xa-nth-safe 0 cf)
             (xa-nth-safe 1 cf)
             (xa-nth-safe 2 cf)
             (xa-nth-safe 3 cf)
@@ -301969,7 +302394,8 @@ NG U2 ^ !NG0 xA8w
             (xa-nth-safe 7 cf)
             (xa-nth-safe 8 cf)
             (xa-nth-safe 9 cf)
-            t))))
+            t)
+      cf))))
 
 ;; Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
 (def xa-trace-cache-retcounts (mod)
@@ -301977,12 +302403,14 @@ NG U2 ^ !NG0 xA8w
     mod
     (let ((cf (xa-cmod-cflags mod)))
       (xa-cmod-set-cflags mod
-        (xa-cflags-with-tc
-          (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf)
-                (xa-trace-retcounts mod) (xa-nth-safe 5 cf)
-                nil (xa-nth-safe 7 cf))
-          (xa-nth-safe 6 cf)
-          (xa-nth-safe 8 cf))))))
+        (xa-cflags-keep11
+          (xa-cflags-with-tc
+            (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf)
+                  (xa-trace-retcounts mod) (xa-nth-safe 5 cf)
+                  nil (xa-nth-safe 7 cf))
+            (xa-nth-safe 6 cf)
+            (xa-nth-safe 8 cf))
+          cf)))))
 
 ;; Query the number of return value lanes a traced function can produce (1 for scalar, or inferred MV capacity).
 (def xa-trace-retcnt (name params body mod)
@@ -305540,7 +305968,7 @@ NG U2 ^ !NG0 xA8w
      (let* ((_ok1 (xa-xao-chk-extalist (car extforms)))
             (raw-items (car (cdr extforms)))
             (_ok2 (xa-xao-chk-ifitems raw-items))
-            (items (xa-nte-items raw-items))
+            (items (xa-xao-abi-entry-stale-rebuild (xa-nte-items raw-items)))
             (_t18 (xa-tref-chk-items-t18 items nil nil)))
        (cons (car extforms) items)))
     (t (error "Malformed XAO extforms: unexpected trailing forms"))))
@@ -305679,7 +306107,7 @@ NG U2 ^ !NG0 xA8w
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
          (mod0a (xa-cmod-new))
          (mod0b (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
-         (mod0 (xa-cmod-upd mod0b :objpfx objid))
+         (mod0 (xa-xao-cmod-fp-contract (xa-cmod-upd mod0b :objpfx objid)))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
          (_ffi (xa-ffi-validate-mod mod1a))
@@ -305758,9 +306186,10 @@ NG U2 ^ !NG0 xA8w
          (ca (xa-be-a64-x86data-to-a64-loop (reverse c5) nil))
          (cres (if xao7-p (xa-be-a64-enc-data-xao-bin ca) (xa-be-a64-enc-data-xao ca)))
          (expnames (xa-export-names-for mod5)))
-    (if xao7-p
-      (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 t user-text-end)
-      (xa-xao-format-a64 objid initlbl tres gres mres cres expnames mod5 user-text-end))))
+    (xa-xao-abi-desc-emit mod5 lmod xao7-p
+      (if xao7-p
+        (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 t user-text-end)
+        (xa-xao-format-a64 objid initlbl tres gres mres cres expnames mod5 user-text-end)))))
 
 ;; Compile one AArch64 module into `XAO1` text format.
 (def xa-compile-xao-a64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
@@ -305829,6 +306258,58 @@ NG U2 ^ !NG0 xA8w
 (def xa-compile-xao7-a64 (forms objid extforms) (!jit !io !try)
   (let ((u (xa-xao-unpack-extforms extforms)))
     (xa-compile-xao7-a64-core forms objid (car u) nil (cdr u))))
+
+;;; ============================================================================
+;;; Wave 13 hooks: `--fp-contract` mode and the ABI-descriptor / stale-record XAO hooks
+;;; ============================================================================
+
+;; `--fp-contract=fast|off` value after the compiler's `--` delimiter, "fast" or "off", or nil when absent (also in
+;; Stage-0, where sys-argv is unavailable).
+(def xa-cli-fp-contract () (!io !try)
+  (let ((r (xa-try (lambda () (sys-argv)))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
+      (xa-cli-fp-contract-loop (xa-obj-cli-after-dd (cdr (at r 1))) nil)
+      nil)))
+
+;; Last `--fp-contract=` value among the delimited driver flags `av`, or `v`.
+(def xa-cli-fp-contract-loop (av v)
+  (cond
+    ((null av) v)
+    ((equal (car av) "--fp-contract=fast") (xa-cli-fp-contract-loop (cdr av) "fast"))
+    ((equal (car av) "--fp-contract=off") (xa-cli-fp-contract-loop (cdr av) "off"))
+    (t (xa-cli-fp-contract-loop (cdr av) v))))
+
+;; Cache-key and cmod record component of the float-contraction mode: "" for the default (off), so every existing key
+;; and object stays byte-identical, else `fp-contract=fast` (alien-link adds the same text as its `+fp-contract=fast`
+;; build-mode suffix, which keys the XAO cache).
+(def xa-xao-fp-contract-key (mode)
+  (if (equal mode "fast") "fp-contract=fast" ""))
+
+;; XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
+;; xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+(def xa-xao-cmod-fp-contract (cmod) (!io !try)
+  (let ((k (xa-xao-fp-contract-key (xa-cli-fp-contract))))
+    (if (equal k "") cmod (xa-cmod-set-cflags cmod (xa-xao-cflags-put11 (xa-cmod-cflags cmod) 0 k nil)))))
+
+;; Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped).
+(def xa-xao-cflags-put11 (cf i k acc)
+  (if (fx= i 11)
+    (reverse (cons k acc))
+    (xa-xao-cflags-put11 (if (pairp cf) (cdr cf) nil) (fx+ i 1) k (cons (if (pairp cf) (car cf) nil) acc))))
+
+;; Float-contraction key a module was compiled under: `fp-contract=fast`, or "" for the default (off).
+(def xa-cmod-fp-contract-key (cmod)
+  (let ((k (xa-nth-safe 11 (xa-cmod-cflags cmod)))) (if (stringp k) k "")))
+
+;; Formatted XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) extended with the `(abi-desc ...)` records of the
+;; finalized guard-eliding workers of `lmod`, through B's xa-air-dual-abi-desc; returns `obj` itself while none exist.
+(def xa-xao-abi-desc-emit (cmod lmod xao7-p obj)
+  (xa-air-dual-abi-desc cmod lmod xao7-p obj))
+
+;; Interface items an XAO unit compiles against, after C's stale-record check (src/xa_comp_mod_iface.aln) drops every
+;; XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
+(def xa-xao-abi-entry-stale-rebuild (items)
+  (xa-xif-abi-entry-stale-items items))
 
 ;;; xa_comp_mod_iface.aln -- x86-64 AIR XAO1/XAO7 compilation, Wave-T9C trait/impl headers, XIF1 cross-module interface,
 ;;; live compiler IR exporter for Lean 4 and IR dump/raw assembler exports (split from src/xa_comp_mod.aln, Wave R4a)
@@ -305973,7 +306454,7 @@ NG U2 ^ !NG0 xA8w
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
          (mod0a (xa-cmod-new))
          (mod0b (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
-         (mod0 (xa-cmod-upd mod0b :objpfx objid))
+         (mod0 (xa-xao-cmod-fp-contract (xa-cmod-upd mod0b :objpfx objid)))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
          (_ffi (xa-ffi-validate-mod mod1a))
@@ -306046,9 +306527,10 @@ NG U2 ^ !NG0 xA8w
          (c5 (xa-emit-data-fnclos (xa-cmod-xcmfunord mod5) mod5 c4))
          (cres (if xao7-p (xa-xao-enc-data-bin (reverse c5)) (xa-xao-enc-data (reverse c5))))
          (expnames (xa-export-names-for mod5)))
-    (if xao7-p
-      (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 nil user-text-end)
-      (xa-xao-format objid initlbl tres gres mres cres expnames mod5 user-text-end))))
+    (xa-xao-abi-desc-emit mod5 lmod xao7-p
+      (if xao7-p
+        (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 nil user-text-end)
+        (xa-xao-format objid initlbl tres gres mres cres expnames mod5 user-text-end)))))
 
 ;; Compile one x86-64 AIR module into text-format `XAO1`.
 (def xa-compile-xao-air-x64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
@@ -307957,6 +308439,15 @@ NG U2 ^ !NG0 xA8w
          (tbl1 (nth 1 rel))
          (rcode (nth 2 rel)))
     (xa-check-enc-sizes-loop rcode codeoff codeend tbl1 0)))
+
+;;; ============================================================================
+;;; Wave 13 track C hook (stub): stale XIF1 `abi-entry` records
+;;; ============================================================================
+
+;; Interface items of an XAO unit without its stale XIF1 `abi-entry` records (a record whose provider object, symbol,
+;; ABI version, target or options no longer match), so the importer is rebuilt once with the record disabled and calls
+;; the checked entry. No `abi-entry` record exists yet, so the items are returned unchanged.
+(def xa-xif-abi-entry-stale-items (items) items)
 
 ;;; xa_comp_mod_macro.aln -- Pure native multi-step defmacro expander (zero VM, --caps none xa-jit-sandbox)
 ;;; (split from src/xa_comp_mod.aln, Wave R4a)
@@ -311899,9 +312390,13 @@ NG U2 ^ !NG0 xA8w
     (reverse acc-rev)
     (xa-air-opt-hl-merge-loop res-vec (fx+ idx 1) n (xa-rev-prepend (at res-vec idx) acc-rev))))
 
-;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions.
-(def xa-air-opt-hl-fns (fns data-kinds)
-  (let ((n (xa-list-len fns)))
+;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
+;; module-wide W13-C certifier runs first, before any split.
+(def xa-air-opt-hl-fns (fns0 data-kinds0)
+  (let* ((wcr (xa-air-wproof-certify-fns fns0 data-kinds0))
+         (fns (car wcr))
+         (data-kinds (cdr wcr))
+         (n (xa-list-len fns)))
     (if (fx>= n 24)
       (let* ((nw 8)
              (tasks (xa-air-opt-hl-split-loop fns 0 nw (fx/ n nw) (fxmod n nw) data-kinds nil))
@@ -312242,7 +312737,7 @@ NG U2 ^ !NG0 xA8w
                         (str tot-bytes)
                         (if noguard-p " t\n" " nil\n")
                         (xa-ir-sexp-list ninsts)
-                        (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
+                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls) (xa-be-x64-tier2-dump-ev afn ninsts) ")\n"))))
           (xa-dump-air-mir-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod facts
             (xa-be-x64-ipra-record ipra afn ir-list) (cons entry acc)))))))
 
@@ -312279,11 +312774,11 @@ NG U2 ^ !NG0 xA8w
              (o2 "\"air-o2\"")
              (t "\"air\""))))
     (xa-cat5
-      (xa-cat4 "(xa-air-mir-dump " mode-str "\n" sh)
+      (xa-cat5 "(" (xa-be-x64-mir-dump-root) " " mode-str (cat "\n" sh))
       "\n"
       sl
       "\n"
-      (cat smir ")\n"))))
+      (xa-cat3 smir (xa-be-x64-mir-dump-rt-air lmod) ")\n"))))
 
 ;; Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
 (def xa-dump-air-mir-to (forms out-path) (!fs-rw !jit !io !try)
@@ -312350,7 +312845,7 @@ NG U2 ^ !NG0 xA8w
                         (str tot-bytes)
                         (if noguard-p " t\n" " nil\n")
                         (xa-dump-air-a64-insts ir-list)
-                        (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
+                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls) (xa-be-a64-mir-dump-ev afn ir-list) ")\n"))))
           (xa-dump-air-a64-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod target sv-m nhr (cons entry acc)))))))
 
 ;; Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
@@ -312374,7 +312869,7 @@ NG U2 ^ !NG0 xA8w
                  (xa-be-a64-user-nhr-fns lfuncs cmod0b) (cons "(\n" nil)))
          (mode-str (if o2 "\"a64-o2\"" "\"a64\"")))
     (xa-cat5
-      (xa-cat4 "(xa-air-a64-mir-dump " mode-str "\n" sh)
+      (xa-cat5 "(" (xa-be-a64-mir-dump-root) " " mode-str (cat "\n" sh))
       "\n"
       sl
       "\n"
@@ -312412,9 +312907,193 @@ NG U2 ^ !NG0 xA8w
          (lfuncs (xa-air-mod-funcs lmod))
          (fn-lbl-map (xa-dump-air-a64-s-lbls routines (map)))
          (smir (xa-dump-air-a64-fns-loop lfuncs fn-lbl-map (map) (xa-cmod-new) (xa-air-ra-target-a64) nil nil (cons "(\n" nil)))
-         (src (xa-cat3 "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n" smir ")\n"))
+         (src (xa-cat3 (xa-be-a64-mir-dump-head "a64-alien-s" nil lmod) smir ")\n"))
          (_ (write-file out-path src)))
     "OK"))
+
+;;; ============================================================================
+;;; Wave 13 scaffolding selftest (`--call xa-w13-scaffold-selftest`, run by tests/compiler/w13_x64_edge_table_test.aln)
+;;; ============================================================================
+
+;; AIR-L fixture typing each reserved W13-D op once, plus a reserved trailing clause, attr key or function attribute
+;; selected by `variant` (0: clean, 3: mistyped `v.sdot`, others: see `xa-w13-st-fn-attrs` / `xa-w13-st-ret-line`).
+(def xa-w13-st-src (variant)
+  (cat "(air-module w13st (attrs privileged)\n"
+       "  (func w13_ops ((p ptr) (h i64) (x f32)) -> (i64)\n"
+       "    (attrs (effects read write) noguard" (xa-w13-st-fn-attrs variant) ")\n"
+       "    (block b0 ((p ptr) (h i64) (x f32))\n"
+       "      (= (acc (vec i32 4)) (v.load (type (vec i32 4)) p (i 0)))\n"
+       "      (= (a (vec i16 8)) (v.load (type (vec i16 8)) p (i 16)))\n"
+       "      (= (b (vec i8 16)) (v.load (type (vec i8 16)) p (i 32)))\n"
+       (if (fx= variant 3) "      (= (d (vec i32 4)) (v.sdot acc a b))\n" "      (= (d (vec i32 4)) (v.sdot acc a a))\n")
+       "      (= (w (vec f32 4)) (v.f16.widen a (i 1)))\n"
+       "      (= (n (vec i16 8)) (v.f16.narrow w w))\n"
+       "      (v.store (type (vec i32 4)) p (i 48) d)\n"
+       "      (v.store (type (vec i16 8)) p (i 64) n)\n"
+       "      (= (s f32) (l.f16.widen h))\n"
+       "      (= (r i64) (l.f16.narrow s)" (xa-w13-st-ret-line variant) ")\n"
+       "      (ret r))))\n"))
+
+;; Reserved function attribute appended to the fixture's `(attrs ...)` (2: `h-final`, 6: `(h-final)`, 7: `fpre`,
+;; 8: `wproof-body`), else none.
+(def xa-w13-st-fn-attrs (variant)
+  (cond
+    ((fx= variant 2) " h-final")
+    ((fx= variant 6) " (h-final)")
+    ((fx= variant 7) " fpre")
+    ((fx= variant 8) " wproof-body")
+    (t "")))
+
+;; Reserved trailing clause on the `l.f16.narrow` line (1: `(abi ...)`, 4: `(attr wproof (1))`, 5: `(attr fma3 t)`).
+(def xa-w13-st-ret-line (variant)
+  (cond
+    ((fx= variant 1) " (abi (raw-mv))")
+    ((fx= variant 4) " (attr wproof (1))")
+    ((fx= variant 5) " (attr fma3 t)")
+    (t "")))
+
+;; Failing labels of the reserved-input fixtures `cases` (`(variant needle label)`) that parse or miss `needle`.
+(def xa-w13-st-reject-checks (cases bad)
+  (cond
+    ((null cases) bad)
+    (t (let* ((c (car cases))
+              (p (xa-air-parse-str (xa-w13-st-src (nth 0 c)))))
+         (xa-w13-st-reject-checks (cdr cases)
+                                  (if (and (xa-air-err-p p) (xa-w13-st-has-p (str (cdr p)) (nth 1 c)))
+                                    bad
+                                    (cons (nth 2 c) bad)))))))
+
+;; Failing check labels of the W13-0 op table, fact schema, reserved parser clauses and verifier typing, onto `bad`.
+(def xa-w13-st-air-checks (bad)
+  (let* ((ops (list (cons "v.sdot" 3) (cons "v.f16.widen" 2) (cons "v.f16.narrow" 2) (cons "l.f16.widen" 1)
+                    (cons "l.f16.narrow" 1)))
+         (b0 (if (xa-w13-st-ops-ok-p ops) bad (cons 'op-table bad)))
+         (good (list (list "len-lin" 3) (list "len-lin" -4 (list 2 "n") (list 1 "m")) (list "shape" "pt")))
+         (badf (list (list "len-lin" -1) (list "len-lin" 1099511627776) (list "len-lin" 0 (list 0 "n"))
+                     (list "len-lin" 0 (list 1 "a") (list 1 "b") (list 1 "c") (list 1 "d") (list 1 "e")) (list "shape" "")))
+         (b1 (if (and (xa-w13-st-all-p good t) (xa-w13-st-all-p badf nil)) b0 (cons 'fact-schema b0)))
+         (b2 (if (and (xa-air-fact-dyn-p (list "shape" "pt")) (not (xa-air-fact-dyn-p (list "len-lin" 3)))
+                      (xa-air-fact-peer-p (list "len-lin" 0 (list 1 "n"))) (not (xa-air-fact-peer-p (list "len-lin" 3))))
+               b1 (cons 'fact-dyn-peer b1)))
+         (p0 (xa-air-parse-str (xa-w13-st-src 0)))
+         (b3 (if (and (car p0) (car (xa-air-verify-mod-opts (cdr p0) t))) b2 (cons 'clean-fixture b2)))
+         (b5 (xa-w13-st-reject-checks
+              (list (list 1 "reserved (abi ...) clause" 'abi-clause) (list 2 "reserved (h-final ...) clause" 'h-final)
+                    (list 4 "reserved attr key wproof" 'attr-wproof) (list 5 "reserved attr key fma3" 'attr-fma3)
+                    (list 6 "reserved (h-final ...) clause" 'h-final-list) (list 7 "reserved (fpre ...) clause" 'fpre-atom)
+                    (list 8 "reserved (wproof-body ...) clause" 'wproof-body-atom))
+              b3))
+         (p3 (xa-air-parse-str (xa-w13-st-src 3))))
+    (if (and (car p3) (not (car (xa-air-verify-mod-opts (cdr p3) t)))) b5 (cons 'sdot-typing b5))))
+
+;; True when every reserved op of `ops` has its op-table arity.
+(def xa-w13-st-ops-ok-p (ops)
+  (cond
+    ((null ops) t)
+    ((let ((oi (xa-air-op-info (car (car ops))))) (and (pairp oi) (equal (nth 2 oi) (cdr (car ops)))))
+     (xa-w13-st-ops-ok-p (cdr ops)))
+    (t nil)))
+
+;; True when every fact of `fs` has validity `want`.
+(def xa-w13-st-all-p (fs want)
+  (cond
+    ((null fs) t)
+    ((eq (not (null (xa-air-fact-valid-p (car fs)))) want) (xa-w13-st-all-p (cdr fs) want))
+    (t nil)))
+
+;; True when `s` contains `needle`.
+(def xa-w13-st-has-p ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+;; True when thunk `f` raises an error whose text contains `needle` (the fail-closed backend and encoder stubs).
+(def xa-w13-st-raises-p (f (needle str)) (!try)
+  (let ((r (xa-try f)))
+    (and (not (eq (at r 0) 'ok)) (xa-w13-st-has-p (str (at r 1)) needle))))
+
+;; Failing check labels of the backend rejections, MIR opcode reservation and the ABI layout stub, onto `bad`.
+(def xa-w13-st-be-checks (bad) (!io !try)
+  (let* ((lmod (cdr (xa-air-parse-str (xa-w13-st-src 0))))
+         (b0 (if (xa-w13-st-raises-p (lambda () (xa-be-x64-compile-mod-opts lmod (map) (xa-cmod-new) nil t))
+                   "Unsupported AIR-L instruction") bad (cons 'x64-reject bad)))
+         (b1 (if (xa-w13-st-raises-p (lambda () (xa-be-a64-compile-mod-opts lmod (map) (xa-cmod-new) nil t))
+                   "Unsupported AIR-L instruction") b0 (cons 'a64-reject b0)))
+         (b2 (if (and (equal (xa-op-id "vfnmadd231sd-xxx") 215) (equal (xa-op-id "pmaddwd-xx") 217)
+                      (equal (xa-op-id "shufps-xxi") 221) (equal (xa-op-id "cmpps-xxi") 223)
+                      (equal (xa-op-id "vcvtps2ph-xxi") 226))
+               b1 (cons 'mir-names b1)))
+         (b3 (if (and (xa-w13-st-raises-p (lambda () (xa-inst-size (list 217 0 1) 0)) "reserved for W13-D")
+                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 226 0 1 0) 0 (map) nil)) "reserved for W13-D")
+                      (xa-w13-st-raises-p (lambda () (xa-gas-inst (list 215 0 1 2))) "reserved for W13-D"))
+               b2 (cons 'mir-reject b2))))
+    (xa-w13-st-hook-checks (xa-w13-st-layout-checks b3))))
+
+;; Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
+(def xa-w13-st-layout-checks (bad)
+  (let* ((a64 (xa-air-ra-target-a64))
+         (x64 (xa-air-ra-target-x64))
+         (reps (list "val" "f64" "i64" "simd" "f64" "f64" "f64" "f64" "f64" "f64" "simd" "f64" "val" "val" "val" "val"
+                     "val" "val" "val"))
+         (la (xa-air-int-arg-layout a64 'legacy reps (list "val" "f64" "i64")))
+         (lx (xa-air-int-arg-layout x64 'raw-f64-v2 reps (list "val" "val" "val" "val" "val" "f64")))
+         (ok (and (equal (xa-air-int-arg-slot la 0) (list 'gpr 0)) (equal (xa-air-int-arg-slot la 1) (list 'fp "d0"))
+                  (equal (xa-air-int-arg-slot la 3) (list 'fp "d1")) (equal (xa-air-int-arg-slot la 9) (list 'fp "d7"))
+                  (equal (xa-air-int-arg-slot la 10) (list 'extra 0 'simd)) (equal (xa-air-int-arg-slot la 11) (list 'extra 2 'fp))
+                  (equal (xa-air-int-arg-slot la 17) (list 'gpr 7)) (equal (xa-air-int-arg-slot la 18) (list 'extra 3 'gpr))
+                  (equal (xa-air-int-arg-slot lx 16) (list 'extra 3 'gpr)) (equal (xa-air-int-arg-slot lx 18) (list 'extra 5 'gpr))
+                  (equal (xa-air-int-ret-slot la 1) (list 'fp "d0")) (equal (xa-air-int-ret-slot la 2) (list 'gpr "x1"))
+                  (equal (xa-air-int-ret-slot lx 4) (list 'mv-root 0)) (equal (xa-air-int-ret-slot lx 5) (list 'fp "xmm0"))
+                  (xa-air-int-fp-arg-reg-p nil 7) (not (xa-air-int-fp-arg-reg-p nil 8)) (xa-air-int-fp-arg-reg-p la 7)
+                  (not (xa-air-int-fp-ret-reg-p la 8)) (null (xa-air-int-call-layout nil a64)))))
+    (if ok bad (cons 'legacy-layout bad))))
+
+;; Failing check labels of the R1 hook plumbing (function and terminator layouts, the Win64 FP bound, frame Tier-2
+;; slots, the `--fp-contract` cmod record and the XAO descriptor / stale-record hooks) onto `bad`.
+(def xa-w13-st-hook-checks (bad) (!io !try)
+  (let* ((a64 (xa-air-ra-target-a64))
+         (fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str (xa-w13-st-src 0))))))
+         (fl (xa-air-int-fn-layout fn a64))
+         (w7 (xa-air-int-arg-layout (xa-air-ra-target-win64) 'legacy (list "f64" "f64" "f64" "f64" "f64" "f64" "f64") nil))
+         (fr26 (xa-air-list-to-vec (cons 'x64-frame (xa-w13-st-nils 25 nil))))
+         (frs (xa-be-x64-fr-with-scratch fr26 (xa-air-ra-target-x64)))
+         (ok (and (equal (xa-air-int-arg-slot fl 0) (list 'gpr 0)) (equal (xa-air-int-arg-slot fl 2) (list 'fp "d0"))
+                  (equal (xa-air-int-ret-slot fl 0) (list 'gpr "x0")) (null (xa-air-int-fn-layout fn nil))
+                  (eq (xa-air-int-term-layout nil "ret" fl a64) fl) (null (xa-air-int-term-layout nil "tailcall.rt" fl a64))
+                  (equal (xa-air-int-arg-slot w7 5) (list 'fp "xmm5")) (equal (xa-air-int-arg-slot w7 6) (list 'extra 0 'fp))
+                  (fx= (xa-be-x64-fr-tier2-out-bytes fr26) 0) (fx= (vec-len frs) 29) (fx= (vec-ref frs 27) 0)
+                  (fx= (xa-be-a64-fr-tier2-out-bytes fr26) 0)
+                  (equal (xa-cmod-fp-contract-key (xa-xao-cmod-fp-contract (xa-cmod-new))) "")
+                  (equal (xa-nth-safe 11 (xa-xao-cflags-put11 (list 1 2) 0 "fp-contract=fast" nil)) "fp-contract=fast")
+                  (equal (xa-xao-abi-desc-emit nil nil t "obj") "obj")
+                  (equal (xa-xao-abi-entry-stale-rebuild (list 1 2)) (list 1 2)))))
+    (xa-w13-st-cflags-checks (if ok bad (cons 'hook-plumbing bad)))))
+
+;; Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
+;; strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+(def xa-w13-st-cflags-checks (bad)
+  (let* ((fk "fp-contract=fast")
+         (cf (xa-xao-cflags-put11 nil 0 fk nil))
+         (mf (xa-cmod-set-cflags (xa-cmod-new) cf))
+         (ok (and (equal (xa-cmod-fp-contract-key (xa-scan-record-declared-retcnt "f" t 'f64 mf)) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-scan-record-pending-contract "f" (list nil nil) mf)) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-with-tc cf t nil))) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-with-tc cf nil t))) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-with-mt cf (list nil)))) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-drop-strict cf))) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-with-acr-preempt mf)) fk)
+                  (fx= (xa-list-len (xa-cflags-with-tc nil t nil)) 7)
+                  (fx= (xa-list-len (xa-cflags-drop-strict (list 1 2))) 8))))
+    (if ok bad (cons 'cflags-slot11 bad))))
+
+;; `acc` with `n` nil elements prepended.
+(def xa-w13-st-nils (n acc)
+  (if (fx<= n 0) acc (xa-w13-st-nils (fx- n 1) (cons nil acc))))
+
+;; W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
+;; clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, and the ABI layout stub
+;; reproduces today's conventions. Returns t or raises with the failing labels.
+(def xa-w13-scaffold-selftest () (!io !try)
+  (let ((bad (xa-w13-st-be-checks (xa-w13-st-air-checks nil))))
+    (if (null bad) t (error (cat "W13-0 scaffold selftest failed: " (format-sexp (reverse bad)))))))
 
 ;;; xa_comp_mod_mir.aln -- AIR x86-64 MIR exporter for Lean 4, parallel AIR compile and
 ;;; template link, AArch64 ELF drivers and M4b runtime data tables (split from src/xa_comp_mod.aln, Wave R4a)
@@ -317695,7 +318374,7 @@ NG U2 ^ !NG0 xA8w
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (sb (xa-cmod-sandbox-p cmod0))
          (verify-p (or sb (not (null (xa-cmod-caps cmod0)))))
-         (par-p (and (null sb) (null verify-p) (fx>= n-f0 160)))
+         (par-p (and (null sb) (null verify-p) (fx>= n-f0 160) (null (xa-air-wproof-module-proposals-p cmod0))))
          (res-pr
            (if par-p
              (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
@@ -318234,9 +318913,10 @@ NG U2 ^ !NG0 xA8w
          (fn-lbl-map (xa-air-reg-lifted-lams-loop hfuncs fn-lbl-map0 0))
          (cmod0b (xa-air-emit-lam-clos hfuncs fn-lbl-map top-fn cmod0))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
-         (data-kinds (xa-air-h2l-build-data-kinds mod-data (map)))
+         (wcr (xa-air-wproof-certify-fns hfuncs (xa-air-h2l-build-data-kinds mod-data (map))))
+         (data-kinds (cdr wcr))
          (cmodp (xa-air-preintern-data-loop mod-data cmod0b))
-         (f-sp (xa-air-split-top-fn hfuncs top-fn (xa-cmod-xcmfuns cmodp) nil nil))
+         (f-sp (xa-air-split-top-fn (car wcr) top-fn (xa-cmod-xcmfuns cmodp) nil nil))
          (u-hfns (car f-sp))
          (top-hfns (cdr f-sp))
          (hjit (xa-air-m4b-hfuncs-jit-p hfuncs))
@@ -318461,97 +319141,109 @@ NG U2 ^ !NG0 xA8w
          (sb (xa-cmod-sandbox-p cmod0))
          (no-inl (xa-air-m4b-no-inline-p cmod0 prof))
          (inline-p (and (xa-cmod-o2-p cmod0) (null no-inl) (null sb)))
-         (par-fused-p (and (null sb) (fx>= n-f0 64))))
-    (if par-fused-p
-      (let* ((sr (xa-air-l-scan-cmod cmod0 top-fn nil))
-             (fn-lbl-map0 (xa-air-add-scan-def-lbls sr (xa-air-build-fn-lbl-map cmod0 top-fn))))
-        (if (xa-air-err-p sr)
-          (error (cdr sr))
-          (let* ((fn-sigs (nth 0 (cdr sr)))
-                 (d-sp (xa-air-split-top-defs (nth 1 (cdr sr)) top-fn nil nil))
-                 (defs (car d-sp))
-                 (top-defs (cdr d-sp))
-                 (pre-jit-p (xa-air-m4b-pre-jit-p cmod0))
-                 (cmodp (xa-par-preintern-loop (xa-cmod-xcmtops cmod0) (xa-par-preintern-defuns (xa-cmod-xcmfunord cmod0) cmod0)))
-                 ;; Workers need `funs` only to tag profiler fids; the parent retains the full module.
-                 (cmodw (xa-air-m4b-worker-cmod cmodp prof))
-                 (id0 (xa-cmod-xcmid cmodp))
-                 (wopts (list pre-jit-p prof inline-p (xa-air-l-cmod-pure-clo-p cmod0 t)))
-                 (nchunks (xa-air-choose-nchunks (xa-list-len defs) pre-jit-p))
-                 (u-chunks (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) nchunks))
-                 (k-user (xa-list-len u-chunks)))
-            (if pre-jit-p
-              (let* ((u-tasks (xa-air-m4b-mk-def-tasks u-chunks 0 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts 'def nil))
-                     (top-task (if (null top-defs)
-                                 nil
-                                 (cons 'def (list k-user (+ id0 (* (+ k-user 1) 10000000)) (* (+ k-user 1) 1000000)
-                                                  top-defs cmodw fn-sigs fn-lbl-map0 top-fn wopts)))))
-                (xa-air-m4b-finish-unified-jit cmodp top-fn u-tasks top-task k-user id0 chk))
-              (let* ((u-tasks (xa-air-m4b-mk-def-tasks u-chunks 0 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts nil nil))
-                     (has-top (not (null top-defs)))
-                     (all-tasks (xa-air-list-to-vec
-                                  (if has-top
-                                    (xa-append-fast u-tasks
-                                      (list (list k-user (+ id0 (* (+ k-user 1) 10000000)) (* (+ k-user 1) 1000000)
-                                                  top-defs cmodw fn-sigs fn-lbl-map0 top-fn wopts)))
-                                    u-tasks)))
-                     (wave (xa-air-m4b-pmap-fused all-tasks 'def chk (list cmodp nil (xa-air-m4b-main-export-p cmodp) (xa-cmod-o2-p cmodp))))
-                     (raw-vec (car wave))
-                     (prep (cdr wave))
-                     (top-raw (if has-top (at raw-vec k-user) nil))
-                     (unp0 (xa-air-m4b-unpack-fused-loop raw-vec 0 k-user nil pre-jit-p (map) nil (map) nil nil))
-                     (unp (if (null top-raw)
-                            unp0
-                            (let* ((t-unp (xa-air-m4b-unpack-fused-loop (vec top-raw) 0 1 nil (nth 1 unp0)
-                                            (map) nil (map) nil (nth 4 unp0)))
-                                   (tj (nth 1 t-unp))
-                                   (tb (if tj nil (xa-air-m4b-merge-bclos (nth 2 t-unp) (nth 2 unp0))))
-                                   (tr (if tj nil (xa-append-fast (nth 3 t-unp) (nth 3 unp0)))))
-                              (list (nth 0 unp0) tj tb tr (nth 4 t-unp)))))
-                     (user-res-vec (nth 0 unp))
-                     (top-cres (if (null top-raw) nil (nth 0 top-raw)))
-                     (jit-chunks (nth 1 unp))
-                     (chunk-bclos (nth 2 unp))
-                     (u-refs (nth 3 unp))
-                     (has-quos-p (nth 4 unp))
-                     (cmod-bclos (if jit-chunks nil (at prep 2)))
-                     (bclo-refs0 (if jit-chunks nil (xa-air-m4b-merge-bclos chunk-bclos cmod-bclos)))
-                     (uses-jit-p (or jit-chunks (xa-air-m4b-any-full-runtime-ref-p bclo-refs0)))
-                     (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmodp))
-                     ;; Keep RT label IDs strictly disjoint from all user + top worker IDs
-                     (cmod-rt0 (xa-cmod-upd cmodp :id (+ id0 (* (+ k-user 3) 10000000))))
-                     (s2 (xa-air-m4b-stage2-rt-prep u-refs cmod-rt0 uses-jit-p bclo-refs0 has-quos-p jit-note-p prep (not (xa-cmod-o2-p cmod-rt0))))
-                     (cmod0d (nth 0 s2))
-                     (sst2 (nth 1 s2))
-                     (bclo-refs (nth 2 s2))
-                     (jit-syms (nth 3 s2))
-                     (pos0 (car sst2))
-                     (pad0 (xa-align16-pad pos0))
-                     (pos0a (fx+ pos0 pad0))
-                     (acc0a (xa-push-nops pad0 (nth 2 sst2)))
-                     (fpr (xa-par-merge-chunks-opts user-res-vec 0 cmod0d 4194304 pos0a (nth 1 sst2) acc0a
-                            (xa-cmod-xcmcold cmod0d) (xa-cmod-xcmsyms cmod0d) (xa-cmod-xcmsymord cmod0d)
-                            (xa-cmod-xcmstrs cmod0d) (xa-cmod-xcmstrord cmod0d)
-                            (xa-cmod-xcmbigs cmod0d) (xa-cmod-xcmbigord cmod0d)
-                            (xa-cmod-xcmquos cmod0d) (xa-cmod-xcmdata cmod0d) t))
-                     (cmod1a (xa-cmod-upd (car fpr) :code nil))
-                     (cmod1 (if (null top-cres) cmod1a (xa-air-merge-chunk-cmod top-cres cmod1a)))
-                     (sst3 (cdr fpr))
-                     (iq (xa-air-m4b-compile-init-program-qs cmod1 top-fn sst3))
-                     (ipr (car iq))
-                     (modf (car ipr))
-                     (sstf0 (cdr ipr))
-                     (sstf (if (null top-cres) sstf0 (xa-air-append-chunk-code top-cres 4194304 sstf0)))
-                     (bclo-refs-f (if uses-jit-p
-                                    bclo-refs
-                                    (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf))))
-                     (rtdata (xa-air-m4b-rt-data-opts bclo-refs-f jit-syms))
-                     (udata (xa-air-m4b-user-data-qs modf (cdr iq))))
-                (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil)))))))
-      (let* ((_c (xa-air-run-deferred-chk chk))
-             (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
-             (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
-        (xa-air-m4b-finish-hmod cmod0 top-fn prof inline-p no-inl hmod)))))
+         (wp-p (and (null sb) (fx>= n-f0 64) (xa-air-wproof-module-proposals-p cmod0)))
+         (par-fused-p (and (null sb) (fx>= n-f0 64) (null wp-p))))
+    (cond
+      (par-fused-p
+       (let* ((sr (xa-air-l-scan-cmod cmod0 top-fn nil))
+              (fn-lbl-map0 (xa-air-add-scan-def-lbls sr (xa-air-build-fn-lbl-map cmod0 top-fn))))
+         (if (xa-air-err-p sr)
+           (error (cdr sr))
+           (let* ((fn-sigs (nth 0 (cdr sr)))
+                  (d-sp (xa-air-split-top-defs (nth 1 (cdr sr)) top-fn nil nil))
+                  (defs (car d-sp))
+                  (top-defs (cdr d-sp))
+                  (pre-jit-p (xa-air-m4b-pre-jit-p cmod0))
+                  (cmodp (xa-par-preintern-loop (xa-cmod-xcmtops cmod0) (xa-par-preintern-defuns (xa-cmod-xcmfunord cmod0) cmod0)))
+                  ;; Workers need `funs` only to tag profiler fids; the parent retains the full module.
+                  (cmodw (xa-air-m4b-worker-cmod cmodp prof))
+                  (id0 (xa-cmod-xcmid cmodp))
+                  (wopts (list pre-jit-p prof inline-p (xa-air-l-cmod-pure-clo-p cmod0 t)))
+                  (nchunks (xa-air-choose-nchunks (xa-list-len defs) pre-jit-p))
+                  (u-chunks (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) nchunks))
+                  (k-user (xa-list-len u-chunks)))
+             (if pre-jit-p
+               (let* ((u-tasks (xa-air-m4b-mk-def-tasks u-chunks 0 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts 'def nil))
+                      (top-task (if (null top-defs)
+                                  nil
+                                  (cons 'def (list k-user (+ id0 (* (+ k-user 1) 10000000)) (* (+ k-user 1) 1000000)
+                                                   top-defs cmodw fn-sigs fn-lbl-map0 top-fn wopts)))))
+                 (xa-air-m4b-finish-unified-jit cmodp top-fn u-tasks top-task k-user id0 chk))
+               (let* ((u-tasks (xa-air-m4b-mk-def-tasks u-chunks 0 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts nil nil))
+                      (has-top (not (null top-defs)))
+                      (all-tasks (xa-air-list-to-vec
+                                   (if has-top
+                                     (xa-append-fast u-tasks
+                                       (list (list k-user (+ id0 (* (+ k-user 1) 10000000)) (* (+ k-user 1) 1000000)
+                                                   top-defs cmodw fn-sigs fn-lbl-map0 top-fn wopts)))
+                                     u-tasks)))
+                      (wave (xa-air-m4b-pmap-fused all-tasks 'def chk (list cmodp nil (xa-air-m4b-main-export-p cmodp) (xa-cmod-o2-p cmodp))))
+                      (raw-vec (car wave))
+                      (prep (cdr wave))
+                      (top-raw (if has-top (at raw-vec k-user) nil))
+                      (unp0 (xa-air-m4b-unpack-fused-loop raw-vec 0 k-user nil pre-jit-p (map) nil (map) nil nil))
+                      (unp (if (null top-raw)
+                             unp0
+                             (let* ((t-unp (xa-air-m4b-unpack-fused-loop (vec top-raw) 0 1 nil (nth 1 unp0)
+                                             (map) nil (map) nil (nth 4 unp0)))
+                                    (tj (nth 1 t-unp))
+                                    (tb (if tj nil (xa-air-m4b-merge-bclos (nth 2 t-unp) (nth 2 unp0))))
+                                    (tr (if tj nil (xa-append-fast (nth 3 t-unp) (nth 3 unp0)))))
+                               (list (nth 0 unp0) tj tb tr (nth 4 t-unp)))))
+                      (user-res-vec (nth 0 unp))
+                      (top-cres (if (null top-raw) nil (nth 0 top-raw)))
+                      (jit-chunks (nth 1 unp))
+                      (chunk-bclos (nth 2 unp))
+                      (u-refs (nth 3 unp))
+                      (has-quos-p (nth 4 unp))
+                      (cmod-bclos (if jit-chunks nil (at prep 2)))
+                      (bclo-refs0 (if jit-chunks nil (xa-air-m4b-merge-bclos chunk-bclos cmod-bclos)))
+                      (uses-jit-p (or jit-chunks (xa-air-m4b-any-full-runtime-ref-p bclo-refs0)))
+                      (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmodp))
+                      ;; Keep RT label IDs strictly disjoint from all user + top worker IDs
+                      (cmod-rt0 (xa-cmod-upd cmodp :id (+ id0 (* (+ k-user 3) 10000000))))
+                      (s2 (xa-air-m4b-stage2-rt-prep u-refs cmod-rt0 uses-jit-p bclo-refs0 has-quos-p jit-note-p prep (not (xa-cmod-o2-p cmod-rt0))))
+                      (cmod0d (nth 0 s2))
+                      (sst2 (nth 1 s2))
+                      (bclo-refs (nth 2 s2))
+                      (jit-syms (nth 3 s2))
+                      (pos0 (car sst2))
+                      (pad0 (xa-align16-pad pos0))
+                      (pos0a (fx+ pos0 pad0))
+                      (acc0a (xa-push-nops pad0 (nth 2 sst2)))
+                      (fpr (xa-par-merge-chunks-opts user-res-vec 0 cmod0d 4194304 pos0a (nth 1 sst2) acc0a
+                             (xa-cmod-xcmcold cmod0d) (xa-cmod-xcmsyms cmod0d) (xa-cmod-xcmsymord cmod0d)
+                             (xa-cmod-xcmstrs cmod0d) (xa-cmod-xcmstrord cmod0d)
+                             (xa-cmod-xcmbigs cmod0d) (xa-cmod-xcmbigord cmod0d)
+                             (xa-cmod-xcmquos cmod0d) (xa-cmod-xcmdata cmod0d) t))
+                      (cmod1a (xa-cmod-upd (car fpr) :code nil))
+                      (cmod1 (if (null top-cres) cmod1a (xa-air-merge-chunk-cmod top-cres cmod1a)))
+                      (sst3 (cdr fpr))
+                      (iq (xa-air-m4b-compile-init-program-qs cmod1 top-fn sst3))
+                      (ipr (car iq))
+                      (modf (car ipr))
+                      (sstf0 (cdr ipr))
+                      (sstf (if (null top-cres) sstf0 (xa-air-append-chunk-code top-cres 4194304 sstf0)))
+                      (bclo-refs-f (if uses-jit-p
+                                     bclo-refs
+                                     (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf))))
+                      (rtdata (xa-air-m4b-rt-data-opts bclo-refs-f jit-syms))
+                      (udata (xa-air-m4b-user-data-qs modf (cdr iq))))
+                 (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))))))
+      (wp-p (xa-air-m4b-wproof-route cmod0 top-fn prof chk))
+      (t
+       (let* ((_c (xa-air-run-deferred-chk chk))
+              (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
+              (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
+         (xa-air-m4b-finish-hmod cmod0 top-fn prof inline-p no-inl hmod))))))
+
+;; Module-wide route for a module with W13-C proof proposals: lower every def with `xa-air-m4b-lower-defs-par` (no
+;; chunk-local H2L) and finish through `xa-air-m4b-finish-hmod-par`, whose certifier hook sees the whole list.
+(def xa-air-m4b-wproof-route (cmod top-fn prof chk)
+  (let* ((sr (xa-air-l-scan-cmod cmod top-fn nil))
+         (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
+         (hd (xa-air-m4b-lower-defs-par (nth 1 (cdr sr)) sigs top-fn (xa-air-l-cmod-pure-clo-p cmod t))))
+    (xa-air-m4b-finish-hmod-par cmod top-fn prof (car hd) (cdr hd) chk)))
 
 ;; Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
 (def xa-air-m4b-finish-hmod (cmod0 top-fn prof inline-p no-inl hmod)
@@ -358287,7 +358979,7 @@ NG U2 ^ !NG0 xA8w
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (sb (xa-cmod-sandbox-p cmod0))
-         (par-p (and (null sb) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160))))
+         (par-p (and (null sb) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160) (null (xa-air-wproof-module-proposals-p cmod0)))))
     (if (not par-p)
       (xa-acr-fr-seq cmod0 top-fn fn-lbl-map0 nil preempt-p jit-msg)
       (let ((r (xa-try (lambda () (xa-acr-fr-fast cmod0 top-fn fn-lbl-map0 preempt-p jit-msg)))))
@@ -359143,7 +359835,8 @@ NG U2 ^ !NG0 xA8w
            (cmod0 (if preempt-p (xa-cmod-with-acr-preempt cmod01) cmod01))
            (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
            (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
-           (par-p (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160)))
+           (par-p (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160)
+                       (null (xa-air-wproof-module-proposals-p cmod0))))
            (lw (xa-acr-c-front-lower cmod0 top-fn (xa-air-build-fn-lbl-map cmod0 top-fn) par-p))
            (cmod0b (nth 1 lw))
            (lmod (nth 3 lw)))

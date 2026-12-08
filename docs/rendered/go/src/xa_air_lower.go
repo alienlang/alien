@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 237 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3327,6 +3327,22 @@ func xaAirLTernaryHOp(hn any) any {
 		return "h.vec.set"
 	} else if alEqual(hn, "map-put") {
 		return "h.map.put"
+	} else {
+		return nil
+	}
+}
+
+// AIR-H name-map rows the W13-D float builtins will take, `(list min-args max-args rt-name cap-or-nil)`; inert until
+// W13-D routes xa-air-l-rt-builtin through them (xa-w13-fp-builtin-reserved-p answers "not available" meanwhile).
+func xaAirLW13FpBuiltin(hn any) any {
+	if alEqual(hn, "f64-fma") {
+		return []any{3, 3, "rt_b_f64_fma", nil}
+	} else if alEqual(hn, "f32-fma") {
+		return []any{3, 3, "rt_b_f32_fma", nil}
+	} else if alEqual(hn, "f16-bits->f32") {
+		return []any{1, 1, "rt_b_f16_bits_to_f32", nil}
+	} else if alEqual(hn, "f32->f16-bits") {
+		return []any{1, 1, "rt_b_f32_to_f16_bits", nil}
 	} else {
 		return nil
 	}

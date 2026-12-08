@@ -696,6 +696,7 @@ func xaBeX64TrimFrame(irList any, fr any) any {
 	topUsed := xaBeX64FrTopUsed(fr)
 	if (alTruthy(xaBeX64FrFramelessP(fr)) ||
 		(xaBeX64FrAllocaBase(fr) < 0) ||
+		(xaBeX64FrTier2OutBytes(fr) > 0) ||
 		(posProf == nil) ||
 		(topUsed == nil)) {
 		return irList
@@ -1141,7 +1142,9 @@ func xaBeX64RcsCanStripFrameP(xs any, seenPro any) any {
 	} else {
 		ins := alHead(xs)
 		op := alHead(ins)
-		if alEqual(ins, []any{22, 4, 11}) {
+		if ((!alTruthy(seenPro)) && alTruthy(xaBeX64Tier2InP(xs))) {
+			return nil
+		} else if alEqual(ins, []any{22, 4, 11}) {
 			return xaBeX64RcsCanStripFrameP(alTail(xs), seenPro)
 		} else if ((!alTruthy(seenPro)) &&
 			alEqual(ins, []any{18, 5}) &&
@@ -5201,6 +5204,8 @@ func xaBeX64CompactRawFrame(ir any, airFn any, fr any, noguardP any, hasFpGetP a
 	if ((ir1 == nil) ||
 		(!alTruthy(noguardP)) ||
 		alTruthy(hasFpGetP) ||
+		(xaBeX64FrTier2OutBytes(fr) > 0) ||
+		alTruthy(xaBeX64Tier2InP(airFn)) ||
 		alTruthy(xaBeX64FrCountedP(fr)) ||
 		alTruthy(xaBeX64FrFramelessP(fr)) ||
 		(!alTruthy(noTcP))) {

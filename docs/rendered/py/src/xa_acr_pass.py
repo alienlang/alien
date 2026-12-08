@@ -1945,7 +1945,13 @@ def xa_acr_front(forms, o2_p, preempt_p, jit_msg):
     n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     sb = xa_cmod_sandbox_p(cmod0)
-    par_p = (al_bool((sb is None)) and (al_bool((xa_cmod_caps(cmod0) is None)) and al_bool((n_f0 >= 160))))
+    par_p = (
+        al_bool((sb is None)) and
+        (
+            al_bool((xa_cmod_caps(cmod0) is None)) and
+            (al_bool((n_f0 >= 160)) and al_bool((xa_air_wproof_module_proposals_p(cmod0) is None)))
+        )
+    )
     if (not al_truthy(par_p)):
         return xa_acr_fr_seq(cmod0, top_fn, fn_lbl_map0, None, preempt_p, jit_msg)
     else:

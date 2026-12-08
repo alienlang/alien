@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 196 fns, 0 structs | 15 effectful]
+// [Alien pure view (js) | 198 fns, 0 structs | 15 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -258,14 +258,21 @@ function xaCliStrictTypesP() {
   }
 }
 
-/** Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`). */
+/** Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), slot 10 (`acr-preempt`), and slot 11. */
 function xaCflagsWithTc(cflags, noTc, strictTc) {
   const pend = xaNthSafe(7n, cflags);
   const mt = xaNthSafe(9n, cflags);
   const acr = xaNthSafe(10n, cflags);
   if (((noTc === null) && (strictTc === null))) {
     return cflags;
-  } else if ((!(acr === null))) {
+  } else {
+    return xaCflagsKeep11(xaCflagsTcCore(cflags, noTc, strictTc, pend, mt, acr), cflags);
+  }
+}
+
+/** Slots 0..10 of `cflags` with `no-tc`/`strict-tc` applied (xa-cflags-with-tc re-attaches slot 11 afterwards). */
+function xaCflagsTcCore(cflags, noTc, strictTc, pend, mt, acr) {
+  if ((!(acr === null))) {
     return [
       xaNthSafe(0n, cflags),
       xaNthSafe(1n, cflags),
@@ -327,6 +334,19 @@ function xaCflagsWithTc(cflags, noTc, strictTc) {
       pend,
       true
     ];
+  }
+}
+
+/**
+ * `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
+ * `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+ */
+function xaCflagsKeep11(ncf, cf) {
+  const k = xaNthSafe(11n, cf);
+  if ((k === null)) {
+    return ncf;
+  } else {
+    return xaXaoCflagsPut11(ncf, 0n, k, null);
   }
 }
 
@@ -403,40 +423,40 @@ function xaCmodSdkVer(mod) {
   }
 }
 
-/** Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`). */
+/** Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11. */
 function xaCflagsWithMt(cflags, mtOpts) {
   if ((mtOpts === null)) {
     return cflags;
   } else {
     const acr = xaNthSafe(10n, cflags);
-    if ((!(acr === null))) {
-      return [
-        xaNthSafe(0n, cflags),
-        xaNthSafe(1n, cflags),
-        xaNthSafe(2n, cflags),
-        xaNthSafe(3n, cflags),
-        xaNthSafe(4n, cflags),
-        xaNthSafe(5n, cflags),
-        xaNthSafe(6n, cflags),
-        xaNthSafe(7n, cflags),
-        xaNthSafe(8n, cflags),
-        mtOpts,
-        acr
-      ];
-    } else {
-      return [
-        xaNthSafe(0n, cflags),
-        xaNthSafe(1n, cflags),
-        xaNthSafe(2n, cflags),
-        xaNthSafe(3n, cflags),
-        xaNthSafe(4n, cflags),
-        xaNthSafe(5n, cflags),
-        xaNthSafe(6n, cflags),
-        xaNthSafe(7n, cflags),
-        xaNthSafe(8n, cflags),
-        mtOpts
-      ];
-    }
+    return xaCflagsKeep11((
+      (!(acr === null))
+        ? [
+          xaNthSafe(0n, cflags),
+          xaNthSafe(1n, cflags),
+          xaNthSafe(2n, cflags),
+          xaNthSafe(3n, cflags),
+          xaNthSafe(4n, cflags),
+          xaNthSafe(5n, cflags),
+          xaNthSafe(6n, cflags),
+          xaNthSafe(7n, cflags),
+          xaNthSafe(8n, cflags),
+          mtOpts,
+          acr
+        ]
+        : [
+          xaNthSafe(0n, cflags),
+          xaNthSafe(1n, cflags),
+          xaNthSafe(2n, cflags),
+          xaNthSafe(3n, cflags),
+          xaNthSafe(4n, cflags),
+          xaNthSafe(5n, cflags),
+          xaNthSafe(6n, cflags),
+          xaNthSafe(7n, cflags),
+          xaNthSafe(8n, cflags),
+          mtOpts
+        ]
+    ), cflags);
   }
 }
 
@@ -445,12 +465,12 @@ function xaCmodAcrPreemptP(mod) {
   return al_bool((!(xaNthSafe(10n, xaCmodCflags(mod)) === null)));
 }
 
-/** Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9. */
+/** Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9 and slot 11. */
 function xaCmodWithAcrPreempt(mod) {
   const cf = xaCmodCflags(mod);
   return xaCmodSetCflags(
     mod,
-    [
+    xaCflagsKeep11([
       xaNthSafe(0n, cf),
       xaNthSafe(1n, cf),
       xaNthSafe(2n, cf),
@@ -462,7 +482,7 @@ function xaCmodWithAcrPreempt(mod) {
       xaNthSafe(8n, cf),
       xaNthSafe(9n, cf),
       true
-    ]
+    ], cf)
   );
 }
 
@@ -474,7 +494,7 @@ function xaTraceCacheRetcounts(mod) {
     const cf = xaCmodCflags(mod);
     return xaCmodSetCflags(
       mod,
-      xaCflagsWithTc([
+      xaCflagsKeep11(xaCflagsWithTc([
         nth(0n, cf),
         nth(1n, cf),
         nth(2n, cf),
@@ -483,7 +503,7 @@ function xaTraceCacheRetcounts(mod) {
         xaNthSafe(5n, cf),
         null,
         xaNthSafe(7n, cf)
-      ], xaNthSafe(6n, cf), xaNthSafe(8n, cf))
+      ], xaNthSafe(6n, cf), xaNthSafe(8n, cf)), cf)
     );
   }
 }

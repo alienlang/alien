@@ -4899,15 +4899,18 @@ xav_a64_dup_entry_err(Fents, Seen, SModeP) ->
 %% Verify one AArch64 MIR function entry `(fn-lbl n-gc tot-bytes noguard insts [jtbls])`.
 % -spec xav_a64_verify_fn(list(), xai_str_set(), boolean()) -> {boolean(), string(), integer()}.
 xav_a64_verify_fn(Fent, FnEntries, StrictP) ->
-    xav_a64_verify_fn_cfg(Fent, FnEntries, StrictP, nil).
+    xav_a64_verify_fn_cfg(Fent, FnEntries, StrictP, nil, nil).
 
 %% xav-a64-verify-fn with the function's liveness CFG `cfg` (xav-a64-x9-cfg, nil when absent): a CFG that exists already
 %% passed the operand pre-check over the same instruction vector, so its vector, blocks and label maps are reused.
+%% A verified body is then handed to the W13 cold-safepoint and Tier-2 shards with the dump's AIR-L module `lmod`.
 % local
-% -spec xav_a64_verify_fn_cfg(list(), xai_str_set(), boolean(), any()) -> {boolean(), string(), integer()}.
-xav_a64_verify_fn_cfg(Fent, FnEntries, StrictP, Cfg) ->
+% -spec xav_a64_verify_fn_cfg(list(), xai_str_set(), boolean(), any(), any()) -> {boolean(), string(), integer()}.
+xav_a64_verify_fn_cfg(Fent, FnEntries, StrictP, Cfg, Lmod) ->
     Flen = xav_list_len(Fent),
-    case (not (((Flen =:= 5) orelse (Flen =:= 6)) andalso
+    case (not (((Flen =:= 5) orelse
+            (Flen =:= 6) orelse
+            ((Flen =:= 7) andalso al_truthy(xav_mir_ev_elem_p(al_nth(6, Fent))))) andalso
         is_list(al_nth(0, Fent)) andalso
         al_truthy(fixnump(al_nth(1, Fent))) andalso
         al_truthy(fixnump(al_nth(2, Fent))) andalso
@@ -4916,7 +4919,7 @@ xav_a64_verify_fn_cfg(Fent, FnEntries, StrictP, Cfg) ->
         false ->
             FnName = al_nth(0, Fent),
             Insts = al_nth(4, Fent),
-            Jtbls = case (Flen =:= 6) of
+            Jtbls = case (Flen >= 6) of
                 true -> al_nth(5, Fent);
                 false -> nil
             end,
@@ -4982,7 +4985,15 @@ end),
                                         0,
                                         al_wrap((256 + al_wrap((Nb * 32))))
                                     ),
-                                    {values, Ok, Msg, N}
+                                    {values, Ok1, Msg1} = case al_truthy(Ok) of
+                                        true -> xav_a64_csp_check(Fent, Imap, Cfg, Lmod);
+                                        false -> {values, Ok, Msg}
+                                    end,
+                                    {values, Ok2, Msg2} = case al_truthy(Ok1) of
+                                        true -> xav_a64_tier2_check(Fent, Imap, Cfg, Lmod);
+                                        false -> {values, Ok1, Msg1}
+                                    end,
+                                    {values, Ok2, Msg2, N}
                             end
                     end
             end
@@ -4993,8 +5004,8 @@ end),
 %% record (`roots` value its diagnostic) is rejected once its body verifies. `cfgm` maps each function to its liveness
 %% CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
 % local
-% -spec xav_a64_verify_fns_loop(any(), xai_str_set(), boolean(), map(), map(), integer(), integer()) -> {boolean(), string(), integer(), integer()}.
-xav_a64_verify_fns_loop(Fents, FnEntries, StrictP, Roots, Cfgm, Nf, Ni) ->
+% -spec xav_a64_verify_fns_loop(any(), xai_str_set(), boolean(), map(), map(), integer(), integer(), any()) -> {boolean(), string(), integer(), integer()}.
+xav_a64_verify_fns_loop(Fents, FnEntries, StrictP, Roots, Cfgm, Nf, Ni, Lmod) ->
     case (Fents =:= nil orelse Fents =:= []) of
         true -> {values, true, "OK", Nf, Ni};
         false ->
@@ -5005,7 +5016,8 @@ xav_a64_verify_fns_loop(Fents, FnEntries, StrictP, Roots, Cfgm, Nf, Ni) ->
                 case (al_pairp(al_car(Fents)) andalso is_list(al_nth(0, al_car(Fents)))) of
                     true -> al_map_get_or(Cfgm, al_nth(0, al_car(Fents)), nil);
                     false -> nil
-                end
+                end,
+                Lmod
             ),
             case (not al_truthy(Ok)) of
                 true -> {values, nil, Msg, Nf, Ni};
@@ -5028,89 +5040,93 @@ end, Nf, Ni};
                             Roots,
                             Cfgm,
                             al_wrap((Nf + 1)),
-                            al_wrap((Ni + Cnt))
+                            al_wrap((Ni + Cnt)),
+                            Lmod
                         )
                     end
                 end
             end
     end.
 
-%% Verify a `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression form.
+%% Verify a `(xa-air-a64-mir-dump[-v2] <mode> <air-h> <air-l> <mir-fns>)` form (`-v2` entries carry their evidence).
 % -spec xav_a64_verify_form_rt(any(), list()) -> {boolean(), string(), integer(), integer(), integer()}.
 xav_a64_verify_form_rt(Form, RtTbls) ->
-    case (not ((is_list(Form) andalso Form =/= []) andalso
-        (xav_list_len(Form) =:= 5) andalso
-        (xav_air_id(al_car(Form)) =:= "xa-air-a64-mir-dump") andalso
+    case (not (al_pairp(xav_mir_dump_root_of(Form, "a64")) andalso
+        al_truthy(xav_mir_dump_len_ok_p(xav_mir_dump_root_of(Form, "a64"), Form)) andalso
         is_list(al_nth(1, Form)))) of
         true -> {values, nil, "malformed xa-air-a64-mir-dump root form", 0, 0, 0};
         false -> case (al_null(al_nth(2, Form)) andalso al_null(al_nth(3, Form)) andalso al_null(al_nth(4, Form))) of
             true -> {values, nil, "empty xa-air-a64-mir-dump (no AIR or AArch64 MIR input)", 0, 0, 0};
-            false -> Mode = al_nth(1, Form),
-            Hmod = al_nth(2, Form),
-            Lmod = al_nth(3, Form),
-            MirFns = al_nth(4, Form),
-            StrictP = xav_rt_strict_unpriv_p(RtTbls),
-            {values, OkH, MsgH, NfH} = case (Hmod =:= nil orelse Hmod =:= []) of
-                true -> {values, true, "OK", 0};
-                false -> xav_air_verify_mod_opts(Hmod, (MirFns =:= nil orelse MirFns =:= []))
-            end,
-            case (OkH =:= nil orelse OkH =:= []) of
-                true -> {values, nil, ("[" ++ Mode ++ " AIR-H] " ++ MsgH), 0, 0, 0};
-                false ->
-                    {values, OkL, MsgL, NfL} = case (Lmod =:= nil orelse Lmod =:= []) of
-                        true -> {values, true, "OK", 0};
-                        false -> xav_air_verify_mod_opts(Lmod, (MirFns =:= nil orelse MirFns =:= []))
-                    end,
-                    case (OkL =:= nil orelse OkL =:= []) of
-                        true -> {values, nil, ("[" ++ Mode ++ " AIR-L] " ++ MsgL), NfH, 0, 0};
-                        false -> case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso (xav_list_len(MirFns) < 0)) of
-                            true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] malformed mir-fns list"), al_wrap((NfH + NfL)), 0, 0};
-                            false -> case (MirFns =:= nil orelse MirFns =:= []) of
-                                true -> {values, true, "OK", al_wrap((NfH + NfL)), 0, 0};
-                                false -> Dup = xav_a64_dup_entry_err(
-                                    MirFns,
-                                    #{},
-                                    case al_truthy(StrictP) of true -> (Mode =:= "a64-alien-s"); false -> nil end
-                                ),
-                                case (not (Dup =:= nil orelse Dup =:= [])) of
-                                    true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] " ++ Dup), al_wrap((NfH + NfL)), 0, 0};
-                                    false ->
-                                        {values, Cfgs, Env1, Added} = xav_a64_env_cfgs(MirFns, xav_a64_collect_entries(MirFns, #{})),
-                                        Entries = case (al_len(Added) =:= 0) of
-                                            true -> Env1;
-                                            false -> xav_a64_env_fix_rounds(Cfgs, Env1, Added, 63)
-                                        end,
-                                        Roots = xav_a64_alloc_roots(
-                                            Cfgs,
-                                            Entries,
-                                            xav_a64_env_extents(Cfgs, Entries, #{}),
-                                            StrictP,
-                                            xav_a64_env_roots(Cfgs, Entries, StrictP)
-                                        ),
-                                        {values, OkM, MsgM, Mf, Mi} = xav_a64_verify_fns_loop(
-                                            MirFns,
-                                            Entries,
-                                            StrictP,
-                                            Roots,
-                                            xav_list_fold(
-                                                fun(Acc, C) -> case al_pairp(al_cdr(C)) of
-                                                        true -> al_put(Acc, al_car(C), al_cdr(C));
-                                                        false -> Acc
-                                                    end end,
-                                                #{},
-                                                Cfgs
+            false -> case (not al_null(xav_mir_dump_form_ev_err(Form, "a64"))) of
+                true -> {values, nil, ("[" ++ al_nth(1, Form) ++ " A64-MIR] " ++ al_str(xav_mir_dump_form_ev_err(Form, "a64"))), 0, 0, 0};
+                false -> Mode = al_nth(1, Form),
+                Hmod = al_nth(2, Form),
+                Lmod = al_nth(3, Form),
+                MirFns = al_nth(4, Form),
+                StrictP = xav_rt_strict_unpriv_p(RtTbls),
+                {values, OkH, MsgH, NfH} = case (Hmod =:= nil orelse Hmod =:= []) of
+                    true -> {values, true, "OK", 0};
+                    false -> xav_air_verify_mod_opts(Hmod, (MirFns =:= nil orelse MirFns =:= []))
+                end,
+                case (OkH =:= nil orelse OkH =:= []) of
+                    true -> {values, nil, ("[" ++ Mode ++ " AIR-H] " ++ MsgH), 0, 0, 0};
+                    false ->
+                        {values, OkL, MsgL, NfL} = case (Lmod =:= nil orelse Lmod =:= []) of
+                            true -> {values, true, "OK", 0};
+                            false -> xav_air_verify_mod_opts(Lmod, (MirFns =:= nil orelse MirFns =:= []))
+                        end,
+                        case (OkL =:= nil orelse OkL =:= []) of
+                            true -> {values, nil, ("[" ++ Mode ++ " AIR-L] " ++ MsgL), NfH, 0, 0};
+                            false -> case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso (xav_list_len(MirFns) < 0)) of
+                                true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] malformed mir-fns list"), al_wrap((NfH + NfL)), 0, 0};
+                                false -> case (MirFns =:= nil orelse MirFns =:= []) of
+                                    true -> {values, true, "OK", al_wrap((NfH + NfL)), 0, 0};
+                                    false -> Dup = xav_a64_dup_entry_err(
+                                        MirFns,
+                                        #{},
+                                        case al_truthy(StrictP) of true -> (Mode =:= "a64-alien-s"); false -> nil end
+                                    ),
+                                    case (not (Dup =:= nil orelse Dup =:= [])) of
+                                        true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] " ++ Dup), al_wrap((NfH + NfL)), 0, 0};
+                                        false ->
+                                            {values, Cfgs, Env1, Added} = xav_a64_env_cfgs(MirFns, xav_a64_collect_entries(MirFns, #{})),
+                                            Entries = case (al_len(Added) =:= 0) of
+                                                true -> Env1;
+                                                false -> xav_a64_env_fix_rounds(Cfgs, Env1, Added, 63)
+                                            end,
+                                            Roots = xav_a64_alloc_roots(
+                                                Cfgs,
+                                                Entries,
+                                                xav_a64_env_extents(Cfgs, Entries, #{}),
+                                                StrictP,
+                                                xav_a64_env_roots(Cfgs, Entries, StrictP)
                                             ),
-                                            0,
-                                            0
-                                        ),
-                                        case (not al_truthy(OkM)) of
-                                            true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] " ++ MsgM), al_wrap((NfH + NfL)), Mf, Mi};
-                                            false -> {values, true, "OK", al_wrap((NfH + NfL)), Mf, Mi}
-                                        end
+                                            {values, OkM, MsgM, Mf, Mi} = xav_a64_verify_fns_loop(
+                                                MirFns,
+                                                Entries,
+                                                StrictP,
+                                                Roots,
+                                                xav_list_fold(
+                                                    fun(Acc, C) -> case al_pairp(al_cdr(C)) of
+                                                            true -> al_put(Acc, al_car(C), al_cdr(C));
+                                                            false -> Acc
+                                                        end end,
+                                                    #{},
+                                                    Cfgs
+                                                ),
+                                                0,
+                                                0,
+                                                Lmod
+                                            ),
+                                            case (not al_truthy(OkM)) of
+                                                true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] " ++ MsgM), al_wrap((NfH + NfL)), Mf, Mi};
+                                                false -> {values, true, "OK", al_wrap((NfH + NfL)), Mf, Mi}
+                                            end
+                                    end
                                 end
                             end
                         end
-                    end
+                end
             end
         end
     end.
@@ -5135,7 +5151,7 @@ xav_a64_verify_air_file_rt(AirPath, RtTbls) ->
                                 true -> {values, nil, ("empty AIR file: " ++ AirPath), 0, 0, 0};
                                 false -> case (not al_null(al_cdr(Forms))) of
                                     true -> {values, nil, ("unexpected top-level forms after the AIR dump in " ++ AirPath), 0, 0, 0};
-                                    false -> case (al_pairp(al_car(Forms)) andalso (xav_air_id(al_car(al_car(Forms))) =:= "xa-air-a64-mir-dump")) of
+                                    false -> case al_pairp(xav_mir_dump_root_of(al_car(Forms), "a64")) of
                                         true -> xav_a64_verify_form_rt(al_car(Forms), RtTbls);
                                         false -> xav_verify_air_forms_rt(Forms, RtTbls, AirPath)
                                     end

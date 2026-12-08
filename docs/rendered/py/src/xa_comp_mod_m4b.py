@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 186 fns, 0 structs | 19 effectful]
+# [Alien pure view (python) | 187 fns, 0 structs | 19 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2337,7 +2337,13 @@ def xa_air_m4b_stage1_user_mt_opts(forms, caps_str, shk, pure, o2, mt_opts, pree
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     sb = xa_cmod_sandbox_p(cmod0)
     verify_p = (sb if al_truthy(sb) else al_bool((not (xa_cmod_caps(cmod0) is None))))
-    par_p = (al_bool((sb is None)) and (al_bool((verify_p is None)) and al_bool((n_f0 >= 160))))
+    par_p = (
+        al_bool((sb is None)) and
+        (
+            al_bool((verify_p is None)) and
+            (al_bool((n_f0 >= 160)) and al_bool((xa_air_wproof_module_proposals_p(cmod0) is None)))
+        )
+    )
     res_pr = (
         (
             lambda sr:
@@ -3189,9 +3195,10 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
     fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs, fn_lbl_map0, 0)
     cmod0b = xa_air_emit_lam_clos(hfuncs, fn_lbl_map, top_fn, cmod0)
     data_map = xa_air_build_data_map_loop(mod_data, {})
-    data_kinds = xa_air_h2l_build_data_kinds(mod_data, {})
+    wcr = xa_air_wproof_certify_fns(hfuncs, xa_air_h2l_build_data_kinds(mod_data, {}))
+    data_kinds = tail(wcr)
     cmodp = xa_air_preintern_data_loop(mod_data, cmod0b)
-    f_sp = xa_air_split_top_fn(hfuncs, top_fn, xa_cmod_xcmfuns(cmodp), None, None)
+    f_sp = xa_air_split_top_fn(head(wcr), top_fn, xa_cmod_xcmfuns(cmodp), None, None)
     u_hfns = head(f_sp)
     top_hfns = tail(f_sp)
     hjit = xa_air_m4b_hfuncs_jit_p(hfuncs)
@@ -3524,7 +3531,8 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
         if al_truthy(xa_cmod_o2_p(cmod0))
         else None
     )
-    par_fused_p = (al_bool((sb is None)) and al_bool((n_f0 >= 64)))
+    wp_p = ((xa_air_wproof_module_proposals_p(cmod0) if (n_f0 >= 64) else None) if (sb is None) else None)
+    par_fused_p = (al_bool((sb is None)) and (al_bool((n_f0 >= 64)) and al_bool((wp_p is None))))
     if al_truthy(par_fused_p):
         sr = xa_air_l_scan_cmod(cmod0, top_fn, None)
         fn_lbl_map0 = xa_air_add_scan_def_lbls(sr, xa_air_build_fn_lbl_map(cmod0, top_fn))
@@ -3675,11 +3683,21 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
                     udata,
                     (("M4B_X64_" + "JIT_V01") if al_truthy(jit_note_p) else None)
                 )
+    elif al_truthy(wp_p):
+        return xa_air_m4b_wproof_route(cmod0, top_fn, prof, chk)
     else:
         _c = xa_air_run_deferred_chk(chk)
         lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
         hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
         return xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod)
+
+# Module-wide route for a module with W13-C proof proposals: lower every def with `xa-air-m4b-lower-defs-par` (no
+# chunk-local H2L) and finish through `xa-air-m4b-finish-hmod-par`, whose certifier hook sees the whole list.
+def xa_air_m4b_wproof_route(cmod, top_fn, prof, chk):
+    sr = xa_air_l_scan_cmod(cmod, top_fn, None)
+    sigs = (raise_err(tail(sr)) if al_truthy(xa_air_err_p(sr)) else nth(0, tail(sr)))
+    hd = xa_air_m4b_lower_defs_par(nth(1, tail(sr)), sigs, top_fn, xa_air_l_cmod_pure_clo_p(cmod, True))
+    return xa_air_m4b_finish_hmod_par(cmod, top_fn, prof, head(hd), tail(hd), chk)
 
 # Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
 def xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod):

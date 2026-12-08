@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 145 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -918,11 +918,11 @@ pub fn xa_be_a64_fpr_id(rname: Val) -> Val {
     }
 }
 
-/// Frame descriptor (26-element vector, indices 0..25):
+/// Frame descriptor (27-element vector, indices 0..26):
 /// (vec 'a64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
 ///      stage-start saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs
 ///      raw-off-map tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
-///      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map)
+///      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map tier2-out-bytes)
 /// Frame accessor: whether the prologue writes a GC-scanned slot count at `[x29 - 8]`.
 pub fn xa_be_a64_fr_counted_p(fr: Val) -> Val {
     al_at(fr, 1)
@@ -1046,6 +1046,16 @@ pub fn xa_be_a64_fr_pos_after_prof(fr: Val) -> Val {
 /// Frame accessor: pre-resolved `vname -> xloc` operand map built once per function.
 pub fn xa_be_a64_fr_xloc_map(fr: Val) -> Val {
     al_at(fr, 25)
+}
+
+/// Frame accessor: bytes of the Tier-2 outgoing argument area reserved below the frame (0 for hand-built frames), so
+/// frame trimming never shrinks it.
+pub fn xa_be_a64_fr_tier2_out_bytes(fr: Val) -> Val {
+    if (fr.len() > 26) {
+        al_at(fr, 26)
+    } else {
+        0
+    }
 }
 
 /// Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
@@ -1682,23 +1692,30 @@ pub fn xa_be_a64_build_frame_with_scan(air_fn: Val, mfn: Val, ra_res: Val, vrep_
     let alloca_offs_map = tail(alloca_scan);
     let has_alloca = (total_alloca_bytes > 0);
     let isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "isr");
+    let t2_out = xa_be_a64_tier2_out_bytes(air_fn);
     let can_frameless_base = (
         (!al_truthy(&(force_frame_p))) &&
         (
-            (!al_truthy(&(eff_counted))) &&
+            (t2_out == 0) &&
             (
-                (!al_truthy(&(isr_p))) &&
+                (!al_truthy(&(xa_be_a64_tier2_in_p(air_fn)))) &&
                 (
-                    (!al_truthy(&(has_call))) &&
+                    (!al_truthy(&(eff_counted))) &&
                     (
-                        (!al_truthy(&(has_simd))) &&
+                        (!al_truthy(&(isr_p))) &&
                         (
-                            saved_roots.is_none() &&
+                            (!al_truthy(&(has_call))) &&
                             (
-                                saved_rawsave.is_none() &&
+                                (!al_truthy(&(has_simd))) &&
                                 (
-                                    saved_fpsave.is_none() &&
-                                    ((!al_truthy(&(has_raw))) && (prof_fid.is_none() && (!al_truthy(&(has_alloca)))))
+                                    saved_roots.is_none() &&
+                                    (
+                                        saved_rawsave.is_none() &&
+                                        (
+                                            saved_fpsave.is_none() &&
+                                            ((!al_truthy(&(has_raw))) && (prof_fid.is_none() && (!al_truthy(&(has_alloca)))))
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -1778,7 +1795,7 @@ pub fn xa_be_a64_build_frame_with_scan(air_fn: Val, mfn: Val, ra_res: Val, vrep_
     let alloca_start_pos = xa_be_a64_align_up(al_wrap((tmp_base + 64)), 16);
     let alloca_end_pos = xa_be_a64_align_up(al_wrap((alloca_start_pos + total_alloca_bytes)), 16);
     let alloca_base_fp_off = (if al_truthy(&(has_alloca)) { al_wrap((0 - alloca_end_pos)) } else { 0 });
-    let total_below = (if al_truthy(&(frameless_p)) { 0 } else { (if al_truthy(&(has_alloca)) { alloca_end_pos } else { xa_be_a64_align_up(al_wrap((tmp_base + 64)), 16) }) });
+    let total_below = (if al_truthy(&(frameless_p)) { 0 } else { (if al_truthy(&(has_alloca)) { al_wrap((alloca_end_pos + t2_out)) } else { al_wrap((xa_be_a64_align_up(al_wrap((tmp_base + 64)), 16) + t2_out)) }) });
     let fr = vec![
         sym("a64-frame"),
         eff_counted,
@@ -1805,7 +1822,8 @@ pub fn xa_be_a64_build_frame_with_scan(air_fn: Val, mfn: Val, ra_res: Val, vrep_
         alloca_base_fp_off,
         alloca_offs_map,
         pos_after_prof,
-        None
+        None,
+        t2_out
     ];
     map_put(fr, 25, xa_be_a64_build_xlocs(vregs, 0, nv, loc_map, fr, None))
 }
@@ -2559,7 +2577,7 @@ pub fn xa_be_a64_mir_use_kind(opstr: Val) -> Val {
 }
 
 /// Bundle per-instruction AArch64 RA use-constraint parameters (op name, arg/ret regs, FP regs, call flag).
-pub fn xa_be_a64_mir_mk_use_cfg(opstr: Val, target: Val, fixed_call_p: Val, ret_p: Val) -> Val {
+pub fn xa_be_a64_mir_mk_use_cfg(opstr: Val, target: Val, fixed_call_p: Val, ret_p: Val, lay: Val) -> Val {
     let ukind = (if al_truthy(&(fixed_call_p)) { 0 } else { xa_be_a64_mir_use_kind(opstr) });
     let arg_regs = if al_truthy(&(fixed_call_p)) {
         (if al_truthy(&(ret_p)) { xa_air_ra_tgt_rets(target) } else { xa_air_ra_tgt_args(target) })
@@ -2568,7 +2586,7 @@ pub fn xa_be_a64_mir_mk_use_cfg(opstr: Val, target: Val, fixed_call_p: Val, ret_
     };
     let n_targs = (if arg_regs.is_none() { 0 } else { xa_list_len(arg_regs) });
     let tfp = (if al_truthy(&(fixed_call_p)) { xa_air_ra_tgt_fp(target) } else { None });
-    vec![ukind, arg_regs, tfp, fixed_call_p, n_targs]
+    vec![ukind, arg_regs, tfp, fixed_call_p, n_targs, lay, ret_p]
 }
 
 /// Fast O(1) first-byte check whether a normalized RA representation string is `"f64"`, `"f32"`, or `"simd"`.
@@ -2653,7 +2671,15 @@ pub fn xa_be_a64_mir_add_uses_raw(raw_args: Val, raw_idx: Val, vmap: Val, vrep_m
                 let tfp = nth(2, ucfg);
                 let fixed_call_p = nth(3, ucfg);
                 let n_targs = nth(4, ucfg);
-                let con_raw = (if al_truthy(&(fixed_call_p)) { (if al_truthy(&(fp_or_simd)) { (if (fidx < 8) { vec![sym("fixed"), nth(fidx, tfp)] } else { sym("fp") }) } else { (if (gidx < n_targs) { vec![sym("fixed"), nth(gidx, targs)] } else { sym("any") }) }) } else { (if ((ukind == 1) && (raw_idx < 3)) { vec![sym("fixed"), nth(raw_idx, vec!["x0", "x1", "x2"])] } else { (if ((ukind == 2) && (raw_idx < 7)) { vec![sym("fixed"), nth(raw_idx, vec!["x8", "x0", "x1", "x2", "x3", "x4", "x5"])] } else { (if al_truthy(&(fp_or_simd)) { sym("fp") } else { sym("any") }) }) }) });
+                let con_raw = (if al_truthy(&(fixed_call_p)) { (if al_truthy(&(fp_or_simd)) { if al_truthy(&(if al_truthy(&(nth(6, ucfg))) {
+                        xa_air_int_fp_ret_reg_p(nth(5, ucfg), fidx)
+                    } else {
+                        xa_air_int_fp_arg_reg_p(nth(5, ucfg), fidx)
+                    })) {
+                    vec![sym("fixed"), nth(fidx, tfp)]
+                } else {
+                    sym("fp")
+                } } else { (if (gidx < n_targs) { vec![sym("fixed"), nth(gidx, targs)] } else { sym("any") }) }) } else { (if ((ukind == 1) && (raw_idx < 3)) { vec![sym("fixed"), nth(raw_idx, vec!["x0", "x1", "x2"])] } else { (if ((ukind == 2) && (raw_idx < 7)) { vec![sym("fixed"), nth(raw_idx, vec!["x8", "x0", "x1", "x2", "x3", "x4", "x5"])] } else { (if al_truthy(&(fp_or_simd)) { sym("fp") } else { sym("any") }) }) }) });
                 let is_fixed = (pairp(con_raw) && al_eq(head(con_raw), sym("fixed")));
                 let dup_fixed = if al_truthy(&(is_fixed)) {
                     ((!fixed_seen.is_none()) && fixed_seen.contains_key(vid))
@@ -2687,7 +2713,7 @@ pub fn xa_be_a64_mir_add_uses_raw(raw_args: Val, raw_idx: Val, vmap: Val, vrep_m
 }
 
 /// Attach AArch64 RA definition constraints (x0 for `l.sys`, x0..x7 / d0..d7 for calls/rets) to instruction defs.
-pub fn xa_be_a64_mir_build_defs_loop(dvids: Val, idx: Val, vrep_m: Val, sys_p: Val, trets: Val, n_trets: Val, tfp: Val, call_or_ret: Val, gidx: Val, fidx: Val, acc: Val) -> Val {
+pub fn xa_be_a64_mir_build_defs_loop(dvids: Val, idx: Val, vrep_m: Val, sys_p: Val, trets: Val, n_trets: Val, tfp: Val, call_or_ret: Val, gidx: Val, fidx: Val, acc: Val, lay: Val) -> Val {
     if dvids.is_none() {
         reverse(acc)
     } else {
@@ -2697,7 +2723,11 @@ pub fn xa_be_a64_mir_build_defs_loop(dvids: Val, idx: Val, vrep_m: Val, sys_p: V
         } else {
             None
         };
-        let con = (if ((idx == 0) && al_truthy(&(sys_p))) { vec![sym("fixed"), "x0"] } else { (if al_truthy(&(call_or_ret)) { (if al_truthy(&(fp_or_simd)) { (if (fidx < 8) { vec![sym("fixed"), nth(fidx, tfp)] } else { sym("fp") }) } else { (if (gidx < n_trets) { vec![sym("fixed"), nth(gidx, trets)] } else { sym("any") }) }) } else { (if al_truthy(&(fp_or_simd)) { sym("fp") } else { sym("any") }) }) });
+        let con = (if ((idx == 0) && al_truthy(&(sys_p))) { vec![sym("fixed"), "x0"] } else { (if al_truthy(&(call_or_ret)) { (if al_truthy(&(fp_or_simd)) { if al_truthy(&(xa_air_int_fp_ret_reg_p(lay, fidx))) {
+            vec![sym("fixed"), nth(fidx, tfp)]
+        } else {
+            sym("fp")
+        } } else { (if (gidx < n_trets) { vec![sym("fixed"), nth(gidx, trets)] } else { sym("any") }) }) } else { (if al_truthy(&(fp_or_simd)) { sym("fp") } else { sym("any") }) }) });
         let gidx1 = if (al_truthy(&(call_or_ret)) && (!al_truthy(&(fp_or_simd)))) {
             al_wrap((gidx + 1))
         } else {
@@ -2708,18 +2738,19 @@ pub fn xa_be_a64_mir_build_defs_loop(dvids: Val, idx: Val, vrep_m: Val, sys_p: V
         } else {
             fidx
         };
-        xa_be_a64_mir_build_defs_loop(tail(dvids), al_wrap((idx + 1)), vrep_m, sys_p, trets, n_trets, tfp, call_or_ret, gidx1, fidx1, cons(xa_air_ra_mk_def(vid, con), acc))
+        xa_be_a64_mir_build_defs_loop(tail(dvids), al_wrap((idx + 1)), vrep_m, sys_p, trets, n_trets, tfp, call_or_ret, gidx1, fidx1, cons(xa_air_ra_mk_def(vid, con), acc), lay)
     }
 }
 
-/// Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers.
-pub fn xa_be_a64_mir_build_defs(dvids: Val, idx: Val, vrep_m: Val, opstr: Val, target: Val, call_p: Val, ret_p: Val, gidx: Val, fidx: Val, acc: Val) -> Val {
+/// Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers (the
+/// result half of the call's layout `lay`, nil for today's convention).
+pub fn xa_be_a64_mir_build_defs(dvids: Val, idx: Val, vrep_m: Val, opstr: Val, target: Val, call_p: Val, ret_p: Val, gidx: Val, fidx: Val, acc: Val, lay: Val) -> Val {
     let call_or_ret = (if al_truthy(&(call_p)) { call_p } else { ret_p });
     let sys_p = ((!al_truthy(&(call_or_ret))) && (opstr == "l.sys"));
     let trets = (if al_truthy(&(call_or_ret)) { xa_air_ra_tgt_rets(target) } else { None });
     let n_trets = (if al_truthy(&(call_or_ret)) { xa_list_len(trets) } else { 0 });
     let tfp = (if al_truthy(&(call_or_ret)) { xa_air_ra_tgt_fp(target) } else { None });
-    xa_be_a64_mir_build_defs_loop(dvids, idx, vrep_m, sys_p, trets, n_trets, tfp, call_or_ret, gidx, fidx, acc)
+    xa_be_a64_mir_build_defs_loop(dvids, idx, vrep_m, sys_p, trets, n_trets, tfp, call_or_ret, gidx, fidx, acc, lay)
 }
 
 /// Check whether any vreg in a function carries an FP or SIMD representation so integer-only functions skip `vrep-m` lookups.
@@ -2776,7 +2807,7 @@ fn xa_be_a64_mir_plain_defs(def_vids: Val, vrep_m: Val) -> Val {
     } else if (vrep_m.is_none() && tail(def_vids).is_none()) {
         vec![xa_air_ra_mk_def(head(def_vids), sym("any"))]
     } else {
-        xa_be_a64_mir_build_defs_loop(def_vids, 0, vrep_m, None, None, 0, None, None, 0, 0, None)
+        xa_be_a64_mir_build_defs_loop(def_vids, 0, vrep_m, None, None, 0, None, None, 0, 0, None, None)
     }
 }
 
@@ -2830,7 +2861,7 @@ fn xa_be_a64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
             let defs = if def_vids.is_none() {
                 None
             } else {
-                xa_be_a64_mir_build_defs_loop(def_vids, 0, vrep_m, true, None, 0, None, None, 0, 0, None)
+                xa_be_a64_mir_build_defs_loop(def_vids, 0, vrep_m, true, None, 0, None, None, 0, 0, None, None)
             };
             xa_air_ra_mk_minst(opstr, uses, defs, vec!["x0", "x1", "x2", "x3", "x4", "x5", "x8"], 0)
         } else {
@@ -2848,7 +2879,7 @@ fn xa_be_a64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         let defs = if def_vids.is_none() {
             None
         } else {
-            xa_be_a64_mir_build_defs(def_vids, 0, vrep_m, opstr, target, true, None, 0, 0, None)
+            xa_be_a64_mir_build_defs(def_vids, 0, vrep_m, opstr, target, true, None, 0, 0, None, None)
         };
         let clobs = xa_append_fast(all_caller_clobs, xa_air_ra_tgt_root(target));
         xa_air_ra_mk_minst(opstr, uses, defs, clobs, 3)
@@ -2858,7 +2889,7 @@ fn xa_be_a64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         let defs = if def_vids.is_none() {
             None
         } else {
-            xa_be_a64_mir_build_defs(def_vids, 0, vrep_m, opstr, target, true, None, 0, 0, None)
+            xa_be_a64_mir_build_defs(def_vids, 0, vrep_m, opstr, target, true, None, 0, 0, None, None)
         };
         xa_air_ra_mk_minst(opstr, uses, defs, all_caller_clobs, 2)
     } else {
@@ -2939,6 +2970,7 @@ fn xa_be_a64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         } else {
             None
         };
+        let lay = (if al_truthy(&(call_p)) { xa_air_int_call_layout(ins, target) } else { None });
         let fixed_call_p = if al_truthy(&(call_p)) {
             ((!al_truthy(&(clo_call_p))) && (!al_truthy(&(var_rt_p))))
         } else {
@@ -2946,7 +2978,7 @@ fn xa_be_a64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         };
         let uses = if al_truthy(&(fixed_call_p)) {
             {
-                let ucfg = xa_be_a64_mir_mk_use_cfg(opstr, target, true, None);
+                let ucfg = xa_be_a64_mir_mk_use_cfg(opstr, target, true, None, lay);
                 xa_be_a64_mir_add_uses_raw(raw_args, 0, vmap, vrep_m, ucfg, 0, 0, None, None)
             }
         } else {
@@ -2955,7 +2987,7 @@ fn xa_be_a64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         let defs = if def_vids.is_none() {
             None
         } else {
-            xa_be_a64_mir_build_defs(def_vids, 0, vrep_m, opstr, target, call_p, None, 0, 0, None)
+            xa_be_a64_mir_build_defs(def_vids, 0, vrep_m, opstr, target, call_p, None, 0, 0, None, lay)
         };
         xa_air_ra_mk_minst(opstr, uses, defs, clobbers, flags)
     }
@@ -3028,7 +3060,7 @@ pub fn xa_be_a64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Va
 /// Lower all AIR blocks and terminators into RA MIR blocks while collecting `l.clo.self` vreg ids,
 /// `h.case` hints, frame-retaining tailcall safepoints, and abnormal catch edges in a single pass.
 // local
-fn xa_be_a64_mir_blocks_loop_cs(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val, vmap: Val, vrep_m: Val, abn_edges_m: Val, target: Val, all_caller_clobs: Val, blk_acc: Val, sp_p: Val, catch_p: Val, cs_acc: Val) -> Val {
+fn xa_be_a64_mir_blocks_loop_cs(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val, vmap: Val, vrep_m: Val, abn_edges_m: Val, target: Val, all_caller_clobs: Val, blk_acc: Val, sp_p: Val, catch_p: Val, cs_acc: Val, fn_lay: Val) -> Val {
     if (i >= n) {
         let cs_vids = (if cs_acc.is_none() { None } else { reverse(cs_acc) });
         let mblks0 = xa_air_list_to_vec(reverse(blk_acc));
@@ -3077,7 +3109,7 @@ fn xa_be_a64_mir_blocks_loop_cs(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: 
         };
         let tm_uses = if al_truthy(&(tm_fixed_call_p)) {
             {
-                let tm_ucfg = xa_be_a64_mir_mk_use_cfg(tm_op, target, true, ret_p);
+                let tm_ucfg = xa_be_a64_mir_mk_use_cfg(tm_op, target, true, ret_p, xa_air_int_term_layout(tm, tm_op, fn_lay, target));
                 xa_be_a64_mir_add_uses_raw(tm_args, 0, vmap, vrep_m, tm_ucfg, 0, 0, None, None)
             }
         } else {
@@ -3141,14 +3173,14 @@ fn xa_be_a64_mir_blocks_loop_cs(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: 
                 norm_succs
             )
         };
-        xa_be_a64_mir_blocks_loop_cs(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, cons(mblk, blk_acc), (if al_truthy(&(sp_p)) { sp_p } else { blk_sp }), (if al_truthy(&(catch_p)) { catch_p } else { blk_catch }), cs_acc1)
+        xa_be_a64_mir_blocks_loop_cs(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, cons(mblk, blk_acc), (if al_truthy(&(sp_p)) { sp_p } else { blk_sp }), (if al_truthy(&(catch_p)) { catch_p } else { blk_catch }), cs_acc1, fn_lay)
     }
 }
 
 /// Lower all AIR blocks and terminators into RA MIR blocks, marking frame-retaining tailcalls
 /// (`tailcall.clo`, variadic `tailcall.rt`) as safepoints and attaching abnormal catch edges.
 pub fn xa_be_a64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val, vmap: Val, vrep_m: Val, abn_edges_m: Val, target: Val, all_caller_clobs: Val, clo_self_vids: Val, blk_acc: Val, sp_p: Val, catch_p: Val) -> Val {
-    let res = xa_be_a64_mir_blocks_loop_cs(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, blk_acc, sp_p, catch_p, None);
+    let res = xa_be_a64_mir_blocks_loop_cs(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, blk_acc, sp_p, catch_p, None, None);
     let mblks0 = nth(0, res);
     let mblks = if (pairp(clo_self_vids) && (nth(3, res)).is_none() && (mblks0.len() > 0)) {
         {
@@ -3375,7 +3407,7 @@ fn xa_be_a64_mir_scan_inst(ins: Val, op: Val, c0: Val, valtbl: Val, fn_lbl_map: 
 }
 
 /// Compact 7-arg fused MIR + frame/callee-mask instruction loop
-/// (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m)`).
+/// (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m fn-lay)`).
 // local
 fn xa_be_a64_mir_insts_rev_scan(insts: Val, i: Val, n: Val, menv: Val, acc: Val, fmask: Val, cs_sc: Val) -> Val {
     if (i >= n) {
@@ -3482,7 +3514,7 @@ fn xa_be_a64_mir_blocks_loop_scan(i: Val, n: Val, menv: Val, blk_acc: Val, bflag
         };
         let tm_uses = if al_truthy(&(tm_fixed_call_p)) {
             {
-                let tm_ucfg = xa_be_a64_mir_mk_use_cfg(tm_op, target, true, ret_p);
+                let tm_ucfg = xa_be_a64_mir_mk_use_cfg(tm_op, target, true, ret_p, xa_air_int_term_layout(tm, tm_op, al_at(menv, 11), target));
                 xa_be_a64_mir_add_uses_raw(tm_args, 0, vmap, vrep_m, tm_ucfg, 0, 0, None, None)
             }
         } else {
@@ -3644,7 +3676,8 @@ pub fn xa_be_a64_build_mir_with_scan_nhr(air_fn: Val, target: Val, fn_lbl_map: V
         all_caller_clobs,
         valtbl,
         fn_lbl_map,
-        nhr_m
+        nhr_m,
+        xa_air_int_fn_layout(air_fn, target)
     ];
     let bres = xa_be_a64_mir_blocks_loop_scan(0, nblks, menv, None, 0, None, vec![0, None, None, HashMap::new()]);
     vec![
@@ -3691,7 +3724,7 @@ pub fn xa_be_a64_build_mir(air_fn: Val, target: Val) -> Val {
     };
     let all_caller_clobs = xa_air_ra_tgt_all_caller(target);
     let mir_vrep_m = (if al_truthy(&(xa_be_a64_vregs_has_fp_p(vregs, 0, vregs.len()))) { vrep_m } else { None });
-    let bres = xa_be_a64_mir_blocks_loop_cs(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, None, None, None, None);
+    let bres = xa_be_a64_mir_blocks_loop_cs(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, None, None, None, None, xa_air_int_fn_layout(air_fn, target));
     vec![
         xa_air_ra_mk_mfn(
             xa_air_fn_name(air_fn),
@@ -3706,5 +3739,75 @@ pub fn xa_be_a64_build_mir(air_fn: Val, target: Val) -> Val {
         bmap,
         nth(3, bres)
     ]
+}
+
+/// Lower one AIR `c` instruction (`call`, `call.u`, `call.rt`, `call.ext*`, `call.clo`); direct calls stage arguments and
+/// receive results only through the B-owned xa-be-a64-call-stage-args / xa-be-a64-call-recv protocol helpers.
+pub fn xa_be_a64_lower_inst_op_c(ins: Val, ctx: Val, st: Val, opstr: Val, args: Val, dsts: Val, valtbl: Val) -> Val {
+    let fn_lbl_map = al_at(ctx, 0);
+    let data_map = al_at(ctx, 1);
+    let loc_map = al_at(ctx, 2);
+    let vmap = al_at(ctx, 3);
+    let fr = al_at(ctx, 4);
+    if ((opstr == "call") || (opstr == "call.u")) {
+        let cname = xa_air_v_callee_name(args);
+        let flbl = xa_be_a64_fn_lbl(cname, fn_lbl_map);
+        let use_cnt_m = al_at(ctx, 8);
+        let st0 = if al_truthy(&(xa_be_a64_dsts_need_mv_p(dsts, use_cnt_m, None))) {
+            xa_be_a64_emit(vec![sym("str-x"), 31, 28, 224], st)
+        } else {
+            st
+        };
+        let st1 = {
+            let __th_1 = st0;
+            let __th_2 = xa_be_a64_call_stage_args(ins, args, valtbl, loc_map, vmap, fr, data_map, __th_1);
+            xa_be_a64_emit(vec![sym("bl"), flbl], __th_2)
+        };
+        xa_be_a64_call_recv(ins, dsts, loc_map, vmap, fr, use_cnt_m, st1)
+    } else if (opstr == "call.rt") {
+        xa_be_a64_emit_call_rt_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, al_at(ctx, 8), st)
+    } else if ((opstr == "call.ext") || (opstr == "call.ext.raw")) {
+        let cmod_c = (if (ctx.len() > 13) { al_at(ctx, 13) } else { None });
+        let td = (if cmod_c.is_none() { None } else { xa_cmod_target_desc(cmod_c) });
+        xa_be_a64_emit_call_ext(
+            (opstr == "call.ext.raw"),
+            dsts,
+            args,
+            loc_map,
+            vmap,
+            fr,
+            valtbl,
+            data_map,
+            cmod_c,
+            td,
+            st
+        )
+    } else if (opstr == "call.clo") {
+        xa_be_a64_emit_call_clo_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, al_at(ctx, 8), st)
+    } else {
+        panic!("{}", concat("Unsupported AIR-L instruction in xa_be_a64: ", opstr));
+    }
+}
+
+/// Root symbol of AArch64 MIR dumps: `xa-air-a64-mir-dump` until W13-A switches to `xa-air-a64-mir-dump-v2`.
+pub fn xa_be_a64_mir_dump_root() -> Val {
+    "xa-air-a64-mir-dump"
+}
+
+/// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
+/// ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
+pub fn xa_be_a64_mir_dump_ev(afn: Val, ir_list: Val) -> Val {
+    let t2 = xa_be_a64_tier2_dump_ev(afn, ir_list);
+    if (t2 == "") {
+        ""
+    } else {
+        concat(" (ev 1 ", concat(t2, ")"))
+    }
+}
+
+/// Header of a Typed Alien-S AArch64 MIR dump in `mode`: today's `-v1` root with no AIR-H and no AIR-L (W13-A prints
+/// the `-v2` root with the verified AIR-L module `air-l`).
+pub fn xa_be_a64_mir_dump_head(mode: Val, air_h: Val, air_l: Val) -> Val {
+    concat("(", concat(xa_be_a64_mir_dump_root(), concat(" \"", concat(mode, "\" nil nil\n"))))
 }
 

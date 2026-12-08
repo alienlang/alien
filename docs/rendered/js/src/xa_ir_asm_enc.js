@@ -293,6 +293,21 @@ function xaInstSize(ins, pos) {
     {
       return xaXidxSize(ins);
     }
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
+    {
+      return xaX64MirW13ReservedErr(head(ins));
+    }
     case 46n:
     case 47n:
     {
@@ -1667,6 +1682,21 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
     case 211n:
     {
       return xaEncVsibRaw(ins, acc);
+    }
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
+    {
+      return xaX64MirW13ReservedErr(op);
     }
     case 189n:
     {

@@ -2356,7 +2356,13 @@ pub fn xa_air_l_plan_builtin_opts(fn_name: Val, argc: Val, args: Val, env: Val, 
         }
     } else {
         if xa_builtin_info(fn_name).is_none() {
-            xa_air_err(concat("Unbound variable: ", fn_name))
+            xa_air_err(
+                if al_truthy(&(xa_w13_fp_builtin_reserved_p(fn_name))) {
+                    concat(fn_name, ": not available in this build")
+                } else {
+                    concat("Unbound variable: ", fn_name)
+                }
+            )
         } else {
             xa_air_err(concat("air-lower: unknown function ", fn_name))
         }

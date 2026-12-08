@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 32 fns, 0 structs | 15 effectful]
+// [Alien pure view (rust) | 33 fns, 0 structs | 16 effectful]
 // effects: sys-exec=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -61,6 +61,9 @@ pub fn xav_print_help() -> Val {
     print("  --selftest          Alias for --self-test");
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)");
     print("  --compiler <path>   Compiler binary (default: next to this executable)");
+    print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)");
+    print("  --image <exe>       Linked executable bound to an x86-64 -v2 dump (reserved for the W13-D fpre check)");
+    print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed");
     print("  --verbose, -v       Print per-target verification details");
     print("  --help, -h          Show this help message");
     0
@@ -276,6 +279,16 @@ pub fn xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> (bool, Val) {
             } else {
                 xav_parse_args_loop(tail(rem), map_put(cfg, "compiler", head(rem)))
             }
+        } else if (a == "--legacy-dump") {
+            xav_parse_args_loop(rem, map_put(cfg, "legacy-dump", true))
+        } else if (a == "--image") {
+            if (rem.is_none() || al_truthy(&(cfg.get("image")))) {
+                cons(None, "expected one --image <exe>")
+            } else {
+                xav_parse_args_loop(tail(rem), map_put(cfg, "image", head(rem)))
+            }
+        } else if (a == "--x64-edge-table") {
+            xav_parse_args_loop(rem, map_put(cfg, "x64-edge-table", true))
         } else {
             cons(None, concat("unknown argument: ", a))
         }
@@ -742,6 +755,38 @@ fn xav_run_elf_mir_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
     }
 }
 
+/// `--x64-edge-table`: print the x86-64 lowering edge table and every runtime name it accounts for as S-expressions
+/// (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
+/// `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
+// local
+// !caps: (!io !fs-ro !exec)
+fn xav_run_x64_edge_table_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
+    let rows = xav_x64_lower_edges();
+    let err0 = xav_x64_lower_edges_err(rows);
+    let img = cfg.get("image");
+    let lay = if (img.is_none() || (!al_truthy(&(xav_file_exists_p(img))))) {
+        None
+    } else {
+        xav_elf_image_layout(read_file(img))
+    };
+    let err = (if (!(err0 == "")) { err0 } else { (if ((!img.is_none()) && (lay.is_none() || (al_at(lay, 0) == 0))) { concat("unsupported linked image layout: ", img) } else { "" }) });
+    print(
+        format_sexp(
+            vec![
+                sym("x64-lower-edges"),
+                cons(sym("rows"), rows),
+                cons(sym("names"), xav_x64_lower_edge_names(rows, None))
+            ]
+        )
+    );
+    if lay.is_none() {
+        None;
+    } else {
+        print(format_sexp(vec![sym("image-layout"), al_at(lay, 0), al_at(lay, 1), al_at(lay, 2), al_at(lay, 3), al_at(lay, 4)]));
+    }
+    xav_finish(None, t0, (err == ""), (if (err == "") { concat("x64-edge-table rows=", xav_list_len(rows).to_string()) } else { err }))
+}
+
 /// Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xa_cli_main() -> Val {
@@ -755,6 +800,8 @@ pub fn xa_cli_main() -> Val {
             xav_print_help()
         } else if al_truthy(&(cfg.get("elf-mir"))) {
             xav_run_elf_mir_mode(cfg, t0)
+        } else if al_truthy(&(cfg.get("x64-edge-table"))) {
+            xav_run_x64_edge_table_mode(cfg, t0)
         } else if (!cfg.get("ct-leaf").is_none()) {
             if (!al_truthy(&(xav_file_exists_p(cfg.get("ct-leaf"))))) {
                 xav_err(concat("ELF file not found: ", cfg.get("ct-leaf")))
