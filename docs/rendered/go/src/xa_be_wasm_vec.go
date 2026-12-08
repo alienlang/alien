@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 19 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 21 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -52,6 +52,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alStr(x any) string {
 	switch v := x.(type) {
@@ -375,13 +376,16 @@ func xaBeWasmSdotFixtureCli() any {
 }
 
 // Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
+// The maximum must hold the static image plus the startup heap (xa-be-wasm-init-heap-pages), and an imported memory
+// owns the `env.memory` import name, which no function import of `imports` may reuse (the module could never link).
 // Placed in this shard to keep xa_be_wasm.aln below the 3,000-line file cap.
-func xaBeWasmMemPlan(imagePages any, wasi any, mc any) any {
+func xaBeWasmMemPlan(imagePages any, wasi any, imports any, mc any) any {
 	rawMax := xaBeWasmO(mc, "max-pages")
 	maxPages := func() any { if numberp(rawMax) { return rawMax }; return xaBeWasmMaxPages() }()
 	_mchk := func() any { if ((maxPages < 1) || (maxPages > 65536)) { return func() any { panic(alCat("xa-be-wasm: invalid max-pages ", alStr(maxPages), " (expected 1..65536)")) }() }; return true }()
 	impMem := (!(xaBeWasmO(mc, "import-memory") == nil))
 	_ichk := func() any { if (alTruthy(impMem) && alTruthy(wasi)) { return func() any { panic("xa-be-wasm: --wasm-import-memory is only supported on wasm32-web (wasm32-unknown-unknown)") }() }; return true }()
+	_cchk := func() any { if (alTruthy(impMem) && alTruthy(xaBeWasmEnvImportP(imports, "memory"))) { return func() any { panic(alCat("xa-be-wasm: --wasm-import-memory reserves the env.memory import, but extern-c symbol ", "\"memory\" also imports env.memory (rename the extern-c symbol)")) }() }; return true }()
 	rawMin := xaBeWasmO(mc, "min-pages")
 	minPages := func() any {
 		if numberp(rawMin) {
@@ -394,10 +398,31 @@ func xaBeWasmMemPlan(imagePages any, wasi any, mc any) any {
 	}()
 	_nchk := func() any { if ((minPages < 1) || (minPages > maxPages)) { return func() any { panic(alCat("xa-be-wasm: min-pages (", alStr(minPages), ") exceeds max-pages (", alStr(maxPages), ")")) }() }; return true }()
 	initPages := func() any { if (imagePages > minPages) { return imagePages }; return minPages }()
+	needPages := alWrap((imagePages + xaBeWasmInitHeapPages(mc)))
 	if (imagePages >= maxPages) {
 		panic(alCat("xa-be-wasm: static image (", alStr(imagePages), " pages) meets or exceeds wasm32 memory maximum (", alStr(maxPages), " pages)"))
+	} else if (needPages > maxPages) {
+		panic(alCat("xa-be-wasm: wasm32 memory maximum (", alStr(maxPages), " pages) cannot hold the static image (", alStr(imagePages), " pages) plus the runtime startup heap; it needs at least ", alStr(needPages), " pages"))
 	} else {
 		return []any{initPages, maxPages, impMem}
+	}
+}
+
+// Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
+// nursery and the 135168-byte symbol table. A smaller maximum builds a module whose initialization always fails.
+func xaBeWasmInitHeapPages(mc any) any {
+	nb := xaBeWasmMg(mc, "nursery")
+	return alDiv(alWrap((alWrap((func() any { if numberp(nb) { return nb }; return 4194304 }() + 135168)) + 65535)), 65536)
+}
+
+// True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
+func xaBeWasmEnvImportP(imps any, field any) any {
+	if (imps == nil) {
+		return nil
+	} else if (alEqual(nth(0, alHead(imps)), "env") && alEqual(nth(1, alHead(imps)), field)) {
+		return true
+	} else {
+		return xaBeWasmEnvImportP(alTail(imps), field)
 	}
 }
 

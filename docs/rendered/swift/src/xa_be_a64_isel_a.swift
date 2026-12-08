@@ -3852,8 +3852,8 @@ func xaBeA64LowerIsa(_ ins: Any?, _ dsts: Any?, _ args: Any?, _ locMap: Any?, _ 
         let __th_1 = st
         let __th_2 = xaBeA64Emit(["mrs-sysreg", 16, enc], __th_1)
         let __th_3 = xaBeA64Emit(["cset", 17, "ne"], __th_2)
-        let __th_4 = xaBeA64StoreGpr(d0, 16, __th_3)
-        return xaBeA64StoreGpr(d1, 17, __th_4)
+        let __th_4 = xaBeA64StoreGpr(d1, 17, __th_3)
+        return xaBeA64StoreGpr(d0, 16, __th_4)
     } else if kind == "a64-hvc0" {
         return xaBeA64LowerIsaSmccc("hvc", dsts, args, locMap, vmap, fr, dataMap, st)
     } else if kind == "a64-smc0" {
