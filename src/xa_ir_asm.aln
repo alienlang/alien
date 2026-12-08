@@ -82,6 +82,11 @@
 (def xa-x64-mir-w13-reserved-err (op)
   (error (cat "Unsupported x86-64 MIR opcode (reserved for W13-D): " (str op))))
 
+;; Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
+;; negative id): their catch-all arms used to size it as 3 bytes, encode it as the 0xF7 unary `idiv` and print `imul`.
+(def xa-x64-mir-unknown-err (op)
+  (error (cat "Unknown x86-64 MIR opcode: " (str op))))
+
 ;; Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
 (def xa-op-id-a ((op str)) -> i64
   (cond
@@ -2553,7 +2558,9 @@
     (67 (xa-cat3 "  sar " (xa-reg-name (nth 1 ins)) ", cl\n"))
     (68 "  rdtsc\n")
     (69 (xa-cat5 "  popcnt " (xa-reg-name (nth 1 ins)) ", " (xa-reg-name (nth 2 ins)) "\n"))
-    (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))
+    ((22 23 24 25 26 27 28 29 30 37)
+     (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))
+    (else (xa-x64-mir-unknown-err op))))
 
 ;; Renders GAS lines for mid opcodes (shifts, calls, 32-bit ops and SSE2 scalar ops).
 (def- xa-gas-inst-mid (op ins)
@@ -2608,7 +2615,7 @@
     (117 (xa-gas-xx "  cvtsd2ss " (nth 1 ins) (nth 2 ins)))
     (118 (xa-gas-xx "  addss " (nth 1 ins) (nth 2 ins)))
     (119 (xa-gas-xx "  mulss " (nth 1 ins) (nth 2 ins)))
-    (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))
+    (else (xa-x64-mir-unknown-err op))))
 
 ;; Renders GAS lines for high opcodes (AVX, packed, SHA-NI, GS-base and setcc ops).
 (def- xa-gas-inst-high (op ins)
@@ -2706,7 +2713,8 @@
     (214 (xa-cat5 "  vsqrtpd " (xa-ymm-name (nth 1 ins)) ", " (xa-ymm-name (nth 2 ins)) "\n"))
     (186 (case (nth 1 ins) (0 "  lfence\n") (1 "  sfence\n") (2 "  mfence\n")
            (else (error (cat "xa-gas-inst: invalid fence kind: " (str (nth 1 ins)))))))
-    (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))
+    (182 (error "xa-gas-inst: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object"))
+    (else (xa-x64-mir-unknown-err op))))
 
 ;; Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.
 (def xa-gas-inst (ins)
