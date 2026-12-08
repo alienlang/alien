@@ -335,6 +335,27 @@
      (verify-fixture-both comp irv wd "v2"
        "(def h ((v (vec f64))) -> f64 (f64-fma (at v 0) 2.0 1.0))\n(print (h (vec 3.0)))\n" '(7.0))))
 
+;; A packed FMA map: -O2 vectorizes it, and its software arm reloads the result through the address the wrapper returns.
+(def- fixture-vmap () -> str
+  (cat "(def vfma ((out !f64-vec) (xa f64-vec) (xb f64-vec) (xc f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+       "  (if (fx>= i n) out (vfma (f64-vec-set out i (f64-fma (f64-vec-ref xa i) (f64-vec-ref xb i) (f64-vec-ref xc i)))\n"
+       "    xa xb xc (fx+ i 1) n)))\n"
+       "(def run ((n i64)) -> f64\n"
+       "  (let ((v (vfma (f64-vec-make n 0.0) (f64-vec-make n 1.5) (f64-vec-make n 2.0) (f64-vec-make n 0.25) 0 n)))\n"
+       "    (f64+ (f64-vec-ref v 0) (f64-vec-ref v (fx- n 1)))))\n"
+       "(print (run 37))\n"))
+
+;; Guards read their flag at the dispatch (a function-entry read did not survive the calls in between) and packed
+;; fallbacks keep no frame address across their call: untyped FMA, FP builtin closures, FP16 calls, a vector map.
+(def- verify-guard-site-fixtures ((comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
+  (+ (verify-fixture-both comp irv wd "u3" "(def f (a b c) (f64-fma a b c))\n(print (f 2.0 3.0 4.0))\n" '(10.0))
+     (verify-fixture-both comp irv wd "fclo"
+       "(def ap (f a b c) (funcall f a b c))\n(print (list (ap f64-fma 2.0 3.0 1.0) (ap f32-fma 1.5 2.0 0.25)))\n"
+       '((7.0 3.25)))
+     (verify-fixture-both comp irv wd "h16"
+       "(def n (x) (f32->f16-bits x))\n(def w (h) (f16-bits->f32 h))\n(print (list (n 2) (w 15360)))\n" '((16384 1.0)))
+     (verify-fixture-both comp irv wd "vmap" (fixture-vmap) '(6.5))))
+
 ;; Reject colliding data-object names (code item collisions `xfn_1`/`xa_init_program` and duplicate data-obj names).
 (def- neg-matrix-r4-dup ((irv str) (wd str) (exe str) (dump str) (rtv list)) -> i64 (!fs !io !exec)
   (let* ((dobjs (rtv-clause rtv 'data-objs))
@@ -486,6 +507,7 @@
            (neg-matrix-r4-dup irv wd exe dump-s rtv)
            (neg-unfolded-flag comp wd)
            (verify-r3-r4-fixtures comp irv wd)
+           (verify-guard-site-fixtures comp irv wd)
            (corpus-check comp irv wd))))))
 
 ;; Run in isolated scratch space using the freshly built native tools.

@@ -2605,7 +2605,8 @@
       (xa-be-x64-fpx-fresh prefix (fx+ n 1) fn) (cons s (fx+ n 1)))))
 
 ;; Emit a cold vector scratch sequence; wrappers overwrite the first 16 bytes, with the half selector kept immediate.
-(def- xa-be-x64-fpx-scratch (ins ds ptr raw nm)
+;; The result reloads through the buffer address the wrapper returns (`ret`), so no frame address lives across the call.
+(def- xa-be-x64-fpx-scratch (ins ds ptr raw ret nm)
   (let* ((op (xa-air-inst-op ins))
          (args (xa-air-inst-args ins))
          (w (equal op "v.f16.widen"))
@@ -2626,9 +2627,10 @@
             (xa-air-mk-inst nil "v.store" (list mt p '(imm-i 0) (car args)) nil nil nil))
       (if w nil (list (xa-air-mk-inst nil "v.store" (list mt p '(imm-i 16) (nth 1 args)) nil nil nil)))
       (if f (list (xa-air-mk-inst nil "v.store" (list mt p '(imm-i 32) (nth 2 args)) nil nil nil)) nil)
-      (list (xa-air-mk-inst nil "call.rt" (cons (list 'imm-sym nm) (if w (list r (nth 1 args)) (list r)))
-              nil (xa-air-inst-src ins) '(("nogc" t)))
-            (xa-air-mk-inst ds "v.load" (list (list 'imm-type ty) p '(imm-i 0)) nil nil nil)))))
+      (list (xa-air-mk-inst (list (list (car ret) "i64")) "call.rt"
+              (cons (list 'imm-sym nm) (if w (list r (nth 1 args)) (list r))) nil (xa-air-inst-src ins) '(("nogc" t)))
+            (xa-air-mk-inst (list (list (cdr ret) "ptr")) "l.i64.to.ptr" (list (list 'var (car ret))) nil nil nil)
+            (xa-air-mk-inst ds "v.load" (list (list 'imm-type ty) (list 'var (cdr ret)) '(imm-i 0)) nil nil nil)))))
 
 ;; Exact software helpers neither allocate nor use the moving heap.
 (def- xa-be-x64-fpx-soft-nogc-p (nm)
@@ -2639,11 +2641,11 @@
       (equal nm "rt_f16_widen_v") (equal nm "rt_f16_narrow_v")))
 
 ;; Materialize the exact fallback as a normal ABI call, not an instruction-selection side effect.
-(def- xa-be-x64-fpx-cold (ins ds ptr raw)
+(def- xa-be-x64-fpx-cold (ins ds ptr raw ret)
   (let* ((op (xa-air-inst-op ins)) (ty (xa-air-v-dst-type (car ds))) (packed (xa-air-v-vec-type-p ty))
          (nm (xa-air-fpx-soft-helper op (if packed (str (nth 1 ty)) (str ty)) (if packed (nth 2 ty) 1)))
          (_ok (if nm t (error (cat "no x64 FP software helper for " op)))))
-    (if packed (xa-be-x64-fpx-scratch ins ds ptr raw nm)
+    (if packed (xa-be-x64-fpx-scratch ins ds ptr raw ret nm)
       (list (xa-air-mk-inst ds "call.rt" (cons (list 'imm-sym nm) (xa-air-inst-args ins))
               nil (xa-air-inst-src ins) '(("nogc" t)))))))
 
@@ -2651,32 +2653,34 @@
 (def- xa-be-x64-fpx-jump (join value)
   (xa-air-mk-term "jump" (list (list 'blk-ref join (list (list 'var value)))) nil nil))
 
-;; Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata.
-(def- xa-be-x64-fpx-split (ins marker fn n blk rev out flag)
+;; Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata. The
+;; guard reads `feature`'s cached flag right before its test, so no call separates them (byte-grounded guard dataflow).
+(def- xa-be-x64-fpx-split (ins marker fn n blk rev out feature)
   (let* ((r (xa-be-x64-fpx-fresh "w13f_" n fn))
          (h (xa-be-x64-fpx-fresh "w13h_" (cdr r) fn)) (c (xa-be-x64-fpx-fresh "w13c_" (cdr h) fn))
          (j (xa-be-x64-fpx-fresh "w13j_" (cdr c) fn)) (hv (xa-be-x64-fpx-fresh "w13hv_" (cdr j) fn))
          (cv (xa-be-x64-fpx-fresh "w13cv_" (cdr hv) fn)) (p (xa-be-x64-fpx-fresh "w13p_" (cdr cv) fn))
-         (raw (xa-be-x64-fpx-fresh "w13raw_" (cdr p) fn)) (n1 (cdr raw))
+         (raw (xa-be-x64-fpx-fresh "w13raw_" (cdr p) fn)) (g (xa-be-x64-fpx-fresh "w13g_" (cdr raw) fn))
+         (q (xa-be-x64-fpx-fresh "w13q_" (cdr g) fn)) (qp (xa-be-x64-fpx-fresh "w13qp_" (cdr q) fn)) (n1 (cdr qp))
          (ds (xa-air-inst-dsts ins)) (ty (xa-air-v-dst-type (car ds)))
          (ha (list (list (car hv) ty))) (ca (list (list (car cv) ty)))
          (src (xa-air-inst-src ins)) (attrs (xa-air-blk-attrs blk))
-         (test (xa-air-mk-inst (list (list (car r) "b1")) "l.ne" (list (list 'var flag) '(imm-i 0)) nil nil nil))
+         (test (xa-air-mk-inst (list (list (car r) "b1")) "l.ne" (list (list 'var (car g)) '(imm-i 0)) nil nil nil))
          (tm (xa-air-mk-term "br" (list (list 'var (car r)) (list 'blk-ref (car h) nil) (list 'blk-ref (car c) nil)) src nil))
          (entry (xa-air-mk-blk -1 (xa-air-blk-name blk) (xa-air-blk-params blk)
-                   (xa-air-list-to-vec (reverse (cons test rev))) tm attrs))
+                   (xa-air-list-to-vec (reverse (cons test (cons (xa-be-x64-fpx-read (car g) feature) rev)))) tm attrs))
          (hot (xa-air-mk-blk -1 (car h) nil
                 (vec (xa-air-mk-inst ha (xa-air-inst-op ins) (xa-air-inst-args ins) nil src (list (list marker))))
                 (xa-be-x64-fpx-jump (car j) (car hv)) nil))
-         (cold (xa-air-mk-blk -1 (car c) nil (xa-air-list-to-vec (xa-be-x64-fpx-cold ins ca (car p) (car raw)))
+         (cold (xa-air-mk-blk -1 (car c) nil (xa-air-list-to-vec (xa-be-x64-fpx-cold ins ca (car p) (car raw) (cons (car q) (car qp))))
                  (xa-be-x64-fpx-jump (car j) (car cv)) '("cold")))
          (join (xa-air-mk-blk -1 (car j) ds nil (xa-air-blk-term blk)
                  (if (xa-air-v-has-attr-p attrs "cold") '("cold") nil))))
     (vec join n1 (cons cold (cons hot (cons entry out))))))
 
-;; Scalarize sub-128-bit FP vectors through a padded frame slot, exposing each fused lane to legalization.
-(def- xa-be-x64-fpx-lanes (ins fn lane ety nb p n rev)
-  (if (fx>= (fx* lane nb) (xa-be-x64-fpx-width ins)) (cons n rev)
+;; Scalarize sub-128-bit FP vectors, exposing each fused lane to legalization: `(vec n lane-insts stores)`, reversed.
+(def- xa-be-x64-fpx-lanes (ins fn lane ety nb p n rev stores)
+  (if (fx>= (fx* lane nb) (xa-be-x64-fpx-width ins)) (vec n rev stores)
     (let* ((a (xa-be-x64-fpx-fresh "w13a_" n fn)) (b (xa-be-x64-fpx-fresh "w13b_" (cdr a) fn))
            (c (xa-be-x64-fpx-fresh "w13d_" (cdr b) fn)) (r (xa-be-x64-fpx-fresh "w13r_" (cdr c) fn))
            (args (xa-air-inst-args ins)) (ty (list 'imm-type ety)) (idx (list 'imm-i lane))
@@ -2687,16 +2691,17 @@
            (f (xa-air-mk-inst (list (list (car r) ety)) "l.fma"
                 (list (list 'var (car a)) (list 'var (car b)) (list 'var (car c))) nil (xa-air-inst-src ins) nil))
            (s (xa-air-mk-inst nil "l.store" (list ty p (list 'imm-i (fx* lane nb)) rv) nil nil nil)))
-      (xa-be-x64-fpx-lanes ins fn (fx+ lane 1) ety nb p (cdr r) (cons s (cons f (cons ic (cons ib (cons ia rev)))))))))
+      (xa-be-x64-fpx-lanes ins fn (fx+ lane 1) ety nb p (cdr r) (cons f (cons ic (cons ib (cons ia rev)))) (cons s stores)))))
 
-;; Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result.
+;; Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result. The slot
+;; is taken after every lane is fused, so its address never lives across a lane's software fallback call.
 (def- xa-be-x64-fpx-scalarize (ins fn n)
   (let* ((ds (xa-air-inst-dsts ins)) (ty (xa-air-v-dst-type (car ds))) (ety (str (nth 1 ty)))
          (p (xa-be-x64-fpx-fresh "w13p_" n fn)) (v (list 'var (car p)))
          (alloc (xa-air-mk-inst (list (list (car p) "ptr")) "l.alloca" '((imm-i 16)) nil nil nil))
-         (r (xa-be-x64-fpx-lanes ins fn 0 ety (if (equal ety "f32") 4 8) v (cdr p) (list alloc)))
+         (r (xa-be-x64-fpx-lanes ins fn 0 ety (if (equal ety "f32") 4 8) v (cdr p) nil nil))
          (ld (xa-air-mk-inst ds "v.load" (list (list 'imm-type ty) v '(imm-i 0)) nil nil nil)))
-    (cons (car r) (reverse (cons ld (cdr r))))))
+    (cons (at r 0) (xa-append-fast (reverse (at r 1)) (cons alloc (xa-append-fast (reverse (at r 2)) (list ld)))))))
 
 ;; Consume one original block's instructions, splicing in cold calls and SSA joins as necessary.
 (def- xa-be-x64-fpx-rewrite (is fn blk flags n rev out)
@@ -2876,12 +2881,12 @@
          (_d (xa-be-x64-fpx-data-check (xa-air-mod-data rt-mod) p nil)))
     p))
 
-;; Rebuild split blocks in original order, keeping one shared SSA load per dispatch feature per function.
-(def- xa-be-x64-fpx-rewrite-blocks (bs b fn flags n start rev)
+;; Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
+(def- xa-be-x64-fpx-rewrite-blocks (bs b fn flags n rev)
   (if (fx>= b (xa-air-v-nblks bs)) (xa-air-list-to-vec (reverse rev))
     (let* ((blk (xa-air-v-blk-at bs b)) (is (xa-air-blk-insts blk))
-           (r (xa-be-x64-fpx-rewrite (xa-be-x64-vec-to-list is) fn blk flags n (if (fx= b 0) start nil) rev)))
-      (xa-be-x64-fpx-rewrite-blocks bs (fx+ b 1) fn flags (at r 0) nil (at r 1)))))
+           (r (xa-be-x64-fpx-rewrite (xa-be-x64-vec-to-list is) fn blk flags n nil rev)))
+      (xa-be-x64-fpx-rewrite-blocks bs (fx+ b 1) fn flags (at r 0) (at r 1)))))
 
 ;; Generate a canonical RIP read, in an internal selector shared with the folded runtime reads.
 (def- xa-be-x64-fpx-read (dst feature)
@@ -2914,10 +2919,7 @@
                     (xa-air-fn-caps fn) bs (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
                     (cons '("fpre" "avx2-fma") (xa-air-fn-attrs fn))) fn)))
     (if (fx= mask 0) marked
-      (let* ((f (xa-be-x64-fpx-fresh "w13fma_" 0 fn)) (h (xa-be-x64-fpx-fresh "w13f16_" 0 fn))
-             (start (if (fx= (fxand mask 1) 0) nil (list (xa-be-x64-fpx-read (car f) "avx2-fma"))))
-             (reads (if (fx= (fxand mask 2) 0) start (cons (xa-be-x64-fpx-read (car h) "f16c") start))))
-        (xa-air-opt-rebuild-fn marked (xa-be-x64-fpx-rewrite-blocks bs 0 fn (vec (car f) (car h)) 1 reads nil))))))
+      (xa-air-opt-rebuild-fn marked (xa-be-x64-fpx-rewrite-blocks bs 0 fn (vec "avx2-fma" "f16c") 1 nil)))))
 
 ;; Lower a scalar `l.fma` / `l.fmsub` instruction `ins` (the lower-blk-insts fast path), with the block codegen
 ;; context `ctx` (data map, loc map, vmap, frame), onto codegen state `st`.
