@@ -263,7 +263,8 @@ def main():
         failed = False
         for name in GENERATORS:
             if not (args.repo / "ext/ml" / (name + ".h")).is_file():
-                print(f"[SKIP] {name}.h: header not present in this tree")
+                print(f"[FAIL] {name}: generator-backed header missing")
+                failed = True
                 continue
             result = subprocess.run([sys.executable, "-B", __file__, "--repo",
                                      str(args.repo), "--only", name])

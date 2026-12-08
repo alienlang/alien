@@ -19,6 +19,10 @@
 #                  native bootstrap, Mach-O fixed point and verified cached rebuild; SwiftPM XCFramework tests;
 #                  native NEON/SDOT parity, the 11-kernel live Metal driver (skips without a GPU) and offline
 #                  Metal shader compilation; `make test-mt` with the real SDK.
+#   linux-core-fast       ubuntu-24.04: Stage-0 smoke, hygiene v2, W7 vectors, doc/bench/GIF freshness,
+#                         IR/native/fuzz self-tests, C11 sanitizers (`make test-sanitizers`), and parallel core tests.
+#   linux-subsystems-fast ubuntu-24.04: fast parallel subsystem tiers (lib, web, mvc, db, dw, touch, browser, ml-cpu).
+#   linux-lean-verify     ubuntu-24.04: cached Lean 4.36.0 full domain proof gate (`UPDATE_BENCH_DOCS=0 make verify`).
 # The linux-aarch64 job consumes artifacts built by linux-x64. The macOS job links the Stage-1 compiler object that
 # linux-x64 cross-builds (the stage0_vm cold path also works on macOS but is slower). linux-aarch64, macos-arm64
 # and linux-acr therefore all run in parallel once linux-x64's (fast) bootstrap, gates and cross-builds pass.
@@ -455,3 +459,107 @@ jobs:
           export PATH="$(brew --prefix llvm)/bin:$PATH"
           export SDKROOT="$(xcrun --show-sdk-path)"
           make test-mt
+
+  linux-core-fast:
+    name: Linux x86-64 core fast (hygiene, freshness, self-tests, sanitizers, parallel core)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential bubblewrap clang llvm qemu-user strace valgrind
+
+      - name: Bootstrap toolchain
+        run: make bootstrap
+
+      - name: Stage-0 smoke, hygiene v2, and freshness gates
+        run: |
+          set -eu
+          export PATH="$PWD/build:$PATH"
+          make stage0-smoke
+          make check-test-hygiene
+          ./tools/scripts/gen-w7-vectors.aln --check
+          ./tools/scripts/sync-doc-links.aln --check
+          ./tools/scripts/update-bench-docs.aln --check
+          ./bench/touch/render_iteration_gif.aln --check
+
+      - name: IR/native/fuzz self-tests, C11 sanitizers, and parallel core suite
+        run: |
+          set -eu
+          export PATH="$PWD/build:$PATH"
+          ./build/alien-ir-verify --self-test
+          ./build/alien-verify --self-test
+          ./build/alien-fuzz --self-test --ir-verify --jobs 8
+          make test-sanitizers
+          ./build/alien-test --skip-bootstrap --jobs 16
+
+  linux-subsystems-fast:
+    name: Linux x86-64 subsystems fast (lib, web, mvc, db, dw, touch, browser, ml-cpu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential clang llvm qemu-user zlib1g-dev
+
+      - name: Bootstrap toolchain
+        run: make bootstrap
+
+      - name: Run fast parallel subsystem suites
+        run: |
+          set -eu
+          export PATH="$PWD/build:$PATH"
+          make test-lib-fast
+          make test-web WEB_TEST_ARGS=--fast
+          make test-mvc-fast
+          make test-db
+          make test-dw
+          make test-touch
+          make test-browser
+          make test-ml-cpu
+
+  linux-lean-verify:
+    name: Linux x86-64 Lean 4.36.0 full domain proof verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential curl zstd
+
+      - name: Cache Lean 4.36.0 toolchain
+        id: cache-lean
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-lean-4.36.0-linux-x64
+
+      - name: Install Lean 4.36.0 via elan
+        run: |
+          set -eu
+          export PATH="$HOME/.elan/bin:$PATH"
+          if ! command -v lean >/dev/null 2>&1 || ! lean --version | grep -q '4.36.0'; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
+          fi
+          lean --version
+
+      - name: Bootstrap toolchain
+        run: make bootstrap
+
+      - name: Run full non-mutating Lean 4 proof gate
+        run: |
+          set -eu
+          export PATH="$PWD/build:$HOME/.elan/bin:$PATH"
+          UPDATE_BENCH_DOCS=0 make verify VERIFY_JOBS=8
