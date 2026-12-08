@@ -71,6 +71,10 @@ static void gesture_vectors(void) {
     int64_t avoid = am_prim_sheet_step(half, AM_PRIM_INSETS, 0, 0, 10000, 3800, 1600, 400, true);
     int64_t protect = am_prim_sheet_step(avoid, AM_PRIM_RELEASE, 6100, 30000, 10000, 3800, 1600, 400, true);
     row((int64_t[]){half, up, down, avoid, protect}, 5, stdout);
+    int64_t open = am_prim_sheet_step(0, AM_PRIM_OPEN, 0, 0, 10000, 0, 1600, 400, true);
+    row((int64_t[]){am_prim_sheet_step(open, AM_PRIM_RELEASE, 6700, -1, 10000, 0, 1600, 400, true),
+                    am_prim_sheet_step(half, AM_PRIM_RELEASE, 2700, -5, 10000, 0, 1600, 400, true),
+                    am_prim_sheet_step(half, AM_PRIM_RELEASE, 2700, -6, 10000, 0, 1600, 400, true)}, 3, stdout);
     int64_t drag = am_prim_swipe_step(0, AM_PRIM_DRAG, 410, 1600, 640);
     int64_t reveal = am_prim_swipe_step(drag, AM_PRIM_RELEASE, 410, 1600, 640);
     int64_t commit = am_prim_swipe_step(drag, AM_PRIM_RELEASE, 800, 1600, 640);
