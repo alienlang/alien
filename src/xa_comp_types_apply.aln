@@ -350,11 +350,13 @@
 (def xa-gtyp-tmap-names (tmap)
   (if (null tmap) nil (map-keys tmap)))
 
-;; Fresh variables for the type parameters a polymorphic function's signature `raw` mentions: its own explicit
-;; `(def (name tp ...) ...)` parameters, then the module-wide data/struct parameters no declared nullary type shadows.
-(def xa-gtyp-fn-tparam-tmap (fn raw st0)
-  (let ((fr (xa-gtyp-fresh-tmap-loop (list raw) (xa-str-list-to-avl (xa-sb-get-val (cat " ?gfntp:" fn) st0) nil) nil 0 nil)))
-    (car (xa-gtyp-fresh-tmap-loop (list raw) (xa-sb-get-val " ?all_tparams" st0) (car fr) (cdr fr) st0))))
+;; Fresh variables for the type parameters a polymorphic function's signature `(rawps rawret)` mentions: its own
+;; explicit `(def (name tp ...) ...)` parameters, then the module-wide data/struct parameters no declared nullary type
+;; shadows (or that it uses as a length or row variable).
+(def xa-gtyp-fn-tparam-tmap (fn rawps rawret st0)
+  (let* ((sig (list rawps rawret))
+         (fr (xa-gtyp-fresh-tmap-loop sig (xa-str-list-to-avl (xa-sb-get-val (cat " ?gfntp:" fn) st0) nil) nil 0 nil)))
+    (car (xa-gtyp-fresh-tmap-loop sig (xa-sb-get-val " ?all_tparams" st0) (car fr) (cdr fr) st0))))
 
 ;; Probes a polymorphic body's result with selected parameters overridden to bottom, reusing its mutability facts. The
 ;; probe's substitution carries `" ?probe"`: it only computes bottom flags, so bottom sink checks stay off there.
@@ -455,7 +457,7 @@
                (t nil))))
       (if (or (null ghit) (null raw) (null (nth 3 (get funs fn))))
         (xa-gtyp-flag-cands-idx (cdr names) funs st0 gidx grtbl decl acc)
-        (let* ((qs (xa-gtyp-tmap-names (xa-gtyp-fn-tparam-tmap fn raw st0)))
+        (let* ((qs (xa-gtyp-tmap-names (xa-gtyp-fn-tparam-tmap fn (if decl nil raw) (if decl raw nil) st0)))
                (c (if (null qs)
                     nil
                     (let* ((tm (xa-gtyp-marker-tmap qs nil))
