@@ -5407,7 +5407,8 @@ def xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p,
 def xa_air_verify_mod_opts(mod, allow_priv_p):
     return xa_air_verify_mod_ext_opts(mod, allow_priv_p, None)
 
-# Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys.
+# Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys. The W13-C
+# backstop (xa-air-wproof-verify-mod) rejects unproven worker calls and leaked claim facts.
 def xa_air_verify_mod_ext_opts(mod, allow_priv_p, ext_sigs):
     funcs = xa_air_mod_funcs(mod)
     mod_attrs = xa_air_mod_attrs(mod)
@@ -5430,7 +5431,10 @@ def xa_air_verify_mod_ext_opts(mod, allow_priv_p, ext_sigs):
     fn_map = xa_air_v_attach_eff_caps(funcs, fn_map0, mod_priv_p)
     e1 = tail(fm_res)
     e1b = xa_air_v_check_all_entry_aliases(funcs, fn_map, {}, e1)
-    e2 = xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p, e1b)
+    e2 = xa_air_wproof_verify_mod(
+        funcs,
+        xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p, e1b)
+    )
     errs = reverse(e2)
     return [al_bool((errs is None)), errs]
 

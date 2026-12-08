@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; W13-C: an exported untyped SpMV checks `len(rowptr) = len(y) + 1` with generic `=` / `+` before calling its
+;; closed-world row loop; the success edge is the W2 witness of `(len-lin 1 (1 y))` on `rowptr`, so -O2 retargets the
+;; call to the guard-free twin `__air_u_spmv-rows` (zero in-loop bounds checks) while `spmv-rows` keeps every check.
+(def- spmv-rows ((rowptr i64-vec) (y f64-vec) (i i64) (acc f64)) -> f64
+  (if (< i (len y))
+    (spmv-rows rowptr y (+ i 1)
+      (f64+ acc (f64* (f64-vec-ref y i) (f64 (- (i64-vec-ref rowptr (+ i 1)) (i64-vec-ref rowptr i))))))
+    acc))
+
+;; Exported entry: checks the row-pointer relation at runtime, then runs the row loop.
+(def spmv (rowptr y)
+  (if (= (len rowptr) (+ (len y) 1)) (spmv-rows rowptr y 0 0.0) (error "spmv: bad shape")))
+
+;; Unchecked caller of the loop (no witness): always the checked body, so a short row-pointer vector still raises.
+(def raw-rows (rowptr y) (spmv-rows rowptr y 0 0.0))
+
+(def err-msg (f) !try (at (xa-try f) 1))
+
+(def main () !try
+  (let ((r (i64-vec-from-list (list 0 2 5 9)))
+        (y (f64-vec-from-list (list 1.5 2.0 0.5))))
+    (list (spmv r y) (raw-rows r y) (err-msg (lambda () (spmv (i64-vec-from-list (list 0 1)) y)))
+          (err-msg (lambda () (raw-rows (i64-vec-from-list (list 0 1)) y))))))

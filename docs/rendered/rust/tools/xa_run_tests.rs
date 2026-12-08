@@ -2902,6 +2902,20 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             xrt_aln_script(repo, "tests/compiler/avx2_wide_map_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "w13c-wproof-airl", "", vec![
+            repo,
+            need_cd,
+            "w13cwp",
+            xrt_aln_script(repo, "tests/compiler/w13c_wproof_airl_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "w13c-abi-entry", "", vec![
+            repo,
+            need_cd,
+            "w13cae",
+            xrt_aln_script(repo, "tests/compiler/w13c_abi_entry_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "p12-typefacts", "", vec![
             repo,
             need_cd,

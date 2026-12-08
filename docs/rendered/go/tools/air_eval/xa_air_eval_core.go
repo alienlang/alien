@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 172 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 175 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3391,7 +3391,7 @@ func xaireValLen(v any, deadGens XaaeGenSet, mem XaaeMemMap) any {
 	}
 }
 
-// Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of) under --check-facts.
+// Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of, len-lin, shape) under --check-facts.
 func xaireCheckFact(v any, fact any, env XaaeEnvMap, deadGens XaaeGenSet, mem XaaeMemMap, ctx string) any {
 	ok0, dv := xaireDeref(v, deadGens)
 	if (ok0 == nil) {
@@ -3483,11 +3483,78 @@ func xaireCheckFact(v any, fact any, env XaaeEnvMap, deadGens XaaeGenSet, mem Xa
 					})
 				}
 			}
+		} else if alEqual(hd, "len-lin") {
+			return xaireCheckLenLin(v, fact, env, deadGens, mem, ctx)
+		} else if alEqual(hd, "shape") {
+			return xaireCheckShape(dv, alStr(nth(1, fact)), ctx)
 		} else {
 			return alValues(true, nil)
 		}
 	} else {
 		return alValues(true, nil)
+	}
+}
+
+// Exact `K + sum C*len(P)` of the `(C P)` peer terms `ts` of a `len-lin` fact in `env`, or `(values nil err)`.
+func xaireLenLinRhs(ts any, acc any, env XaaeEnvMap, deadGens XaaeGenSet, mem XaaeMemMap, ctx string) (any, any) {
+	if (ts == nil) {
+		return true, acc
+	} else {
+		pn := alStr(nth(1, alHead(ts)))
+		if (!(alHas(env, pn))) {
+			return nil, []any{alSym("fact-fail"), alCat(ctx, ": len-lin peer not in scope: ", pn)}
+		} else {
+			ok, l := xaireValLen(alGet(env, pn), deadGens, mem)
+			if (ok == nil) {
+				return nil, l
+			} else if (!numberp(l)) {
+				return nil, []any{alSym("fact-fail"), alCat(ctx, ": len-lin peer ", alCat(pn, " has no length"))}
+			} else {
+				return xaireLenLinRhs(alTail(ts), (acc + (nth(0, alHead(ts)) * l)), env, deadGens, mem, ctx)
+			}
+		}
+	}
+}
+
+// Dynamically verifies a W13-C `(len-lin K (C P) ...)` claim under --check-facts with exact arithmetic.
+func xaireCheckLenLin(v any, fact any, env XaaeEnvMap, deadGens XaaeGenSet, mem XaaeMemMap, ctx string) (any, any) {
+	ok, l := xaireValLen(v, deadGens, mem)
+	if (ok == nil) {
+		return nil, l
+	} else {
+		okr, rhs := xaireLenLinRhs(alTail(alTail(fact)), nth(1, fact), env, deadGens, mem, ctx)
+		if (okr == nil) {
+			return nil, rhs
+		} else if (numberp(l) && (l == rhs)) {
+			return true, nil
+		} else {
+			return nil, []any{
+				alSym("fact-fail"),
+				alCat(ctx, ": expected len-lin length ", alCat(alStr(rhs), alCat(", got ", alStr(l)))),
+			}
+		}
+	}
+}
+
+// Dynamically verifies a W13-C `(shape NAME)` claim: the value is a struct whose name (or slot-0 symbol) is `NAME`.
+func xaireCheckShape(dv any, nm string, ctx string) (any, any) {
+	ok := func() any {
+		if alTruthy(xaireTagHeadP(dv, alSym("xaire-struct"))) {
+			return alEqual(alStr(nth(1, dv)), nm)
+		} else if (vecp(dv) && (alLen(dv) > 0)) {
+			s0 := alStr(alVecRef(dv, 0))
+			return (alEqual(s0, nm) || alEqual(s0, alCat("__struct_", nm)))
+		} else {
+			return nil
+		}
+	}()
+	if alTruthy(ok) {
+		return true, nil
+	} else {
+		return nil, []any{
+			alSym("fact-fail"),
+			alCat(ctx, ": expected (shape ", alCat(nm, alCat("), got ", xaireFormatVal(dv)))),
+		}
 	}
 }
 

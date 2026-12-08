@@ -5352,9 +5352,10 @@ func xaAirOptLKindGuardFold(fn any) any {
 // box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
 // invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn) and
 // straight-line bounds-check window coalescing (xa-air-opt-bw-fn), and, last, writable-flag threading between chained
-// in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
+// in-place FBIP updates (xa-air-opt-pwf-fn, final CFG); W13-C first drops stale peer facts (xa-air-wproof-peer-drop)
+// and last revalidates (or demotes) `wproof` sites on the result.
 func xaAirOptLFn(fn0 any) any {
-	f0 := xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(fn0))))
+	f0 := xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))
 	f1 := xaAirOptLicmFn(f0)
 	caps1 := xaAirFnCaps(f1)
 	f2 := func() any {
@@ -5367,7 +5368,7 @@ func xaAirOptLFn(fn0 any) any {
 			return f1
 		}
 	}()
-	return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))))
+	return xaAirWproofLCheck(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2))))))
 }
 
 // The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and

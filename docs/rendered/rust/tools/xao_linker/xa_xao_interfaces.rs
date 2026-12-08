@@ -2135,6 +2135,8 @@ pub fn xal_xif_valid_meta_p(m: String) -> bool {
                                         xal_xif_valid_meta2_p(h, m, f)
                                     } else if al_truthy(&(xal_xu_head_p(h))) {
                                         xal_xu_valid_p(h, m, f)
+                                    } else if (h == "abi-entry") {
+                                        xa_xao_abi_entry_form_ok_p(f)
                                     } else {
                                         None
                                     }
