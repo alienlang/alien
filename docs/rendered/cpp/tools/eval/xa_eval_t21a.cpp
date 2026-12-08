@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 170 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 210 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -214,6 +214,7 @@ template <typename R, typename T> inline R al_narrow(T&& x) {
   } else { (void)x; return R{}; }
 }
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
+template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -518,6 +519,8 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 [[nodiscard]] bool xae_t21a_str_in_p(std::string s, auto xs);
 [[nodiscard]] AlVal xae_t21n_unalias_list(auto xs, auto smap, int64_t d, auto acc);
 [[nodiscard]] AlVal xae_t21n_with_ty(std::string h, int64_t i, auto args, auto env, auto ctx);
+[[nodiscard]] bool xae_t21n_need_p(auto forms);
+[[nodiscard]] bool xae_t21n_opt_impls_p(auto forms);
 [[nodiscard]] AlVal xae_t21n_name_set(auto xs, auto acc);
 [[nodiscard]] AlVal xae_t21n_map_vals(auto m, auto ks, auto acc);
 [[nodiscard]] AlVal xae_t21n_gens(auto fsigs, auto ks, auto acc);
@@ -526,6 +529,18 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 [[nodiscard]] AlVal xae_t21n_top(auto f, auto cx);
 [[nodiscard]] AlVal xae_t21n_items(auto items, auto cx, auto acc);
 [[nodiscard]] AlVal xae_t21n_def(auto f, auto cx0);
+[[nodiscard]] AlVal xae_t21n_def_abs(auto hdr, auto cx);
+[[nodiscard]] AlVal xae_t21n_impl_cx(auto f, auto cx);
+[[nodiscard]] AlVal xae_t21n_abs_ctx(std::string name, auto xs, auto cx);
+[[nodiscard]] std::tuple<AlVal, AlVal> xae_t21n_abs_tps(auto xs, auto bs);
+[[nodiscard]] std::tuple<AlVal, AlVal> xae_t21n_abs_where(auto ws, auto bs, auto fs);
+[[nodiscard]] std::string xae_t21n_tr_name(auto x);
+[[nodiscard]] AlVal xae_t21n_tr_names(auto trs, auto acc);
+[[nodiscard]] AlVal xae_t21n_abs_close(auto ks, auto bs, auto cx, auto acc);
+[[nodiscard]] AlVal xae_t21n_tr_closure(auto trs, auto cx, auto acc);
+[[nodiscard]] AlVal xae_t21n_fact_close(auto fs, auto cx, auto acc);
+[[nodiscard]] AlVal xae_t21n_fact_keys(auto trs, auto ty, auto acc);
+[[nodiscard]] std::string xae_t21n_fact_key(std::string tn, auto ty);
 [[nodiscard]] AlVal xae_t21n_open_tvs(auto xs, auto acc);
 [[nodiscard]] AlVal xae_t21n_param_env(auto ps, auto env, auto cx);
 [[nodiscard]] AlVal xae_t21n_ex(auto e, auto env, auto cx);
@@ -545,7 +560,8 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_t21n_tg_bind(auto bi, auto ty, auto cx);
 [[nodiscard]] bool xae_t21n_dist_tps_p(auto xs, auto tpset, auto seen);
 [[nodiscard]] bool xae_t21n_cs_ok_p(auto cs, auto bm, auto cx, int64_t d, bool raise_p);
-[[nodiscard]] bool xae_t21n_wcs_ok_p(auto ws, auto bm, auto cx, int64_t d, bool raise_p);
+[[nodiscard]] bool xae_t21n_cs_walk(auto cs, auto bm, auto chk);
+[[nodiscard]] bool xae_t21n_wcs_walk(auto ws, auto bm, auto chk);
 [[nodiscard]] bool xae_t21n_trs_ok_p(auto trs, auto bt, auto cx, int64_t d, bool raise_p);
 [[nodiscard]] bool xae_t21n_no_impl(auto ty, std::string tn);
 [[nodiscard]] AlVal xae_t21n_disp_ty(auto ty);
@@ -555,6 +571,11 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 [[nodiscard]] AlVal xae_t21n_sup_list(std::string tn, auto cx);
 [[nodiscard]] AlVal xae_t21n_sups_walk(auto wl, auto cx, auto vis, auto acc);
 [[nodiscard]] bool xae_t21n_chk_calls(auto trs, auto d, auto cx);
+[[nodiscard]] bool xae_t21n_abs_ment_p(auto d, auto cx);
+[[nodiscard]] bool xae_t21n_chk_entail(std::string tn, auto d, auto cx);
+[[nodiscard]] bool xae_t21n_ent_trs(auto trs, auto bt, auto cx);
+[[nodiscard]] bool xae_t21n_entailed_p(std::string tn, auto ty, auto cx, int64_t d);
+[[nodiscard]] bool xae_t21n_ent_all_p(auto trs, auto bt, auto cx, int64_t d);
 [[nodiscard]] bool xae_t21n_free_impls_p(auto trs, std::string hn, auto cx);
 [[nodiscard]] bool xae_t21n_cs_free_p(auto cs);
 [[nodiscard]] bool xae_t21n_open_p(auto ty, auto tvs);
@@ -563,11 +584,25 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 [[nodiscard]] AlVal xae_t21n_item_def(auto items, std::string m);
 [[nodiscard]] AlVal xae_t21n_gcall(std::string h, auto e, auto args, auto env, auto cx);
 [[nodiscard]] AlVal xae_t21n_gspec(std::string h, auto atys, auto cx);
+[[nodiscard]] AlVal xae_t21n_fill_unbound(auto tps, auto b);
+[[nodiscard]] std::tuple<AlVal, AlVal> xae_t21n_gmatch(auto ps, auto as, auto tpset, auto smap, bool ok, auto b);
+[[nodiscard]] std::tuple<AlVal, AlVal> xae_t21n_gmatch_1(auto p, auto a, auto tpset, auto smap, auto b);
+[[nodiscard]] bool xae_t21n_anyb_p(auto ty, auto b);
+[[nodiscard]] AlVal xae_t21n_anysub(auto ty, auto b);
+[[nodiscard]] bool xae_t21n_gcons_p(auto bt, auto a, auto smap);
+[[nodiscard]] AlVal xae_t21n_unopt(auto ty);
+[[nodiscard]] AlVal xae_t21n_unopt_list(auto xs, auto acc);
+[[nodiscard]] bool xae_t21n_any_p(auto ty);
 [[nodiscard]] bool xae_t21n_gen_cs_chk(auto cns, auto wcons, auto b, auto cx);
+[[nodiscard]] bool xae_t21n_gcs_walk(auto cns, auto wcons, auto b, auto chk);
 [[nodiscard]] AlVal xae_t21n_pack(auto e, auto args, auto env, auto cx);
 [[nodiscard]] std::string xae_t21n_pack_key(std::string tnm, auto d, auto cx);
 [[nodiscard]] AlVal xae_t21n_pack_specs(std::string tnm, auto d, auto cx);
 [[nodiscard]] AlVal xae_t21n_pack_tr_specs(auto trs, auto d, auto cx, auto vis, auto acc);
+[[nodiscard]] AlVal xae_t21n_bare_tps(auto tps, auto bl, auto cx, auto acc);
+[[nodiscard]] AlVal xae_t21n_trs_only(auto names, auto trss, auto ps, auto acc);
+[[nodiscard]] bool xae_t21n_str_mem_p(std::string s, auto xs);
+[[nodiscard]] bool xae_t21n_par_chk_at(std::string kind, auto v, auto names, auto trss, std::string tr, std::string key, auto smap);
 [[nodiscard]] bool xae_t21n_pack_cs_ok_p(auto cs, auto bm, auto cx);
 [[nodiscard]] AlVal xae_t21n_sup_names(auto es, auto acc);
 [[nodiscard]] AlVal xae_t21n_pack_m_specs(auto ms, auto bi, std::string tn, std::string hn, auto bl, auto cx, auto acc);
@@ -575,11 +610,14 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 [[nodiscard]] AlVal xae_t21n_step_ty(auto s, auto ct, auto env, auto cx);
 [[nodiscard]] AlVal xae_t21n_step_call(std::string h, auto sargs0, auto ct, auto env, auto cx);
 [[nodiscard]] std::string xae_t21n_spec_name(std::string kind, std::string id, auto bl);
+[[nodiscard]] AlVal xae_t21n_spec_parse(std::string s);
 [[nodiscard]] AlVal xae_t21n_scan(auto stk, auto acc);
 [[nodiscard]] AlVal xae_t21n_specs(auto todo, int64_t d, auto cx, auto done, auto acc);
 [[nodiscard]] AlVal xae_t21n_gen_all(auto ks, auto cx, auto acc);
 [[nodiscard]] AlVal xae_t21n_zip(auto tps, auto bl, auto acc);
 [[nodiscard]] AlVal xae_t21n_gen(std::string name, auto cx);
+[[nodiscard]] AlVal xae_t21n_uncap(auto ty, auto ks);
+[[nodiscard]] AlVal xae_t21n_low_set(auto xs, auto acc);
 [[nodiscard]] AlVal xae_t21n_syms(auto xs, auto acc);
 [[nodiscard]] AlVal xae_t21n_spec_def(auto nm, auto tps, auto f, auto cx);
 [[nodiscard]] AlVal xae_t21n_dflts(auto forms, auto cx, auto acc);
@@ -2264,17 +2302,22 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 /// specializations first) and the map of pre-stamped inherited default method bodies (nil when nothing applies).
 [[nodiscard]] AlVal xae_t21n_rewrite(auto forms, auto smap) {
   const auto nl = al_map_get_or(smap, al_sym("__nt_names"), nullptr);
-  if (!(al_is_pair(nl) && al_truthy(xae_has_trait_p(forms)))) {
+  if (!(al_truthy(xae_has_trait_p(forms)) && (al_is_pair(nl) || xae_t21n_need_p(forms)))) {
     return std::vector<AlVal>{forms, nullptr};
   } else {
     const auto t15 = xae_t15_collect_prog_ctx(forms, smap);
+    const auto heads = xae_t21n_name_set(
+      nl,
+      al_if(xae_t21n_opt_impls_p(forms), [&]() { return al_put(AlMap{}, "?", true); }, [&]() { return AlMap{}; })
+    );
     const auto cx = std::vector<AlVal>{
       t15,
-      xae_t21n_name_set(nl, AlMap{}),
+      heads,
       xae_t21n_gens(al_at_c<4>(t15), al_map_keys(al_at_c<4>(t15)), AlMap{}),
       xae_t21n_bimpls(forms, AlMap{}),
       AlMap{},
       AlMap{},
+      nullptr,
     };
     const auto out = xae_t21n_top_forms(forms, cx, nullptr);
     const auto dfl = xae_t21n_dflts(forms, cx, AlMap{});
@@ -2284,6 +2327,64 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       al_append(specs, out),
       al_if((al_len(dfl) == int64_t{0}), [&]() { return nullptr; }, [&]() { return dfl; }),
     };
+  }
+}
+
+/// True when a top-level form needs this pass even without newtypes: a parameterized impl (its methods are templates
+/// the compiler checks abstractly) or a definition with a generic header.
+[[nodiscard]] bool xae_t21n_need_p(auto forms) {
+  if (!al_is_pair(forms)) {
+    return false;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto f = xae_unwrap_mod_top(al_head(forms));
+    return al_and(
+      al_is_pair(f),
+      [&]() -> AlVal {
+        return al_or(
+          al_and(
+            al_equal(xae_top_head(f), "impl"),
+            [&]() -> AlVal {
+              return xae_t15_impl_par_form_p(al_tail(f));
+            }
+          ),
+          [&]() -> AlVal {
+            return al_and(
+              xae_impl_def_head_p(al_head(f)),
+              [&]() -> AlVal {
+                return (al_is_pair(al_tail(f)) &&
+                  al_is_pair(al_head(al_tail(f))) &&
+                  al_is_pair(al_tail(al_head(al_tail(f)))));
+              }
+            );
+          }
+        );
+      }
+    );
+  }())) {
+    return true;
+  } else {
+    return xae_t21n_need_p(al_tail(forms));
+  }
+}
+
+/// True when a top-level parameterized impl targets the option constructor, `(impl (...) (Trait (? a)) ...)`: run-time
+/// dispatch keys on the value, which never shows its option type, so calls at `(? T)` must resolve statically.
+[[nodiscard]] bool xae_t21n_opt_impls_p(auto forms) {
+  if (!al_is_pair(forms)) {
+    return false;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto f = xae_unwrap_mod_top(al_head(forms));
+    const auto args = al_if(al_is_pair(f), [&]() { return al_tail(f); }, [&]() { return nullptr; });
+    const auto hdr = al_if((al_equal(xae_top_head(f), "impl") && al_truthy(xae_t15_impl_par_form_p(args))), [&]() { return al_head(al_tail(args)); }, [&]() { return nullptr; });
+    const auto tg = al_if((al_is_pair(hdr) && al_is_pair(al_tail(hdr)) && al_is_null(al_tail(al_tail(hdr)))), [&]() { return al_head(al_tail(hdr)); }, [&]() { return nullptr; });
+    return (al_is_pair(tg) &&
+      al_is_sym(al_head(tg)) &&
+      (!al_is_null(al_head(tg))) &&
+      al_equal(al_str(al_head(tg)), "?"));
+  }())) {
+    return true;
+  } else {
+    return xae_t21n_opt_impls_p(al_tail(forms));
   }
 }
 
@@ -2391,14 +2492,15 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// Rewrites one top-level form; declarations other than definitions and impls are kept verbatim.
+/// Rewrites one top-level form; declarations other than definitions and impls are kept verbatim. A parameterized impl's
+/// methods are rewritten under the impl's abstract context (xae-t21n-impl-cx).
 [[nodiscard]] AlVal xae_t21n_top(auto f, auto cx) {
   const auto h = xae_top_head(f);
   if (al_truthy(xae_impl_def_head_p(al_if(al_is_pair(f), [&]() { return al_head(f); }, [&]() { return nullptr; })))) {
     return xae_t21n_def(f, cx);
   } else if (al_equal(h, "impl") && al_truthy(xae_proper_list_p(f)) && al_is_pair(al_tail(f))) {
     if (al_truthy(xae_t15_impl_par_form_p(al_tail(f)))) {
-      return al_cons(al_head(f), al_cons(al_head(al_tail(f)), al_cons(al_nth(int64_t{2}, f), xae_t21n_items(al_tail(al_tail(al_tail(f))), cx, nullptr))));
+      return al_cons(al_head(f), al_cons(al_head(al_tail(f)), al_cons(al_nth(int64_t{2}, f), xae_t21n_items(al_tail(al_tail(al_tail(f))), xae_t21n_impl_cx(f, cx), nullptr))));
     } else {
       return al_cons(al_head(f), al_cons(al_head(al_tail(f)), xae_t21n_items(al_tail(al_tail(f)), cx, nullptr)));
     }
@@ -2439,8 +2541,8 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 }
 
 /// Rewrites one `(def name params [-> ret] ...)`: the body, effect clause and contracts are walked under the typed
-/// parameters (and, for an unconstrained generic, its open type variables, xae-t21n-open-tvs), while the header,
-/// parameter list and return type stay verbatim.
+/// parameters (and, for an unconstrained generic, its open type variables, xae-t21n-open-tvs, or for a template its
+/// abstract context, xae-t21n-def-abs), while the header, parameter list and return type stay verbatim.
 [[nodiscard]] AlVal xae_t21n_def(auto f, auto cx0) {
   if (!(al_truthy(xae_proper_list_p(f)) && (xae_proper_list_len_loop(f, int64_t{0}) >= int64_t{3}))) {
     return f;
@@ -2452,12 +2554,225 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       al_at_c<3>(cx0),
       al_at_c<4>(cx0),
       al_if(al_is_pair(al_head(al_tail(f))), [&]() { return xae_t21n_open_tvs(al_tail(al_head(al_tail(f))), AlMap{}); }, [&]() { return AlMap{}; }),
+      xae_t21n_def_abs(al_head(al_tail(f)), cx0),
     };
     const auto ps = al_nth(int64_t{2}, f);
     const auto env = xae_t21n_param_env(ps, AlMap{}, cx);
     const auto after = al_tail(al_tail(al_tail(f)));
     return al_cons(al_head(f), al_cons(al_head(al_tail(f)), al_cons(ps, al_if((al_truthy(xae_return_arrow_p(after)) && al_is_pair(al_tail(after))), [&]() { return al_cons(al_head(after), al_cons(al_head(al_tail(after)), xae_t21n_exs(al_tail(al_tail(after)), env, cx, nullptr))); }, [&]() { return xae_t21n_exs(after, env, cx, nullptr); }))));
   }
+}
+
+/// Abstract context (context slot 6) of a definition with header `hdr`: none inside a specialization (its types are
+/// concrete), a constrained generic's own (xae-t21n-abs-ctx), else, for a method of a parameterized impl, the impl's
+/// context renamed after the method's template `__xat_bimpl_<trait>_<ctor>_<method>` (xae-t21n-impl-cx).
+[[nodiscard]] AlVal xae_t21n_def_abs(auto hdr, auto cx) {
+  const auto a = al_at_c<6>(cx);
+  if (al_len(al_at_c<4>(cx)) > int64_t{0}) {
+    return nullptr;
+  } else if (al_is_pair(hdr)) {
+    if (al_is_sym(al_head(hdr)) &&
+      (!al_is_null(al_head(hdr))) &&
+      (al_len(xae_t21n_open_tvs(al_tail(hdr), AlMap{})) == int64_t{0})) {
+      return xae_t21n_abs_ctx(al_string_downcase(al_str(al_head(hdr))), al_tail(hdr), cx);
+    } else {
+      return nullptr;
+    }
+  } else if ((!al_is_null(a)) && al_is_sym(hdr) && (!al_is_null(hdr))) {
+    return std::vector<AlVal>{
+      al_cat(al_at_c<0>(a), xae_xat_sanitize(xae_base_name(al_string_downcase(al_str(hdr))))),
+      al_at_c<1>(a),
+      al_at_c<2>(a),
+    };
+  } else {
+    return nullptr;
+  }
+}
+
+/// Context under which the methods of parameterized impl `f` are rewritten: every type variable of the impl is
+/// abstract, bounded by the impl's own constraints, and the context name is the template prefix of its methods.
+[[nodiscard]] AlVal xae_t21n_impl_cx(auto f, auto cx) {
+  const auto hdr = al_nth(int64_t{2}, f);
+  const auto tg = al_if((al_is_pair(hdr) && al_is_pair(al_tail(hdr)) && al_is_null(al_tail(al_tail(hdr)))), [&]() { return al_head(al_tail(hdr)); }, [&]() { return nullptr; });
+  const auto pfx = [&]() -> AlVal {
+    if (al_is_pair(hdr) &&
+      al_is_sym(al_head(hdr)) &&
+      (!al_is_null(al_head(hdr))) &&
+      al_is_pair(tg) &&
+      al_is_sym(al_head(tg)) &&
+      (!al_is_null(al_head(tg)))) {
+      return al_cat("__xat_bimpl_", xae_xat_sanitize(al_string_downcase(al_str(al_head(hdr)))), "_", xae_xat_sanitize(al_string_downcase(al_str(al_head(tg)))), "_");
+    } else {
+      return nullptr;
+    }
+  }();
+  return std::vector<AlVal>{
+    al_at_c<0>(cx),
+    al_at_c<1>(cx),
+    al_at_c<2>(cx),
+    al_at_c<3>(cx),
+    al_at_c<4>(cx),
+    al_at_c<5>(cx),
+    al_if(al_is_null(pfx), [&]() { return nullptr; }, [&]() { return xae_t21n_abs_ctx(pfx, al_head(al_tail(f)), cx); }),
+  };
+}
+
+/// Abstract context `#(name bounds facts)` of the template `name` over type-parameter list `xs`: `bounds` maps each
+/// type variable (effect parameters skipped) to the supertrait closure of its inline and unary `:where` traits, and
+/// `facts` keys each other unary `:where` constraint `(Trait T)` (closed the same way) as `trait|t`.
+[[nodiscard]] AlVal xae_t21n_abs_ctx(std::string name, auto xs, auto cx) {
+  const auto [bs, ws] = xae_t21n_abs_tps(xs, AlMap{});
+  const auto [bs2, fs] = xae_t21n_abs_where(ws, bs, nullptr);
+  return std::vector<AlVal>{
+    name,
+    xae_t21n_abs_close(al_map_keys(bs2), bs2, cx, AlMap{}),
+    xae_t21n_fact_close(fs, cx, nullptr),
+  };
+}
+
+/// Raw bounds of the type parameters before `:where` in `xs`: `(values bounds where-tail)`.
+[[nodiscard]] std::tuple<AlVal, AlVal> xae_t21n_abs_tps(auto xs, auto bs) {
+  if (!al_is_pair(xs)) {
+    return std::make_tuple(bs, nullptr);
+  } else if (al_is_sym(al_head(xs)) &&
+    (!al_is_null(al_head(xs))) &&
+    al_equal(al_string_downcase(al_str(al_head(xs))), ":where")) {
+    return std::make_tuple(bs, al_tail(xs));
+  } else if (al_is_sym(al_head(xs)) &&
+    (!al_is_null(al_head(xs))) &&
+    (!al_truthy(xae_sym_bang_p(al_head(xs))))) {
+    const auto v = al_string_downcase(al_str(al_head(xs)));
+    return xae_t21n_abs_tps(al_tail(xs), al_put(bs, v, al_map_get_or(bs, v, nullptr)));
+  } else if (al_is_pair(al_head(xs)) &&
+    al_is_sym(al_head(al_head(xs))) &&
+    (!al_is_null(al_head(al_head(xs))))) {
+    const auto v = al_string_downcase(al_str(al_head(al_head(xs))));
+    return xae_t21n_abs_tps(
+      al_tail(xs),
+      al_put(bs, v, al_append(xae_t21n_tr_names(al_tail(al_head(xs)), nullptr), al_map_get_or(bs, v, nullptr)))
+    );
+  } else {
+    return xae_t21n_abs_tps(al_tail(xs), bs);
+  }
+}
+
+/// Adds the unary trait constraints `(Trait T)` of `:where` tail `ws`: onto the bounds of a type variable `T`, else as
+/// a `(trait . T)` fact; equality and multi-parameter constraints are skipped. Returns `(values bounds facts)`.
+[[nodiscard]] std::tuple<AlVal, AlVal> xae_t21n_abs_where(auto ws, auto bs, auto fs) {
+  if (!al_is_pair(ws)) {
+    return std::make_tuple(bs, fs);
+  } else {
+    const auto w = al_head(ws);
+    const auto ta = [&]() -> AlVal {
+      if (al_is_pair(w) &&
+        al_truthy(xae_proper_list_p(w)) &&
+        al_is_sym(al_head(w)) &&
+        (!al_is_null(al_head(w))) &&
+        (!(al_equal(al_str(al_head(w)), "=")))) {
+        return xae_t18b_strip_eff_args(al_tail(w));
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto tn = al_if((al_is_pair(ta) && al_is_null(al_tail(ta))), [&]() { return xae_t21n_tr_name(al_head(w)); }, [&]() { return ""; });
+    const auto ty = al_if(al_equal(tn, ""), [&]() { return nullptr; }, [&]() { return xae_t21n_norm(al_head(ta)); });
+    if (al_equal(tn, "")) {
+      return xae_t21n_abs_where(al_tail(ws), bs, fs);
+    } else if (al_is_sym(ty) && (!al_is_null(ty)) && al_has(bs, al_str(ty))) {
+      return xae_t21n_abs_where(
+        al_tail(ws),
+        al_put(bs, al_str(ty), al_cons(tn, al_get(bs, al_str(ty)))),
+        fs
+      );
+    } else {
+      return xae_t21n_abs_where(al_tail(ws), bs, al_cons(al_cons(tn, ty), fs));
+    }
+  }
+}
+
+/// Lowercase name of one trait entry of a constraint (a symbol or lowercase string), or "" for an effect or a malformed
+/// entry.
+[[nodiscard]] std::string xae_t21n_tr_name(auto x) {
+  if (al_is_str(x)) {
+    if (al_truthy(xae_str_pfx_p(x, "!"))) {
+      return "";
+    } else {
+      return al_narrow<std::string>(x);
+    }
+  } else if (al_is_sym(x) && (!al_is_null(x)) && (!al_truthy(xae_sym_bang_p(x)))) {
+    return al_string_downcase(al_str(x));
+  } else {
+    return "";
+  }
+}
+
+/// Trait names of the entries `trs` (effects and malformed entries dropped), onto `acc`.
+[[nodiscard]] AlVal xae_t21n_tr_names(auto trs, auto acc) {
+  if (!al_is_pair(trs)) {
+    return acc;
+  } else if (al_equal(xae_t21n_tr_name(al_head(trs)), "")) {
+    return xae_t21n_tr_names(al_tail(trs), acc);
+  } else {
+    return xae_t21n_tr_names(al_tail(trs), al_cons(xae_t21n_tr_name(al_head(trs)), acc));
+  }
+}
+
+/// Bounds map with each trait list of the keys `ks` replaced by its supertrait closure (xae-t21n-tr-closure).
+[[nodiscard]] AlVal xae_t21n_abs_close(auto ks, auto bs, auto cx, auto acc) {
+  if (!al_is_pair(ks)) {
+    return acc;
+  } else {
+    return xae_t21n_abs_close(
+      al_tail(ks),
+      bs,
+      cx,
+      al_put(acc, al_head(ks), xae_t21n_tr_closure(al_get(bs, al_head(ks)), cx, nullptr))
+    );
+  }
+}
+
+/// Every trait of `trs` and every supertrait of each, onto `acc`.
+[[nodiscard]] AlVal xae_t21n_tr_closure(auto trs, auto cx, auto acc) {
+  if (!al_is_pair(trs)) {
+    return acc;
+  } else {
+    return xae_t21n_tr_closure(
+      al_tail(trs),
+      cx,
+      al_cons(al_head(trs), al_append(xae_t21n_all_sups(al_head(trs), cx), acc))
+    );
+  }
+}
+
+/// `trait|type` keys of the `(trait . type)` facts `fs` under the supertrait closure of each trait.
+[[nodiscard]] AlVal xae_t21n_fact_close(auto fs, auto cx, auto acc) {
+  if (!al_is_pair(fs)) {
+    return acc;
+  } else {
+    return xae_t21n_fact_close(
+      al_tail(fs),
+      cx,
+      xae_t21n_fact_keys(
+        xae_t21n_tr_closure(al_list(al_head(al_head(fs))), cx, nullptr),
+        al_tail(al_head(fs)),
+        acc
+      )
+    );
+  }
+}
+
+/// `trait|type` key of each trait of `trs` at type `ty`, onto `acc`.
+[[nodiscard]] AlVal xae_t21n_fact_keys(auto trs, auto ty, auto acc) {
+  if (!al_is_pair(trs)) {
+    return acc;
+  } else {
+    return xae_t21n_fact_keys(al_tail(trs), ty, al_cons(xae_t21n_fact_key(al_head(trs), ty), acc));
+  }
+}
+
+/// Key of constraint `(tn ty)` among an abstract context's facts.
+[[nodiscard]] std::string xae_t21n_fact_key(std::string tn, auto ty) {
+  return al_cat(tn, "|", al_string_downcase(xae_format_sexp(ty)));
 }
 
 /// Type variables of an unconstrained generic header's parameter list `(tp ...)` (effect parameters skipped) as a set
@@ -2790,10 +3105,14 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 }
 
 /// Callee symbol of trait method `m` of `tnm` at static receiver type `d`: the newtype's impl closure (a missing impl
-/// is the compiler's type error), a parameterized impl of a generic newtype, a specialization of a parameterized impl
-/// whose binding mentions a newtype, or nil to keep run-time dispatch. A structured `d` that mentions a newtype is first
-/// checked as the compiler checks the call (xae-t21n-chk-call), since the erased value can no longer show its elements.
+/// is the compiler's type error), a specialization of a parameterized impl whose binding mentions an erased head or
+/// whose constructor is one (a generic newtype or `?`, so even an inherited default method body resolves at the
+/// receiver's type), that impl's closure when the method has no template, or nil to keep run-time dispatch. A
+/// structured `d` that mentions an erased head is first checked as the compiler checks the call (xae-t21n-chk-call),
+/// since the erased value can no longer show its elements, and one inside a template as the compiler's check copy
+/// does (xae-t21n-chk-entail).
 [[nodiscard]] AlVal xae_t21n_disp(std::string tnm, std::string m, auto d, auto cx) {
+  [[maybe_unused]] const auto _ab = (xae_t21n_abs_ment_p(d, cx) ? xae_t21n_chk_entail(tnm, d, cx) : true);
   if (al_is_sym(d) && (!al_is_null(d)) && al_has(al_at_c<1>(cx), al_str(d))) {
     if (xae_t21n_conc_impl_p(
       tnm,
@@ -2815,7 +3134,8 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       const auto bl = xae_t21n_binds_list(al_at_c<0>(bi), b, nullptr);
       if ((!al_truthy(ok)) || al_is_null(bl)) {
         return nullptr;
-      } else if (xae_t21n_ment_p(bl, al_at_c<1>(cx)) && (!(al_is_null(xae_t21n_bdef(bi, tnm, m, cx))))) {
+      } else if ((xae_t21n_ment_p(bl, al_at_c<1>(cx)) || al_has(al_at_c<1>(cx), hn)) &&
+        (!(al_is_null(xae_t21n_bdef(bi, tnm, m, cx))))) {
         return al_sym(xae_t21n_spec_name("b", al_cat(tnm, " ", hn, " ", m), bl));
       } else if (al_has(al_at_c<1>(cx), hn)) {
         return xae_impl_fn_sym(tnm, hn, m);
@@ -2828,12 +3148,13 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// True when static type `d` is one whose constraints for trait `tn` the static pass checks: it mentions a declared
-/// newtype (erased at run time, so a run-time element check cannot see it), has a shape the checks judge
-/// (xae-t21n-known-ty-p) and is no `dyn` type (a call on one dispatches through its vtable).
+/// True when static type `d` is one whose constraints for trait `tn` the static pass checks: it mentions an erased head
+/// (a run-time element check cannot see it) or a type variable of the enclosing unconstrained generic (which implements
+/// nothing, as in the compiler), has a shape the checks judge (xae-t21n-known-ty-p) and is no `dyn` type (a call on one
+/// dispatches through its vtable).
 [[nodiscard]] bool xae_t21n_chk_p(auto d, std::string tn, auto cx) {
   return ((!al_is_null(d)) &&
-    xae_t21n_ment_p(d, al_at_c<1>(cx)) &&
+    (xae_t21n_ment_p(d, al_at_c<1>(cx)) || xae_t21n_open_p(d, al_at_c<5>(cx))) &&
     xae_t21n_known_ty_p(d, tn, cx) &&
     (!(al_is_pair(d) && al_eq(al_head(d), al_sym("dyn")))));
 }
@@ -2957,35 +3278,41 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 }
 
 /// True when every constraint of a parameterized impl's raw constraint list `cs` holds at binding `bm` (type-parameter
-/// name to normalized type) at depth `d` (xae-t21n-impl-ok-p): each inline `(tp Trait ...)` and, after `:where`, each
-/// constraint `(Trait T)` on one type `T` with the impl's parameters substituted (multi-parameter and equality
-/// constraints are left to the impl's own checks). With `raise-p` a failing trait raises the compiler's element
-/// diagnostic (xae-t21n-no-impl) instead.
+/// name to normalized type) at depth `d` (xae-t21n-impl-ok-p, through xae-t21n-cs-walk). With `raise-p` a failing trait
+/// raises the compiler's element diagnostic (xae-t21n-no-impl) instead.
 [[nodiscard]] bool xae_t21n_cs_ok_p(auto cs, auto bm, auto cx, int64_t d, bool raise_p) {
+  return xae_t21n_cs_walk(
+    cs,
+    bm,
+    [=](auto trs, auto bt) -> AlVal {
+      return xae_t21n_trs_ok_p(trs, bt, cx, d, raise_p);
+    }
+  );
+}
+
+/// Walks a parameterized impl's raw constraint list `cs` at binding `bm` (type-parameter name to normalized type),
+/// calling `chk` with each trait list and the type it constrains: each inline `(tp Trait ...)` and, after `:where`,
+/// each constraint `(Trait T)` on one type `T` with the impl's parameters substituted (multi-parameter and equality
+/// constraints are left to the impl's own checks). True when every call is.
+[[nodiscard]] bool xae_t21n_cs_walk(auto cs, auto bm, auto chk) {
   if (!al_is_pair(cs)) {
     return true;
   } else if (al_is_sym(al_head(cs)) &&
     (!al_is_null(al_head(cs))) &&
     al_equal(al_string_downcase(al_str(al_head(cs))), ":where")) {
-    return xae_t21n_wcs_ok_p(al_tail(cs), bm, cx, d, raise_p);
+    return xae_t21n_wcs_walk(al_tail(cs), bm, chk);
   } else if (al_is_pair(al_head(cs)) &&
     al_is_sym(al_head(al_head(cs))) &&
     (!al_is_null(al_head(al_head(cs))))) {
-    return (xae_t21n_trs_ok_p(
-        al_tail(al_head(cs)),
-        al_map_get_or(bm, al_string_downcase(al_str(al_head(al_head(cs)))), nullptr),
-        cx,
-        d,
-        raise_p
-      ) &&
-      xae_t21n_cs_ok_p(al_tail(cs), bm, cx, d, raise_p));
+    return (al_truthy(chk(al_tail(al_head(cs)), al_map_get_or(bm, al_string_downcase(al_str(al_head(al_head(cs)))), nullptr))) &&
+      xae_t21n_cs_walk(al_tail(cs), bm, chk));
   } else {
-    return xae_t21n_cs_ok_p(al_tail(cs), bm, cx, d, raise_p);
+    return xae_t21n_cs_walk(al_tail(cs), bm, chk);
   }
 }
 
-/// xae-t21n-cs-ok-p over the constraints `ws` of a `:where` tail.
-[[nodiscard]] bool xae_t21n_wcs_ok_p(auto ws, auto bm, auto cx, int64_t d, bool raise_p) {
+/// xae-t21n-cs-walk over the constraints `ws` of a `:where` tail.
+[[nodiscard]] bool xae_t21n_wcs_walk(auto ws, auto bm, auto chk) {
   if (!al_is_pair(ws)) {
     return true;
   } else {
@@ -3002,35 +3329,20 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       }
     }();
     return (((!(al_is_pair(ta) && al_is_null(al_tail(ta)))) ||
-        xae_t21n_trs_ok_p(
-          al_list(al_head(w)),
-          xae_t21n_norm(xae_t15_subst_many(al_head(ta), bm)),
-          cx,
-          d,
-          raise_p
-        )) &&
-      xae_t21n_wcs_ok_p(al_tail(ws), bm, cx, d, raise_p));
+        al_truthy(chk(al_list(al_head(w)), xae_t21n_norm(xae_t15_subst_many(al_head(ta), bm))))) &&
+      xae_t21n_wcs_walk(al_tail(ws), bm, chk));
   }
 }
 
-/// True when every trait named in `trs` (symbols or lowercase strings; effect names skipped) has an impl at bound type
-/// `bt` (xae-t21n-impl-ok-p at depth `d`); with `raise-p` a missing one raises the compiler's element diagnostic.
+/// True when every trait named in `trs` (symbols or lowercase strings; effect names skipped, xae-t21n-tr-name) has an
+/// impl at bound type `bt` (xae-t21n-impl-ok-p at depth `d`); with `raise-p` a missing one raises the compiler's element
+/// diagnostic.
 [[nodiscard]] bool xae_t21n_trs_ok_p(auto trs, auto bt, auto cx, int64_t d, bool raise_p) {
   if (!al_is_pair(trs)) {
     return true;
   } else {
-    const auto tn = [&]() -> AlVal {
-      if (al_is_str(al_head(trs))) {
-        return al_head(trs);
-      } else if (al_is_sym(al_head(trs)) &&
-        (!al_is_null(al_head(trs))) &&
-        (!al_truthy(xae_sym_bang_p(al_head(trs))))) {
-        return al_string_downcase(al_str(al_head(trs)));
-      } else {
-        return "";
-      }
-    }();
-    if (al_equal(tn, "") || al_truthy(xae_str_pfx_p(tn, "!")) || xae_t21n_impl_ok_p(tn, bt, cx, d)) {
+    const auto tn = xae_t21n_tr_name(al_head(trs));
+    if (al_equal(tn, "") || xae_t21n_impl_ok_p(tn, bt, cx, d)) {
       return xae_t21n_trs_ok_p(al_tail(trs), bt, cx, d, raise_p);
     } else if (raise_p) {
       return xae_t21n_no_impl(bt, tn);
@@ -3150,6 +3462,146 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   } else {
     return (xae_t21n_chk_call(al_head(trs), d, cx) && xae_t21n_chk_calls(al_tail(trs), d, cx));
   }
+}
+
+/// True when static type `d` mentions a type variable of the template being rewritten (context slot 6).
+[[nodiscard]] bool xae_t21n_abs_ment_p(auto d, auto cx) {
+  return ((!al_is_null(al_at_c<6>(cx))) && xae_t21n_open_p(d, al_at_c<1>(al_at_c<6>(cx))));
+}
+
+/// Checks a call of a method of trait `tn` at receiver `d` over the template's own type variables as the compiler's
+/// check copy does: a type variable must carry `tn` among its bounds (`xa-tr-rw-method-1`), and a constructor type needs
+/// a parameterized impl of its constructor (or, as in xae-t21n-chk-call, a concrete impl at it) whose element
+/// constraints are entailed at the types it binds (`xa-tr-rw-bmethod`, xae-t21n-ent-trs). Raises the compiler's error.
+[[nodiscard]] bool xae_t21n_chk_entail(std::string tn, auto d, auto cx) {
+  if (al_is_sym(d)) {
+    return xae_t21n_ent_trs(al_list(tn), d, cx);
+  } else if (!(al_is_sym(al_head(d)) && (!al_is_null(al_head(d))) && al_truthy(xae_proper_list_p(d)))) {
+    return true;
+  } else if (xae_t21n_conc_impl_p(
+    tn,
+    al_str(al_head(d)),
+    al_map_get_or(al_at_c<2>(al_at_c<0>(cx)), tn, nullptr)
+  )) {
+    return true;
+  } else {
+    const auto bi = al_get(al_at_c<3>(cx), al_cat(tn, "|", al_str(al_head(d))));
+    if (al_is_null(bi)) {
+      return xae_t21n_no_impl(d, tn);
+    } else {
+      const auto [ok, bm] = xae_t21n_tg_bind(bi, d, cx);
+      if (al_truthy(ok)) {
+        return xae_t21n_cs_walk(
+          al_at_c<4>(bi),
+          bm,
+          [=](auto trs, auto bt) -> AlVal {
+            return xae_t21n_ent_trs(trs, bt, cx);
+          }
+        );
+      } else {
+        return xae_t21n_no_impl(d, tn);
+      }
+    }
+  }
+}
+
+/// Entailment of the traits `trs` at type `bt` inside a template, as the compiler's `xa-tr-chk-entail` judges an element
+/// binding there: a type variable of the template must carry each trait among its bounds, a named type must implement
+/// it (xae-t21n-impl-ok-p) and a constructor type needs a parameterized impl of it over its constructor (whose own
+/// element constraints are checked where an instance is built). Raises the compiler's error for the first that fails.
+[[nodiscard]] bool xae_t21n_ent_trs(auto trs, auto bt, auto cx) {
+  if (!al_is_pair(trs)) {
+    return true;
+  } else {
+    const auto tn = xae_t21n_tr_name(al_head(trs));
+    const auto bs = al_at_c<1>(al_at_c<6>(cx));
+    return (al_truthy([&]() -> AlVal {
+        if (al_equal(tn, "")) {
+          return true;
+        } else if (al_is_sym(bt) && (!al_is_null(bt)) && al_has(bs, al_str(bt))) {
+          return al_or(
+            xae_eff_member_p(tn, al_get(bs, al_str(bt))),
+            [&]() -> AlVal {
+              return xae_raise(al_cat("Type error: type parameter ", al_str(bt), " lacks required trait constraint ", tn));
+            }
+          );
+        } else if (al_is_sym(bt) && (!al_is_null(bt))) {
+          return (xae_t21n_impl_ok_p(tn, bt, cx, int64_t{0}) || xae_t21n_no_impl(bt, tn));
+        } else if (al_is_pair(bt) && al_is_sym(al_head(bt)) && (!al_is_null(al_head(bt)))) {
+          return (al_has(al_at_c<3>(cx), al_cat(tn, "|", al_str(al_head(bt)))) || xae_t21n_no_impl(bt, tn));
+        } else {
+          return true;
+        }
+      }()) &&
+      xae_t21n_ent_trs(al_tail(trs), bt, cx));
+  }
+}
+
+/// xae-t21n-ent-trs at a constrained generic's binding `bt` when it mentions a type variable of the template; a closed
+/// binding is checked when the call runs.
+[[nodiscard]] bool xae_t21n_ent_open(auto trs, auto bt, auto cx) {
+  return ((!(xae_t21n_open_p(bt, al_at_c<1>(al_at_c<6>(cx))))) || xae_t21n_ent_trs(trs, bt, cx));
+}
+
+/// Checks a `pack-dyn` for trait `tn` at receiver `d` over the template's own type variables, as the compiler's
+/// `xa-trmp-chk-entailed` does: the constraint `(tn d)` must be entailed (xae-t21n-entailed-p).
+[[nodiscard]] bool xae_t21n_chk_entailed(std::string tn, auto d, auto cx) {
+  return (xae_t21n_entailed_p(tn, d, cx, int64_t{0}) ||
+    al_truthy(xae_raise(al_cat("Type error: constraint (", tn, " ", al_string_downcase(xae_format_sexp(xae_t21n_disp_ty(d))), ") is not entailed in ", al_at_c<0>(al_at_c<6>(cx))))));
+}
+
+/// Entailment of constraint `(tn ty)` inside the template being rewritten, as the compiler's `xa-trmp-entailed-p`
+/// decides it: an in-scope `:where` fact or a type variable's bounds, a closed type through its impls
+/// (xae-t21n-impl-ok-p), or an open constructor type through the parameterized impl of its constructor whose element
+/// constraints are entailed in turn (at most 16 levels deep, the compiler's depth cap).
+[[nodiscard]] bool xae_t21n_entailed_p(std::string tn, auto ty, auto cx, int64_t d) {
+  const auto bs = al_at_c<1>(al_at_c<6>(cx));
+  if (d > int64_t{16}) {
+    return false;
+  } else if (al_truthy(xae_eff_member_p(xae_t21n_fact_key(tn, ty), al_at_c<2>(al_at_c<6>(cx))))) {
+    return true;
+  } else if (al_is_sym(ty) && (!al_is_null(ty)) && al_has(bs, al_str(ty))) {
+    return al_truthy(xae_eff_member_p(tn, al_get(bs, al_str(ty))));
+  } else if (!(xae_t21n_open_p(ty, bs))) {
+    return xae_t21n_impl_ok_p(tn, ty, cx, int64_t{0});
+  } else if (al_is_pair(ty) &&
+    al_is_sym(al_head(ty)) &&
+    (!al_is_null(al_head(ty))) &&
+    al_truthy(xae_proper_list_p(ty))) {
+    const auto bi = al_get(al_at_c<3>(cx), al_cat(tn, "|", al_str(al_head(ty))));
+    return ((!al_is_null(bi)) &&
+      al_truthy([&]() -> AlVal {
+        const auto [ok, bm] = xae_t21n_tg_bind(bi, ty, cx);
+        return al_and(
+          ok,
+          [&]() -> AlVal {
+            return xae_t21n_cs_walk(
+              al_at_c<4>(bi),
+              bm,
+              [=](auto trs, auto bt) -> AlVal {
+                return xae_t21n_ent_all_p(trs, bt, cx, al_fx_add(d, int64_t{1}));
+              }
+            );
+          }
+        );
+      }()));
+  } else {
+    return false;
+  }
+}
+
+/// xae-t21n-entailed-p of every trait of `trs` at type `bt` (effects skipped).
+[[nodiscard]] bool xae_t21n_ent_all_p(auto trs, auto bt, auto cx, int64_t d) {
+  return ((!al_is_pair(trs)) ||
+    al_truthy([&]() -> AlVal {
+      const auto tn = xae_t21n_tr_name(al_head(trs));
+      return al_and(
+        (al_equal(tn, "") || xae_t21n_entailed_p(tn, bt, cx, d)),
+        [&]() -> AlVal {
+          return xae_t21n_ent_all_p(al_tail(trs), bt, cx, d);
+        }
+      );
+    }()));
 }
 
 /// Rejects a `pack-dyn` (dyn spec `sp`) whose receiver `d` mentions a type variable of the enclosing unconstrained
@@ -3280,8 +3732,15 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 }
 
 /// Specialization callee of constrained generic `h` at argument types `atys`, when the type-parameter binding they
-/// give mentions a newtype (nil otherwise, or when the argument count differs from the signature). Such a binding is
-/// first checked against the generic's constraints (xae-t21n-gen-cs-chk), as the compiler checks the instantiation.
+/// give mentions an erased head (nil otherwise, or when the argument count differs from the signature). The binding is
+/// matched argument by argument (xae-t21n-gmatch: an unknown or mismatched argument binds nothing but leaves the others,
+/// and an `any` argument binds `any`, as the compiler infers it). When it, or the argument types alone, mention an
+/// erased head (`(? str)` or `(Id str)` at a parameter `(? b)` or `(Id b)`, which cannot show the `str` it binds at run
+/// time), every bound parameter is checked against the generic's constraints (xae-t21n-gen-cs-chk), as the compiler
+/// checks the instantiation; inside a template, a binding over the template's own type variables must be entailed by
+/// their bounds (xae-t21n-ent-open), as in the compiler's check copy. Only a complete binding that mentions an erased
+/// head specializes (its header keeps the constraints of the parameters still dispatched at run time,
+/// xae-t21n-ghdr-tps); otherwise the template's run-time dispatch sees the elements.
 [[nodiscard]] AlVal xae_t21n_gspec(std::string h, auto atys, auto cx) {
   const auto sig = al_get(al_at_c<2>(cx), h);
   const auto tps = al_at_c<1>(sig);
@@ -3289,38 +3748,204 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   if (!(xae_proper_list_len_loop(atys, int64_t{0}) == xae_proper_list_len_loop(ptys, int64_t{0}))) {
     return nullptr;
   } else {
-    const auto [ok, b] = xae_t15_match_ty_list(
+    const auto [ok, b] = xae_t21n_gmatch(
       ptys,
       atys,
       xae_tparam_set(tps, AlMap{}),
       al_at_c<0>(al_at_c<0>(cx)),
+      true,
       AlMap{}
     );
     const auto bl = al_if(al_truthy(ok), [&]() { return xae_t21n_binds_list(tps, b, nullptr); }, [&]() { return nullptr; });
-    if ((!al_is_null(bl)) && xae_t21n_ment_p(bl, al_at_c<1>(cx))) {
-      (void)(xae_t21n_gen_cs_chk(al_at_c<6>(sig), al_at_c<4>(sig), b, cx));
-      return al_sym(xae_t21n_spec_name("g", h, bl));
+    const auto bc = xae_t21n_fill_unbound(tps, b);
+    [[maybe_unused]] const auto _ab = [&]() -> AlVal {
+      if (!al_is_null(al_at_c<6>(cx))) {
+        return xae_t21n_gcs_walk(
+          al_at_c<6>(sig),
+          al_at_c<4>(sig),
+          bc,
+          [=](auto trs, auto bt) -> AlVal {
+            return xae_t21n_ent_open(trs, bt, cx);
+          }
+        );
+      } else {
+        return true;
+      }
+    }();
+    if (xae_t21n_ment_p(bl, al_at_c<1>(cx)) || xae_t21n_ment_p(atys, al_at_c<1>(cx))) {
+      (void)(xae_t21n_gen_cs_chk(al_at_c<6>(sig), al_at_c<4>(sig), bc, cx));
+      if (xae_t21n_ment_p(bl, al_at_c<1>(cx))) {
+        return al_sym(xae_t21n_spec_name("g", h, bl));
+      } else {
+        return nullptr;
+      }
     } else {
       return nullptr;
     }
   }
 }
 
-/// Checks a constrained generic's constraints at binding `b` (type-parameter name to normalized type) as the compiler's
-/// `xa-tr-chk-impls` does: every trait of each `(tp trait ...)` entry of `cns` (inline and unary `:where` constraints,
-/// lowercase), then each other `:where` trait constraint on one type in `wcons` with the binding substituted, raising
-/// the compiler's diagnostic for the first type without an impl (xae-t21n-impl-ok-p).
+/// Binding `b` with each type parameter of `tps` it leaves unbound mapped to the unknown type `__xae_b_unbound`, which
+/// every check skips: a `:where` constraint substituted with it keeps no bare parameter name, which could otherwise
+/// read as a type variable of the caller.
+[[nodiscard]] AlVal xae_t21n_fill_unbound(auto tps, auto b) {
+  if (!al_is_pair(tps)) {
+    return b;
+  } else if (al_has(b, al_head(tps))) {
+    return xae_t21n_fill_unbound(al_tail(tps), b);
+  } else {
+    return xae_t21n_fill_unbound(al_tail(tps), al_put(b, al_head(tps), al_sym("__xae_b_unbound")));
+  }
+}
+
+/// Binding of a constrained generic's type parameters `tpset` from its parameter types `ps` and argument types `as`,
+/// matched pair by pair (xae-t21n-gmatch-1) so one unknown (nil) or mismatched argument binds nothing and drops no other
+/// argument's binding. Returns `(values ok binding)`, `ok` when every pair matched.
+[[nodiscard]] std::tuple<AlVal, AlVal> xae_t21n_gmatch(auto ps, auto as, auto tpset, auto smap, bool ok, auto b) {
+  if (!al_is_pair(ps)) {
+    return std::make_tuple(ok, b);
+  } else {
+    const auto [ok1, b1] = xae_t21n_gmatch_1(al_head(ps), al_head(as), tpset, smap, b);
+    return xae_t21n_gmatch(
+      al_tail(ps),
+      al_tail(as),
+      tpset,
+      smap,
+      (ok && al_truthy(ok1)),
+      al_if(al_truthy(ok1), [&]() { return b1; }, [&]() { return b; })
+    );
+  }
+}
+
+/// xae-t15-match-ty of parameter type `p` at argument type `a`, except where `any` meets a type parameter, which
+/// binds as the compiler's inference does (the first argument type reaching it wins): an unbound one met at a type
+/// mentioning `any` (`any`, `(? any)`, or `any` inside `(Id any)` or `(pair (Id i64) any)`) binds that type, and a bound
+/// one keeps its binding at a later type consistent with it when either mentions `any` (xae-t21n-gcons-p; the pattern
+/// matcher would compare them as plain types, or leave `any` unbound and skip its constraints). Any other parameter type
+/// is matched with such bindings substituted and `(? any)` read as `any`, so `(? c)` at `c := any` accepts an `i64`.
+/// A failed pair keeps `b`.
+[[nodiscard]] std::tuple<AlVal, AlVal> xae_t21n_gmatch_1(auto p, auto a, auto tpset, auto smap, auto b) {
+  const auto pn = xae_t21n_norm(xae_t21n_unalias(p, smap, int64_t{0}));
+  if (!(xae_t21n_any_p(a) || xae_t21n_anyb_p(pn, b))) {
+    return xae_t15_match_ty(p, a, tpset, smap, b);
+  } else if (al_is_sym(pn) && (!al_is_null(pn)) && al_has(tpset, al_str(pn))) {
+    if (al_has(b, al_str(pn))) {
+      return std::make_tuple(xae_t21n_gcons_p(al_get(b, al_str(pn)), a, smap), b);
+    } else {
+      return std::make_tuple(true, al_put(b, al_str(pn), a));
+    }
+  } else if (al_is_pair(pn) &&
+    al_is_pair(a) &&
+    al_truthy(xae_proper_list_p(pn)) &&
+    al_truthy(xae_proper_list_p(a)) &&
+    al_is_sym(al_head(pn)) &&
+    (!al_is_null(al_head(pn))) &&
+    al_eq(al_head(pn), al_head(a)) &&
+    (al_len(pn) == al_len(a)) &&
+    (!(al_has(tpset, al_str(al_head(pn))))) &&
+    al_is_null(xae_t15_lookup_assoc(al_str(al_head(pn)), smap)) &&
+    (!al_truthy(xae_t15_record_form_p(pn)))) {
+    const auto [ok1, b1] = xae_t21n_gmatch(al_tail(pn), al_tail(a), tpset, smap, true, b);
+    return std::make_tuple(ok1, al_if(al_truthy(ok1), [&]() { return b1; }, [&]() { return b; }));
+  } else {
+    const auto ps = xae_t21n_unopt(xae_t21n_anysub(pn, b));
+    return xae_t15_match_ty(
+      al_if(al_equal(ps, pn), [&]() { return p; }, [&]() { return ps; }),
+      a,
+      tpset,
+      smap,
+      b
+    );
+  }
+}
+
+/// True when normalized type `ty` mentions a type parameter that binding `b` binds to a type mentioning `any`.
+[[nodiscard]] bool xae_t21n_anyb_p(auto ty, auto b) {
+  if (al_is_sym(ty) && (!al_is_null(ty))) {
+    return xae_t21n_any_p(al_map_get_or(b, al_str(ty), nullptr));
+  } else if (al_is_pair(ty)) {
+    return (xae_t21n_anyb_p(al_head(ty), b) || xae_t21n_anyb_p(al_tail(ty), b));
+  } else {
+    return false;
+  }
+}
+
+/// Normalized type `ty` with each type parameter that binding `b` binds to a type mentioning `any` replaced by it.
+[[nodiscard]] AlVal xae_t21n_anysub(auto ty, auto b) {
+  if (al_is_sym(ty) &&
+    (!al_is_null(ty)) &&
+    xae_t21n_any_p(al_map_get_or(b, al_str(ty), nullptr))) {
+    return al_get(b, al_str(ty));
+  } else if (al_is_pair(ty)) {
+    return al_cons(xae_t21n_anysub(al_head(ty), b), xae_t21n_anysub(al_tail(ty), b));
+  } else {
+    return ty;
+  }
+}
+
+/// Gradual consistency of argument type `a` with binding `bt`, as compiled code's argument check reads them: `any` and
+/// `(? any)` (a nullable `any`) match any type at any depth, so `(f u (? any) 2)` and `(f u 2 (? any))` both run.
+[[nodiscard]] bool xae_t21n_gcons_p(auto bt, auto a, auto smap) {
+  const auto [ok, _b] = xae_t15_match_ty(xae_t21n_unopt(bt), xae_t21n_unopt(a), AlMap{}, smap, AlMap{});
+  return al_truthy(ok);
+}
+
+/// Normalized type `ty` with every `(? any)` inside it read as `any`.
+[[nodiscard]] AlVal xae_t21n_unopt(auto ty) {
+  if (!(al_is_pair(ty) && al_truthy(xae_proper_list_p(ty)))) {
+    return ty;
+  } else if (al_is_sym(al_head(ty)) &&
+    al_equal(al_str(al_head(ty)), "?") &&
+    (al_len(ty) == int64_t{2}) &&
+    al_eq(xae_t21n_unopt(al_head(al_tail(ty))), al_sym("any"))) {
+    return al_sym("any");
+  } else {
+    return xae_t21n_unopt_list(ty, nullptr);
+  }
+}
+
+/// Maps `xae-t21n-unopt` over a list of types.
+[[nodiscard]] AlVal xae_t21n_unopt_list(auto xs, auto acc) {
+  if (!al_is_pair(xs)) {
+    return al_reverse(acc);
+  } else {
+    return xae_t21n_unopt_list(al_tail(xs), al_cons(xae_t21n_unopt(al_head(xs)), acc));
+  }
+}
+
+/// True when normalized type `ty` mentions the type `any`.
+[[nodiscard]] bool xae_t21n_any_p(auto ty) {
+  if (al_is_sym(ty) && (!al_is_null(ty))) {
+    return al_eq(ty, al_sym("any"));
+  } else if (al_is_pair(ty)) {
+    return (xae_t21n_any_p(al_head(ty)) || xae_t21n_any_p(al_tail(ty)));
+  } else {
+    return false;
+  }
+}
+
+/// Checks a constrained generic's constraints at binding `b` as the compiler's `xa-tr-chk-impls` does, raising the
+/// compiler's diagnostic for the first type without an impl (xae-t21n-impl-ok-p, through xae-t21n-gcs-walk).
 [[nodiscard]] bool xae_t21n_gen_cs_chk(auto cns, auto wcons, auto b, auto cx) {
+  return xae_t21n_gcs_walk(
+    cns,
+    wcons,
+    b,
+    [=](auto trs, auto bt) -> AlVal {
+      return xae_t21n_trs_ok_p(trs, bt, cx, int64_t{0}, true);
+    }
+  );
+}
+
+/// Walks a constrained generic's constraints at binding `b` (type-parameter name to normalized type), calling `chk` with
+/// each trait list and the type it constrains: each `(tp trait ...)` entry of `cns` (inline and unary `:where`
+/// constraints, lowercase), then each `:where` trait constraint on one type in `wcons` with the binding substituted.
+/// True when every call is.
+[[nodiscard]] bool xae_t21n_gcs_walk(auto cns, auto wcons, auto b, auto chk) {
   if (al_is_pair(cns)) {
     return (((!al_is_pair(al_head(cns))) ||
-        xae_t21n_trs_ok_p(
-          al_tail(al_head(cns)),
-          al_map_get_or(b, al_str(al_head(al_head(cns))), nullptr),
-          cx,
-          int64_t{0},
-          true
-        )) &&
-      xae_t21n_gen_cs_chk(al_tail(cns), wcons, b, cx));
+        al_truthy(chk(al_tail(al_head(cns)), al_map_get_or(b, al_str(al_head(al_head(cns))), nullptr)))) &&
+      xae_t21n_gcs_walk(al_tail(cns), wcons, b, chk));
   } else if (!al_is_pair(wcons)) {
     return true;
   } else if (al_truthy([&]() -> AlVal {
@@ -3330,25 +3955,20 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       al_is_pair(xae_t18b_strip_eff_args(al_at_c<2>(w))) &&
       al_is_null(al_tail(xae_t18b_strip_eff_args(al_at_c<2>(w)))));
   }())) {
-    return (xae_t21n_trs_ok_p(
-        al_list(al_at_c<1>(al_head(wcons))),
-        xae_t21n_norm(xae_t15_subst_many(al_head(xae_t18b_strip_eff_args(al_at_c<2>(al_head(wcons)))), b)),
-        cx,
-        int64_t{0},
-        true
-      ) &&
-      xae_t21n_gen_cs_chk(nullptr, al_tail(wcons), b, cx));
+    return (al_truthy(chk(al_list(al_at_c<1>(al_head(wcons))), xae_t21n_norm(xae_t15_subst_many(al_head(xae_t18b_strip_eff_args(al_at_c<2>(al_head(wcons)))), b)))) &&
+      xae_t21n_gcs_walk(nullptr, al_tail(wcons), b, chk));
   } else {
-    return xae_t21n_gen_cs_chk(nullptr, al_tail(wcons), b, cx);
+    return xae_t21n_gcs_walk(nullptr, al_tail(wcons), b, chk);
   }
 }
 
-/// Rewrites `(pack-dyn spec expr)`: a newtype operand with its own impl (or a generic newtype's parameterized impl)
-/// gets the unforgeable impl-key marker, so its vtable is built from that impl instead of the base type's. An operand
-/// whose parameterized impl binds a newtype (`(Box UserId)`, `(list UserId)`) instead gets the marker list
-/// `(key-marker spec ...)` of the specializations its vtable methods call (xae-t21n-pack-specs), as the compiler's
-/// monomorphized vtable does. An operand type that mentions a newtype is checked first as the compiler checks the
-/// pack (xae-t21n-chk-open-pack, then xae-t21n-chk-pack), so a marker always names a statically verified instantiation.
+/// Rewrites `(pack-dyn spec expr)`: an operand whose parameterized impl binds an erased head (`(Box UserId)`,
+/// `(list UserId)`) or has one as its constructor (`(Id i64)`, `(? i64)`) gets the marker list `(key-marker spec ...)` of
+/// the specializations its vtable methods call (xae-t21n-pack-specs), as the compiler's monomorphized vtable does;
+/// any other newtype or erased-constructor operand with its own impl gets the unforgeable impl-key marker, so its vtable
+/// is built from that impl instead of the base type's. An operand type that mentions an erased head is checked first as
+/// the compiler checks the pack (xae-t21n-chk-open-pack, then xae-t21n-chk-pack), so a marker always names a statically
+/// verified instantiation, and one inside a template must be entailed there (xae-t21n-chk-entailed).
 [[nodiscard]] AlVal xae_t21n_pack(auto e, auto args, auto env, auto cx) {
   if (!(al_is_pair(args) && al_is_pair(al_tail(args)) && al_is_null(al_tail(al_tail(args))))) {
     return al_cons(al_head(e), xae_t21n_exs(args, env, cx, nullptr));
@@ -3356,18 +3976,19 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
     const auto sx = xae_t21n_ex(al_head(al_tail(args)), env, cx);
     const auto sp = xae_t18b_try_parse_dyn_spec(al_head(args));
     const auto d = al_if(al_is_null(sp), [&]() { return nullptr; }, [&]() { return xae_t21n_ty(al_head(al_tail(args)), env, cx); });
+    [[maybe_unused]] const auto _ab = (((!al_is_null(sp)) && xae_t21n_abs_ment_p(d, cx)) ? xae_t21n_chk_entailed(al_at_c<0>(sp), d, cx) : true);
     [[maybe_unused]] const auto _ck = al_if(((!al_is_null(sp)) && xae_t21n_chk_p(d, al_at_c<0>(sp), cx)), [&]() { return (xae_t21n_chk_open_pack(sp, d, cx) && xae_t21n_chk_pack(al_at_c<0>(sp), d, cx)); }, [&]() { return true; });
     const auto k = al_if(al_is_null(sp), [&]() { return ""; }, [&]() { return xae_t21n_pack_key(al_at_c<0>(sp), d, cx); });
-    const auto ss = al_if((al_equal(k, "") && (!al_is_null(sp)) && al_is_pair(d)), [&]() { return xae_t21n_pack_specs(al_at_c<0>(sp), d, cx); }, [&]() { return nullptr; });
-    if (!(al_equal(k, ""))) {
-      return al_list(al_head(e), al_head(args), sx, al_sym(al_cat(xae_t21n_key_pfx(), k)));
-    } else if (al_is_pair(ss)) {
+    const auto ss = al_if(((!al_is_null(sp)) && al_is_pair(d)), [&]() { return xae_t21n_pack_specs(al_at_c<0>(sp), d, cx); }, [&]() { return nullptr; });
+    if (al_is_pair(ss)) {
       return al_list(
         al_head(e),
         al_head(args),
         sx,
         al_cons(al_sym(al_cat(xae_t21n_key_pfx(), al_str(al_head(d)))), ss)
       );
+    } else if (!(al_equal(k, ""))) {
+      return al_list(al_head(e), al_head(args), sx, al_sym(al_cat(xae_t21n_key_pfx(), k)));
     } else {
       return al_list(al_head(e), al_head(args), sx);
     }
@@ -3398,8 +4019,9 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 }
 
 /// Specializations the vtable of a `pack-dyn` at static type `d` = `(ctor arg ...)` calls: for trait `tnm` and each of
-/// its supertraits with a parameterized impl `trait|ctor` whose type binding at `d` mentions a newtype, one per method
-/// with a template (xae-t21n-bdef). Nil when there is none, so the operand keeps run-time resolution.
+/// its supertraits with a parameterized impl `trait|ctor` whose type binding at `d` mentions an erased head (or whose
+/// constructor is one), one per method with a template (xae-t21n-bdef). Nil when there is none, so the operand keeps
+/// its impl-key marker or run-time resolution.
 [[nodiscard]] AlVal xae_t21n_pack_specs(std::string tnm, auto d, auto cx) {
   if (!(al_is_sym(al_head(d)) && (!al_is_null(al_head(d))))) {
     return nullptr;
@@ -3409,9 +4031,16 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 }
 
 /// Walks the trait names `trs` (supertraits appended, `vis` the traits seen) collecting method specializations at `d`.
-/// A trait's binding `bl` emits them only when closed, mentioning no type variable of the enclosing unconstrained
-/// generic, or when its impl constrains no element: `xae-t18b-build-thunks` skips the run-time element check of a
-/// specialized slot, so every one must name a statically verified instantiation (xae-t21n-pack-cs-ok-p).
+/// A trait's binding `bl` (xae-t21n-tg-bind, so a parameter at an `any` argument binds `any` as for a direct call)
+/// emits them only when closed, mentioning no type variable of the enclosing unconstrained generic (slot 5) and none of
+/// the enclosing template (slot 6) outside an erased head, or when its impl constrains no element:
+/// `xae-t18b-build-thunks` skips the run-time element check of a specialized slot, so every one must name a statically
+/// verified instantiation (xae-t21n-pack-cs-ok-p). A template's `(pack-dyn W x)` for an `x` of type `(? b)` therefore
+/// keeps the impl-key marker, whose run-time check sees the element `b` stands for; an erased `(? (Id b))` element
+/// cannot be seen and is resolved statically (entailed by the template's bounds, xae-t21n-chk-entailed). A binding that
+/// mixes both, `((Id a) b)` for an `x` of type `(pair (Id a) b)`, specializes (the erased element must dispatch at
+/// `(Id a)`) and adds a check marker naming the impl parameters bound to such bare template variables
+/// (xae-t21n-bare-tps), whose elements the specialized slots still check at run time (xae-t21n-pack-slot-chk).
 [[nodiscard]] AlVal xae_t21n_pack_tr_specs(auto trs, auto d, auto cx, auto vis, auto acc) {
   if (!al_is_pair(trs)) {
     return al_reverse(acc);
@@ -3426,13 +4055,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       if (al_is_null(bi)) {
         return nullptr;
       } else {
-        const auto [ok, b] = xae_t15_match_ty_list(
-          al_at_c<1>(bi),
-          al_list(d),
-          al_at_c<3>(bi),
-          al_at_c<0>(al_at_c<0>(cx)),
-          AlMap{}
-        );
+        const auto [ok, b] = xae_t21n_tg_bind(bi, d, cx);
         if (al_truthy(ok)) {
           return xae_t21n_binds_list(al_at_c<0>(bi), b, nullptr);
         } else {
@@ -3448,15 +4071,117 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       [&]() -> AlVal {
         if ((!al_is_null(tr)) &&
           (!al_is_null(bl)) &&
-          xae_t21n_ment_p(bl, al_at_c<1>(cx)) &&
-          ((!(xae_t21n_open_p(bl, al_at_c<5>(cx)))) || xae_t21n_cs_free_p(al_at_c<4>(bi))) &&
+          (xae_t21n_ment_p(bl, al_at_c<1>(cx)) || al_has(al_at_c<1>(cx), hn)) &&
+          ((!(xae_t21n_open_p(bl, al_at_c<5>(cx)) ||
+              (xae_t21n_abs_ment_p(bl, cx) && (!(xae_t21n_ment_p(bl, al_at_c<1>(cx))))))) ||
+            xae_t21n_cs_free_p(al_at_c<4>(bi))) &&
           xae_t21n_pack_cs_ok_p(al_at_c<4>(bi), xae_t21n_zip(al_at_c<0>(bi), bl, AlMap{}), cx)) {
-          return xae_t21n_pack_m_specs(al_at_c<2>(tr), bi, tn, hn, bl, cx, acc);
+          const auto ms = xae_t21n_pack_m_specs(al_at_c<2>(tr), bi, tn, hn, bl, cx, acc);
+          const auto cps = al_if(xae_t21n_cs_free_p(al_at_c<4>(bi)), [&]() { return nullptr; }, [&]() { return xae_t21n_bare_tps(al_at_c<0>(bi), bl, cx, nullptr); });
+          if (al_eq(ms, acc) || (!al_is_pair(cps))) {
+            return ms;
+          } else {
+            return al_cons(al_sym(xae_t21n_spec_name("c", al_cat(tn, " ", hn), cps)), ms);
+          }
         } else {
           return acc;
         }
       }()
     );
+  }
+}
+
+/// Names of the impl parameters `tps` whose binding in `bl` mentions a type variable of the enclosing template (slot 6)
+/// and no erased head, so a run-time element check sees exactly the value it stands for.
+[[nodiscard]] AlVal xae_t21n_bare_tps(auto tps, auto bl, auto cx, auto acc) {
+  if (!(al_is_pair(tps) && al_is_pair(bl))) {
+    return al_reverse(acc);
+  } else {
+    return xae_t21n_bare_tps(
+      al_tail(tps),
+      al_tail(bl),
+      cx,
+      al_if((xae_t21n_abs_ment_p(al_head(bl), cx) && (!(xae_t21n_ment_p(al_head(bl), al_at_c<1>(cx))))), [&]() { return al_cons(al_string_downcase(al_str(al_head(tps))), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Prefix of the check markers among a `pack-dyn` operand's specializations (kind "c", never generated as a definition).
+[[nodiscard]] std::string xae_t21n_chk_pfx() {
+  return al_cat(xae_t21n_spec_pfx(), "c:");
+}
+
+/// Run-time element check of a specialized `pack-dyn` vtable slot (called by `xae-t18b-build-thunks`): when `specs`
+/// holds the check marker of trait `otr`'s parameterized impl under key `key` (xae-t21n-pack-tr-specs), the impl's
+/// element constraints at the parameters it names are checked at value `v` as xae-trait-par-chk checks them, every other
+/// position (an erased element, verified statically) being skipped. True when there is no such marker.
+[[nodiscard]] bool xae_t21n_pack_slot_chk(auto specs, std::string otr, std::string key, auto v, auto smap) {
+  if (!al_is_pair(specs)) {
+    return true;
+  } else if (!(al_truthy(xae_str_pfx_p(al_str(al_head(specs)), xae_t21n_chk_pfx())))) {
+    return xae_t21n_pack_slot_chk(al_tail(specs), otr, key, v, smap);
+  } else {
+    const auto pr = xae_t21n_spec_parse(al_str(al_head(specs)));
+    const auto par = al_get(smap, xae_impl_par_key(otr, key));
+    if (!(al_equal(al_at_c<1>(pr), al_cat(otr, " ", key)))) {
+      return xae_t21n_pack_slot_chk(al_tail(specs), otr, key, v, smap);
+    } else if (al_is_null(par)) {
+      return true;
+    } else {
+      return xae_t21n_par_chk_at(
+        al_at_c<0>(par),
+        v,
+        al_at_c<1>(par),
+        xae_t21n_trs_only(al_at_c<1>(par), al_at_c<2>(par), al_at_c<2>(pr), nullptr),
+        otr,
+        key,
+        smap
+      );
+    }
+  }
+}
+
+/// The per-position trait lists `trss` of a parameterized impl's element constraints with every position not named in
+/// `ps` emptied (no check there).
+[[nodiscard]] AlVal xae_t21n_trs_only(auto names, auto trss, auto ps, auto acc) {
+  if (!(al_is_pair(names) && al_is_pair(trss))) {
+    return al_reverse(acc);
+  } else {
+    return xae_t21n_trs_only(
+      al_tail(names),
+      al_tail(trss),
+      ps,
+      al_cons(al_if(xae_t21n_str_mem_p(al_head(names), ps), [&]() { return al_head(trss); }, [&]() { return nullptr; }), acc)
+    );
+  }
+}
+
+/// True when string `s` is an element of the list of strings `xs`.
+[[nodiscard]] bool xae_t21n_str_mem_p(std::string s, auto xs) {
+  return (al_is_pair(xs) && (al_equal(s, al_head(xs)) || xae_t21n_str_mem_p(s, al_tail(xs))));
+}
+
+/// xae-trait-par-chk's descriptor walk of value `v` for an impl of constructor kind `kind` at positions `names` with
+/// trait lists `trss`, without its supertrait pass (each supertrait's slot is checked on its own).
+[[nodiscard]] bool xae_t21n_par_chk_at(std::string kind, auto v, auto names, auto trss, std::string tr, std::string key, auto smap) {
+  if (al_equal(kind, "list")) {
+    return al_truthy(xae_trait_desc_chk(v, al_cons(al_sym("list"), int64_t{0}), names, trss, tr, key, smap));
+  } else if (al_equal(kind, "vec") || al_equal(kind, "pvec")) {
+    return al_truthy(xae_trait_desc_chk(v, al_cons(al_sym("vec"), int64_t{0}), names, trss, tr, key, smap));
+  } else if (al_equal(kind, "?")) {
+    return al_truthy(xae_trait_desc_chk(v, al_cons(al_sym("opt"), int64_t{0}), names, trss, tr, key, smap));
+  } else if (al_equal(kind, "pair")) {
+    return al_truthy(xae_trait_desc_chk(
+      v,
+      al_cons(al_sym("pair"), al_cons(int64_t{0}, int64_t{1})),
+      names,
+      trss,
+      tr,
+      key,
+      smap
+    ));
+  } else {
+    return al_truthy(xae_trait_user_par_chk(v, key, names, trss, tr, smap));
   }
 }
 
@@ -3616,7 +4341,8 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   };
 }
 
-/// Collects into set `acc` every specialization name referenced in the work list `stk` of form trees.
+/// Collects into set `acc` every specialization name referenced in the work list `stk` of form trees (check markers,
+/// xae-t21n-chk-pfx, name no definition).
 [[nodiscard]] AlVal xae_t21n_scan(auto stk, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -3627,7 +4353,8 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       return xae_t21n_scan(al_cons(al_head(x), al_cons(al_tail(x), rem)), acc);
     } else if (al_is_sym(x) &&
       (!al_is_null(x)) &&
-      al_truthy(xae_str_pfx_p(al_str(x), xae_t21n_spec_pfx()))) {
+      al_truthy(xae_str_pfx_p(al_str(x), xae_t21n_spec_pfx())) &&
+      (!(al_truthy(xae_str_pfx_p(al_str(x), xae_t21n_chk_pfx()))))) {
       return xae_t21n_scan(rem, al_put(acc, al_str(x), true));
     } else {
       return xae_t21n_scan(rem, acc);
@@ -3688,8 +4415,11 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// Type-parameter and effect-parameter names of a generic header's parameter list (constraints and `:where` dropped).
-[[nodiscard]] AlVal xae_t21n_hdr_tps(auto xs, auto acc) {
+/// Header parameters of a `"g"` specialization at binding `bm`: the generic's type and effect parameters `xs`, each
+/// inline constraint `(tp Trait ...)` kept for a parameter bound to a type that mentions no erased head (its calls
+/// still dispatch at run time, so the entry check and the definition audit need it) and dropped for one bound at an
+/// erased head (the specialization resolves its trait calls statically); `:where` and what follows are dropped.
+[[nodiscard]] AlVal xae_t21n_ghdr_tps(auto xs, auto bm, auto cx, auto acc) {
   if (!al_is_pair(xs)) {
     return al_reverse(acc);
   } else if (al_is_sym(al_head(xs)) &&
@@ -3697,13 +4427,27 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
     al_equal(al_string_downcase(al_str(al_head(xs))), ":where")) {
     return al_reverse(acc);
   } else if (al_is_sym(al_head(xs)) && (!al_is_null(al_head(xs)))) {
-    return xae_t21n_hdr_tps(al_tail(xs), al_cons(al_head(xs), acc));
+    return xae_t21n_ghdr_tps(al_tail(xs), bm, cx, al_cons(al_head(xs), acc));
   } else if (al_is_pair(al_head(xs)) &&
     al_is_sym(al_head(al_head(xs))) &&
     (!al_is_null(al_head(al_head(xs))))) {
-    return xae_t21n_hdr_tps(al_tail(xs), al_cons(al_head(al_head(xs)), acc));
+    return xae_t21n_ghdr_tps(
+      al_tail(xs),
+      bm,
+      cx,
+      al_cons([&]() -> AlVal {
+        if (xae_t21n_ment_p(
+          al_map_get_or(bm, al_string_downcase(al_str(al_head(al_head(xs)))), nullptr),
+          al_at_c<1>(cx)
+        )) {
+          return al_head(al_head(xs));
+        } else {
+          return al_head(xs);
+        }
+      }(), acc)
+    );
   } else {
-    return xae_t21n_hdr_tps(al_tail(xs), acc);
+    return xae_t21n_ghdr_tps(al_tail(xs), bm, cx, acc);
   }
 }
 
@@ -3718,7 +4462,8 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   );
 }
 
-/// Builds one specialization `(def (name tp ...) params ... body)` whose body is rewritten at its type binding.
+/// Builds one specialization `(def (name tp ...) params ... body)` whose body is rewritten at its type binding (renamed
+/// apart from the template's own type parameters, xae-t21n-uncap).
 [[nodiscard]] AlVal xae_t21n_gen(std::string name, auto cx) {
   const auto pr = xae_t21n_spec_parse(name);
   const auto bl = al_at_c<2>(pr);
@@ -3727,15 +4472,25 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
     const auto f = al_at_c<5>(sig);
     return xae_t21n_spec_def(
       al_sym(name),
-      xae_t21n_hdr_tps(al_tail(al_head(al_tail(f))), nullptr),
+      xae_t21n_ghdr_tps(
+        al_tail(al_head(al_tail(f))),
+        xae_t21n_zip(al_at_c<1>(sig), bl, AlMap{}),
+        cx,
+        nullptr
+      ),
       f,
       std::vector<AlVal>{
         al_at_c<0>(cx),
         al_at_c<1>(cx),
         al_at_c<2>(cx),
         al_at_c<3>(cx),
-        xae_t21n_zip(al_at_c<1>(sig), bl, AlMap{}),
+        xae_t21n_zip(
+          al_at_c<1>(sig),
+          xae_t21n_uncap(bl, xae_t21n_low_set(al_at_c<1>(sig), AlMap{})),
+          AlMap{}
+        ),
         AlMap{},
+        nullptr,
       }
     );
   } else {
@@ -3750,9 +4505,41 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
         al_at_c<1>(cx),
         al_at_c<2>(cx),
         al_at_c<3>(cx),
-        xae_t21n_zip(al_at_c<0>(bi), bl, AlMap{}),
+        xae_t21n_zip(
+          al_at_c<0>(bi),
+          xae_t21n_uncap(bl, xae_t21n_low_set(al_at_c<0>(bi), AlMap{})),
+          AlMap{}
+        ),
         AlMap{},
+        nullptr,
       }
+    );
+  }
+}
+
+/// Type binding `ty` with every symbol in set `ks` (the specialized template's own type parameters) renamed apart as
+/// `__xae_b_tv:<name>`. Such a symbol is a type variable of the template whose body asked for the specialization (the
+/// binding is open over it), and the body's environment holds its types already substituted (xae-t21n-decl-ty) while
+/// xae-t21n-ty substitutes again: `a` bound to `(? a)` would grow `(? (? a))` without end. The renamed variable stays
+/// an unknown type, left to run-time dispatch as before.
+[[nodiscard]] AlVal xae_t21n_uncap(auto ty, auto ks) {
+  if (al_is_sym(ty) && (!al_is_null(ty)) && al_has(ks, al_string_downcase(al_str(ty)))) {
+    return al_sym(al_cat("__xae_b_tv:", al_string_downcase(al_str(ty))));
+  } else if (al_is_pair(ty)) {
+    return al_cons(xae_t21n_uncap(al_head(ty), ks), xae_t21n_uncap(al_tail(ty), ks));
+  } else {
+    return ty;
+  }
+}
+
+/// Set of the lowercase names of `xs` (symbols or strings).
+[[nodiscard]] AlVal xae_t21n_low_set(auto xs, auto acc) {
+  if (!al_is_pair(xs)) {
+    return acc;
+  } else {
+    return xae_t21n_low_set(
+      al_tail(xs),
+      al_put(acc, al_string_downcase(al_str(al_head(xs))), true)
     );
   }
 }
@@ -3854,6 +4641,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
             al_at_c<3>(cx),
             al_put(AlMap{}, tp, tg),
             AlMap{},
+            nullptr,
           };
           const auto after = al_tail(al_tail(al_tail(d)));
           const auto tail = al_if((al_is_pair(after) && al_is_pair(al_tail(after))), [&]() { return al_tail(al_tail(after)); }, [&]() { return nullptr; });

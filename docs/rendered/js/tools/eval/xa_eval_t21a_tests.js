@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 11 fns, 0 structs | 8 effectful]
+// [Alien pure view (js) | 17 fns, 0 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -873,6 +873,488 @@ function xaeTestT21aTraitsClosed() {
   );
 }
 
+/**
+ * Part 8 program header: impls over `(? a)`, `(pvec a)` and a generic newtype (the compiler's constructors) beside a
+ * list impl constrained by S and a blanket impl over a generic newtype pair.
+ */
+// local
+/** @returns {string} */
+function xaeT21aEnHdr() {
+  return "(newtype UserId i64) (newtype (Id a) i64) (newtype (P3 a b) i64)\n   (trait (W a) (w ((x a)) -> i64) (def w2 ((x a)) -> i64 (+ 1 (w x))))\n   (trait (S a) (s ((x a)) -> i64)) (trait (U a) :super (S a) (u ((x a)) -> i64))\n   (impl (W i64) (def w ((x i64)) -> i64 7)) (impl (S i64) (def s ((x i64)) -> i64 9))\n   (impl (U i64) (def u ((x i64)) -> i64 11)) (impl (W UserId) (def w ((x UserId)) -> i64 17))\n   (impl ((a S)) (W (list a)) (def w ((xs (list a))) -> i64 (len xs)))\n   (impl ((a W)) (W (? a)) (def w ((x (? a))) -> i64 (if (null x) 0 (let (((y a) x)) (+ 100 (w y))))))\n   (impl ((a W)) (W (pvec a)) (def w ((xs (pvec a))) -> i64 (+ 200 (pvec-len xs))))\n   (impl ((a W)) (W (Id a)) (def w ((x (Id a))) -> i64 (+ 300 (id-val x))))\n   (impl (a b) (W (P3 a b)) (def w ((x (P3 a b))) -> i64 23))\n   (def via ((d (dyn W))) -> i64 (w d)) ";
+}
+
+/**
+ * Part 8 header for constrained generics at erased types: its `(? a)` impl never reads its element, so only the static
+ * check at the call can reject a `str` element.
+ */
+// local
+/** @returns {string} */
+function xaeT21aEgHdr() {
+  return "(newtype (Id a) i64) (trait (W a) (w ((x a)) -> i64)) (impl (W i64) (def w ((x i64)) -> i64 7))\n   (impl ((a W)) (W (? a)) (def w ((x (? a))) -> i64 42))\n   (impl ((a W)) (W (Id a)) (def w ((x (Id a))) -> i64 (+ 300 (id-val x)))) (def via ((d (dyn W))) -> i64 (w d)) ";
+}
+
+/**
+ * Part 8: calls, `pack-dyn` and constrained generics at option, pvec and generic-newtype types resolve as compiled
+ * code does (an inherited default included), a blanket `pack-dyn` at `(P3 UserId any)` specializes, and the bodies of
+ * constrained generics and parameterized impls are checked for entailment by their bounds, all with the compiler's
+ * exact diagnostics. A constrained generic called at `(? str)` or `(Id str)` is checked at the `str` it binds, and a
+ * pvec never dispatches to a `vec` impl.
+ */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT21aTraitsEntail() {
+  const env = xaeMakeEnv();
+  const hdr = xaeT21aEnHdr();
+  const eg = xaeT21aEgHdr();
+  const ns = "Type error: type str does not implement trait w";
+  const np = "Type error: type pvec does not implement trait w";
+  const pv = "(trait (W a) (w ((x a)) -> i64)) (impl (W i64) (def w ((x i64)) -> i64 7)) ";
+  const lk = "Type error: type parameter a lacks required trait constraint s";
+  return (
+    al_truthy(xaeAssertRun(
+      "t21a-entail-hold",
+      (hdr + "(def (cg (a W)) ((x a)) -> i64 (w2 x))\n                  (def (ce (a U)) ((xs (list a))) -> i64 (+ (w xs) (via (pack-dyn W xs))))\n                  (def (cw a :where (W (list a))) ((xs (list a))) -> i64 (via (pack-dyn W xs)))\n                  (def (cf (b W)) ((x (? b))) -> i64 (+ (w x) (via (pack-dyn W x))))\n                  (def (cid (b W)) ((x (Id b))) -> i64 (+ (w x) (via (pack-dyn W x))))\n                  (def (ck (a W)) ((z (? (Id a)))) -> i64 (+ (w z) (via (pack-dyn W z))))\n                  (def (cq (b W)) ((x (? b)) (y b)) -> i64 (+ (w x) (w y) (via (pack-dyn W y))))\n                  (let (((o (? i64)) 5) ((n (? i64)) nil) ((ou (? UserId)) (make-userid 2))\n                        ((p (pvec i64)) (pvec-push (pvec-empty) 3)) ((i (Id i64)) (make-id 4)) ((r (P3 UserId any)) (make-p3 6))\n                        ((zi (? (Id i64))) (make-id 4)) ((zn (? (Id i64))) nil))\n                    (list (w o) (w n) (w2 o) (w2 n) (via (pack-dyn W o)) (via (pack-dyn W n)) (w ou) (via (pack-dyn W ou))\n                          (w p) (via (pack-dyn W p)) (w i) (w2 i) (via (pack-dyn W i)) (w r) (via (pack-dyn W r))\n                          (cg o) (cg i) (ce (list 1 2)) (cw (list 1 2 3))\n                          (cf o) (cf n) (cf ou) (cid i) (ck zi) (ck zn) (cq o 1)))"),
+      [
+        107n,
+        0n,
+        108n,
+        1n,
+        107n,
+        0n,
+        117n,
+        117n,
+        201n,
+        201n,
+        304n,
+        305n,
+        304n,
+        23n,
+        23n,
+        108n,
+        305n,
+        4n,
+        3n,
+        214n,
+        0n,
+        234n,
+        608n,
+        808n,
+        0n,
+        121n
+      ],
+      env
+    ))
+      ? (
+        al_truthy(xaeAssertErrMsg(
+          "t21a-opt-gen-nil",
+          (eg + "(def (f (b W)) ((x (? b))) -> i64 (w x)) (let (((o (? str)) nil)) (f o))"),
+          ns,
+          env
+        ))
+          ? (
+            al_truthy(xaeAssertErrMsg(
+              "t21a-opt-gen-val",
+              (eg + "(def (f (b W)) ((x (? b))) -> i64 (w x)) (let (((o (? str)) \"s\")) (f o))"),
+              ns,
+              env
+            ))
+              ? (
+                al_truthy(xaeAssertErrMsg(
+                  "t21a-opt-gen-pack",
+                  (eg + "(def (f (b W)) ((x (? b))) -> i64 (via (pack-dyn W x))) (let (((o (? str)) \"s\")) (f o))"),
+                  ns,
+                  env
+                ))
+                  ? (
+                    al_truthy(xaeAssertErrMsg(
+                      "t21a-id-gen-call",
+                      (eg + "(def (f (b W)) ((x (Id b))) -> i64 (w x)) (let (((i (Id str)) (make-id 4))) (f i))"),
+                      ns,
+                      env
+                    ))
+                      ? (
+                        al_truthy(xaeAssertErrMsg(
+                          "t21a-id-gen-pack",
+                          (eg + "(def (f (b W)) ((x (Id b))) -> i64 (via (pack-dyn W x))) (let (((i (Id str)) (make-id 4))) (f i))"),
+                          ns,
+                          env
+                        ))
+                          ? (
+                            al_truthy(xaeAssertErrMsg(
+                              "t21a-pvec-vec",
+                              (pv + "(impl ((a W)) (W (vec a)) (def w ((xs (vec a))) -> i64 (+ 10 (len xs))))\n                 (let (((p (pvec i64)) (pvec-push (pvec-empty) 3))) (w p))"),
+                              np,
+                              env
+                            ))
+                              ? (
+                                al_truthy(xaeAssertErrMsg(
+                                  "t21a-pvec-none",
+                                  (pv + "(let (((p (pvec i64)) (pvec-push (pvec-empty) 3))) (w p))"),
+                                  np,
+                                  env
+                                ))
+                                  ? (
+                                    al_truthy(xaeAssertErrMsg(
+                                      "t21a-entail-call",
+                                      (hdr + "(def (g (a W)) ((xs (list a))) -> i64 (w xs)) 1"),
+                                      lk,
+                                      env
+                                    ))
+                                      ? (
+                                        al_truthy(xaeAssertErrMsg(
+                                          "t21a-entail-where",
+                                          (hdr + "(def (g a :where (W a)) ((xs (list a))) -> i64 (w xs)) 1"),
+                                          lk,
+                                          env
+                                        ))
+                                          ? (
+                                            al_truthy(xaeAssertErrMsg(
+                                              "t21a-entail-let",
+                                              (hdr + "(def (g (a W)) ((y a)) -> i64 (let (((xs (list a)) (list y))) (w xs))) 1"),
+                                              lk,
+                                              env
+                                            ))
+                                              ? (
+                                                al_truthy(xaeAssertErrMsg(
+                                                  "t21a-entail-step",
+                                                  (hdr + "(def (g (a W)) ((xs (list a))) -> i64 (->> xs w)) 1"),
+                                                  lk,
+                                                  env
+                                                ))
+                                                  ? (
+                                                    al_truthy(xaeAssertErrMsg(
+                                                      "t21a-entail-recv",
+                                                      (hdr + "(def (g (a S)) ((xs (list a))) -> i64 (w (car xs))) 1"),
+                                                      "Type error: type parameter a lacks required trait constraint w",
+                                                      env
+                                                    ))
+                                                      ? (
+                                                        al_truthy(xaeAssertErrMsg(
+                                                          "t21a-entail-nested",
+                                                          (hdr + "(def (g (a W)) ((xs (list (list a)))) -> i64 (w xs)) 1"),
+                                                          "Type error: type (list a) does not implement trait s",
+                                                          env
+                                                        ))
+                                                          ? (
+                                                            al_truthy(xaeAssertErrMsg(
+                                                              "t21a-entail-generic",
+                                                              (hdr + "(def (h (b S)) ((y b)) -> i64 (s y)) (def (g (a W)) ((x a)) -> i64 (h x)) 1"),
+                                                              lk,
+                                                              env
+                                                            ))
+                                                              ? (
+                                                                al_truthy(xaeAssertErrMsg(
+                                                                  "t21a-entail-impl",
+                                                                  (hdr + "(trait (V a) (v ((x a)) -> i64)) (impl (a) (V (list a)) (def v ((xs (list a))) -> i64 (w xs))) 1"),
+                                                                  lk,
+                                                                  env
+                                                                ))
+                                                                  ? (
+                                                                    al_truthy(xaeAssertErrMsg(
+                                                                      "t21a-entail-pack",
+                                                                      (hdr + "(def (g (a W)) ((xs (list a))) -> i64 (via (pack-dyn W xs))) 1"),
+                                                                      "Type error: constraint (w (list a)) is not entailed in g",
+                                                                      env
+                                                                    ))
+                                                                      ? (
+                                                                        al_truthy(xaeAssertErrMsg(
+                                                                          "t21a-entail-pack-impl",
+                                                                          (hdr + "(trait (V a) (v ((x a)) -> i64))\n                  (impl (a) (V (list a)) (def v ((xs (list a))) -> i64 (via (pack-dyn W xs)))) 1"),
+                                                                          "Type error: constraint (w (list a)) is not entailed in __xat_bimpl_v_list_v",
+                                                                          env
+                                                                        ))
+                                                                          ? (
+                                                                            al_truthy(xaeAssertErrMsg(
+                                                                              "t21a-open-call",
+                                                                              (hdr + "(def (f a) ((xs (list a))) -> i64 (w xs)) 1"),
+                                                                              "Type error: type a does not implement trait s",
+                                                                              env
+                                                                            ))
+                                                                              ? (
+                                                                                al_truthy(xaeAssertErrMsg(
+                                                                                  "t21a-opt-call",
+                                                                                  (hdr + "(let (((o (? str)) nil)) (w o))"),
+                                                                                  "Type error: type str does not implement trait w",
+                                                                                  env
+                                                                                ))
+                                                                                  ? xaeAssertErrMsg(
+                                                                                    "t21a-opt-pack",
+                                                                                    (hdr + "(let (((o (? str)) nil)) (via (pack-dyn W o)))"),
+                                                                                    "Type error: type (? str) does not implement trait w",
+                                                                                    env
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Part 9 program header: a `(? a)` impl that never reads its element, a generic newtype, and blanket impls over
+ * `pair` and a generic struct whose method dispatches on both fields.
+ */
+// local
+/** @returns {string} */
+function xaeT21aMxHdr() {
+  return "(newtype (Id a) i64) (struct (P2 a b) (l a) (r b))\n   (trait (W a) (w ((x a)) -> i64)) (impl (W i64) (def w ((x i64)) -> i64 7))\n   (impl ((a W)) (W (? a)) (def w ((x (? a))) -> i64 42))\n   (impl ((a W)) (W (Id a)) (def w ((x (Id a))) -> i64 (+ 300 (id-val x))))\n   (impl ((a W) (b W)) (W (pair a b)) (def w ((p (pair a b))) -> i64 555))\n   (impl ((a W) (b W)) (W (P2 a b)) (def w ((p (P2 a b))) -> i64 (+ (w (P2-l p)) (w (P2-r p)))))\n   (def via ((d (dyn W))) -> i64 (w d))\n   (def (fp (a W) (b W)) ((x (pair (Id a) b))) -> i64 (via (pack-dyn W x)))\n   (def (fq (a W) (b W) c) ((x (pair (Id a) b)) (y c)) -> i64 (via (pack-dyn W x)))\n   (def (fm (a W) (b W)) ((x (P2 (Id a) b))) -> i64 (via (pack-dyn W x)))\n   (def (fo (a W) (b W)) ((x (P2 (? a) b))) -> i64 (via (pack-dyn W x)))\n   (def (fx (a W) c) ((x (? a)) (y c)) -> i64 (+ (w x) (via (pack-dyn W x))))\n   (def (fi (a W) c) ((x (Id a)) (y c)) -> i64 (+ (w x) (via (pack-dyn W x))))\n   (def (fv (b W)) ((x (? b))) -> i64 (w x)) (def (fvp (b W)) ((x (? b))) -> i64 (via (pack-dyn W x)))\n   (def (fd (b W)) ((x (Id b))) -> i64 (w x)) (def (fdp (b W)) ((x (Id b))) -> i64 (via (pack-dyn W x)))\n   (def (fy (b W)) ((x (? b)) (y b)) -> i64 (w y)) ";
+}
+
+/**
+ * Part 9: a constrained generic's binding is matched argument by argument, so an argument of unknown type (a `vec`
+ * literal) leaves the others checked; an `any` argument binds `any`, so `(? any)`, `(Id any)` and `(pair (Id i64) any)`
+ * are rejected as compiled code rejects them; a `pack-dyn` at `(pair (Id a) b)` inside a template keeps the run-time
+ * element check of `b` while its erased element still dispatches at `(Id a)`; and a specialization at one erased and
+ * one plain type keeps the plain parameter's constraint.
+ */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT21aTraitsBind() {
+  const env = xaeMakeEnv();
+  const mx = xaeT21aMxHdr();
+  const ns = "Type error: type str does not implement trait w";
+  const na = "Type error: type any does not implement trait w";
+  return (
+    al_truthy(xaeAssertRun(
+      "t21a-bind-hold",
+      (mx + "(let (((p (pair (Id i64) i64)) (cons (make-id 1) 2)) ((q (P2 (Id i64) i64)) (make-p2 (make-id 1) 2))\n                       ((r (P2 (? i64) i64)) (make-p2 nil 2)) ((o (? i64)) 5) ((n (? i64)) nil) ((z any) 5))\n                   (list (fp p) (fp (cons (make-id 3) 4)) (fq p (vec 1 2)) (fm q) (fo r) (fx o (vec 1 2)) (fx n (vec 3))\n                         (fi (make-id 2) (vec 1)) (fy n z)))"),
+      [555n, 555n, 555n, 308n, 49n, 84n, 84n, 604n, 7n],
+      env
+    ))
+      ? (
+        al_truthy(xaeAssertErrMsg(
+          "t21a-part-opt-call",
+          (mx + "(def (g (a W) c) ((x (? a)) (y c)) -> i64 (w x)) (let (((o (? str)) nil)) (g o (vec 1 2)))"),
+          ns,
+          env
+        ))
+          ? (
+            al_truthy(xaeAssertErrMsg(
+              "t21a-part-opt-pack",
+              (mx + "(def (g (a W) c) ((x (? a)) (y c)) -> i64 (via (pack-dyn W x))) (let (((o (? str)) nil)) (g o (vec 1 2)))"),
+              ns,
+              env
+            ))
+              ? (
+                al_truthy(xaeAssertErrMsg(
+                  "t21a-part-id-call",
+                  (mx + "(def (g (a W) c) ((x (Id a)) (y c)) -> i64 (w x)) (let (((i (Id str)) (make-id 4))) (g i (vec 1 2)))"),
+                  ns,
+                  env
+                ))
+                  ? (
+                    al_truthy(xaeAssertErrMsg(
+                      "t21a-part-id-pack",
+                      (mx + "(let (((i (Id str)) (make-id 4))) (fi i (vec 1 2)))"),
+                      ns,
+                      env
+                    ))
+                      ? (
+                        al_truthy(xaeAssertErrMsg(
+                          "t21a-part-pair-str",
+                          (mx + "(let (((p (pair (Id i64) str)) (cons (make-id 1) \"s\"))) (fq p (vec 1 2)))"),
+                          ns,
+                          env
+                        ))
+                          ? (
+                            al_truthy(xaeAssertErrMsg("t21a-any-opt-val", (mx + "(let (((o (? any)) \"s\")) (fv o))"), na, env))
+                              ? (
+                                al_truthy(xaeAssertErrMsg("t21a-any-opt-nil", (mx + "(let (((o (? any)) nil)) (fv o))"), na, env))
+                                  ? (
+                                    al_truthy(xaeAssertErrMsg("t21a-any-opt-pack", (mx + "(let (((o (? any)) nil)) (fvp o))"), na, env))
+                                      ? (
+                                        al_truthy(xaeAssertErrMsg("t21a-any-id-call", (mx + "(let (((i (Id any)) (make-id 4))) (fd i))"), na, env))
+                                          ? (
+                                            al_truthy(xaeAssertErrMsg("t21a-any-id-pack", (mx + "(let (((i (Id any)) (make-id 4))) (fdp i))"), na, env))
+                                              ? (
+                                                al_truthy(xaeAssertErrMsg(
+                                                  "t21a-any-pair",
+                                                  (mx + "(let (((p (pair (Id i64) any)) (cons (make-id 1) \"s\"))) (fp p))"),
+                                                  na,
+                                                  env
+                                                ))
+                                                  ? (
+                                                    al_truthy(xaeAssertErrMsg("t21a-any-then-i64", (mx + "(let (((o (? any)) nil)) (fy o 5))"), na, env))
+                                                      ? (
+                                                        al_truthy(xaeAssertErrMsg(
+                                                          "t21a-mixed-pack-rt",
+                                                          (mx + "(fp (cons (make-id 1) \"s\"))"),
+                                                          (ns + " (required by type parameter b of impl w for pair)"),
+                                                          env
+                                                        ))
+                                                          ? (
+                                                            al_truthy(xaeAssertErrMsg(
+                                                              "t21a-mixed-struct-rt",
+                                                              (mx + "(fm (make-p2 (make-id 1) \"s\"))"),
+                                                              (ns + " (required by type parameter b of impl w for p2)"),
+                                                              env
+                                                            ))
+                                                              ? (
+                                                                al_truthy(xaeAssertRun(
+                                                                  "t21a-bind-capture",
+                                                                  "(trait (W a) (w ((x a)) -> i64)) (impl (W i64) (def w ((x i64)) -> i64 7))\n         (impl ((a W)) (W (? a)) (def w ((x (? a))) -> i64 (if (null x) 0 (let (((y a) x)) (+ 100 (w y))))))\n         (struct (P2 a b) (l a) (r b))\n         (impl ((a W) (b W)) (W (P2 a b)) (def w ((p (P2 a b))) -> i64 (+ (w (P2-l p)) (w (P2-r p)))))\n         (def via ((d (dyn W))) -> i64 (w d)) (def (co (a W) (b W)) ((x (P2 (? a) b))) -> i64 (via (pack-dyn W x)))\n         (let (((qn (P2 (? i64) i64)) (make-p2 nil 2)) ((q5 (P2 (? i64) i64)) (make-p2 5 2))) (list (co qn) (co q5)))",
+                                                                  [7n, 114n],
+                                                                  env
+                                                                ))
+                                                                  ? xaeAssertRun(
+                                                                    "t21a-bind-two-param",
+                                                                    "(newtype UserId i64) (newtype (Id a) i64) (trait (W a) (w ((x a)) -> i64))\n         (impl (W i64) (def w ((x i64)) -> i64 17)) (impl (W UserId) (def w ((x UserId)) -> i64 100))\n         (impl ((a W)) (W (Id a)) (def w ((x (Id a))) -> i64 (+ 900 (w (make-userid 0)))))\n         (impl ((a W)) (W (? a)) (def w ((x (? a))) -> i64 (if (null x) 0 (let (((y a) x)) (+ 1000 (w y))))))\n         (def (f (a W) (b W)) ((x a) (y b)) -> i64 (+ (w x) (w y))) (def (g (a W) c) ((x a) (z c)) -> i64 (w x))\n         (let (((u UserId) (make-userid 1)) ((iu (Id UserId)) (make-id 2)) ((ou (? UserId)) (make-userid 3)) ((z any) 5))\n           (list (f u 5) (f iu 5) (f ou 5) (f 5 u) (f ou iu) (g u z)))",
+                                                                    [117n, 1017n, 1117n, 117n, 2100n, 100n],
+                                                                    env
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Part 10: a type parameter keeps the first type that reaches it, and a later argument type consistent with it when
+ * either mentions `any` (`any` and `(? any)` matching anything) keeps the binding complete, as compiled code infers
+ * it: `(fc u y 2)` with `y : any`, the other orders and `(? c)` over `c := any` specialize at `UserId` (100), and one
+ * argument over the same parameter twice, such as `(P2 (? any) i64)` at `(P2 (? a) a)`, keeps `a` bound to `any`,
+ * which implements no trait.
+ */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT21aTraitsAnyb() {
+  const env = xaeMakeEnv();
+  const mx = xaeT21aMxHdr();
+  const na = "Type error: type any does not implement trait w";
+  return (
+    al_truthy(xaeAssertRun(
+      "t21a-anyb-hold",
+      "(newtype UserId i64) (struct (P2 a b) (l a) (r b)) (trait (W a) (w ((x a)) -> i64))\n         (impl (W i64) (def w ((x i64)) -> i64 7)) (impl (W UserId) (def w ((x UserId)) -> i64 100))\n         (def (fc (a W) c) ((x a) (y c) (z c)) -> i64 (w x)) (def (fp (a W) c) ((x a) (y (P2 c c))) -> i64 (w x))\n         (def (fq (a W) c) ((x a) (y c) (z (? c))) -> i64 (w x)) (def (fo (a W) c) ((x a) (y (P2 c (? c)))) -> i64 (w x))\n         (let (((u UserId) (make-userid 1)) ((y any) 1) ((pa (P2 any i64)) (make-p2 1 2)) ((oa (? any)) nil)\n               ((oi (? i64)) nil) ((pb (P2 i64 any)) (make-p2 1 2)) ((ps (P2 (? any) i64)) (make-p2 nil 2)))\n           (list (fc u y 2) (fp u pa) (fc u 1 y) (fp u pb) (fc u oa oi) (fc u oi oa) (fc u oa 2) (fc u 2 oa) (fp u ps)\n                 (fq u y 6) (fo u pa)))",
+      [100n, 100n, 100n, 100n, 100n, 100n, 100n, 100n, 100n, 100n, 100n],
+      env
+    ))
+      ? (
+        al_truthy(xaeAssertRun(
+          "t21a-anyb-opt-hold",
+          (mx + "(def (ga (a W)) ((x a) (y a)) -> i64 (w y)) (def (gp (a W)) ((x (P2 a a))) -> i64 (w (P2-l x)))\n                 (def (gr (a W)) ((x (P2 a (? a)))) -> i64 (w (P2-r x)))\n                 (let (((oi (? i64)) nil) ((oa (? any)) nil) ((q (P2 (Id i64) (Id any))) (make-p2 (make-id 1) (make-id 2)))\n                       ((r (P2 i64 (? any))) (make-p2 5 nil)))\n                   (list (ga oi oa) (gp q) (gr r)))"),
+          [42n, 301n, 42n],
+          env
+        ))
+          ? (
+            al_truthy(xaeAssertErrMsg(
+              "t21a-anyb-opt-call",
+              (mx + "(def (g (a W)) ((x (P2 (? a) a))) -> i64 (w (P2-l x))) (let (((p (P2 (? any) i64)) (make-p2 nil 5))) (g p))"),
+              na,
+              env
+            ))
+              ? (
+                al_truthy(xaeAssertErrMsg(
+                  "t21a-anyb-opt-pack",
+                  (mx + "(def (g (a W)) ((x (P2 (? a) a))) -> i64 (via (pack-dyn W x)))\n                 (let (((p (P2 (? any) i64)) (make-p2 nil 5))) (g p))"),
+                  na,
+                  env
+                ))
+                  ? (
+                    al_truthy(xaeAssertErrMsg(
+                      "t21a-anyb-id-pack",
+                      (mx + "(def (g (a W)) ((x (P2 (Id a) a))) -> i64 (via (pack-dyn W x)))\n                 (let (((p (P2 (Id any) i64)) (make-p2 (make-id 1) 5))) (g p))"),
+                      na,
+                      env
+                    ))
+                      ? (
+                        al_truthy(xaeAssertErrMsg(
+                          "t21a-anyb-pair-pack",
+                          (mx + "(def (g (a W)) ((x (pair (? a) a))) -> i64 (via (pack-dyn W x))) (let (((p (pair (? any) i64)) (cons nil 5))) (g p))"),
+                          na,
+                          env
+                        ))
+                          ? (
+                            al_truthy(xaeAssertErrMsg(
+                              "t21a-anyb-any-opt",
+                              (mx + "(def (g (a W)) ((x (P2 a (? a)))) -> i64 (w (P2-r x))) (let (((p (P2 any (? i64))) (make-p2 5 nil))) (g p))"),
+                              na,
+                              env
+                            ))
+                              ? xaeAssertErrMsg(
+                                "t21a-anyb-id-any",
+                                (mx + "(def (g (a W)) ((x (P2 a a))) -> i64 (w (P2-l x)))\n                 (let (((p (P2 (Id any) (Id i64))) (make-p2 (make-id 1) (make-id 2)))) (g p))"),
+                                "Type error: type (id any) does not implement trait w",
+                                env
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /** Suite 23: Wave-T21 Pillar A compiler-native nominal newtypes. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeTestT21a() {
@@ -886,7 +1368,19 @@ function xaeTestT21a() {
                 al_truthy(xaeTestT21aTraits())
                   ? (
                     al_truthy(xaeTestT21aTraitsPar())
-                      ? (al_truthy(xaeTestT21aTraitsCs()) ? xaeTestT21aTraitsClosed() : null)
+                      ? (
+                        al_truthy(xaeTestT21aTraitsCs())
+                          ? (
+                            al_truthy(xaeTestT21aTraitsClosed())
+                              ? (
+                                al_truthy(xaeTestT21aTraitsEntail())
+                                  ? (al_truthy(xaeTestT21aTraitsBind()) ? xaeTestT21aTraitsAnyb() : null)
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
                       : null
                   )
                   : null

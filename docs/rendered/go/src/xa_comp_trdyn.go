@@ -1347,13 +1347,23 @@ func xaTrdynThunkPs(tys any, i any, acc any) any {
 
 // Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
 // the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
-// receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
+// receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
+// nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. `dth:<name>` records the
+// canonical key (`xa-tr-ty-key`) of the receiver the thunk was built for: two receivers whose components meet (a `_`
+// join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
+// receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
+// `(name . state)`.
 func xaTrdynThunk(ent any, c any, dt any, nm any, binds any, ctx any, st any) any {
 	comp := xaTrmpTupleComp([]any{c}, nil)
+	_c := func() any { if (comp == nil) { return func() any { panic(alCat("Type error: type ", alCat(xaTrTyShow(xaTrdynUnmark(c)), alCat(" cannot instantiate trait ", xaTrTraitDisp(alHead(ent), ctx))))) }() }; return true }()
 	name := xaTrdynThunkName(nm, alHead(ent), comp, nth(0, alTail(ent)))
 	key := alCat("dth:", name)
-	if alTruthy(xaSbHasP(key, nth(0, st))) {
+	okey := xaTrTyKey(c)
+	prev := xaAvlGet(key, nth(0, st))
+	if ((!(prev == nil)) && alEqual(alTail(prev), okey)) {
 		return alCons(name, st)
+	} else if (!(prev == nil)) {
+		panic(alCat("Impl error: pack-dyn receivers ", alCat(alTail(prev), alCat(" and ", alCat(okey, alCat(" both generate ", alCat(name, "; rename one so the generated names stay distinct")))))))
 	} else {
 		trec := xaTrmpTrec(alHead(ent), ctx)
 		sigma := xaTrefMkSigma(xaTrefTrecEps(trec), xaTrefInstEffs(alHead(ent), []any{c}, ctx, 0), nil)
@@ -1377,7 +1387,7 @@ func xaTrdynThunk(ent any, c any, dt any, nm any, binds any, ctx any, st any) an
 			xaAvlPut(
 				" ?dynths",
 				alCons(nth(0, r), func() any { if (old == nil) { return nil }; return alTail(old) }()),
-				xaAvlPut(key, true, s0),
+				xaAvlPut(key, okey, s0),
 			),
 			nth(1, nth(1, r)),
 			nth(2, nth(1, r)),

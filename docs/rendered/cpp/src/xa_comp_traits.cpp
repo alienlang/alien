@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 258 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 259 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -400,6 +400,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 [[nodiscard]] AlVal xa_tr_unstruct_list(auto xs, auto tvs, auto acc);
 [[nodiscard]] AlVal xa_tr_ty_comp_1(auto ty);
 [[nodiscard]] AlVal xa_tr_ty_comp_args(auto xs, auto acc);
+[[nodiscard]] AlVal xa_tr_ty_arg_comp(auto x);
 [[nodiscard]] AlVal xa_tr_ty_comp_join(auto acc, auto c);
 [[nodiscard]] AlVal xa_tr_exp_seeded(auto ks, auto ctx);
 [[nodiscard]] AlVal xa_tr_exp_recs(auto recs, auto tp, auto ctx, auto acc);
@@ -801,12 +802,15 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 /// z-encoded name may not, so two types of different nesting could in principle share a component;
 /// `xa-tr-chk-impl-name-uniq` and `xa-tr-enqueue` compare the canonical owner key and reject that fail-closed,
 /// which keeps one generated helper from silently answering two targets. Records mangle in canonical field order,
-/// and the empty closed record `(record)` reads `record`. nil for a non-type shape.
+/// and the empty closed record `(record)` reads `record`. An argument no component spells gets one anyway
+/// (`xa-tr-ty-arg-comp`), so `(list (fn (i64) i64))` reads `list_fn_z28i64z29_i64`. Every `(struct X)` reference is
+/// read as `X` first, as `xa-tr-ty-key` reads it, so an alias-expanded `(fn ((struct Pt) i64) i64)` and the written
+/// `(fn (Pt i64) i64)` share one component. nil for a non-type shape.
 [[nodiscard]] AlVal xa_tr_ty_comp(auto ty) {
-  return xa_tr_ty_comp_1(xa_tr_rec_canon(ty));
+  return xa_tr_ty_comp_1(xa_tr_unstruct(xa_tr_rec_canon(ty), nullptr));
 }
 
-/// Worker of `xa-tr-ty-comp` over an already canonical type expression.
+/// Worker of `xa-tr-ty-comp` over an already canonical type expression with no `(struct X)` reference.
 [[nodiscard]] AlVal xa_tr_ty_comp_1(auto ty) {
   const auto nm = xa_tr_tyname(ty);
   if (!al_is_null(nm)) {
@@ -824,18 +828,35 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Appends one `_<component>` per type argument of a constructor application, nil when any argument has none.
+/// Appends one `_<component>` per type argument of a constructor application (`xa-tr-ty-arg-comp`).
 [[nodiscard]] AlVal xa_tr_ty_comp_args(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return acc;
   } else if (al_is_null(al_is_pair(xs)) || al_is_null(acc)) {
     return nullptr;
   } else {
-    return xa_tr_ty_comp_args(al_tail(xs), xa_tr_ty_comp_join(acc, xa_tr_ty_comp_1(al_head(xs))));
+    return xa_tr_ty_comp_args(al_tail(xs), xa_tr_ty_comp_join(acc, xa_tr_ty_arg_comp(al_head(xs))));
   }
 }
 
-/// Joins one more mangled component onto a constructor's, propagating the nil of an unmangleable argument.
+/// Component of one constructor argument: its own (`xa-tr-ty-comp-1`), else the z-encoding of its printed form (`()`
+/// for nil) for a shape no component spells, such as a `fn` type's parameter list `(i64)`, `()` or
+/// `((list i64) str)`, a pure `()` effect set or a literal vector length. Printing is injective under the One Reader
+/// rule and the encoding holds no `_`, so no two such arguments share a component; a printed form can still meet a type
+/// name (`(i64)` and a struct named `|(i64)|`) or a `_` join, which the owner-key checks above and in
+/// `xa-trdyn-thunk` reject.
+[[nodiscard]] AlVal xa_tr_ty_arg_comp(auto x) {
+  const auto c = xa_tr_ty_comp_1(x);
+  if (!al_is_null(c)) {
+    return c;
+  } else if (al_is_null(x)) {
+    return xa_tr_zenc("()");
+  } else {
+    return xa_tr_zenc(al_format_sexp(x));
+  }
+}
+
+/// Joins one more mangled component onto a constructor's; a nil component (none since `xa-tr-ty-arg-comp`) propagates.
 [[nodiscard]] AlVal xa_tr_ty_comp_join(auto acc, auto c) {
   if (al_is_null(c)) {
     return nullptr;

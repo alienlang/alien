@@ -1195,15 +1195,27 @@ xa_trdyn_thunk_ps(Tys, I, Acc) ->
 
 %% Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
 %% the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
-%% receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
+%% receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
+%% nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. `dth:<name>` records the
+%% canonical key (`xa-tr-ty-key`) of the receiver the thunk was built for: two receivers whose components meet (a `_`
+%% join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
+%% receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
+%% `(name . state)`.
 xa_trdyn_thunk(Ent, C, Dt, Nm, Binds, Ctx, St) ->
     Comp = xa_trmp_tuple_comp([C], nil),
+    _C = case (Comp =:= nil orelse Comp =:= []) of
+        true -> error(("Type error: type " ++ (xa_tr_ty_show(xa_trdyn_unmark(C)) ++ (" cannot instantiate trait " ++ xa_tr_trait_disp(al_car(Ent), Ctx)))));
+        false -> true
+    end,
     Name = xa_trdyn_thunk_name(Nm, al_car(Ent), Comp, al_nth(0, al_cdr(Ent))),
     Key = ("dth:" ++ Name),
-    case al_truthy(xa_sb_has_p(Key, al_nth(0, St))) of
+    Okey = xa_tr_ty_key(C),
+    Prev = xa_avl_get(Key, al_nth(0, St)),
+    case ((not (Prev =:= nil orelse Prev =:= [])) andalso (al_cdr(Prev) =:= Okey)) of
         true -> al_cons(Name, St);
-        false ->
-            Trec = xa_trmp_trec(al_car(Ent), Ctx),
+        false -> case (not (Prev =:= nil orelse Prev =:= [])) of
+            true -> error(("Impl error: pack-dyn receivers " ++ (al_cdr(Prev) ++ (" and " ++ (Okey ++ (" both generate " ++ (Name ++ "; rename one so the generated names stay distinct")))))));
+            false -> Trec = xa_trmp_trec(al_car(Ent), Ctx),
             Sigma = xa_tref_mk_sigma(xa_tref_trec_eps(Trec), xa_tref_inst_effs(al_car(Ent), [C], Ctx, 0), nil),
             Fty = xa_trdyn_method_fty(Ent, Dt, Binds, Ctx, Sigma),
             Ps = xa_trdyn_thunk_ps(al_cdr(al_nth(1, Fty)), 1, nil),
@@ -1231,11 +1243,12 @@ xa_trdyn_thunk(Ent, C, Dt, Nm, Binds, Ctx, St) ->
             true -> nil;
             false -> al_cdr(Old)
         end),
-        xa_avl_put(Key, true, S0)
+        xa_avl_put(Key, Okey, S0)
     ),
     al_nth(1, al_nth(1, R)),
     al_nth(2, al_nth(1, R))
 ]]
+        end
     end.
 
 %% Thunks of every slot-order method, returning `(names . state)`.
