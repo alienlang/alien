@@ -1002,7 +1002,7 @@ def xa_air_wproof_h_info(fn):
 def xa_air_wproof_h_eval(fi, op):
     return xa_air_lin_eval_stk([[1, op, 0]], 0, None, 0, fi[3], fi[2], fi[1], fi[4])
 
-# True for a runtime routine that writes no heap memory a length relation could depend on.
+# True for a runtime routine that writes no heap memory a witness depends on (the ACR poll `rt_acr_poll` only yields).
 def xa_air_wproof_safe_rt_p(cn):
     return (
         True
@@ -1050,7 +1050,10 @@ def xa_air_wproof_safe_rt_p(cn):
                                                                         al_equal(cn, "rt_b_vec_ref") or
                                                                         (
                                                                             al_equal(cn, "rt_b_f64_add") or
-                                                                            (al_equal(cn, "rt_b_f64_sub") or (al_equal(cn, "rt_b_f64_mul") or al_equal(cn, "rt_b_f64_div")))
+                                                                            (
+                                                                                al_equal(cn, "rt_b_f64_sub") or
+                                                                                (al_equal(cn, "rt_b_f64_mul") or (al_equal(cn, "rt_b_f64_div") or al_equal(cn, "rt_acr_poll")))
+                                                                            )
                                                                         )
                                                                     )
                                                                 )
@@ -2221,13 +2224,13 @@ def xa_air_wproof_vec_with_loop(v, k, i, x, acc):
     else:
         return xa_air_wproof_vec_with_loop(v, al_wrap((k - 1)), i, x, cons((x if al_num_eq(k, i) else al_vec_ref(v, k)), acc))
 
-# True when a call or tailcall of `fn` names a twin or a function the table gave a twin (`tbl`).
-def xa_air_wproof_refs_cert_p(fn, tbl):
+# True when a call or tailcall of `fn` names a twin of `tbl` or, with `bases`, a function the table gave a twin.
+def xa_air_wproof_refs_cert_p(fn, tbl, bases):
     blocks = xa_air_fn_blocks(fn)
-    return xa_air_wproof_refs_blks(blocks, 0, al_len(blocks), tbl)
+    return xa_air_wproof_refs_blks(blocks, 0, al_len(blocks), tbl, bases)
 
 # Scan of blocks `b..nb-1` for `xa-air-wproof-refs-cert-p`.
-def xa_air_wproof_refs_blks(blocks, b, nb, tbl):
+def xa_air_wproof_refs_blks(blocks, b, nb, tbl, bases):
     if (b >= nb):
         return None
     else:
@@ -2236,43 +2239,43 @@ def xa_air_wproof_refs_blks(blocks, b, nb, tbl):
         insts = xa_air_blk_insts(blk)
         return al_or(
             (
-                xa_air_wproof_cert_callee_p(xa_air_v_callee_name(xa_air_term_args(term)), tbl)
+                xa_air_wproof_cert_callee_p(xa_air_v_callee_name(xa_air_term_args(term)), tbl, bases)
                 if (not (term is None))
                 else None
             ),
             lambda: al_or(
-                xa_air_wproof_refs_insts(insts, 0, al_len(insts), tbl),
-                lambda: xa_air_wproof_refs_blks(blocks, al_wrap((b + 1)), nb, tbl)
+                xa_air_wproof_refs_insts(insts, 0, al_len(insts), tbl, bases),
+                lambda: xa_air_wproof_refs_blks(blocks, al_wrap((b + 1)), nb, tbl, bases)
             )
         )
 
 # Scan of instructions `i..n-1` for `xa-air-wproof-refs-cert-p`.
-def xa_air_wproof_refs_insts(insts, i, n, tbl):
+def xa_air_wproof_refs_insts(insts, i, n, tbl, bases):
     if (i >= n):
         return None
     elif al_truthy((
         lambda ins:
             (
-                xa_air_wproof_cert_callee_p(xa_air_v_callee_name(xa_air_inst_args(ins)), tbl)
+                xa_air_wproof_cert_callee_p(xa_air_v_callee_name(xa_air_inst_args(ins)), tbl, bases)
                 if al_truthy((lambda o: (al_equal(o, "call") or al_equal(o, "call.u")))(str(xa_air_inst_op(ins))))
                 else None
             )
     )(al_vec_ref(insts, i))):
         return True
     else:
-        return xa_air_wproof_refs_insts(insts, al_wrap((i + 1)), n, tbl)
+        return xa_air_wproof_refs_insts(insts, al_wrap((i + 1)), n, tbl, bases)
 
-# True when callee name `cn` is a twin, or has one in `tbl` (an empty `tbl` asks about twins only).
-def xa_air_wproof_cert_callee_p(cn, tbl):
+# True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
+# function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
+def xa_air_wproof_cert_callee_p(cn, tbl, bases):
+    e = (xa_sb_get_val(cn, tbl) if stringp(cn) else None)
     return (
-        al_or(
-            xa_air_wproof_worker_sym_p(cn),
-            lambda: (
-                lambda e:
-                    (al_bool((not (e is None))) and (stringp(e[4]) and al_eq(e[0], sym("base"))))
-            )(xa_sb_get_val(cn, tbl))
+        (
+            True
+            if al_eq(e[0], sym("twin"))
+            else ((al_eq(e[0], sym("base")) and stringp(e[4])) if al_truthy(bases) else None)
         )
-        if stringp(cn)
+        if (not (e is None))
         else None
     )
 
@@ -2288,11 +2291,11 @@ def xa_air_wproof_gate(fn, data_map):
     else:
         nm = xa_air_fn_name(fn)
         e = xa_sb_get_val(nm, tbl)
-        if (((e is None) and al_truthy(xa_air_wproof_refs_cert_p(fn, tbl))) or
+        if (((e is None) and al_truthy(xa_air_wproof_refs_cert_p(fn, tbl, True))) or
             ((not (e is None)) and stringp(e[1]) and (not al_equal(e[1], xa_air_print_fn(fn)))) or
             ((not (e is None)) and
                 al_eq(e[0], sym("seen")) and
-                al_truthy(xa_air_wproof_refs_cert_p(fn, {})))):
+                al_truthy(xa_air_wproof_refs_cert_p(fn, tbl, None)))):
             raise RuntimeError(("wproof: " + (nm + " changed after certification")))
         elif (e is None):
             return xa_air_wproof_reshape(fn, None)
@@ -4111,10 +4114,10 @@ def xa_air_wproof_atoms_union(acc, as_):
     else:
         return xa_air_wproof_atoms_union(xa_append_fast(acc, [head(as_)]), tail(as_))
 
-# Atoms the branch condition `c-op` establishes on root `r` when true (AIR-H and AIR-L guard patterns): `h.is (kind
-# vec|raw-f64-struct)`, the tag test `l.and (l.val.bits X) 7 = 5`, the header subtag and size tests, the vector count
-# (`h.vec.len`, or the scaled count word on AIR-L) and a slot word compared with a struct symbol; nil otherwise.
-def xa_air_wproof_cond_atoms(fi, c_op, r):
+# Atoms of branch condition `c-op` on root `r` when true (AIR-H and AIR-L guards: `h.is` kinds, the tag, header subtag
+# and size tests, the vector count, a slot word against a struct symbol); nil otherwise. `h.is (kind vec)` also admits
+# raw structs (subtags 120, 152), so as a witness (`wit`) it gives only `tag5`; to fold or as a need it adds `sub:104`.
+def xa_air_wproof_cond_atoms(fi, c_op, r, wit):
     ins = xa_air_wproof_l_def(fi, c_op)
     o = ("" if (ins is None) else str(xa_air_inst_op(ins)))
     args = (None if (ins is None) else xa_air_inst_args(ins))
@@ -4129,7 +4132,10 @@ def xa_air_wproof_cond_atoms(fi, c_op, r):
         if (not al_equal(xa_air_h2l_vs_root(nth(1, args), fi[3]), r)):
             return None
         elif al_equal(k, "vec"):
-            return ["tag5", "sub:104"]
+            if al_truthy(wit):
+                return ["tag5"]
+            else:
+                return ["tag5", "sub:104"]
         elif al_equal(k, "raw-f64-struct"):
             return ["tag5", "sub:120"]
         else:
@@ -4248,7 +4254,7 @@ def xa_air_wproof_guard_atoms(fi, lvl, r, c, b, i, steps, acc):
             if ((not (term is None)) and al_equal(str(xa_air_term_op(term)), "br"))
             else None
         )
-        as_ = (xa_air_wproof_cond_atoms(fi, nth(0, targs), r) if al_eq(tr, True) else None)
+        as_ = (xa_air_wproof_cond_atoms(fi, nth(0, targs), r, True) if al_eq(tr, True) else None)
         ok = (xa_air_wproof_ops_kf_p(fi, lvl, [nth(0, targs)], b, i) if pairp(as_) else None)
         d = fi[7].get(c)
         return xa_air_wproof_guard_atoms(fi, lvl, r, (-1 if (al_num_eq(c, 0) or (d is None) or al_num_eq(d, c)) else d), b, i, al_wrap((steps - 1)), (xa_air_wproof_atoms_union(acc, as_) if al_truthy(ok) else acc))
@@ -4376,7 +4382,7 @@ def xa_air_wproof_tested_atoms(fi, r, c, nb, acc):
         term = xa_air_blk_term(al_vec_ref(fi[1], c))
         targs = (None if (term is None) else xa_air_term_args(term))
         as_ = (
-            xa_air_wproof_cond_atoms(fi, nth(0, targs), r)
+            xa_air_wproof_cond_atoms(fi, nth(0, targs), r, None)
             if ((not (term is None)) and al_equal(str(xa_air_term_op(term)), "br"))
             else None
         )
@@ -4521,7 +4527,7 @@ def xa_air_wproof_fold_p(fi, ps, efs, c_op):
                 lambda as_:
                     (xa_air_wproof_atoms_sub_p(as_, tail(tail(tail(head(efs))))) if pairp(as_) else None)
             )((
-                    xa_air_wproof_cond_atoms(fi, c_op, xa_air_v_param_name(nth(j, ps)))
+                    xa_air_wproof_cond_atoms(fi, c_op, xa_air_v_param_name(nth(j, ps)), None)
                     if (j < xa_list_len(ps))
                     else None
                 ))
