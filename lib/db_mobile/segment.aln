@@ -29,7 +29,13 @@
     adms-encode adms-header-decode adms-decode)
 
   (import result :as res)
-  (import db.types :as dbt)
+
+  ;; Unsigned 60-bit fixnum upper bound (2^60 - 1 = 1152921504606846975).
+  (def- U60-MAX () -> i64 1152921504606846975)
+
+  ;; True iff n lies in the unsigned 60-bit domain [0, 2^60 - 1] without importing db.types.
+  (def- u60-valid-p ((n i64)) -> bool
+    (and (fx>= n 0) (fx<= n (U60-MAX))))
 
   ;; Manifest format version and fixed sizes.
   (def ADMN-VERSION () -> i64 1)
@@ -222,9 +228,22 @@
         (t (let ((d (find-dash name 4 (fx- n 5))))
              (and (fx> d 4) (canon-u60-p name 4 d nil) (canon-u60-p name (fx+ d 1) (fx- n 5) t)))))))
 
-  ;; True iff name is the exact S1 log filename `log-<seq>.adml` (<= 30 bytes, seq >= 1).
+  ;; Parse a canonical ASCII decimal u60 integer in s[i..end) (caller verified canon-u60-p).
+  (def- parse-u60-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (parse-u60-loop s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (at s i) 48)))))
+
+  ;; True iff name is the exact S1 log filename `log-<seq>.adml` (<= 30 bytes, seq >= 1), zero-alloc and L1-safe.
   (def log-filename-valid-p ((seq i64) (name str)) -> bool
-    (and (fx>= seq 1) (fx<= (len name) 30) (equal name (cat "log-" (str seq) ".adml"))))
+    (let ((n (len name)))
+      (and (fx>= seq 1)
+           (fx>= n 10)
+           (fx<= n 30)
+           (string-eq-at name 0 "log-")
+           (string-eq-at name (fx- n 5) ".adml")
+           (canon-u60-p name 4 (fx- n 5) nil)
+           (fx= (parse-u60-loop name 4 (fx- n 5) 0) seq))))
 
   ;; True iff kind requires a non-zero owner-struct-id and def-version (search, search-del, vector).
   (def- seg-owned-kind-p ((kind i64)) -> bool
@@ -285,9 +304,9 @@
           ((i64-mem-p id seen) (SegDupEntry))
           (t (check-structs (cdr xs) (cons id seen)))))))
 
-  ;; Validate segment entries (valid kind/filename/length <= ADMS max/crc/cut/owner, unique filenames, genesis.adms
-  ;; present; cross-referencing owned search/vector entries against structs is performed in recover.aln).
-  (def- check-segs ((xs (list SegEntry)) (seen (list str)) (has-gen bool)) -> (? SegErr)
+  ;; Validate segment entries (valid kind/filename/length <= ADMS max/crc/cut <= manifest-cut/owner, unique filenames,
+  ;; genesis.adms present; cross-referencing owned search/vector entries against structs is performed in recover.aln).
+  (def- check-segs ((xs (list SegEntry)) (manifest-cut i64) (seen (list str)) (has-gen bool)) -> (? SegErr)
     (if (null xs)
       (if has-gen nil (SegNoGenesis))
       (let* ((e (car xs))
@@ -304,15 +323,15 @@
           ((not (seg-filename-valid-p k nm)) (SegBadSeg))
           ((or (fx< ln (ADMS-MIN-BYTES)) (fx> ln max-seg-len)) (SegBadSeg))
           ((or (fx< crc 0) (fx> crc 4294967295)) (SegBadSeg))
-          ((not (dbt/db-u60-valid-p cut)) (SegBadSeg))
+          ((or (not (u60-valid-p cut)) (fx> cut manifest-cut)) (SegBadSeg))
           ((and owned (or (fx< oid 1) (fx> oid 4294967295) (fx< dv 1) (fx> dv 4294967295))) (SegBadSeg))
           ((and (not owned) (or (not (fx= oid 0)) (not (fx= dv 0)))) (SegBadSeg))
           ((str-mem-p nm seen) (SegDupEntry))
-          (t (check-segs (cdr xs) (cons nm seen) (or has-gen (fx= k (SEG-KIND-GENESIS)))))))))
+          (t (check-segs (cdr xs) manifest-cut (cons nm seen) (or has-gen (fx= k (SEG-KIND-GENESIS)))))))))
 
-  ;; Validate log entries (strictly ascending seq >= 1, valid name & 8-byte salt, valid LSNs, and active-seq MUST
-  ;; equal the last highest-seq log entry which must be open with replay-end-lsn == 0, sections 6.6-6.8).
-  (def- check-logs ((xs (list LogEntry)) (active-seq i64) (prev-seq i64)) -> (? SegErr)
+  ;; Validate log entries (strictly ascending seq >= 1, non-decreasing first-lsn, any recorded replay-end-lsn equal to
+  ;; successor's first-lsn - 1, valid name & 8-byte salt, and active-seq equal to the last open entry, sections 6.6-6.8).
+  (def- check-logs ((xs (list LogEntry)) (active-seq i64) (prev-seq i64) (prev-fl i64) (prev-re i64)) -> (? SegErr)
     (if (null xs)
       (SegActiveLogMissing)
       (let* ((e (car xs))
@@ -323,17 +342,20 @@
              (re (logentry-replay-end-lsn e))
              (last? (null (cdr xs))))
         (cond
-          ((or (fx< sq 1) (not (dbt/db-u60-valid-p sq))) (SegBadLog))
+          ((or (fx< sq 1) (not (u60-valid-p sq))) (SegBadLog))
           ((fx<= sq prev-seq) (SegDupEntry))
           ((not (log-filename-valid-p sq nm)) (SegBadLog))
           ((not (fx= (len salt) 8)) (SegBadLog))
-          ((or (fx< fl 1) (not (dbt/db-u60-valid-p fl))) (SegBadLog))
-          ((or (fx< re 0) (not (dbt/db-u60-valid-p re)) (and (fx> re 0) (fx< re (fx- fl 1)))) (SegBadLog))
+          ((or (fx< fl 1) (not (u60-valid-p fl))) (SegBadLog))
+          ((and (fx> prev-seq 0)
+                (or (fx< fl prev-fl) (and (fx> prev-re 0) (not (fx= prev-re (fx- fl 1))))))
+           (SegBadLog))
+          ((or (fx< re 0) (not (u60-valid-p re)) (and (fx> re 0) (fx< re (fx- fl 1)))) (SegBadLog))
           ((and last? (not (fx= sq active-seq))) (SegActiveLogMissing))
           ((and last? (not (fx= re 0))) (SegBadLog))
           ((and (not last?) (fx= sq active-seq)) (SegActiveLogMissing))
           (last? nil)
-          (t (check-logs (cdr xs) active-seq sq))))))
+          (t (check-logs (cdr xs) active-seq sq fl re))))))
 
   ;; Validate a complete Manifest before encoding or after decoding.
   (def- validate-manifest ((m Manifest)) -> (? SegErr)
@@ -350,20 +372,26 @@
           (ng (len (manifest-segs m)))
           (nl (len (manifest-logs m))))
       (cond
-        ((or (fx< gen 1) (not (dbt/db-u60-valid-p gen))) (SegBadHeader))
+        ((or (fx< gen 1) (not (u60-valid-p gen))) (SegBadHeader))
         ((not (durability-valid-p mode cls)) (SegBadDurability))
-        ((or (fx< bud 1) (not (dbt/db-u60-valid-p bud))) (SegBadHeader))
+        ((or (fx< bud 1) (not (u60-valid-p bud))) (SegBadHeader))
         ((not (fx= (len fp) 32)) (SegBadHeader))
         ((or (fx< sv 1) (fx> sv 4294967295)) (SegBadHeader))
-        ((or (not (dbt/db-u60-valid-p cut)) (not (dbt/db-u60-valid-p fr)) (fx< fr cut)) (SegBadHeader))
-        ((or (fx< aseq 1) (not (dbt/db-u60-valid-p aseq))) (SegBadHeader))
+        ((or (not (u60-valid-p cut)) (not (u60-valid-p fr)) (fx< fr cut)) (SegBadHeader))
+        ((or (fx< aseq 1) (not (u60-valid-p aseq))) (SegBadHeader))
         ((or (fx> ns (ADMN-MAX-STRUCTS)) (fx> ng (ADMN-MAX-SEGS)) (fx< nl 1) (fx> nl (ADMN-MAX-LOGS)))
          (SegBadCounts))
         (t (let ((e1 (check-structs (manifest-structs m) nil)))
              (if (not (null e1))
                e1
-               (let ((e2 (check-segs (manifest-segs m) nil nil)))
-                 (if (not (null e2)) e2 (check-logs (manifest-logs m) aseq 0)))))))))
+               (let ((e2 (check-segs (manifest-segs m) cut nil nil)))
+                 (if (not (null e2))
+                   e2
+                   (let ((e3 (check-logs (manifest-logs m) aseq 0 0 0)))
+                     (cond
+                       ((not (null e3)) e3)
+                       ((fx> (fx- (logentry-first-lsn (car (manifest-logs m))) 1) cut) (SegBadLog))
+                       (t nil)))))))))))
 
   ;; Push local structure entries into sb (12 bytes each).
   (def- push-structs! ((sb !strbuf) (xs (list StructEntry))) -> !strbuf
@@ -509,7 +537,8 @@
            ((or (not (fx= r1 0)) (not (fx= r2 0))) (res/Err (SegBadPadding)))
            ((or (fx> ns (ADMN-MAX-STRUCTS)) (fx> ng (ADMN-MAX-SEGS)) (fx< nl 1) (fx> nl (ADMN-MAX-LOGS)))
             (res/Err (SegBadCounts)))
-           ((or (fx< (slotheader-heap-budget hdr) 1) (fx< cut 0) (fx< fr 0) (fx< aseq 1)) (res/Err (SegBadHeader)))
+           ((or (fx< (slotheader-heap-budget hdr) 1) (fx< sv 1) (fx< cut 0) (fx< fr cut) (fx< aseq 1))
+            (res/Err (SegBadHeader)))
            (t (let* ((off-segs (fx+ (ADMN-HEADER-BYTES) (fx* ns (ADMN-STRUCT-BYTES))))
                      (off-logs (fx+ off-segs (fx* ng (ADMN-SEG-BYTES))))
                      (off-pad (fx+ off-logs (fx* nl (ADMN-LOG-BYTES)))))
@@ -573,7 +602,7 @@
         ((or (fx< sv 1) (fx> sv 4294967295)) (SegBadHeader))
         ((and owned (or (fx< oid 1) (fx> oid 4294967295) (fx< dv 1) (fx> dv 4294967295))) (SegBadHeader))
         ((and (not owned) (or (not (fx= oid 0)) (not (fx= dv 0)))) (SegBadHeader))
-        ((or (not (dbt/db-u60-valid-p cut)) (not (dbt/db-u60-valid-p cid))) (SegBadHeader))
+        ((or (not (u60-valid-p cut)) (not (u60-valid-p cid))) (SegBadHeader))
         ((and (fx= k (SEG-KIND-GENESIS)) (not (fx= cid 0))) (SegBadHeader))
         ((and (not (fx= k (SEG-KIND-GENESIS))) (fx< cid 1)) (SegBadHeader))
         ((fx< plen 0) (SegBadHeader))

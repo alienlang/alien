@@ -1356,18 +1356,57 @@
               (list (lp (cat "add.u32 %r12, %r3, " (str (fx* k (ln-pk-lanes))))) (lp (cat "setp.lt.u32 " (lr "p" (fx+ 10 k)) ", %r12, %r5"))
                     (lp (cat "mul.wide.u32 " (lr "rd" (fx+ 10 k)) ", %r12, 16"))))))
 
-  ;; Launch guard of the PTX LayerNorm: x / y hold rows * cols and w / b cols elements, 16-byte aligned pointers,
-  ;; 0 < cols with cols % 8 == 0 and cols / 8 <= G V (the kernel's lanes cover the whole row), rows * cols < 2^31,
-  ;; blockDim.x == 256 and gridDim.x * rows-per-CTA < 2^31 (the 32-bit row cursor never wraps).
+  ;; Widens one 16-bit register h (bf16 / f16) into f32 register f (%h7 holds 0 for bf16).
+  (def- ln-pk-widen1 ((dt sym) (h str) (f str)) -> str
+    (if (eq dt 'bf16) (lp (cat "mov.b32 " f ", {%h7, " h "}")) (lp (cat "cvt.f32.f16 " f ", " h))))
+
+  ;; Element-aligned (2-byte) 3-pass scalar fallback for PTX LayerNorm when any 16-bit slice base is not 16-byte
+  ;; aligned. Uses non-unrolled column loops so register count never exceeds the 128-bit fast path across V = 1..8.
+  (def- ln-pk-scalar ((dt sym)) -> (list str)
+    (append
+      (list "L_ln_scalar:" (lp "mov.b16 %h7, 0")
+            "L_ls_top:" (lp "setp.ge.u32 %p0, %r8, %r100") (lp "@%p0 bra L_end")
+            (lp "add.u32 %r20, %r8, %r11") (lp "add.u32 %r20, %r20, %r4") (lp "setp.lt.u32 %p1, %r20, %r100")
+            (lp "mul.wide.u32 %rd20, %r20, %r10") (lp "add.u64 %rd20, %rd20, %rd1")
+            (lp "mov.f32 %f30, 0f00000000") (lp "mov.u32 %r21, %r3")
+            "L_ls_p1:" "  .pragma \"nounroll\";" (lp "setp.ge.u32 %p0, %r21, %r101") (lp "@%p0 bra L_ls_p1e")
+            (lp "mul.wide.u32 %rd50, %r21, 2") (lp "add.u64 %rd51, %rd20, %rd50") (lp "mov.b16 %h0, 0")
+            (lp "@%p1 ld.global.nc.b16 %h0, [%rd51]") (ln-pk-widen1 dt "%h0" "%f20")
+            (lp "@%p1 add.f32 %f30, %f30, %f20") (lp (cat "add.u32 %r21, %r21, " (str (ln-pk-lanes)))) (lp "bra L_ls_p1")
+            "L_ls_p1e:")
+      (ln-pk-bfly "%f30")
+      (list (lp "mul.f32 %f32, %f30, %f102") (lp "mov.f32 %f34, 0f00000000") (lp "mov.u32 %r21, %r3")
+            "L_ls_p2:" "  .pragma \"nounroll\";" (lp "setp.ge.u32 %p0, %r21, %r101") (lp "@%p0 bra L_ls_p2e")
+            (lp "mul.wide.u32 %rd50, %r21, 2") (lp "add.u64 %rd51, %rd20, %rd50") (lp "mov.b16 %h0, 0")
+            (lp "@%p1 ld.global.nc.b16 %h0, [%rd51]") (ln-pk-widen1 dt "%h0" "%f20")
+            (lp "sub.f32 %f20, %f20, %f32") (lp "@%p1 fma.rn.f32 %f34, %f20, %f20, %f34")
+            (lp (cat "add.u32 %r21, %r21, " (str (ln-pk-lanes)))) (lp "bra L_ls_p2")
+            "L_ls_p2e:")
+      (ln-pk-bfly "%f34")
+      (list (lp "fma.rn.f32 %f34, %f34, %f102, %f100") (lp "rsqrt.approx.f32 %f36, %f34") (lp "mov.u32 %r21, %r3")
+            "L_ls_p3:" "  .pragma \"nounroll\";" (lp "setp.ge.u32 %p0, %r21, %r101") (lp "@%p0 bra L_ls_p3e")
+            (lp "mul.wide.u32 %rd50, %r21, 2") (lp "add.u64 %rd51, %rd20, %rd50") (lp "add.u64 %rd52, %rd2, %rd50")
+            (lp "mov.b16 %h0, 0") (lp "mov.b16 %h1, 0") (lp "mov.b16 %h2, 0")
+            (lp "@%p1 ld.global.nc.b16 %h0, [%rd51]") (lp "@%p1 ld.global.nc.b16 %h1, [%rd52]")
+            (lp "add.u64 %rd52, %rd3, %rd50") (lp "@%p1 ld.global.nc.b16 %h2, [%rd52]")
+            (ln-pk-widen1 dt "%h0" "%f20") (ln-pk-widen1 dt "%h1" "%f21") (ln-pk-widen1 dt "%h2" "%f22")
+            (lp "sub.f32 %f20, %f20, %f32") (lp "mul.f32 %f20, %f20, %f36") (lp "fma.rn.f32 %f20, %f20, %f21, %f22")
+            (lp (cat "cvt.rn." (str dt) ".f32 %h3, %f20")) (lp "add.u64 %rd50, %rd51, %rd5")
+            (lp "@%p1 st.global.b16 [%rd50], %h3") (lp (cat "add.u32 %r21, %r21, " (str (ln-pk-lanes)))) (lp "bra L_ls_p3")
+            "L_ls_p3e:" (lp "add.u32 %r8, %r8, %r9") (lp "bra L_ls_top"))))
+
+  ;; Launch guard of the PTX LayerNorm: x / y hold rows * cols and w / b cols elements, 2-byte aligned pointers
+  ;; (16-byte alignment sets %p29 for the scalar fallback), 0 < cols with cols % 8 == 0 and cols / 8 <= G V,
+  ;; rows * cols < 2^31, blockDim.x == 256 and gridDim.x * rows-per-CTA < 2^31 (32-bit row cursor never wraps).
   (def- ln-pk-guard ((v i64)) -> (list str)
     (append (list (lp "mul.wide.u32 %rd65, %r100, %r101") (lp "cvt.u64.u32 %rd66, %r101") (lp "mov.u32 %r198, %ntid.x")
                   (lp "mov.u32 %r197, %nctaid.x") (lp (cat "mul.wide.u32 %rd67, %r197, " (str (ln-pk-rows-per-cta)))))
-            (v8/pk-guard (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd66") (cons "%rd72" "%rd66") (cons "%rd73" "%rd65"))
-                         (list "%rd1" "%rd2" "%rd3" "%rd4")
-                         (list (v8/pk-chk-mul8 "%r101")
-                               (list (lp "shr.u32 %r199, %r101, 3") (lp (cat "setp.gt.u32 %p31, %r199, " (str (fx* v (ln-pk-lanes))))))
-                               (list (lp "setp.eq.u32 %p31, %r101, 0")) (list (lp "setp.gt.u64 %p31, %rd65, 2147483647"))
-                               (list (lp "setp.ne.u32 %p31, %r198, 256")) (list (lp "setp.gt.u64 %p31, %rd67, 2147483647"))))))
+            (v8/pk-guard-align16 (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd66") (cons "%rd72" "%rd66") (cons "%rd73" "%rd65"))
+                                 (list "%rd1" "%rd2" "%rd3" "%rd4")
+                                 (list (v8/pk-chk-mul8 "%r101")
+                                       (list (lp "shr.u32 %r199, %r101, 3") (lp (cat "setp.gt.u32 %p31, %r199, " (str (fx* v (ln-pk-lanes))))))
+                                       (list (lp "setp.eq.u32 %p31, %r101, 0")) (list (lp "setp.gt.u64 %p31, %rd65, 2147483647"))
+                                       (list (lp "setp.ne.u32 %p31, %r198, 256")) (list (lp "setp.gt.u64 %p31, %rd67, 2147483647"))))))
 
   ;; PTX LayerNorm forward entry for 16-bit dt and V vectors per lane: x [rows, cols] -> y, affine w / b (dt),
   ;; f32 eps. The loop runs on the CTA-uniform row base %r8 (advancing by gridDim x rows-per-CTA) so every warp of a
@@ -1382,13 +1421,16 @@
               (lp (cat "and.b32 %r3, %r1, " (str (fx- g 1)))) (lp (cat "shr.u32 %r4, %r1, " (str (lp-lg g))))
               (lp "shr.u32 %r5, %r101, 3") (lp "cvt.rn.f32.u32 %f101, %r101") (lp "rcp.rn.f32 %f102, %f101") (lp "mov.u32 %r6, %ctaid.x") (lp "mov.u32 %r7, %nctaid.x")
               (lp (cat "mul.lo.u32 %r8, %r6, " (str rpc))) (lp (cat "mul.lo.u32 %r11, %r2, " (str (fx* gpw r))))
-              (lp (cat "mul.lo.u32 %r9, %r7, " (str rpc))) (lp "shl.b32 %r10, %r101, 1") (lp "sub.u64 %rd5, %rd4, %rd1"))
+              (lp (cat "mul.lo.u32 %r9, %r7, " (str rpc))) (lp "shl.b32 %r10, %r101, 1") (lp "sub.u64 %rd5, %rd4, %rd1")
+              (lp "@%p29 bra L_ln_scalar"))
         (ln-pk-cols v)
         (list "L_top:" (lp "setp.ge.u32 %p0, %r8, %r100") (lp "@%p0 bra L_end"))
         (lfor r (lambda ((rr i64)) -> (list str) (ln-pk-load v rr)))
         (lfor r (lambda ((rr i64)) -> (list str) (ln-pk-stats dt v rr)))
         (lfor r (lambda ((rr i64)) -> (list str) (ln-pk-out dt v rr)))
-        (list (lp "add.u32 %r8, %r8, %r9") (lp "bra L_top") "L_end:" (lp "ret") "}"))))
+        (list (lp "add.u32 %r8, %r8, %r9") (lp "bra L_top"))
+        (ln-pk-scalar dt)
+        (list "L_end:" (lp "ret") "}"))))
 
   ;; PTX module text of the LayerNorm forward for (dt, cols); fails closed unless ln-pk-ok-p.
   (def ln-pk-module ((dt sym) (cols i64)) -> str

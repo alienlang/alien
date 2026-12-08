@@ -94,7 +94,7 @@ See the **[Language Guide](language-guide.md#execution--checking-tradeoff-contin
             -> static ELF64 · ELF64/Mach-O/COFF .o · .wasm/WASI · XAO7 · W^X JIT
 ```
 
-One compiler (189 Stage-0 Alien modules under [`src/`](../src/): 169 core + 20 opt-in ACR) lowers user code and the runtime through a single pipeline with no external assembler, linker, or libc for default Linux ELF64 executables or `.o`/`.obj`/`.wasm` emission:
+One compiler (190 Stage-0 Alien modules under [`src/`](../src/): 170 core + 20 opt-in ACR) lowers user code and the runtime through a single pipeline with no external assembler, linker, or libc for default Linux ELF64 executables or `.o`/`.obj`/`.wasm` emission:
 
 - **[10 supported targets](MULTI-TARGET.md#1-supported-targets--default-static-invariant) across 3 architectures**:
   - `x86-64-linux`, `aarch64-linux`, `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `aarch64-linux-android`, `x86-64-linux-android`, `x86-64-pc-windows-msvc`, `wasm32-unknown-unknown`, and `wasm32-wasi`.

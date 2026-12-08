@@ -225,6 +225,9 @@ fun xaBeA64RtFixedArity1(rtName: Any?): Any? {
         xaWordRtArity3P(rtName) != null -> {
             return 3L
         }
+        xaWordRtArity5P(rtName) != null -> {
+            return 5L
+        }
         else -> {
             when (rtName.size) {
                 6L -> {
