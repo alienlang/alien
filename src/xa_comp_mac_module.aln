@@ -2068,13 +2068,19 @@
           (cond
             ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
              (let ((hinfo (xa-parse-type-hdr (nth 1 f) (if (equal hn "data") "Data error" "Struct error"))))
-               (xa-ta-collect-sd-loop (cdr forms) (xa-avl-put (nth 0 hinfo) (nth 1 hinfo) acc))))
-            ((xa-nt-meta-form-p f) (xa-ta-collect-sd-loop (cdr forms) (xa-avl-put (nth 1 f) (nth 2 f) acc)))
+               (xa-ta-collect-sd-loop (cdr forms)
+                 (xa-ta-sd-mark-nt (nth 0 hinfo) (xa-nt-carrier-p f) (xa-avl-put (nth 0 hinfo) (nth 1 hinfo) acc)))))
+            ((xa-nt-meta-form-p f) (xa-ta-collect-sd-loop (cdr forms) (xa-ta-sd-mark-nt (nth 1 f) t (xa-avl-put (nth 1 f) (nth 2 f) acc))))
             ((or (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
              (let ((nt (if (and (pairp (cdr (cdr (cdr (cdr f))))) (numberp (nth 4 f))) (nth 4 f) 0)))
                (xa-ta-collect-sd-loop (cdr forms) (xa-avl-put (nth 1 f) nt acc))))
             (t (xa-ta-collect-sd-loop (cdr forms) acc))))
         (xa-ta-collect-sd-loop (cdr forms) acc)))))
+
+;; Adds newtype name `nm` (when `nt-p`, for a carrier struct or a newtype record) to the reserved ` ?nts` name set of
+;; `sdmap`, which tells `xa-ta-rw-type` a newtype from a declared struct; `xa-ta-put-decls` skips the key.
+(def xa-ta-sd-mark-nt (nm nt-p sdmap)
+  (if nt-p (xa-avl-put " ?nts" (xa-avl-put nm t (xa-sb-get-val " ?nts" sdmap)) sdmap) sdmap))
 
 ;; Validates that a `__xa_type_meta` type-parameter list is a proper list of distinct non-reserved strings.
 ;; An `!e` entry is an EFFECT parameter and is accepted under the same rules a `(type (Handler !e) ...)`
@@ -2316,8 +2322,29 @@
 ;; bounding both the expansion work and the expanded tree size by `tlim`.
 (def xa-ta-rw-type (texpr submap sdmap tamap tlim)
   (let* ((et (xa-ta-exp-eval texpr submap nil sdmap tamap nil (- 0 tlim)))
-         (_n (xa-ta-chk-size et tlim)))
-    et))
+         (_n (xa-ta-chk-size et tlim))
+         (nts (xa-sb-get-val " ?nts" sdmap)))
+    (if (null nts) et (xa-ta-unwrap-nt et submap nts))))
+
+;; Gives back the nominal `N` for every `(struct N)` reference the expansion wrote for a newtype `N` of the name set
+;; `nts`, unless a type variable of `submap` shadows `N` (there the reference keeps the newtype apart from the variable):
+;; an alias naming a newtype stands for the newtype, as the bare name does, and not for its carrier struct.
+(def xa-ta-unwrap-nt (ty submap nts)
+  (cond
+    ((null (pairp ty)) ty)
+    ((and (symbolp (car ty)) (equal (str (car ty)) "quote")) ty)
+    ((and (symbolp (car ty)) (equal (string-downcase (str (car ty))) "struct") (pairp (cdr ty)) (null (cdr (cdr ty)))
+       (symbolp (nth 1 ty)) (not (null (nth 1 ty))))
+     (let ((low (string-downcase (str (nth 1 ty)))))
+       (if (and (xa-sb-has-p low nts) (null (xa-avl-get low submap))) (nth 1 ty) ty)))
+    (t (xa-ta-unwrap-nt-list ty submap nts nil))))
+
+;; Spine walk of `xa-ta-unwrap-nt`, preserving a dotted tail.
+(def xa-ta-unwrap-nt-list (xs submap nts acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xa-rev-prepend acc xs))
+    (t (xa-ta-unwrap-nt-list (cdr xs) submap nts (cons (xa-ta-unwrap-nt (car xs) submap nts) acc)))))
 
 ;; Validates a fully expanded type-alias target expression against declared types and the alias's own `tpset`.
 (def xa-ta-check-target (etgt declstbl tpset)
@@ -2677,12 +2704,14 @@
 
 ;; Populates a temporary `__typ_decl:` lookup table from struct/data/alias maps for single-field struct parsing.
 (def xa-ta-put-decls (ks src ista stbl)
-  (if (null ks)
-    stbl
-    (let* ((k (car ks))
-           (v (cdr (xa-avl-get k src)))
-           (ar (if ista (nth 0 v) v)))
-      (xa-ta-put-decls (cdr ks) src ista (xa-avl-put (cat "__typ_decl:" k) (list t ar nil) stbl)))))
+  (cond
+    ((null ks) stbl)
+    ((equal (car ks) " ?nts") (xa-ta-put-decls (cdr ks) src ista stbl))
+    (t
+     (let* ((k (car ks))
+            (v (cdr (xa-avl-get k src)))
+            (ar (if ista (nth 0 v) v)))
+       (xa-ta-put-decls (cdr ks) src ista (xa-avl-put (cat "__typ_decl:" k) (list t ar nil) stbl))))))
 
 ;; Top-level type-alias expansion driver: strips `(type ...)` forms and expands aliases in all type positions.
 (def xa-ta-rw-top-loop (forms sdmap declstbl tamap tlim acc)
