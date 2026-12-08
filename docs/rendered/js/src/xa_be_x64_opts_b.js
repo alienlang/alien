@@ -786,6 +786,17 @@ function xaBeX64RcsCheck(xs, csOffM, hasCall) {
       case 60n:
       case 103n:
       case 104n:
+      case 227n:
+      case 228n:
+      case 229n:
+      case 230n:
+      case 231n:
+      case 232n:
+      case 233n:
+      case 234n:
+      case 235n:
+      case 236n:
+      case 237n:
       {
         return cons(null, null);
       }

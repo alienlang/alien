@@ -3237,7 +3237,7 @@ export function xaAirVTypingMiscOpP(opstr: unknown): boolean {
                       al_equal(opstr, "l.hl.set") ||
                       (
                         al_equal(opstr, "l.sym.addr") ||
-                        (al_equal(opstr, "l.alloca") || al_equal(opstr, "l.icache.flush"))
+                        (al_equal(opstr, "l.alloca") || (al_equal(opstr, "l.icache.flush") || al_equal(opstr, "l.isa")))
                       )
                     )
                   )
@@ -3384,6 +3384,8 @@ export function xaAirVCheckInstTypingMisc(inst: unknown, valtbl: unknown, blocks
     } else {
       return xaAirVPushErr(e2, fnName, blkName, src, "l.icache.flush arg1 must have type i64");
     }
+  } else if (al_equal(opstr, "l.isa")) {
+    return xaAirVCheckIsaInst(inst, valtbl, fnName, blkName, errs);
   } else {
     return errs;
   }

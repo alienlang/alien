@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 154 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -808,6 +808,24 @@ func xavAmirRtDataLblP(lbl any) bool {
 	}
 }
 
+// Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`).
+// local
+func xavAmirCheckD4aIsa(ins any, fnName string, idx int64, strictP bool, op int64, alen int64) *string {
+	if ((op == 235) || (op == 236)) {
+		if ((alen == 2) && alTruthy(xavRegOkP(xavI1(ins)))) {
+			return nil
+		} else {
+			return alCat(fnName, "@", alStr(idx), ": invalid rdrand/rdseed operand in op ", alStr(op))
+		}
+	} else if alTruthy(strictP) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden privileged ISA op under --strict-unpriv: ", alStr(op))
+	} else if (!(alen == 1)) {
+		return alCat(fnName, "@", alStr(idx), ": unexpected operands on 0-arg op ", alStr(op))
+	} else {
+		return nil
+	}
+}
+
 // Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 // Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 // minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
@@ -821,12 +839,12 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 		alen := xavListLen(ins)
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 226) ||
+			(op > 237) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
 			(op == 182)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..226: ", alStr(op))
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..237: ", alStr(op))
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
@@ -1047,6 +1065,8 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries)
 				}
+			case 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237:
+				return xavAmirCheckD4aIsa(ins, fnName, idx, strictP, op, alen)
 			case 183:
 				if ((alen == 3) &&
 					alTruthy(xavRegOkP(xavI1(ins))) &&
@@ -1987,7 +2007,7 @@ func xavAmirNhrScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b X
 		}()
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 226) ||
+			(op > 237) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||

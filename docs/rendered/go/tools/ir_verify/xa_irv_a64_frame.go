@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 13 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 17 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -300,12 +300,103 @@ func xavA64FpLoadOpP(op any) bool {
 	}
 }
 
-// Per-instruction policy of the AArch64 step: an FP/SIMD load that may read a saved frame link or a private TC word
-// is refused (no register map follows an FP/SIMD register), then the call, indirect call, label and FP/SIMD move policy
-// (xav-a64-check-inst-policy). "" or why.
+// Return true when `op` is a D4a privileged AArch64 ISA instruction allowed in non-strict MIR and rejected under `--strict-unpriv`.
+func xavA64D4aPrivOpP(op any) bool {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("mrs-sysreg"), alSym("msr-sysreg"), alSym("hvc"), alSym("smc"), alSym("wfi"), alSym("dc-cvac"), alSym("dc-civac"), alSym("dc-ivac"), alSym("ic-ivau"):
+		return true
+	default:
+		return nil
+	}
+}
+
+// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with read (`ro` or `rw`) access.
+// local
+func xavA64SysregReadableP(enc int64) bool {
+	__xar_case_k := enc
+	switch __xar_case_k {
+	case 16389, 16432, 16944, 17984, 17986, 17987, 18011, 18016, 18018, 18019, 18020, 18021, 18022, 18023, 22816, 22817, 24320, 24322, 24344, 24345, 24346:
+		return true
+	default:
+		return nil
+	}
+}
+
+// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with write (`wo` or `rw`) access.
+// local
+func xavA64SysregWritableP(enc int64) bool {
+	__xar_case_k := enc
+	switch __xar_case_k {
+	case 16944, 17985, 17987, 18009, 18013, 18014, 18015, 18017, 18019, 18020, 18021, 18022, 18023, 24344, 24345, 24346:
+		return true
+	default:
+		return nil
+	}
+}
+
+// Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op.
+func xavA64ChkD4aOp(ins []any, fnName string, idx int64) string {
+	op := alHead(ins)
+	n := xavListLen(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("mrs-sysreg"):
+		if (!((n == 3) &&
+			alTruthy(xavA64Gpr30P(xavI1(ins))) &&
+			alTruthy(xavA64FxP(xavI2(ins))) &&
+			(xavI2(ins) >= 0) &&
+			(xavI2(ins) <= 65535))) {
+			return alCat(fnName, "@", alStr(idx), ": invalid mrs-sysreg operands")
+		} else if (!alTruthy(xavA64SysregReadableP(xavI2(ins)))) {
+			return alCat(fnName, "@", alStr(idx), ": disallowed mrs-sysreg encoding: ", alStr(xavI2(ins)))
+		} else {
+			return ""
+		}
+	case alSym("msr-sysreg"):
+		if (!((n == 3) &&
+			alTruthy(xavA64Reg31P(xavI1(ins))) &&
+			alTruthy(xavA64FxP(xavI2(ins))) &&
+			(xavI2(ins) >= 0) &&
+			(xavI2(ins) <= 65535))) {
+			return alCat(fnName, "@", alStr(idx), ": invalid msr-sysreg operands")
+		} else if (xavI1(ins) == 28) {
+			return alCat(fnName, "@", alStr(idx), ": forbidden msr-sysreg from x28")
+		} else if (!alTruthy(xavA64SysregWritableP(xavI2(ins)))) {
+			return alCat(fnName, "@", alStr(idx), ": disallowed msr-sysreg encoding: ", alStr(xavI2(ins)))
+		} else {
+			return ""
+		}
+	case alSym("hvc"), alSym("smc"):
+		if ((n == 2) && alTruthy(xavA64FxP(xavI1(ins))) && (xavI1(ins) >= 0) && (xavI1(ins) <= 65535)) {
+			return ""
+		} else {
+			return alCat(fnName, "@", alStr(idx), ": invalid ", alStr(op), " immediate")
+		}
+	case alSym("wfi"):
+		if (n == 1) {
+			return ""
+		} else {
+			return alCat(fnName, "@", alStr(idx), ": unexpected operand on wfi")
+		}
+	case alSym("dc-cvac"), alSym("dc-civac"), alSym("dc-ivac"), alSym("ic-ivau"):
+		if ((n == 2) && alTruthy(xavA64Gpr30P(xavI1(ins)))) {
+			return ""
+		} else {
+			return alCat(fnName, "@", alStr(idx), ": invalid ", alStr(op), " register operand")
+		}
+	default:
+		return alCat(fnName, "@", alStr(idx), ": unknown D4a privileged opcode: ", alStr(op))
+	}
+}
+
+// Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
+// load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
 func xavA64InstPolicyErr(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSet, strictP bool, fnName string, idx int64, t2InB int64) string {
 	k := func() any { if alTruthy(xavA64FpLoadOpP(alHead(ins))) { return xavA64LinkLoadKind(ins, st, t2InB) }; return 0 }()
-	if (k == 1) {
+	if (alTruthy(strictP) && alTruthy(xavA64D4aPrivOpP(alHead(ins)))) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden privileged/system instruction under --strict-unpriv: ", alStr(alHead(ins)))
+	} else if (k == 1) {
 		return alCat(fnName, "@", alStr(idx), ": saved frame link escapes into an FP/SIMD register")
 	} else if (k == 2) {
 		return alCat(fnName, "@", alStr(idx), ": private thread-context word escapes into an FP/SIMD register")

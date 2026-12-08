@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 128 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3454,5 +3454,119 @@ function xaBeA64Tier2DumpEv(afn, irList) {
   const cs = ((ob > 0n) ? xaBeA64T2ScanCalls(irList, 0n, null, null) : null);
   const afnSec = ("(air-fn " + (xaIrSexpEsc(xaAirFnName(afn)) + ") "));
   return (afnSec + xaBeT2FmtSection(afn, tgt, ob, ec, cs));
+}
+
+/** Resolves the `i`-th destination `xloc` of a multi-dst AArch64 `l.isa` instruction. */
+// local
+function xaBeA64IsaDstXloc(dsts, i, locMap, vmap, fr) {
+  return xaBeA64VregLoc(xaAirVDstName(nth(i, dsts)), locMap, vmap, fr);
+}
+
+/** Lowers AArch64 `hvc #0` / `smc #0` (SMCCC `x0..x3` -> `x0..x3`) using frame temp slots to avoid overlaps. */
+// local
+function xaBeA64LowerIsaSmccc(op, dsts, args, locMap, vmap, fr, dataMap, st) {
+  const d0 = xaBeA64IsaDstXloc(dsts, 0n, locMap, vmap, fr);
+  const d1 = xaBeA64IsaDstXloc(dsts, 1n, locMap, vmap, fr);
+  const d2 = xaBeA64IsaDstXloc(dsts, 2n, locMap, vmap, fr);
+  const d3 = xaBeA64IsaDstXloc(dsts, 3n, locMap, vmap, fr);
+  const t0 = xaBeA64FrTmp0(fr);
+  const t1 = xaBeA64FrTmp1(fr);
+  const t2 = xaBeA64FrTmp2(fr);
+  const t3 = xaBeA64FrTmp3(fr);
+  const __th_1 = st;
+  const __th_2 = xaBeA64LoadOpGpr(nth(0n, args), 16n, locMap, vmap, fr, null, dataMap, __th_1);
+  const __th_3 = xaBeA64EmitStoreOff(sym("x"), 16n, 29n, t0, 17n, __th_2);
+  const __th_4 = xaBeA64LoadOpGpr(nth(1n, args), 16n, locMap, vmap, fr, null, dataMap, __th_3);
+  const __th_5 = xaBeA64EmitStoreOff(sym("x"), 16n, 29n, t1, 17n, __th_4);
+  const __th_6 = xaBeA64LoadOpGpr(nth(2n, args), 16n, locMap, vmap, fr, null, dataMap, __th_5);
+  const __th_7 = xaBeA64EmitStoreOff(sym("x"), 16n, 29n, t2, 17n, __th_6);
+  const __th_8 = xaBeA64LoadOpGpr(nth(3n, args), 16n, locMap, vmap, fr, null, dataMap, __th_7);
+  const __th_9 = xaBeA64EmitStoreOff(sym("x"), 16n, 29n, t3, 17n, __th_8);
+  const __th_10 = xaBeA64EmitLoadOff(sym("x"), 0n, 29n, t0, 17n, __th_9);
+  const __th_11 = xaBeA64EmitLoadOff(sym("x"), 1n, 29n, t1, 17n, __th_10);
+  const __th_12 = xaBeA64EmitLoadOff(sym("x"), 2n, 29n, t2, 17n, __th_11);
+  const __th_13 = xaBeA64EmitLoadOff(sym("x"), 3n, 29n, t3, 17n, __th_12);
+  const __th_14 = xaBeA64Emit([op, 0n], __th_13);
+  const __th_15 = xaBeA64EmitStoreOff(sym("x"), 0n, 29n, t0, 17n, __th_14);
+  const __th_16 = xaBeA64EmitStoreOff(sym("x"), 1n, 29n, t1, 17n, __th_15);
+  const __th_17 = xaBeA64EmitStoreOff(sym("x"), 2n, 29n, t2, 17n, __th_16);
+  const __th_18 = xaBeA64EmitStoreOff(sym("x"), 3n, 29n, t3, 17n, __th_17);
+  const __th_19 = xaBeA64EmitLoadOff(sym("x"), 16n, 29n, t0, 17n, __th_18);
+  const __th_20 = xaBeA64StoreGpr(d0, 16n, __th_19);
+  const __th_21 = xaBeA64EmitLoadOff(sym("x"), 16n, 29n, t1, 17n, __th_20);
+  const __th_22 = xaBeA64StoreGpr(d1, 16n, __th_21);
+  const __th_23 = xaBeA64EmitLoadOff(sym("x"), 16n, 29n, t2, 17n, __th_22);
+  const __th_24 = xaBeA64StoreGpr(d2, 16n, __th_23);
+  const __th_25 = xaBeA64EmitLoadOff(sym("x"), 16n, 29n, t3, 17n, __th_24);
+  return xaBeA64StoreGpr(d3, 16n, __th_25);
+}
+
+/**
+ * Lowers privileged & ISA AArch64 `l.isa` instructions (`mrs`/`msr`, `rndr`/`rndrrs`, `hvc0`/`smc0`, `wfi`,
+ * cache maintenance by VA, and explicit barriers); fails closed on non-AArch64 or disallowed sysregs.
+ */
+function xaBeA64LowerIsa(ins, dsts, args, locMap, vmap, fr, dataMap, st) {
+  const attrs = xaAirInstAttrs(ins);
+  const ka = xaAirVGetAttr(attrs, "isa");
+  const kind = (((!(ka === null)) && stringp(tail(ka))) ? tail(ka) : "");
+  if (al_equal(kind, "a64-mrs")) {
+    const sa = xaAirVGetAttr(attrs, "sysreg");
+    const sname = (((!(sa === null)) && stringp(tail(sa))) ? tail(sa) : "");
+    const sinfo = xaAirA64SysregInfo(sname);
+    const _ok = (
+      ((!(sinfo === null)) && (!(al_equal(nth(1n, sinfo), "wo"))))
+        ? true
+        : (() => { throw new Error(("xa_be_a64: disallowed mrs sysreg " + sname)); })()
+    );
+    const d0 = xaBeA64IsaDstXloc(dsts, 0n, locMap, vmap, fr);
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("mrs-sysreg"), 16n, nth(0n, sinfo)], __th_1);
+    return xaBeA64StoreGpr(d0, 16n, __th_2);
+  } else if (al_equal(kind, "a64-msr")) {
+    const sa = xaAirVGetAttr(attrs, "sysreg");
+    const sname = (((!(sa === null)) && stringp(tail(sa))) ? tail(sa) : "");
+    const sinfo = xaAirA64SysregInfo(sname);
+    const _ok = (
+      ((!(sinfo === null)) && (!(al_equal(nth(1n, sinfo), "ro"))))
+        ? true
+        : (() => { throw new Error(("xa_be_a64: disallowed msr sysreg " + sname)); })()
+    );
+    const __th_1 = st;
+    const __th_2 = xaBeA64LoadOpGpr(nth(0n, args), 16n, locMap, vmap, fr, null, dataMap, __th_1);
+    return xaBeA64Emit([sym("msr-sysreg"), 16n, nth(0n, sinfo)], __th_2);
+  } else if ((al_equal(kind, "a64-rndr") || al_equal(kind, "a64-rndrrs"))) {
+    const d0 = xaBeA64IsaDstXloc(dsts, 0n, locMap, vmap, fr);
+    const d1 = xaBeA64IsaDstXloc(dsts, 1n, locMap, vmap, fr);
+    const enc = (al_equal(kind, "a64-rndr") ? 22816n : 22817n);
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("mrs-sysreg"), 16n, enc], __th_1);
+    const __th_3 = xaBeA64Emit([sym("cset"), 17n, "ne"], __th_2);
+    const __th_4 = xaBeA64StoreGpr(d0, 16n, __th_3);
+    return xaBeA64StoreGpr(d1, 17n, __th_4);
+  } else if (al_equal(kind, "a64-hvc0")) {
+    return xaBeA64LowerIsaSmccc(sym("hvc"), dsts, args, locMap, vmap, fr, dataMap, st);
+  } else if (al_equal(kind, "a64-smc0")) {
+    return xaBeA64LowerIsaSmccc(sym("smc"), dsts, args, locMap, vmap, fr, dataMap, st);
+  } else if (al_equal(kind, "a64-wfi")) {
+    return xaBeA64Emit([sym("wfi")], st);
+  } else if (al_equal(kind, "a64-dsb-sy")) {
+    return xaBeA64Emit([sym("dsb-sy")], st);
+  } else if (al_equal(kind, "a64-dsb-ish")) {
+    return xaBeA64Emit([sym("dsb-ish")], st);
+  } else if (al_equal(kind, "a64-dsb-ishst")) {
+    return xaBeA64Emit([sym("dsb-ishst")], st);
+  } else if (al_equal(kind, "a64-isb")) {
+    return xaBeA64Emit([sym("isb")], st);
+  } else if ((al_equal(kind, "a64-dc-cvac") ||
+    al_equal(kind, "a64-dc-civac") ||
+    al_equal(kind, "a64-dc-ivac") ||
+    al_equal(kind, "a64-ic-ivau"))) {
+    const mop = (al_equal(kind, "a64-dc-cvac") ? sym("dc-cvac") : (al_equal(kind, "a64-dc-civac") ? sym("dc-civac") : (al_equal(kind, "a64-dc-ivac") ? sym("dc-ivac") : sym("ic-ivau"))));
+    const __th_1 = st;
+    const __th_2 = xaBeA64LoadOpGpr(nth(0n, args), 16n, locMap, vmap, fr, null, dataMap, __th_1);
+    return xaBeA64Emit([mop, 16n], __th_2);
+  } else {
+    throw new Error(("xa_be_a64: unsupported or wrong-arch l.isa kind: " + kind));
+  }
 }
 

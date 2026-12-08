@@ -9,11 +9,13 @@
 (import acr_net :as net)
 (import db.store :as db)
 (import db.types :as dbt)
+(import json :as json)
 (import mvc.app :as app)
 (import mvc.changeset :as chg)
 (import mvc.controller :as ctl)
 (import mvc.core :as core)
 (import mvc.form :as form)
+(import mvc.rowpack :as rp)
 (import mvc.schema :as sch)
 (import mvc.session :as sess)
 (import crypto :as crypto)
@@ -917,6 +919,336 @@
         (and (equal (wt/webresp-headers r2) (list (cons "Location" "/b")))
              (equal (wt/webresp-headers r3) (list (cons "Cache-Control" "y"))))))))
 
+;; Rich model with exposed i64/str/bool, middle :expose nil column, and trailing :secret column.
+(mdl/defmodel P6JsonRich
+  (:table-id 23)
+  (:pk id i64 :auto t :expose t)
+  (:col title str :permit (create) :expose t)
+  (:col mid-hidden str :permit (create) :expose nil)
+  (:col active bool :permit (create) :expose t)
+  (:col body str :permit (create) :expose t)
+  (:col secret-tok str :permit (create) :expose nil :secret t))
+
+;; Model with hidden PK, exposed str + trailing exposed i64, and trailing :expose nil column.
+(mdl/defmodel P6JsonTrailInt
+  (:table-id 24)
+  (:pk id i64 :auto t :expose nil)
+  (:col note str :permit (create) :expose t)
+  (:col score i64 :permit (create) :expose t)
+  (:col tail-hidden str :permit (create) :expose nil))
+
+;; Model with hidden PK and only hidden/secret columns (zero exposed columns -> "{}").
+(mdl/defmodel P6JsonHiddenOnly
+  (:table-id 25)
+  (:pk id i64 :auto t :expose nil)
+  (:col secret-a str :permit (create) :expose nil :secret t)
+  (:col hidden-b i64 :permit (create) :expose nil))
+
+(mig/defmigration m-p6-json-init (:version 2) (:schema-key "p6-json:v1")
+  (:up (lambda ((tx db/DbTxn)) -> (res/Result db/DbTxn dbt/DbErr)
+         (res/result-and-then (db/db-txn-create-table tx (p6jsonrich-schema))
+           (lambda ((tx1 db/DbTxn)) -> (res/Result db/DbTxn dbt/DbErr)
+             (res/result-and-then (db/db-txn-create-table tx1 (p6jsontrailint-schema))
+               (lambda ((tx2 db/DbTxn)) -> (res/Result db/DbTxn dbt/DbErr)
+                 (db/db-txn-create-table tx2 (p6jsonhiddenonly-schema)))))))))
+
+;; Build n unindexed P6FastPost DbRow values with placeholder PK=0 for bulk auto-PK staging tests.
+(def- lanec-mk-fast-rows ((n i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx<= n 0) acc
+    (lanec-mk-fast-rows (fx- n 1) (cons (p6fastpost->dbrow (make-p6fastpost 0 "t" "b" 1)) acc))))
+
+;; Stage explicit integer PKs from list pks into table tid on tx via db-txn-put.
+(def- lanec-put-explicit-pks ((tx db/DbTxn) (tid i64) (pks (list i64))) -> db/DbTxn
+  (if (null pks) tx
+    (let ((pk (car pks)))
+      (match (db/db-txn-put tx tid (p6fastpost->dbrow (make-p6fastpost pk "ex" "body" 1)))
+        ((res/Ok tx1) (lanec-put-explicit-pks tx1 tid (cdr pks)))
+        ((res/Err e) (error (cat "lanec explicit put failed: " (dbt/db-err-msg e))))))))
+
+;; True iff staging result r failed closed with DbErrConflict.
+(def- lanec-conflict-p ((r (res/Result (pair db/DbTxn i64) dbt/DbErr))) -> bool
+  (match r ((res/Err (dbt/DbErrConflict _)) t) (_ nil)))
+
+;; Fire n sequential P6FastPost creates against repo, returning (ok-count . err-count).
+(def- lanec-burst-count ((repo mdl/MvcRepo) (i i64) (n i64) (ok i64) (errs i64)) -> (pair i64 i64) (!io !actors)
+  (if (fx> i n) (cons ok errs)
+    (let ((raw (core/rawparams-from-pairs (list (cons "title" (cat "Lim-" (str i))) (cons "body" "payload")))))
+      (match (p6fastpost-permit-create raw)
+        ((res/Err _) (lanec-burst-count repo (fx+ i 1) n ok (fx+ errs 1)))
+        ((res/Ok perm)
+         (match (p6fastpost-create! repo (p6fastpost-changeset-create perm))
+           ((res/Ok _) (lanec-burst-count repo (fx+ i 1) n (fx+ ok 1) errs))
+           ((res/Err _) (lanec-burst-count repo (fx+ i 1) n ok (fx+ errs 1)))))))))
+
+;; Verify monotonic batch PK collision fallback (explicit PK ahead of seq, inside range, and after staged top delete).
+(def- test-lanec-mono-pk-collisions () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((tid (p6fastpost-table-id))
+         (ddb0 (match (mig/disk-db-create "" "lanec-pk-coll" (mig/DurableMemory) 100000) ((res/Ok d) d) (_ (error "ddb"))))
+         (ddb1 (car (mig/migrate-up! ddb0 (list (m-p6-init)) 1700000000)))
+         (snap0 (mig/diskdb-snap ddb1))
+         ;; Case 1: explicit PK 5 placed ahead of seq=3; batch allocates 4..8 and must fail closed with DbErrConflict.
+         (tx1 (lanec-put-explicit-pks (db/db-txn-begin snap0 0 0) tid (list 1 2 3 5)))
+         (r1-on (rf/stage-unindexed-auto-puts-opts tx1 tid 3 (lanec-mk-fast-rows 5 nil) t))
+         (r1-off (rf/stage-unindexed-auto-puts-opts tx1 tid 3 (lanec-mk-fast-rows 5 nil) nil))
+         (r1-wrap (rf/stage-unindexed-auto-puts tx1 tid 3 (lanec-mk-fast-rows 5 nil)))
+         ;; Case 2: committed base with PKs 1..50 + explicit PK 100; batch 51..110 must fail closed with DbErrConflict.
+         (ddb2 (match (mig/disk-db-exec-txn-checked ddb1
+                        (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dbt/DbErr)
+                          (res/Ok (cons (lanec-put-explicit-pks tx tid (append (p6-iota 1 50 nil) (list 100))) t))))
+                 ((mig/DiskTxnOk d _) d) (_ (error "commit base"))))
+         (tx2 (db/db-txn-begin (mig/diskdb-snap ddb2) 0 0))
+         (r2-on (rf/stage-unindexed-auto-puts-opts tx2 tid 50 (lanec-mk-fast-rows 60 nil) t))
+         (r2-off (rf/stage-unindexed-auto-puts-opts tx2 tid 50 (lanec-mk-fast-rows 60 nil) nil))
+         ;; Case 3a: staged delete of top key 10 drops max from 10 to 5 (first-pk=6 > 5 -> monotonic fast path succeeds).
+         (tx3a0 (lanec-put-explicit-pks (db/db-txn-begin snap0 0 0) tid (list 1 2 3 4 5 10)))
+         (tx3a (match (db/db-txn-del tx3a0 tid 10) ((res/Ok x) x) (_ (error "del10"))))
+         (r3a (rf/stage-unindexed-auto-puts tx3a tid 5 (lanec-mk-fast-rows 4 nil)))
+         ;; Case 3b: staged delete of top key 10 leaves PK 7 >= first-pk 6 -> fallback catches PK 7 collision!
+         (tx3b0 (lanec-put-explicit-pks (db/db-txn-begin snap0 0 0) tid (list 1 2 3 4 5 7 10)))
+         (tx3b (match (db/db-txn-del tx3b0 tid 10) ((res/Ok x) x) (_ (error "del10b"))))
+         (r3b-on (rf/stage-unindexed-auto-puts-opts tx3b tid 5 (lanec-mk-fast-rows 4 nil) t))
+         (r3b-off (rf/stage-unindexed-auto-puts-opts tx3b tid 5 (lanec-mk-fast-rows 4 nil) nil)))
+    (and
+      (chk "lanec-coll-5-vs-3-emit-on" (lanec-conflict-p r1-on))
+      (chk "lanec-coll-5-vs-3-emit-off" (lanec-conflict-p r1-off))
+      (chk "lanec-coll-5-vs-3-wrapper" (match r1-wrap ((res/Err (dbt/DbErrConflict _)) t) (_ nil)))
+      (chk "lanec-coll-100-in-51-110-emit-on" (lanec-conflict-p r2-on))
+      (chk "lanec-coll-100-in-51-110-emit-off" (lanec-conflict-p r2-off))
+      (chk "lanec-del-top-10-mono-ok"
+        (match r3a
+          ((res/Ok tup) (and (fx= (at tup 1) 9) (equal (at tup 2) (list 6 7 8 9))
+                             (fx= (db/db-snap-count (db/dbtxn-staging-snap (at tup 0)) tid) 9)))
+          (_ nil)))
+      (chk "lanec-del-top-10-leaves-7-coll-on" (lanec-conflict-p r3b-on))
+      (chk "lanec-del-top-10-leaves-7-coll-off" (lanec-conflict-p r3b-off)))))
+
+;; Verify DurableMemory emit-ops-off keeps a sentinel TxnPut so publish-eng max_mem_rows still trips cleanly.
+(def- test-lanec-emit-ops-off-mem-limit () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((tid (p6fastpost-table-id))
+         (ddb0 (match (mig/disk-db-create "" "lanec-memlim-1" (mig/DurableMemory) 20) ((res/Ok d) d) (_ (error "ddb"))))
+         (ddb1 (car (mig/migrate-up! ddb0 (list (m-p6-init)) 1700000000)))
+         ;; Direct stage with emit-ops=nil on 10 rows: must retain 1 sentinel TxnPut (2 ops after flush-group-seqs).
+         (tx0 (db/db-txn-begin (mig/diskdb-snap ddb1) 0 0))
+         (st1 (match (rf/stage-unindexed-auto-puts-opts tx0 tid 0 (lanec-mk-fast-rows 10 nil) nil)
+                ((res/Ok pr) pr) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (sentinel-cnt (len (db/dbtxn-ops (car st1))))
+         ;; Commit 10 rows (total <= 20), then attempt 12 more with emit-ops=nil (total > 20 -> DbErrMemLimit).
+         (ddb2 (match (mig/disk-db-exec-txn-checked ddb1
+                        (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn i64) dbt/DbErr)
+                          (res/result-and-then (rf/stage-unindexed-auto-puts-opts tx tid 0 (lanec-mk-fast-rows 10 nil) nil)
+                            (lambda ((pr (pair db/DbTxn i64))) -> (res/Result (pair db/DbTxn i64) dbt/DbErr)
+                              (res/result-map (rf/flush-group-seqs (car pr) (mig/MVC-TBL-SEQ) (list tid) (put (map) tid (cdr pr)))
+                                (lambda ((txf db/DbTxn)) -> (pair db/DbTxn i64) (cons txf (len (db/dbtxn-ops txf)))))))))
+                 ((mig/DiskTxnOk d nops) (if (fx= nops 2) d (error "expected 2 ops")))
+                 ((mig/DiskTxnErr _ e) (error (dbt/db-err-msg e)))))
+         (over-out (mig/disk-db-exec-txn-checked ddb2
+                     (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dbt/DbErr)
+                       (res/result-and-then (rf/stage-unindexed-auto-puts-opts tx tid 10 (lanec-mk-fast-rows 12 nil) nil)
+                         (lambda ((pr (pair db/DbTxn i64))) -> (res/Result (pair db/DbTxn bool) dbt/DbErr)
+                           (res/result-map (rf/flush-group-seqs (car pr) (mig/MVC-TBL-SEQ) (list tid) (put (map) tid (cdr pr)))
+                             (lambda ((txf db/DbTxn)) -> (pair db/DbTxn bool) (cons txf t))))))))
+         ;; Live MvcRepo DurableMemory burst (>16 writes puts Readers behind so emit-ops=nil) hits max_mem_rows=32 cleanly.
+         (ddb-r0 (match (mig/disk-db-create "" "lanec-memlim-2" (mig/DurableMemory) 32) ((res/Ok d) d) (_ (error "ddbr"))))
+         (ddb-r1 (car (mig/migrate-up! ddb-r0 (list (m-p6-init)) 1700000000)))
+         (repo (match (mdl/mvc-repo-start ddb-r1 (list (p6fastpost-table-meta)) 2 nil) ((res/Ok r) r) (_ (error "repo"))))
+         (br (lanec-burst-count repo 1 45 0 0))
+         (final-cnt (match (p6fastpost-count repo) ((res/Ok n) n) (_ -1)))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "lanec-emit-off-keeps-1-sentinel-txnput" (fx= sentinel-cnt 1))
+      (chk "lanec-emit-off-direct-max-mem-rows-trips"
+        (match over-out ((mig/DiskTxnErr _ (dbt/DbErrMemLimit _)) t) (_ nil)))
+      (chk "lanec-emit-off-repo-burst-hits-max-mem-rows"
+        (and (fx>= (car br) 20) (fx>= (cdr br) 10) (fx= (fx+ (car br) (cdr br)) 45)
+             (fx= final-cnt (car br)) (fx<= final-cnt 32))))))
+
+;; Build string containing every C0 control byte [lo..hi).
+(def- lanec-byte-range ((lo i64) (hi i64) (sb !strbuf)) -> str
+  (if (fx>= lo hi) (strbuf-to-str sb) (lanec-byte-range (fx+ lo 1) hi (strbuf-push-byte! sb lo))))
+
+;; Return copy of s with byte at idx replaced by b.
+(def- lanec-set-byte ((s str) (idx i64) (b i64)) -> str
+  (cat (sub s 0 idx) (bytes-byte b) (sub s (fx+ idx 1) (len s))))
+
+;; Pack rows into a single kind-2 rowpack chunk ([u32=1, u8=2, u32=cnt, ...rows...]).
+(def- lanec-pack-chunk ((rows (list dbt/DbRow))) -> str
+  (strbuf-to-str (rp/rowpack-push-rows! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 256) 1) 2) rows)))
+
+;; Adversarial strings covering plain ASCII, all 7 JSON escapes, C0 controls, DEL 0x7F, UTF-8, and invalid UTF-8.
+(def- lanec-json-test-strings () -> (list str)
+  (list "" "a" "1234567" "12345678" "0123456789abcdef" "plain ASCII string over 32 bytes for SIMD fast path!"
+        "\"" "\\" (bytes-byte 8) (bytes-byte 12) "\n" "\r" "\t"
+        (cat "mix\"\\b" (bytes-byte 8) "f" (bytes-byte 12) "n\nr\rt\t-tail\"")
+        "0123456789abcdef\"" "0123456789abcdef\\" "0123456789abcdef\n"
+        (lanec-byte-range 0 32 (strbuf-new 32))
+        (cat "tail-nul" (bytes-byte 0)) (cat "tail-us" (bytes-byte 31))
+        (bytes-byte 127) (cat "mid" (bytes-byte 127) "del") (cat "0123456789abcdef" (bytes-byte 127))
+        "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x9a\x80"
+        (cat "utf8\"caf\xc3\xa9\\\xe2\x82\xac\n\xf0\x9f\x9a\x80" (bytes-byte 127))
+        (bytes-byte 128) (cat (bytes-byte 192) (bytes-byte 128))
+        (bytes-byte 195) (cat (bytes-byte 226) (bytes-byte 130))
+        (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 154))
+        (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))
+        (cat "bad-tail" (bytes-byte 254)) (cat "0123456789abcdef" (bytes-byte 255))))
+
+;; Build P6JsonRich records from test strings ss, pairing each string in title/body with hidden/secret columns.
+(def- lanec-mk-rich-recs ((ss (list str)) (id i64) (acc (list P6JsonRich))) -> (list P6JsonRich)
+  (if (null ss) (reverse acc)
+    (let ((s (car ss)))
+      (lanec-mk-rich-recs (cdr ss) (fx+ id 1)
+        (cons (make-p6jsonrich id s "MID_HIDDEN_SENTINEL" (fx= (fxand id 1) 1) (cat "b:" s) "SECRET_TOK_SENTINEL" 1) acc)))))
+
+;; Convert P6JsonRich records to DbRow values.
+(def- lanec-rich-dbrows ((xs (list P6JsonRich)) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (null xs) (reverse acc) (lanec-rich-dbrows (cdr xs) (cons (p6jsonrich->dbrow (car xs)) acc))))
+
+;; Verify per-row ->json, packed->-json!, packed->-json-at!, and json/quote-str oracle parity + zero secret leak.
+(def- lanec-check-rich-rows ((xs (list P6JsonRich))) -> bool
+  (if (null xs) t
+    (let* ((r (car xs))
+           (j-row (p6jsonrich->json r))
+           (j-oracle (cat "{\"id\":" (str (p6jsonrich-id r))
+                          ",\"title\":" (json/quote-str (p6jsonrich-title r))
+                          ",\"active\":" (if (p6jsonrich-active r) "true" "false")
+                          ",\"body\":" (json/quote-str (p6jsonrich-body r)) "}"))
+           (pk (strbuf-to-str (rp/rowpack-push-row! (strbuf-new 128) (p6jsonrich->dbrow r))))
+           (j-pk (strbuf-to-str (packed->p6jsonrich-json! (strbuf-new 128) pk 0)))
+           (j-at (strbuf-to-str (packed->p6jsonrich-json-at! (strbuf-new 128) pk 0 (len pk))))
+           (no-leak (and (not (has-sub j-pk "mid-hidden")) (not (has-sub j-pk "MID_HIDDEN_SENTINEL"))
+                         (not (has-sub j-pk "secret-tok")) (not (has-sub j-pk "SECRET_TOK_SENTINEL")))))
+      (and (equal j-row j-oracle) (equal j-pk j-row) (equal j-at j-row) no-leak
+           (lanec-check-rich-rows (cdr xs))))))
+
+;; True iff BOTH packed->p6jsonrich-chunks-json and mvc__decode-packed-list-chunks reject chunks cs.
+(def- lanec-corrupt-both-err-p ((cs (list str))) -> bool
+  (let ((rj (packed->p6jsonrich-chunks-json (res/Ok cs)))
+        (rd (mdl/mvc__decode-packed-list-chunks (res/Ok cs) packed->p6jsonrich)))
+    (and (match rj ((res/Err _) t) (_ nil)) (match rd ((res/Err _) t) (_ nil)))))
+
+;; Verify corrupt rowpack payloads fail closed identically across packed->-chunks-json, decode, and packed->-json!.
+(def- test-lanec-corrupt-rowpack () -> bool
+  (let* ((rec (make-p6jsonrich 7 "hello" "mid" t "world" "sec" 1))
+         (row (p6jsonrich->dbrow rec))
+         (pk-row (strbuf-to-str (rp/rowpack-push-row! (strbuf-new 128) row)))
+         (good-ch (lanec-pack-chunk (list row)))
+         ;; Offsets inside good-ch: row starts at p=9; header [9..17)=pk, [17..21)=ncols, [21..25)=end, [25..53)=7*u32 offs.
+         (o0 (bytes-u32-at good-ch 25))
+         (o1 (bytes-u32-at good-ch 29))
+         (o3 (bytes-u32-at good-ch 37))
+         (bad-ver (lanec-set-byte good-ch 0 2))
+         (bad-kind (lanec-set-byte good-ch 4 3))
+         (bad-short "12345")
+         (bad-trail (cat good-ch "X"))
+         (bad-trunc (sub good-ch 0 (fx- (len good-ch) 3)))
+         (bad-ncols (lanec-set-byte good-ch 17 6))
+         (bad-end-hi (lanec-set-byte good-ch 21 255))
+         (bad-end-lo (lanec-set-byte good-ch 21 5))
+         (bad-pk-mis (lanec-set-byte good-ch 9 8))
+         (bad-pk-i61 (lanec-set-byte good-ch 16 64))
+         (bad-c0-i61 (lanec-set-byte good-ch (fx+ o0 8) 64))
+         (bad-str-tag (lanec-set-byte good-ch o1 1))
+         (bad-str-len (lanec-set-byte good-ch (fx+ o1 1) 250))
+         (bad-bool-tag (lanec-set-byte good-ch o3 3))
+         (bad-bool-val (lanec-set-byte good-ch (fx+ o3 1) 2))
+         ;; Single-row packed->-json! signals bad row by leaving buffer unchanged.
+         (bad-row-buf (lanec-set-byte pk-row 0 9))
+         (unchanged (equal (strbuf-to-str (packed->p6jsonrich-json! (strbuf-push-str! (strbuf-new 32) "KEEP") bad-row-buf 0)) "KEEP")))
+    (and
+      (chk "lanec-corrupt-bad-ver" (lanec-corrupt-both-err-p (list bad-ver)))
+      (chk "lanec-corrupt-bad-kind" (lanec-corrupt-both-err-p (list bad-kind)))
+      (chk "lanec-corrupt-short-hdr" (lanec-corrupt-both-err-p (list bad-short)))
+      (chk "lanec-corrupt-trailing-bytes" (lanec-corrupt-both-err-p (list bad-trail)))
+      (chk "lanec-corrupt-truncated-row" (lanec-corrupt-both-err-p (list bad-trunc)))
+      (chk "lanec-corrupt-wrong-ncols" (lanec-corrupt-both-err-p (list bad-ncols)))
+      (chk "lanec-corrupt-end-oob" (lanec-corrupt-both-err-p (list bad-end-hi)))
+      (chk "lanec-corrupt-end-nonadv" (lanec-corrupt-both-err-p (list bad-end-lo)))
+      (chk "lanec-corrupt-pk-mismatch" (lanec-corrupt-both-err-p (list bad-pk-mis)))
+      (chk "lanec-corrupt-pk-i61-oob" (lanec-corrupt-both-err-p (list bad-pk-i61)))
+      (chk "lanec-corrupt-c0-i61-oob" (lanec-corrupt-both-err-p (list bad-c0-i61)))
+      (chk "lanec-corrupt-str-tag" (lanec-corrupt-both-err-p (list bad-str-tag)))
+      (chk "lanec-corrupt-str-len-oob" (lanec-corrupt-both-err-p (list bad-str-len)))
+      (chk "lanec-corrupt-bool-tag" (lanec-corrupt-both-err-p (list bad-bool-tag)))
+      (chk "lanec-corrupt-bool-val-2" (lanec-corrupt-both-err-p (list bad-bool-val)))
+      (chk "lanec-corrupt-single-row-leaves-sb-unchanged" unchanged))))
+
+;; Build OpPutRow list for seeding raw DbRows into a live MvcRepo (including invalid UTF-8 strings).
+(def- lanec-mk-put-ops ((tid i64) (rows (list dbt/DbRow)) (acc (list mdl/RepoWriteOp))) -> (list mdl/RepoWriteOp)
+  (if (null rows) (reverse acc)
+    (lanec-mk-put-ops tid (cdr rows) (cons (mdl/OpPutRow tid (car rows) tid) acc))))
+
+;; Verify packed->*-json* and *-paginate-after-json parity across escapes, hidden/secret shapes, and multi-chunk pages.
+(def- test-lanec-packed-json-parity () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((recs (lanec-mk-rich-recs (lanec-json-test-strings) 1 nil))
+         (rows (lanec-rich-dbrows recs nil))
+         (want-all (p6jsonrichs->json recs))
+         (ch-all (lanec-pack-chunk rows))
+         (ch-a (lanec-pack-chunk (list (car rows))))
+         (ch-empty (lanec-pack-chunk nil))
+         (ch-b (lanec-pack-chunk (cdr rows)))
+         (got-one (packed->p6jsonrich-chunks-json (res/Ok (list ch-all))))
+         (got-multi (packed->p6jsonrich-chunks-json (res/Ok (list ch-a ch-empty ch-b))))
+         (got-empty (packed->p6jsonrich-chunks-json (res/Ok nil)))
+         ;; Model with hidden PK and trailing exposed i64 + trailing hidden str.
+         (t1 (make-p6jsontrailint 10 "hi\"there\n" 99 "HIDDEN_TAIL" 1))
+         (t2 (make-p6jsontrailint 11 (cat "caf\xc3\xa9" (bytes-byte 127)) -42 "HIDDEN_TAIL2" 1))
+         (t-rows (list (p6jsontrailint->dbrow t1) (p6jsontrailint->dbrow t2)))
+         (t-pk (packed->p6jsontrailint-chunks-json (res/Ok (list (lanec-pack-chunk t-rows)))))
+         (t-want (p6jsontrailints->json (list t1 t2)))
+         ;; Model with hidden PK and ONLY hidden/secret columns -> "{}" per row.
+         (h1 (make-p6jsonhiddenonly 1 "SEC_A1" 111 1))
+         (h2 (make-p6jsonhiddenonly 2 "SEC_A2" 222 1))
+         (h-rows (list (p6jsonhiddenonly->dbrow h1) (p6jsonhiddenonly->dbrow h2)))
+         (h-pk (packed->p6jsonhiddenonly-chunks-json (res/Ok (list (lanec-pack-chunk h-rows)))))
+         ;; Live MvcRepo *-paginate-after-json end-to-end across all three models.
+         (ddb0 (match (mig/disk-db-create "" "lanec-json-e2e" (mig/DurableMemory) 100000) ((res/Ok d) d) (_ (error "ddb"))))
+         (ddb (car (mig/migrate-up! ddb0 (list (m-p6-init) (m-p6-json-init)) 1700000000)))
+         (repo (match (mdl/mvc-repo-start ddb
+                        (list (p6fastpost-table-meta) (p6jsonrich-table-meta)
+                              (p6jsontrailint-table-meta) (p6jsonhiddenonly-table-meta)) 2 nil)
+                 ((res/Ok r) r) (_ (error "repo"))))
+         (_w1 (match (mdl/repo-write-batch-sync repo nil (lanec-mk-put-ops (p6jsonrich-table-id) rows nil))
+                ((res/Ok _) t) ((res/Err e) (error (cat "w1: " (core/repo-err-msg e))))))
+         (_w2 (match (mdl/repo-write-batch-sync repo nil (lanec-mk-put-ops (p6jsontrailint-table-id) t-rows nil))
+                ((res/Ok _) t) ((res/Err e) (error (cat "w2: " (core/repo-err-msg e))))))
+         (_w3 (match (mdl/repo-write-batch-sync repo nil (lanec-mk-put-ops (p6jsonhiddenonly-table-id) h-rows nil))
+                ((res/Ok _) t) ((res/Err e) (error (cat "w3: " (core/repo-err-msg e))))))
+         (_w4 (seed-burst-posts repo 1 36))
+         (e2e-rich-j (p6jsonrich-paginate-after-json repo 0 100))
+         (e2e-rich-r (p6jsonrich-paginate-after repo 0 100))
+         (e2e-rich-empty (p6jsonrich-paginate-after-json repo 9999 50))
+         (e2e-trail-j (p6jsontrailint-paginate-after-json repo 0 50))
+         (e2e-trail-r (p6jsontrailint-paginate-after repo 0 50))
+         (e2e-hid-j (p6jsonhiddenonly-paginate-after-json repo 0 50))
+         (e2e-fast-j (p6fastpost-paginate-after-json repo 0 50))
+         (e2e-fast-r (p6fastpost-paginate-after repo 0 50))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "lanec-rich-per-row-and-oracle-parity" (lanec-check-rich-rows recs))
+      (chk "lanec-rich-chunks-single-parity" (match got-one ((res/Ok s) (equal s want-all)) (_ nil)))
+      (chk "lanec-rich-chunks-multi-with-empty-parity" (match got-multi ((res/Ok s) (equal s want-all)) (_ nil)))
+      (chk "lanec-rich-chunks-nil-empty-array" (match got-empty ((res/Ok s) (equal s "[]")) (_ nil)))
+      (chk "lanec-trail-int-parity-and-no-leak"
+        (match t-pk
+          ((res/Ok s) (and (equal s t-want) (not (has-sub s "\"id\":")) (not (has-sub s "HIDDEN_TAIL"))))
+          (_ nil)))
+      (chk "lanec-hidden-only-empty-objs"
+        (and (equal (p6jsonhiddenonly->json h1) "{}")
+             (match h-pk ((res/Ok s) (and (equal s "[{},{}]") (not (has-sub s "SEC_A")) (not (has-sub s "111")))) (_ nil))))
+      (chk "lanec-e2e-rich-paginate-json-parity"
+        (and (match e2e-rich-j
+               ((res/Ok js) (match e2e-rich-r ((res/Ok xs) (and (fx= (len xs) (len recs)) (equal js (p6jsonrichs->json xs)))) (_ nil)))
+               (_ nil))
+             (match e2e-rich-empty ((res/Ok s) (equal s "[]")) (_ nil))))
+      (chk "lanec-e2e-trail-paginate-json-parity"
+        (match e2e-trail-j
+          ((res/Ok js) (match e2e-trail-r ((res/Ok xs) (equal js (p6jsontrailints->json xs))) (_ nil)))
+          (_ nil)))
+      (chk "lanec-e2e-hidden-only-paginate-json" (match e2e-hid-j ((res/Ok s) (equal s "[{},{}]")) (_ nil)))
+      (chk "lanec-e2e-multi-chunk-fastpost-paginate-json-parity"
+        (match e2e-fast-j
+          ((res/Ok js) (match e2e-fast-r ((res/Ok xs) (and (fx= (len xs) 36) (equal js (p6fastposts->json xs)))) (_ nil)))
+          (_ nil))))))
+
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (and
     (test-swar-escaping)
@@ -934,6 +1266,10 @@
     (test-p6b-ka-pipelined-entropy)
     (test-p6b-neg-pk-cache-key)
     (test-p6b-bearer-empty-body-validation)
-    (test-p7-session-form-headers))
+    (test-p7-session-form-headers)
+    (test-lanec-mono-pk-collisions)
+    (test-lanec-emit-ops-off-mem-limit)
+    (test-lanec-corrupt-rowpack)
+    (test-lanec-packed-json-parity))
   (print "PASS mvc_p6_perf_test")
   42)

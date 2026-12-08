@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1192,6 +1192,44 @@ func xaBeA64InstWord(ins any, pcVaddr any, lbls any) any {
 	}
 }
 
+// Encodes AArch64 system, exception, cache-maintenance, and sysreg instructions into 32-bit machine words.
+// local
+func xaBeA64SysWord(op any, a1 any, a2 any) any {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("svc"):
+		return xaBeA64U32((3556769793 | alWrap(alShl(xaBeA64ChkU(a1, 65535, "svc"), 5))))
+	case alSym("hvc"):
+		return xaBeA64U32((3556769794 | alWrap(alShl(xaBeA64ChkU(a1, 65535, "hvc"), 5))))
+	case alSym("smc"):
+		return xaBeA64U32((3556769795 | alWrap(alShl(xaBeA64ChkU(a1, 65535, "smc"), 5))))
+	case alSym("brk"):
+		return xaBeA64U32((3558866944 | alWrap(alShl(xaBeA64ChkU(a1, 65535, "brk"), 5))))
+	case alSym("dc-cvau"):
+		return xaBeA64U32((3574299424 | xaBeA64ChkReg31(a1, "dc-cvau")))
+	case alSym("dc-cvac"):
+		return xaBeA64U32((3574299168 | xaBeA64ChkReg31(a1, "dc-cvac")))
+	case alSym("dc-civac"):
+		return xaBeA64U32((3574300192 | xaBeA64ChkReg31(a1, "dc-civac")))
+	case alSym("dc-ivac"):
+		return xaBeA64U32((3574101536 | xaBeA64ChkReg31(a1, "dc-ivac")))
+	case alSym("ic-ivau"):
+		return xaBeA64U32((3574297888 | xaBeA64ChkReg31(a1, "ic-ivau")))
+	case alSym("mrs-ctr-el0"):
+		return xaBeA64U32((3577413664 | xaBeA64ChkReg31(a1, "mrs-ctr-el0")))
+	case alSym("msr-tpidr"):
+		return xaBeA64U32((3575369792 | xaBeA64ChkReg31(a1, "msr")))
+	case alSym("mrs-tpidr"):
+		return xaBeA64U32((3577466944 | xaBeA64ChkReg31(a1, "mrs")))
+	case alSym("mrs-cntvct"):
+		return xaBeA64U32((3577471040 | xaBeA64ChkReg31(a1, "cntvct")))
+	case alSym("mrs-sysreg"):
+		return xaBeA64U32((3576692736 | (alWrap(alShl(xaBeA64ChkU(a2, 32767, "mrs-sysreg"), 5)) | xaBeA64ChkReg31(a1, "mrs-sysreg"))))
+	default:
+		return xaBeA64U32((3574595584 | (alWrap(alShl(xaBeA64ChkU(a2, 32767, "msr-sysreg"), 5)) | xaBeA64ChkReg31(a1, "msr-sysreg"))))
+	}
+}
+
 // Dispatch group 2 of `xa-be-a64-inst-word` covering the `ldur-h` through `v-fmul` arms, split out to
 // respect the function size cap; unmatched keys fall through to `xa-be-a64-inst-word-g3`.
 // local
@@ -1344,10 +1382,14 @@ func xaBeA64InstWordG2(pcVaddr any, lbls any, op any, a1 any, a2 any, a3 any, a4
 		return 3573758911
 	case alSym("dsb-ish"):
 		return 3573758879
+	case alSym("dsb-ishst"):
+		return 3573758623
 	case alSym("dsb-sy"):
 		return 3573759903
 	case alSym("isb"):
 		return 3573759967
+	case alSym("wfi"):
+		return 3573751935
 	case alSym("yield"):
 		return 3573751871
 	case alSym("clrex"):
@@ -1372,24 +1414,10 @@ func xaBeA64InstWordG2(pcVaddr any, lbls any, op any, a1 any, a2 any, a3 any, a4
 		return xaBeA64Dproc2Word(3594452992, 0, a1, 0)
 	case alSym("ret"):
 		return 3596551104
-	case alSym("svc"):
-		return xaBeA64U32((3556769793 | alWrap(alShl(xaBeA64ChkU(a1, 65535, "svc"), 5))))
-	case alSym("brk"):
-		return xaBeA64U32((3558866944 | alWrap(alShl(xaBeA64ChkU(a1, 65535, "brk"), 5))))
+	case alSym("svc"), alSym("hvc"), alSym("smc"), alSym("brk"), alSym("dc-cvau"), alSym("dc-cvac"), alSym("dc-civac"), alSym("dc-ivac"), alSym("ic-ivau"), alSym("mrs-ctr-el0"), alSym("msr-tpidr"), alSym("mrs-tpidr"), alSym("mrs-cntvct"), alSym("mrs-sysreg"), alSym("msr-sysreg"):
+		return xaBeA64SysWord(op, a1, a2)
 	case alSym("nop"):
 		return 3573751839
-	case alSym("dc-cvau"):
-		return xaBeA64U32((3574299424 | xaBeA64ChkReg31(a1, "dc-cvau")))
-	case alSym("ic-ivau"):
-		return xaBeA64U32((3574297888 | xaBeA64ChkReg31(a1, "ic-ivau")))
-	case alSym("mrs-ctr-el0"):
-		return xaBeA64U32((3577413664 | xaBeA64ChkReg31(a1, "mrs-ctr-el0")))
-	case alSym("msr-tpidr"):
-		return xaBeA64U32((3575369792 | xaBeA64ChkReg31(a1, "msr")))
-	case alSym("mrs-tpidr"):
-		return xaBeA64U32((3577466944 | xaBeA64ChkReg31(a1, "mrs")))
-	case alSym("mrs-cntvct"):
-		return xaBeA64U32((3577471040 | xaBeA64ChkReg31(a1, "cntvct")))
 	case alSym("fadd-d"):
 		return xaBeA64Dproc2Word(509618176, a1, a2, a3)
 	case alSym("fsub-d"):

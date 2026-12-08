@@ -2190,7 +2190,7 @@ fn xav_check_inst_operands(ins: Val, fn_name: String, idx: i64, op: Val, alen: i
                 concat(fn_name, "@", idx.to_string(), ": invalid mov-ripr operand")
             }
         }
-        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 | 207 => {
+        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 | 207 | 235 | 236 => {
             if ((alen == 2) && al_truthy(&(xav_reg_ok_p(xav_i1(ins))))) {
                 None
             } else {
@@ -2204,7 +2204,7 @@ fn xav_check_inst_operands(ins: Val, fn_name: String, idx: i64, op: Val, alen: i
                 concat(fn_name, "@", idx.to_string(), ": invalid push-i imm32")
             }
         }
-        21 | 50 | 51 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 => {
+        21 | 50 | 51 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 227 | 228 | 229 | 230 | 231 | 232 | 233 | 234 | 237 => {
             if (alen == 1) {
                 None
             } else {

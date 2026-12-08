@@ -906,6 +906,8 @@
         nil "xa-cli-main" "M10_GPU_PLAN_UNIFY_PASSED" (ml-modes))
       (run-modes repo-dir alien "m10_formal_gpu_proofs_test" "tests/ml/m10_formal_gpu_proofs_test.aln"
         nil "M10_FORMAL_GPU_PROOFS_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "cuda_mem_plan_test" "tests/ml/cuda_mem_plan_test.aln"
+        (list "--caps" "none") "CUDA_MEM_PLAN_PASSED" (ml-modes))
       (run-modes repo-dir alien "m10_ptx_hygiene_test" "tests/ml/m10_ptx_hygiene_test.aln"
         nil "M10_PTX_HYGIENE_ALL_PASSED" (ml-modes))
       (run-modes-entry repo-dir alien "m10_cuda_fuse_test" "tests/ml/m10_cuda_fuse_test.aln"
@@ -1881,6 +1883,8 @@
         nil "main" "M13_CR14_DLRM_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr14_dcn_tc_gemm_test" "tests/ml/m13_cr14_dcn_tc_gemm_test.aln"
         nil "main" "M13_CR14_DCN_TC_GEMM_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr15_dcn_tc_dyn_test" "tests/ml/m13_cr15_dcn_tc_dyn_test.aln"
+        nil "xa-cli-main" "M13_CR15_DCN_TC_DYN_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_serve_c64_test" "tests/ml/m13_cr9_serve_c64_test.aln"
         nil "xa-cli-main" "M13_CR9_SERVE_C64_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_bf16_kernels_test" "tests/ml/m13_cr9_bf16_kernels_test.aln"

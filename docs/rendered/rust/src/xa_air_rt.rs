@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1689,33 +1689,66 @@ pub fn xa_air_rt_s_put_w(w: Val, off: Val, mode: Val, ptr: Val, len_2: Val, idx:
 
 /// Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
 /// Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
-/// offset only needs to test `base & mask`.
+/// offset only needs to test `base & mask`. 1-byte MMIO needs no alignment check.
 pub fn xa_air_rt_s_mmio_checked(w: Val, mode: Val, len_2: Val, base: Val, idx: Val, val: Val, st: Val) -> Val {
-    let mask = (if (w == 4) { 3 } else { (if (w == 8) { 7 } else { panic!("{}", "xa-air-rt: invalid MMIO width") }) });
+    let mask = (if (w == 1) { 0 } else { (if (w == 2) { 1 } else { (if (w == 4) { 3 } else { (if (w == 8) { 7 } else { panic!("{}", "xa-air-rt: invalid MMIO width") }) }) }) });
     let native_p = if al_truthy(&(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))) {
         panic!("{}", "Alien-S: MMIO is not supported on wasm32")
     } else {
         true
     };
-    let idx_al = (al_eq(xa_air_v_op_tag(idx), sym("imm-i")) && (al_mod(xa_air_v_op_arg1(idx), w) == 0));
-    let low = if al_truthy(&(idx_al)) {
-        xa_air_rt_emit1("ma_", "i64", "l.and", vec![base, vec![sym("imm-i"), mask]], st)
+    let vmax = (if (w == 1) { 255 } else { (if (w == 2) { 65535 } else { (if (w == 4) { 4294967295 } else { -1 }) }) });
+    let bchecks = xa_air_rt_s_idx_specs(mode, len_2, idx, w);
+    let vchecks = if (al_truthy(&(val)) && (vmax >= 0) && (!(al_truthy(&(xa_air_rt_s_imm_fits_p(val, vmax)))))) {
+        xa_append_fast(bchecks, vec![vec!["l.ugt", val, vec![sym("imm-i"), vmax]]])
     } else {
-        {
-            let bits = xa_air_rt_emit1("mo_", "i64", "l.or", vec![base, idx], st);
-            xa_air_rt_emit1("ma_", "i64", "l.and", vec![head(head(bits)), vec![sym("imm-i"), mask]], tail(bits))
+        bchecks
+    };
+    if (mask == 0) {
+        if vchecks.is_none() {
+            st
+        } else {
+            xa_air_rt_s_guarded(vchecks, st)
         }
-    };
-    let checks = cons(
-        vec!["l.ne", head(head(low)), vec![sym("imm-i"), 0]],
-        xa_air_rt_s_idx_specs(mode, len_2, idx, w)
-    );
-    let checks_2 = if (al_truthy(&(val)) && (w == 4) && (!(al_truthy(&(xa_air_rt_s_imm_fits_p(val, 4294967295)))))) {
-        xa_append_fast(checks, vec![vec!["l.ugt", val, vec![sym("imm-i"), 4294967295]]])
     } else {
-        checks
+        let idx_al = (al_eq(xa_air_v_op_tag(idx), sym("imm-i")) && (al_mod(xa_air_v_op_arg1(idx), w) == 0));
+        let low = if al_truthy(&(idx_al)) {
+            xa_air_rt_emit1("ma_", "i64", "l.and", vec![base, vec![sym("imm-i"), mask]], st)
+        } else {
+            {
+                let bits = xa_air_rt_emit1("mo_", "i64", "l.or", vec![base, idx], st);
+                xa_air_rt_emit1("ma_", "i64", "l.and", vec![head(head(bits)), vec![sym("imm-i"), mask]], tail(bits))
+            }
+        };
+        xa_air_rt_s_guarded(cons(vec!["l.ne", head(head(low)), vec![sym("imm-i"), 0]], vchecks), tail(low))
+    }
+}
+
+/// Verifies target architecture compatibility for an `l.isa` intrinsic and returns its attribute list.
+// local
+fn xa_air_rt_isa_attrs(kind: Val, sysreg: Val, st: Val) -> Val {
+    let info = xa_air_isa_info(kind);
+    let _ok = if info.is_none() {
+        panic!("{}", concat("xa-air-rt: unknown ISA intrinsic ", kind))
+    } else {
+        true
     };
-    xa_air_rt_s_guarded(checks_2, tail(low))
+    let arch = nth(0, info);
+    let chain = xa_air_rt_target_chain(xa_air_rt_st_target(st));
+    let _tgt = (if (arch == "x64") { if al_truthy(&(xa_air_rt_in_list_p("x86-64", chain))) {
+        true
+    } else {
+        panic!("{}", concat("Alien-S: x86-64 ISA intrinsic ", kind, " is not supported on this target"))
+    } } else { (if (arch == "a64") { if al_truthy(&(xa_air_rt_in_list_p("aarch64", chain))) {
+        true
+    } else {
+        panic!("{}", concat("Alien-S: AArch64 ISA intrinsic ", kind, " is not supported on this target"))
+    } } else { panic!("{}", concat("Alien-S: unsupported ISA arch for ", kind)) }) });
+    if sysreg.is_none() {
+        vec![vec!["isa", kind]]
+    } else {
+        vec![vec!["isa", kind], vec!["sysreg", sysreg]]
+    }
 }
 
 /// Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
@@ -1838,6 +1871,17 @@ pub fn xa_air_rt_s_call_leaf(callee: Val, vals: Val, st: Val) -> Val {
     xa_air_rt_emit1_attrs("sl_", "i64", "call.rt", cons(vec![sym("imm-sym"), head(callee)], ops), vec![vec!["nogc", true], vec!["eff", (if al_truthy(&(tail(callee))) { 227 } else { 99 })]], st)
 }
 
+/// Emits a volatile load after rejecting wasm32 targets.
+// local
+fn xa_air_rt_emit_load_vol(mty: Val, vals: Val, st: Val) -> Val {
+    let _chk = if al_truthy(&(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))) {
+        panic!("{}", "Alien-S: MMIO is not supported on wasm32")
+    } else {
+        true
+    };
+    xa_air_rt_emit1("lv_", mty, "l.load.vol", vec![vec![sym("imm-type"), mty], head(nth(0, vals)), head(nth(1, vals))], st)
+}
+
 /// Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> Val {
     if (kind == sym("unop")) {
@@ -1890,7 +1934,9 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
     } else if (kind == sym("load-acq")) {
         xa_air_rt_emit1_attrs("la_", extra, "l.load.acq", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], vec![vec!["ord", "acq"]], st)
     } else if (kind == sym("load-vol")) {
-        xa_air_rt_emit1("lv_", extra, "l.load.vol", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], st)
+        xa_air_rt_emit_load_vol(extra, vals, st)
+    } else if (kind == sym("isa-expr")) {
+        xa_air_rt_emit1_attrs("is_", "i64", "l.isa", xa_air_rt_collect_ops(vals, None), extra, st)
     } else if (kind == sym("xadd")) {
         xa_air_rt_emit1_attrs("xa_", extra, "l.xadd", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], vec![vec!["ord", "sc"]], st)
     } else if (kind == sym("xchg")) {
@@ -2037,6 +2083,8 @@ pub fn xa_air_rt_finish_stmt_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         xa_air_rt_emit0("l.memset", xa_air_rt_collect_ops(vals, None), st)
     } else if (kind == sym("icache-flush")) {
         xa_air_rt_emit0("l.icache.flush", xa_air_rt_collect_ops(vals, None), st)
+    } else if (kind == sym("isa-void")) {
+        xa_air_rt_emit0_attrs("l.isa", xa_air_rt_collect_ops(vals, None), extra, st)
     } else if (kind == sym("let-mv")) {
         let bs = nth(0, extra);
         let aop = nth(1, extra);
@@ -2797,6 +2845,13 @@ fn xa_air_rt_step_expr_mem(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
     } else if (hd == "load-vol") {
         let mty = xa_air_rt_parse_ty(nth(1, form));
         xa_air_rt_eval_args(sym("load-vol"), mty, vec![nth(2, form), nth(3, form)], None, kstk, st)
+    } else if (hd == "isa") {
+        let kind = nth(1, form);
+        let has_sr = (kind == "a64-mrs");
+        let sr = (if al_truthy(&(has_sr)) { nth(2, form) } else { None });
+        let aforms = (if al_truthy(&(has_sr)) { tail(tail(tail(form))) } else { tail(tail(form)) });
+        let attrs = xa_air_rt_isa_attrs(kind, sr, st);
+        xa_air_rt_eval_args(sym("isa-expr"), attrs, aforms, None, kstk, st)
     } else if (hd == "xadd") {
         let mty = xa_air_rt_parse_ty(nth(1, form));
         xa_air_rt_eval_args(sym("xadd"), mty, vec![nth(2, form), nth(3, form), nth(4, form)], None, kstk, st)
@@ -2932,6 +2987,10 @@ pub fn xa_air_rt_step_stmt(form: Val, kstk: Val, st: Val) -> Val {
                 xa_air_rt_eval_args(sym("let-mv-call"), vec![bs, xa_air_rt_lbl_str(nth(1, expr))], tail(tail(expr)), true, kstk1, st)
             } else if (ehd == "call-clo") {
                 xa_air_rt_eval_args(sym("let-mv-clo"), vec![bs], tail(expr), true, kstk1, st)
+            } else if (ehd == "isa") {
+                let kind = nth(1, expr);
+                let attrs = xa_air_rt_isa_attrs(kind, None, st);
+                xa_air_rt_eval_args(sym("let-mv"), vec![bs, "l.isa", None, attrs], tail(tail(expr)), true, kstk1, st)
             } else {
                 panic!("{}", concat("xa-air-rt: unsupported let-mv expr ", (if stringp(ehd) { ehd } else { format_sexp(expr) })));
             }
@@ -3110,6 +3169,13 @@ fn xa_air_rt_step_stmt_mem(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
         xa_air_rt_apply_k_unit(kstk, xa_air_rt_emit0_attrs("l.fence", None, vec![vec!["ord", ord]], st))
     } else if (hd == "spin-hint") {
         xa_air_rt_apply_k_unit(kstk, xa_air_rt_emit0("l.spin-hint", None, st))
+    } else if (hd == "isa-void") {
+        let kind = nth(1, form);
+        let has_sr = (kind == "a64-msr");
+        let sr = (if al_truthy(&(has_sr)) { nth(2, form) } else { None });
+        let aforms = (if al_truthy(&(has_sr)) { tail(tail(tail(form))) } else { tail(tail(form)) });
+        let attrs = xa_air_rt_isa_attrs(kind, sr, st);
+        xa_air_rt_eval_args(sym("isa-void"), attrs, aforms, true, kstk, st)
     } else if (hd == "storex") {
         let mty = xa_air_rt_parse_ty(nth(1, form));
         let sc = nth(4, form);

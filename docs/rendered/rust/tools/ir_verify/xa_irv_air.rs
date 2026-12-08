@@ -1442,6 +1442,7 @@ pub fn xav_air_op_rows() -> Vec<Val> {
         vec!["l.hl.set", 1, 1, true],
         vec!["l.i64.to.ptr", 1, 1, true],
         vec!["l.icache.flush", 2, 2, true],
+        vec!["l.isa", 0, 4, true],
         vec!["l.le", 2, 2, None],
         vec!["l.lt", 2, 2, None],
         vec!["l.load", 3, 3, None],
