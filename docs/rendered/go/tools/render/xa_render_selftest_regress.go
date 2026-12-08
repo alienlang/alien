@@ -1,5 +1,5 @@
 // [Alien pure view (go) | 62 fns, 0 structs | 24 effectful]
-// effects: sys-exec=16
+// effects: sys-exec=8
 package alien
 
 // Alien semantics helpers used below
@@ -269,24 +269,24 @@ func xarStWave2Typing(td any) any {
 						nodeb := xarWhichCached("node", td)
 						pyWant := "[42, 7, 99, 5, 20]"
 						jsWant := "42,7,99,5,20"
-						pr := func() any {
-							if alEqual(pyb, "") {
-								xarSkip("python3", "wave2-typing python", alCat(td, "/x"))
-								return []any{0, pyWant, ""}
-							} else {
-								return sysExec([]any{pyb, "-"}, alCat(py, "\nprint(use_mod())\n"))
-							}
-						}()
-						jr := func() any {
-							if alEqual(nodeb, "") {
-								xarSkip("node", "wave2-typing node", alCat(td, "/x"))
-								return []any{0, jsWant, ""}
-							} else {
-								return sysExec([]any{nodeb, "-"}, alCat(js, "\nconsole.log(useMod().map(String).join(','));\n"))
-							}
-						}()
-						pyRun := ((alHead(pr) == 0) && alEqual(xarTrim(alHead(alTail(pr))), pyWant))
-						jsRun := ((alHead(jr) == 0) && alEqual(xarTrim(alHead(alTail(jr))), jsWant))
+						pyRun, pyDet := xarExecExpect(
+						"python3",
+						pyb,
+						[]any{pyb, "-"},
+						alCat(py, "\nprint(use_mod())\n"),
+						pyWant,
+						"wave2-typing python",
+						alCat(td, "/x"),
+					)
+						jsRun, jsDet := xarExecExpect(
+						"node",
+						nodeb,
+						[]any{nodeb, "-"},
+						alCat(js, "\nconsole.log(useMod().map(String).join(','));\n"),
+						jsWant,
+						"wave2-typing node",
+						alCat(td, "/x"),
+					)
 						pyChk := xarHasAll(
 							py,
 							"# Integer score alias.\ntype Score = int",
@@ -481,14 +481,14 @@ func xarStWave2Typing(td any) any {
 							allOk,
 							func() any {
 								if alTruthy(allOk) {
-									return "fn type params, type aliases (concrete/generic/module/phantom/nested/edge), (fn () R)/(fn (A B) R) across py/js/ts/rust/go/erl/compact + python3/node/gofmt/erlc ok"
+									return alCat("fn type params, type aliases (concrete/generic/module/phantom/nested/edge), (fn () R)/(fn (A B) R) across py/js/ts/rust/go/erl/compact + python3/node/gofmt/erlc ok", xarLiveSkipNote(pyDet, jsDet))
 								} else {
 									return alCat(xarStMOkstrs(
 										"py_syn"(pySynOk, pySynErr),
 										"js_syn"(jsSynOk, jsSynErr),
 										"gofmt"(goFmtOk, goFmtErr),
 										"erlc"(erlcOk, erlcErr),
-									), " py_run=", func() any { if alTruthy(pyRun) { return "t" }; return alCat("nil:", xarTrim(alHead(alTail(pr))), "|", xarTrim(nth(2, pr))) }(), " js_run=", func() any { if alTruthy(jsRun) { return "t" }; return alCat("nil:", xarTrim(alHead(alTail(jr))), "|", xarTrim(nth(2, jr))) }(), xarStMFlags(
+									), " py_run=", func() any { if alTruthy(pyRun) { return "t" }; return alCat("nil:", pyDet) }(), " js_run=", func() any { if alTruthy(jsRun) { return "t" }; return alCat("nil:", jsDet) }(), xarStMFlags(
 										"py"(pyChk),
 										"js"(jsChk),
 										"ts"(tsChk),
@@ -840,22 +840,24 @@ func xarStT7TypesAllLangs(td any) any {
 						nodeb := xarWhichCached("node", td)
 						pyWant := "47"
 						jsWant := "47"
-						pr := func() any {
-							if alEqual(pyb, "") {
-								xarSkip("python3", "t7-types python", alCat(td, "/x"))
-								return []any{0, pyWant, ""}
-							} else {
-								return sysExec([]any{pyb, "-"}, alCat(py, "\nprint(t7_demo())\n"))
-							}
-						}()
-						jr := func() any {
-							if alEqual(nodeb, "") {
-								xarSkip("node", "t7-types node", alCat(td, "/x"))
-								return []any{0, jsWant, ""}
-							} else {
-								return sysExec([]any{nodeb, "-"}, alCat(js, "\nconsole.log(String(t7Demo()));\n"))
-							}
-						}()
+						pyRun0, pyDet := xarExecExpect(
+						"python3",
+						pyb,
+						[]any{pyb, "-"},
+						alCat(py, "\nprint(t7_demo())\n"),
+						pyWant,
+						"t7-types python",
+						alCat(td, "/x"),
+					)
+						jsRun, jsDet := xarExecExpect(
+						"node",
+						nodeb,
+						[]any{nodeb, "-"},
+						alCat(js, "\nconsole.log(String(t7Demo()));\n"),
+						jsWant,
+						"t7-types node",
+						alCat(td, "/x"),
+					)
 						pyAnySrc := "(def any-tup ((x tuple) (y (? any))) -> (? any) (if (null y) nil x))\n"
 						pyAnyP := xarParseLisp(pyAnySrc)
 						pyAnyOk := func() any {
@@ -867,13 +869,7 @@ func xarStT7TypesAllLangs(td any) any {
 								return ((alHead(rr) == 0) && alEqual(xarTrim(alHead(alTail(rr))), "(1,)"))
 							}
 						}()
-						pyRun := alAnd(
-							pyAnyOk,
-							func() any {
-								return ((alHead(pr) == 0) && alEqual(xarTrim(alHead(alTail(pr))), pyWant))
-							},
-						)
-						jsRun := ((alHead(jr) == 0) && alEqual(xarTrim(alHead(alTail(jr))), jsWant))
+						pyRun := alAnd(pyAnyOk, func() any { return pyRun0 })
 						pyChk := xarStMChk(
 							py,
 							_has(
@@ -1108,7 +1104,7 @@ func xarStT7TypesAllLangs(td any) any {
 							ok,
 							func() any {
 								if alTruthy(ok) {
-									return "all 7 targets + py/js run=47 + TS/gofmt/erlc + compact ok"
+									return alCat("all 7 targets + py/js run=47 + TS/gofmt/erlc + compact ok", xarLiveSkipNote(pyDet, jsDet))
 								} else {
 									return alCat(xarStMOkstrs(
 										"py-syn"(pySynOk, pySynErr),
@@ -1116,7 +1112,7 @@ func xarStT7TypesAllLangs(td any) any {
 										"ts"(tsOk, tsErr),
 										"go"(goOk, goErr),
 										"erl"(erlOk, erlErr),
-									), " py-run=", func() any { if alTruthy(pyRun) { return "t" }; return alCat("nil(", alHead(alTail(pr)), "|", nth(2, pr), ")") }(), " js-run=", func() any { if alTruthy(jsRun) { return "t" }; return alCat("nil(", alHead(alTail(jr)), "|", nth(2, jr), ")") }(), xarStMFlags(
+									), " py-run=", func() any { if alTruthy(pyRun) { return "t" }; return alCat("nil(", pyDet, ")") }(), " js-run=", func() any { if alTruthy(jsRun) { return "t" }; return alCat("nil(", jsDet, ")") }(), xarStMFlags(
 										"py"(pyChk),
 										"js"(jsChk),
 										"ts-c"(tsChk),
@@ -1336,15 +1332,15 @@ func xarStNeonR1R9(td any) (any, any) {
 							ok7 := xarStRunPy(td, "r7 wildcard", r7Py, "print(main())", "2")
 							ok8p := xarStRunPy(td, "r8 f64-vec py", r8Py, "print(main())", "[2, 2.5]")
 							nodeb := xarWhichCached("node", td)
-							jr8 := func() any {
-								if alEqual(nodeb, "") {
-									xarSkip("node", "r8 f64-vec js", alCat(td, "/x"))
-									return []any{0, "2,2.5", ""}
-								} else {
-									return sysExec([]any{nodeb, "-"}, alCat(r8Js, "\nconsole.log(main().map(String).join(','));\n"))
-								}
-							}()
-							ok8j := ((alHead(jr8) == 0) && alEqual(xarTrim(alHead(alTail(jr8))), "2,2.5"))
+							ok8j := xarExecExpectOk(
+								"node",
+								nodeb,
+								[]any{nodeb, "-"},
+								alCat(r8Js, "\nconsole.log(main().map(String).join(','));\n"),
+								"2,2.5",
+								"r8 f64-vec js",
+								alCat(td, "/x"),
+							)
 							txtOk := alAnd(
 								xarStMChk(
 									r2Rs,
@@ -1568,15 +1564,15 @@ func xarStNeonR10R17(td any) (any, any) {
 						ok13p := xarStRunPy(td, "r13 py gbox", r13Py, "print(main())", "9")
 						ok14p := xarStRunPy(td, "r14 py f64div", r14Py, "print(main())", "[inf, 7]")
 						nodeb := xarWhichCached("node", td)
-						jr15 := func() any {
-							if alEqual(nodeb, "") {
-								xarSkip("node", "r15 js quote match", alCat(td, "/x"))
-								return []any{0, "list,vec,miss", ""}
-							} else {
-								return sysExec([]any{nodeb, "-"}, alCat(r15Js, "\nconsole.log(main().join(','));\n"))
-							}
-						}()
-						ok15j := ((alHead(jr15) == 0) && alEqual(xarTrim(alHead(alTail(jr15))), "list,vec,miss"))
+						ok15j := xarExecExpectOk(
+							"node",
+							nodeb,
+							[]any{nodeb, "-"},
+							alCat(r15Js, "\nconsole.log(main().join(','));\n"),
+							"list,vec,miss",
+							"r15 js quote match",
+							alCat(td, "/x"),
+						)
 						ok17b := xarStR17ImproperCaseOk(alTail(p17b), []any{"py", "js", "ts", "rust", "go", "erl"})
 						txtOk := alAnd(
 							xarHasAll(r10Erl, "al_f64(", "error:badarg ->", "_h"),
@@ -2911,16 +2907,16 @@ func xarStT9aTypesAllLangs(td any) any {
 						),
 						func() any {
 							nodeb := xarWhichCached("node", td)
-							jr := func() any {
-								if alEqual(nodeb, "") {
-									xarSkip("node", "t9a-types node", alCat(td, "/x"))
-									return []any{0, "19", ""}
-								} else {
-									return sysExec([]any{nodeb, "-"}, alCat(js, "\n", xarStT9aJsTail()))
-								}
-							}()
+							jsRun, jsDet := xarExecExpect(
+							"node",
+							nodeb,
+							[]any{nodeb, "-"},
+							alCat(js, "\n", xarStT9aJsTail()),
+							"19",
+							"t9a-types node",
+							alCat(td, "/x"),
+						)
 							pyRun := xarStRunPy(td, "t9a-types python", py, xarStT9aPyTail(), "19")
-							jsRun := ((alHead(jr) == 0) && alEqual(xarTrim(alHead(alTail(jr))), "19"))
 							pyChk := xarStT9aPyOk(py)
 							jsChk := xarStT9aJsOk(js)
 							tsChk := xarStT9aTsOk(ts)
@@ -3022,7 +3018,7 @@ func xarStT9aTypesAllLangs(td any) any {
 								ok,
 								func() any {
 									if alTruthy(ok) {
-										return "closed unions, typed (pid M) actors and typed &rest across all 8 targets + py/js run=19 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok"
+										return alCat("closed unions, typed (pid M) actors and typed &rest across all 8 targets + py/js run=19 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok", xarLiveSkipNote(jsDet, ""))
 									} else {
 										return alCat(xarStMOkstrs(
 											"py-syn"(pySynOk, pySynErr),
@@ -3033,7 +3029,7 @@ func xarStT9aTypesAllLangs(td any) any {
 											"erl"(erlOk, erlErr),
 											"cpp"(cppOk, cppErr),
 											"cppx"(cppxOk, cppxErr),
-										), " py-run=", xarStMTf(pyRun), " js-run=", func() any { if alTruthy(jsRun) { return "t" }; return alCat("nil(", alHead(alTail(jr)), "|", nth(2, jr), ")") }(), xarStMFlags(
+										), " py-run=", xarStMTf(pyRun), " js-run=", func() any { if alTruthy(jsRun) { return "t" }; return alCat("nil(", jsDet, ")") }(), xarStMFlags(
 											"py"(pyChk),
 											"js"(jsChk),
 											"ts-c"(tsChk),
@@ -3385,16 +3381,16 @@ func xarStT9aFixes(td any) any {
 						),
 						func() any {
 							nodeb := xarWhichCached("node", td)
-							jr := func() any {
-								if alEqual(nodeb, "") {
-									xarSkip("node", "t9a-fixes node", alCat(td, "/x"))
-									return []any{0, "44", ""}
-								} else {
-									return sysExec([]any{nodeb, "-"}, alCat(js, "\n", xarStT9aFixJsTail()))
-								}
-							}()
+							jsRun, jsDet := xarExecExpect(
+							"node",
+							nodeb,
+							[]any{nodeb, "-"},
+							alCat(js, "\n", xarStT9aFixJsTail()),
+							"44",
+							"t9a-fixes node",
+							alCat(td, "/x"),
+						)
 							pyRun := xarStRunPy(td, "t9a-fixes python", py, xarStT9aFixPyTail(), "44")
-							jsRun := ((alHead(jr) == 0) && alEqual(xarTrim(alHead(alTail(jr))), "44"))
 							pyChk := xarStT9aFixPyOk(py)
 							jsChk := xarStT9aFixJsOk(js)
 							tsChk := xarStT9aFixTsOk(ts)
@@ -3484,7 +3480,7 @@ func xarStT9aFixes(td any) any {
 								ok,
 								func() any {
 									if alTruthy(ok) {
-										return "H14 aliased &rest elements, H15 narrowed union/nullable returns, H16 packed &rest lambdas, H17 (or T nil) nullables across all 8 targets + py/js run=44 + TS/gofmt/rustc/erlc/g++ -std=c++20 (t9a_or_basic_ok too)"
+										return alCat("H14 aliased &rest elements, H15 narrowed union/nullable returns, H16 packed &rest lambdas, H17 (or T nil) nullables across all 8 targets + py/js run=44 + TS/gofmt/rustc/erlc/g++ -std=c++20 (t9a_or_basic_ok too)", xarLiveSkipNote(jsDet, ""))
 									} else {
 										return alCat(xarStMOkstrs(
 											"py-syn"(pySynOk, pySynErr),
@@ -3495,7 +3491,7 @@ func xarStT9aFixes(td any) any {
 											"erl"(erlOk, erlErr),
 											"cpp"(cppOk, cppErr),
 											"or-cpp"(orcOk, orcErr),
-										), " py-run=", xarStMTf(pyRun), " js-run=", func() any { if alTruthy(jsRun) { return "t" }; return alCat("nil(", alHead(alTail(jr)), "|", nth(2, jr), ")") }(), xarStMFlags(
+										), " py-run=", xarStMTf(pyRun), " js-run=", func() any { if alTruthy(jsRun) { return "t" }; return alCat("nil(", jsDet, ")") }(), xarStMFlags(
 											"py"(pyChk),
 											"js"(jsChk),
 											"ts-c"(tsChk),
