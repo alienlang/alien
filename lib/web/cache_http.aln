@@ -226,6 +226,23 @@
            ((sb4 !strbuf) (push-vary-headers! sb3 req (responsecacheplan-vary-headers plan))))
       (cc/make-cachekey tenant (responsecachecfg-ns cfg) (strbuf-to-str sb4))))
 
+  ;; True iff any Content-Length header line is malformed or declares a non-zero payload length.
+  (def- cl-nonzero-p ((vs (list str))) -> bool
+    (if (null vs)
+      nil
+      (let ((n (wt/parse-nonneg-i64-strict (wt/trim-ows (car vs)))))
+        (if (or (null n) (fx> n 0))
+          t
+          (cl-nonzero-p (cdr vs))))))
+
+  ;; True iff req carries request content (non-empty body, Transfer-Encoding, or non-zero/malformed Content-Length).
+  (def- req-has-body-p ((req wt/WebReq)) -> bool
+    (or (match (wt/webreq-body req)
+          ((wt/ReqEmpty) nil)
+          ((wt/ReqBytes b) (fx> (len b) 0)))
+        (not (null (wt/req-header-get req "transfer-encoding")))
+        (cl-nonzero-p (wt/req-headers-all req "content-length"))))
+
   ;; Evaluate all §4.4 lookup preconditions (including per-principal authz BEFORE lookup); returns CacheKey or nil (bypass).
   (def response-cache-lookup-key ((plan ResponseCachePlan) (req wt/WebReq) (env wt/ReqEnv)) -> (? cc/CacheKey)
     (let* ((cfg (responsecacheplan-cfg plan))
@@ -235,7 +252,7 @@
                            (or (equal m "GET")
                                (and (equal m "HEAD") (cacheroute-head-equivalent-to-get route))))))
       (cond
-        ((or (not method-ok) (not (null (wt/req-header-get req "range")))) nil)
+        ((or (not method-ok) (req-has-body-p req) (not (null (wt/req-header-get req "range")))) nil)
         (t
          (let* ((req-ten (responsecachecfg-require-tenant cfg))
                 (ten (wt/reqenv-tenant env)))
@@ -461,6 +478,7 @@
                         (hc/header-values hdrs "content-security-policy-report-only"))))
       (cond
         ((not (equal (wt/webreq-method req) "GET")) nil)
+        ((req-has-body-p req) nil)
         ((not (fx= (wt/webresp-status resp) 200)) nil)
         ((or (not (null (hc/header-values hdrs "set-cookie"))) (not (null (hc/header-values trl "set-cookie")))) nil)
         ((or (not (null (hc/header-values hdrs "content-encoding"))) (not (null (hc/header-values trl "content-encoding")))) nil)
@@ -503,16 +521,17 @@
           (c-hit (sym "web.cache/CacheGetHit")))
       `(lambda ((req# web.types/WebReq) (env# web.types/ReqEnv)) -> web.types/WebResp
          (let* ((key# (web.cache_http/response-cache-lookup-key ,plan req# env#))
-                (hit# (if (null key#)
-                        nil
-                        (match (,c-get ,h key#)
-                          ((,c-hit raw#)
-                           (let ((dec# (web.cache_http/resp-envelope-decode raw#)))
-                             (if (not (null dec#)) dec# (progn (,c-del ,h key#) nil))))
-                          (_ nil)))))
+                ((hit# (? web.types/WebResp))
+                 (if (null key#)
+                   nil
+                   (match (,c-get ,h key#)
+                     ((,c-hit raw#)
+                      (let ((dec# (web.cache_http/resp-envelope-decode raw#)))
+                        (if (not (null dec#)) dec# (progn (,c-del ,h key#) nil))))
+                     (_ nil)))))
            (if (not (null hit#))
              hit#
-             (let ((resp# (funcall ,next req# env#)))
+             (let (((resp# web.types/WebResp) (funcall ,next req# env#)))
                (if (not (null key#))
                  (let ((adm# (web.cache_http/response-cache-admit ,plan req# resp#)))
                    (if (not (null adm#))
