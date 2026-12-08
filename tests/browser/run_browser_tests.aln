@@ -3,7 +3,7 @@
 ;;;   1. Native verifier (`build/alien --verify-native --file lib/browser/verify_sec.aln`, 28 contracts)
 ;;;   2. Lean 4 extraction (`build/alien --verify --file lib/browser/verify_sec.aln`, 28 theorems, 0 sorry)
 ;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean`, 292 theorems, 0 sorry -> 320 total theorems, 0 sorry)
-;;;   4. 543 adversarial security & V8.1 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
+;;;   4. 550 adversarial security & V8.1 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
 ;;;      compositor, session-history, JS-number and decode-budget guards (`tests/browser/test_browser_regress.aln`) and the
 ;;;      a11y rect/focus, Find-in-Page highlight and thick-stroke guards (`tests/browser/test_browser_r106.aln`)
 ;;;   5. 5,000,000-trial (5.0M) deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
@@ -28,7 +28,7 @@
 ;; Assertion total test_browser_security.aln prints on success. Gate 4 fails when the suite's total moves
 ;; without this count, so the copies in README.md, docs/ALIEN-BROWSER-GUIDE.md and bench/browser/README.md
 ;; are updated with it instead of drifting.
-(def- TSEC-ASSERTIONS () -> i64 543)
+(def- TSEC-ASSERTIONS () -> i64 550)
 
 ;; Run one shell gate and print its verdict; returns 1 on failure, 0 on success.
 (def- run-cmd ((label str) (cmd str)) -> i64 (!io !exec)
