@@ -396,7 +396,7 @@ field        ::= any binder symbol except p and _ ; default val
 | Equality | `xa-nt-chk-eq-call` beside `xa-trdyn-eq-chk` in both `xa-gtyp-apcv-fast-bi` and `xa-gtyp-apcv-bi-slow`, and in `xa-typ-chk-call` for the mono checker. |
 | `any` into a refined newtype | Rejected in both checkers (message 18): an argument, return or binding of static type `any` (or an `any`-containing union) where a refined newtype is expected; the generic checker also refuses an unknown value at any position the flow shares with one (elements, record fields, union members, options, function results) and a function taking one widened to `any`, a bare `fn` or an `(fn (any) R)` slot (a type pattern binder such as `(: g fn)`, an `xa-try` result, a `catch-return` result and a fold result joined with an unknown side included), checks the parameters of a function `apply` or `spawn` calls in every mode, refuses a join with `any` that would read the unknown side as one (or that keeps a type also making an effect claim, `xa-gtyp-join-any-keep`), and re-checks a generic instantiated with one (whose predicate-refined parameter is then neither called, read as `any` nor widened to a bare `fn` or container). Unrefined newtypes keep gradual `any` flow. |
 | Builtin predicates | `fixnump`, `integerp`, `f64p`, `functionp`, `pairp` and the other builtin predicates read a newtype through its erased base (`xa-gtyp-narrow-nt-pred`, `xa-typ-pred-refine-nt`; a record base is a map and a tuple a vector, `xa-mty-nt-base-str`): the holding branch keeps the newtype and is dead only when no base value passes. |
-| Record patterns | A field binder reads the field type of every record, typed or inferred map and `any` member, both sides of a fold union included (`xa-mty-member-field`); a type parameter gives `any`, refused when its instance owes an effect obligation (an opaque element under `--strict-types`), and a newtype erased to a map or record is refused at the field and, at the top level, by `xa-mty-chk-nom-adm`. |
+| Record patterns | A field binder reads the field type of every record, typed or inferred map and `any` member, both sides of a fold union included (`xa-mty-member-field`); a type parameter gives `any`, refused when its instance owes an effect obligation (an opaque element under `--strict-types`), and a newtype erased to a map or record is refused at the field and, at the top level, by `xa-mty-chk-nom-adm`. A key an open record (an anonymous tail or a row variable) does not declare is refused in every mode (`xa-mty-open-field`), as `get` refuses it. |
 | Builtins on newtypes | None apply implicitly; a newtype is unwrapped with its accessor or given behavior through `impl`. `print`, `str`, `format-sexp` and map keys take `any` and observe the base value. |
 | Variance | Invariant in type parameters; an effect parameter is covariant exactly when every base occurrence is positive (`xa-gtyp-effvar-tbl`). |
 | Negative effect claims | `xa-gtyp-eff-claim-pol-p` pushes a newtype's base term with the current polarity. |
@@ -411,7 +411,10 @@ identity of a runtime value is decided statically or rejected:
 1. **`<n>-p` calls.** With `S` the argument's static type and `B` the erased base, the call is admissible when every
    member of `S` other than `n` is representation-disjoint from `B` (Wave-T18 admissibility with the newtype's atoms
    taken from its base). Admitted: `UserId`, `(? UserId)`, `(or UserId str)`. Rejected (message 11): `any`, `i64`,
-   `OrderId`, `(or UserId OrderId)`, `(or UserId i64)`. The rule runs in both checkers.
+   `OrderId`, `(or UserId OrderId)`, `(or UserId i64)`. The rule runs in both checkers. A base without a runtime test
+   of its own (`xa-mty-nt-test-all-p`: a record, tuple, length-indexed vector, `bool`, nullable, union or parametric
+   base) makes `<n>-p` the constant `t`, so it overlaps every member and is admitted only against `n` itself; a
+   `sym` class overlaps a singleton symbol (`xa-nt-cls-overlap-p`), and a nullable member code overlaps every class.
 2. **`<n>-p` as a value**: rejected (message 12).
 3. **`--no-typecheck`**: `<n>-p` is the plain representation test (`(userid-p 42)` is `t`).
 4. **Type patterns.** `src/xa_comp_mty.aln` gains `nt:` arms in all five places that classify members (N-C2):
@@ -421,6 +424,15 @@ identity of a runtime value is decided statically or rejected:
    `(: x UserId)` is never admissible against `any`; `xa-mty-str-may-p` and `xa-mty-tm-may-p` delegate to the base's
    predicate inclusion, which passes every value for a base without a runtime test (`xa-mty-nt-test-all-p`: a record,
    tuple, `bool`, nullable, union or parametric base). `xa-mpat-type-test` emits the base representation test only.
+   A struct, variant or type pattern of a nominal reads a newtype member through its erased base with every nullable
+   or union member spread (`xa-mty-rt-nom-p`), so newtypes over `(? Pt)` and `(or Pt str)` pass it like `Pt`; a
+   newtype member whose base is unknown (a parametric base erases to the universal representation) refuses every
+   struct or variant arm (`xa-mty-nom-nt-atom`). So does a plain vector or tuple member that may hold the nominal's
+   header when the nominal is inexact, and an unknown member when no unknown value may be cast to the nominal
+   (`xa-mty-nom-forge-p`): the arm's binders would read a forged value's fields (a `Port` field) as declared. A nested
+   variant pattern carries its variant and priors in its narrowing marker and is checked by the same rule
+   (`xa-mty-chk-var-at`); under `--strict-types` a plain `match` over a non-ADT scrutinee binds variant fields opaque
+   (`xa-gtyp-eval-mfld`).
 5. **Unions** over one representation are legal types; they erase to the base and guard as the base.
 6. **Equality.** `equal` / `eq` (and the `__xa_b_` aliases, including those `match` and `case` literal arms expand to)
    between two known, different nominal identities with at least one newtype are rejected (message 13). Through `any`
