@@ -71,10 +71,8 @@ Every documentation agent must follow these rules and **update this guide whenev
 ### Top of `README.md`
 
 1. **Hero lockup + concise intro:** Mission statement plus the agent-first / human-reviewer familiar-syntax framing.
-2. **Try It in Your Browser:**
-   - Lead with a short invitation (*"Before you dive in, check out our browser-based demos..."*).
-   - Every demo link MUST point directly to a live compiled WebAssembly binary on its own page (`https://yariv.github.io/alien/<demo>/`), never to a `README.md` file, with a compact `([source](...))` link and a 1-line blurb beside it.
-3. **The 8 Pillars at a Glance:**
+2. **The 8 Pillars at a Glance:**
+   - Live WebAssembly demos and capture GIFs are linked directly from each pillar row (never as a separate standalone demo block above the table), and every live demo link MUST point directly to its compiled WebAssembly page (`https://yariv.github.io/alien/<demo>/`), never to a `README.md` file.
    - Render a compact 2-column HTML icon table inside `<!-- README-ICON-TABLE:START/END -->` (`<= 2` `<td>` cells per row, `0` `<th>`, `0` `colspan`/`rowspan`):
      - **Left column (`width="64"`):** clickable `48x48` Light/Dark `<picture>` icon linking directly to `#N-...`.
      - **Right column:** pillar title + concise guide link(s) + direct link(s) to any live WebAssembly demo or capture GIF that pillar has, 1-line "what it is" description, and 1-line highlight with 3 top big-picture benchmarks plus formal proof count.
