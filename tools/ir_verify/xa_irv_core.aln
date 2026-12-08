@@ -1180,8 +1180,8 @@
      (if (and (fx= alen 3) (xav-lbl-operand-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid mov-ripr operand")))
-    ;; 18,19,57,58,59,60,61,62,63,64,65,66,67,138,207: (op r)
-    ((18 19 57 58 59 60 61 62 63 64 65 66 67 138 207)
+    ;; 18,19,57,58,59,60,61,62,63,64,65,66,67,138,207,235,236: (op r)
+    ((18 19 57 58 59 60 61 62 63 64 65 66 67 138 207 235 236)
      (if (and (fx= alen 2) (xav-reg-ok-p (xav-i1 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid unary reg operand in op " (str op))))
@@ -1190,8 +1190,8 @@
      (if (and (fx= alen 2) (xav-i32-ok-p (xav-i1 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid push-i imm32")))
-    ;; 21,50,51,52,53,54,55,68,75,103,104,105: (op)
-    ((21 50 51 52 53 54 55 68 75 103 104 105)
+    ;; 21,50,51,52,53,54,55,68,75,103,104,105,227..234,237: (op)
+    ((21 50 51 52 53 54 55 68 75 103 104 105 227 228 229 230 231 232 233 234 237)
      (if (fx= alen 1)
        nil
        (cat fn-name "@" (str idx) ": unexpected operands on 0-arg op " (str op))))

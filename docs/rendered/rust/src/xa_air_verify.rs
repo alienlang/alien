@@ -3347,7 +3347,10 @@ pub fn xa_air_v_typing_misc_op_p(opstr: Val) -> bool {
                                         (opstr == "l.hp.set") ||
                                         (
                                             (opstr == "l.hl.set") ||
-                                            ((opstr == "l.sym.addr") || ((opstr == "l.alloca") || (opstr == "l.icache.flush")))
+                                            (
+                                                (opstr == "l.sym.addr") ||
+                                                ((opstr == "l.alloca") || ((opstr == "l.icache.flush") || (opstr == "l.isa")))
+                                            )
                                         )
                                     )
                                 )
@@ -3499,6 +3502,8 @@ pub fn xa_air_v_check_inst_typing_misc(inst: Val, valtbl: Val, blocks: Val, data
         } else {
             xa_air_v_push_err(e2, fn_name, blk_name, src, "l.icache.flush arg1 must have type i64")
         }
+    } else if (opstr == "l.isa") {
+        xa_air_v_check_isa_inst(inst, valtbl, fn_name, blk_name, errs)
     } else {
         errs
     }

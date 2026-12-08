@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 145 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3434,5 +3434,116 @@ pub fn xa_be_x64_tier2_dump_ev_data(afn: Val, ninsts: Val, xcmdata: Val) -> Val 
 /// Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts`.
 pub fn xa_be_x64_tier2_dump_ev(afn: Val, ninsts: Val) -> Val {
     xa_be_x64_tier2_dump_ev_tgt_data(afn, ninsts, xa_air_ra_target_x64(), None)
+}
+
+/// Resolves the `i`-th destination `xloc` of a multi-dst `l.isa` instruction.
+// local
+fn xa_be_x64_isa_dst_xloc(dsts: Val, i: Val, loc_map: Val, vmap: Val, fr: Val) -> Val {
+    xa_be_x64_vreg_loc(xa_air_v_dst_name(nth(i, dsts)), loc_map, vmap, fr)
+}
+
+/// Lowers x86-64 port I/O (`in8/16/32`, `out8/16/32`) and MSR (`rdmsr`, `wrmsr`) `l.isa` ops.
+// local
+fn xa_be_x64_lower_isa_io(kind: Val, dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    if ((kind == "x64-in8") || (kind == "x64-in16") || (kind == "x64-in32")) {
+        let d0 = xa_be_x64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr);
+        let op = (if (kind == "x64-in8") { 227 } else { (if (kind == "x64-in16") { 228 } else { 229 }) });
+        let s1 = xa_be_x64_load_op_gpr(nth(0, args), 2, loc_map, vmap, fr, None, data_map, st);
+        let s2 = (if (op == 229) { s1 } else { xa_be_x64_emit(vec![163, 0, 0], s1) });
+        let __th_1 = s2;
+        let __th_2 = xa_be_x64_emit(vec![op], __th_1);
+        xa_be_x64_store_gpr(d0, 0, __th_2)
+    } else if ((kind == "x64-out8") || (kind == "x64-out16") || (kind == "x64-out32")) {
+        let op = (if (kind == "x64-out8") { 230 } else { (if (kind == "x64-out16") { 231 } else { 232 }) });
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_load_op_gpr(nth(1, args), 11, loc_map, vmap, fr, None, data_map, __th_1);
+        let __th_3 = xa_be_x64_load_op_gpr(nth(0, args), 2, loc_map, vmap, fr, None, data_map, __th_2);
+        let __th_4 = xa_be_x64_emit(vec![1, 0, 11], __th_3);
+        xa_be_x64_emit(vec![op], __th_4)
+    } else if (kind == "x64-rdmsr") {
+        let d0 = xa_be_x64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr);
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_load_op_gpr(nth(0, args), 1, loc_map, vmap, fr, None, data_map, __th_1);
+        let __th_3 = xa_be_x64_emit(vec![233], __th_2);
+        let __th_4 = xa_be_x64_emit(vec![34, 2, 32], __th_3);
+        let __th_5 = xa_be_x64_emit(vec![25, 0, 2], __th_4);
+        xa_be_x64_store_gpr(d0, 0, __th_5)
+    } else {
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_load_op_gpr(nth(1, args), 11, loc_map, vmap, fr, None, data_map, __th_1);
+        let __th_3 = xa_be_x64_load_op_gpr(nth(0, args), 1, loc_map, vmap, fr, None, data_map, __th_2);
+        let __th_4 = xa_be_x64_emit(vec![1, 0, 11], __th_3);
+        let __th_5 = xa_be_x64_emit(vec![1, 2, 11], __th_4);
+        let __th_6 = xa_be_x64_emit(vec![35, 2, 32], __th_5);
+        xa_be_x64_emit(vec![234], __th_6)
+    }
+}
+
+/// Lowers privileged & ISA x86-64 `l.isa` instructions (`in/out`, `rdmsr/wrmsr`, `cpuid`, `rdtsc`, `rdrand/rdseed`, `hlt`);
+/// fails closed on any non-x86-64 or unknown ISA kind.
+pub fn xa_be_x64_lower_isa(ins: Val, dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let ka = xa_air_v_get_attr(xa_air_inst_attrs(ins), "isa");
+    let kind = (if ((!ka.is_none()) && stringp(tail(ka))) { tail(ka) } else { "" });
+    if ((kind == "x64-in8") ||
+        (kind == "x64-in16") ||
+        (kind == "x64-in32") ||
+        (kind == "x64-out8") ||
+        (kind == "x64-out16") ||
+        (kind == "x64-out32") ||
+        (kind == "x64-rdmsr") ||
+        (kind == "x64-wrmsr")) {
+        xa_be_x64_lower_isa_io(kind, dsts, args, loc_map, vmap, fr, data_map, st)
+    } else if (kind == "x64-rdtsc") {
+        let d0 = xa_be_x64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr);
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_emit(vec![68], __th_1);
+        let __th_3 = xa_be_x64_emit(vec![34, 2, 32], __th_2);
+        let __th_4 = xa_be_x64_emit(vec![25, 0, 2], __th_3);
+        xa_be_x64_store_gpr(d0, 0, __th_4)
+    } else if ((kind == "x64-rdrand") || (kind == "x64-rdseed")) {
+        let d0 = xa_be_x64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr);
+        let d1 = xa_be_x64_isa_dst_xloc(dsts, 1, loc_map, vmap, fr);
+        let op = (if (kind == "x64-rdrand") { 235 } else { 236 });
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_emit(vec![op, 0], __th_1);
+        let __th_3 = xa_be_x64_emit(vec![140, "b", 2], __th_2);
+        let __th_4 = xa_be_x64_emit(vec![141, 2], __th_3);
+        let __th_5 = xa_be_x64_emit(vec![1, 11, 2], __th_4);
+        let __th_6 = xa_be_x64_emit(vec![61, 11], __th_5);
+        let __th_7 = xa_be_x64_emit(vec![26, 0, 11], __th_6);
+        let __th_8 = xa_be_x64_emit(vec![1, 11, 2], __th_7);
+        let __th_9 = xa_be_x64_store_gpr(d0, 0, __th_8);
+        xa_be_x64_store_gpr(d1, 11, __th_9)
+    } else if (kind == "x64-cpuid") {
+        let d0 = xa_be_x64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr);
+        let d1 = xa_be_x64_isa_dst_xloc(dsts, 1, loc_map, vmap, fr);
+        let d2 = xa_be_x64_isa_dst_xloc(dsts, 2, loc_map, vmap, fr);
+        let d3 = xa_be_x64_isa_dst_xloc(dsts, 3, loc_map, vmap, fr);
+        let t0 = xa_be_x64_fr_tmp0(fr);
+        let t1 = xa_be_x64_fr_tmp1(fr);
+        let t2 = xa_be_x64_fr_tmp2(fr);
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_load_op_gpr(nth(1, args), 11, loc_map, vmap, fr, None, data_map, __th_1);
+        let __th_3 = xa_be_x64_load_op_gpr(nth(0, args), 0, loc_map, vmap, fr, None, data_map, __th_2);
+        let __th_4 = xa_be_x64_emit(vec![1, 1, 11], __th_3);
+        let __th_5 = xa_be_x64_emit(vec![3, 5, t0, 3], __th_4);
+        let __th_6 = xa_be_x64_emit(vec![103], __th_5);
+        let __th_7 = xa_be_x64_emit(vec![1, 11, 3], __th_6);
+        let __th_8 = xa_be_x64_emit(vec![2, 3, 5, t0], __th_7);
+        let __th_9 = xa_be_x64_emit(vec![3, 5, t2, 11], __th_8);
+        let __th_10 = xa_be_x64_emit(vec![3, 5, t0, 1], __th_9);
+        let __th_11 = xa_be_x64_emit(vec![3, 5, t1, 2], __th_10);
+        let __th_12 = xa_be_x64_store_gpr(d0, 0, __th_11);
+        let __th_13 = xa_be_x64_emit(vec![2, 11, 5, t2], __th_12);
+        let __th_14 = xa_be_x64_store_gpr(d1, 11, __th_13);
+        let __th_15 = xa_be_x64_emit(vec![2, 11, 5, t0], __th_14);
+        let __th_16 = xa_be_x64_store_gpr(d2, 11, __th_15);
+        let __th_17 = xa_be_x64_emit(vec![2, 11, 5, t1], __th_16);
+        xa_be_x64_store_gpr(d3, 11, __th_17)
+    } else if (kind == "x64-hlt") {
+        xa_be_x64_emit(vec![237], st)
+    } else {
+        panic!("{}", concat("xa_be_x64: unsupported or wrong-arch l.isa kind: ", kind));
+    }
 }
 

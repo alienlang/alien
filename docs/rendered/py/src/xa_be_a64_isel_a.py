@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 125 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 128 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3504,4 +3504,112 @@ def xa_be_a64_tier2_dump_ev(afn, ir_list):
     cs = (xa_be_a64_t2_scan_calls(ir_list, 0, None, None) if (ob > 0) else None)
     afn_sec = ("(air-fn " + (xa_ir_sexp_esc(xa_air_fn_name(afn)) + ") "))
     return (afn_sec + xa_be_t2_fmt_section(afn, tgt, ob, ec, cs))
+
+# Resolves the `i`-th destination `xloc` of a multi-dst AArch64 `l.isa` instruction.
+# local
+def xa_be_a64_isa_dst_xloc(dsts, i, loc_map, vmap, fr):
+    return xa_be_a64_vreg_loc(xa_air_v_dst_name(nth(i, dsts)), loc_map, vmap, fr)
+
+# Lowers AArch64 `hvc #0` / `smc #0` (SMCCC `x0..x3` -> `x0..x3`) using frame temp slots to avoid overlaps.
+# local
+def xa_be_a64_lower_isa_smccc(op, dsts, args, loc_map, vmap, fr, data_map, st):
+    d0 = xa_be_a64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr)
+    d1 = xa_be_a64_isa_dst_xloc(dsts, 1, loc_map, vmap, fr)
+    d2 = xa_be_a64_isa_dst_xloc(dsts, 2, loc_map, vmap, fr)
+    d3 = xa_be_a64_isa_dst_xloc(dsts, 3, loc_map, vmap, fr)
+    t0 = xa_be_a64_fr_tmp0(fr)
+    t1 = xa_be_a64_fr_tmp1(fr)
+    t2 = xa_be_a64_fr_tmp2(fr)
+    t3 = xa_be_a64_fr_tmp3(fr)
+    __th_1 = st
+    __th_2 = xa_be_a64_load_op_gpr(nth(0, args), 16, loc_map, vmap, fr, None, data_map, __th_1)
+    __th_3 = xa_be_a64_emit_store_off(sym("x"), 16, 29, t0, 17, __th_2)
+    __th_4 = xa_be_a64_load_op_gpr(nth(1, args), 16, loc_map, vmap, fr, None, data_map, __th_3)
+    __th_5 = xa_be_a64_emit_store_off(sym("x"), 16, 29, t1, 17, __th_4)
+    __th_6 = xa_be_a64_load_op_gpr(nth(2, args), 16, loc_map, vmap, fr, None, data_map, __th_5)
+    __th_7 = xa_be_a64_emit_store_off(sym("x"), 16, 29, t2, 17, __th_6)
+    __th_8 = xa_be_a64_load_op_gpr(nth(3, args), 16, loc_map, vmap, fr, None, data_map, __th_7)
+    __th_9 = xa_be_a64_emit_store_off(sym("x"), 16, 29, t3, 17, __th_8)
+    __th_10 = xa_be_a64_emit_load_off(sym("x"), 0, 29, t0, 17, __th_9)
+    __th_11 = xa_be_a64_emit_load_off(sym("x"), 1, 29, t1, 17, __th_10)
+    __th_12 = xa_be_a64_emit_load_off(sym("x"), 2, 29, t2, 17, __th_11)
+    __th_13 = xa_be_a64_emit_load_off(sym("x"), 3, 29, t3, 17, __th_12)
+    __th_14 = xa_be_a64_emit([op, 0], __th_13)
+    __th_15 = xa_be_a64_emit_store_off(sym("x"), 0, 29, t0, 17, __th_14)
+    __th_16 = xa_be_a64_emit_store_off(sym("x"), 1, 29, t1, 17, __th_15)
+    __th_17 = xa_be_a64_emit_store_off(sym("x"), 2, 29, t2, 17, __th_16)
+    __th_18 = xa_be_a64_emit_store_off(sym("x"), 3, 29, t3, 17, __th_17)
+    __th_19 = xa_be_a64_emit_load_off(sym("x"), 16, 29, t0, 17, __th_18)
+    __th_20 = xa_be_a64_store_gpr(d0, 16, __th_19)
+    __th_21 = xa_be_a64_emit_load_off(sym("x"), 16, 29, t1, 17, __th_20)
+    __th_22 = xa_be_a64_store_gpr(d1, 16, __th_21)
+    __th_23 = xa_be_a64_emit_load_off(sym("x"), 16, 29, t2, 17, __th_22)
+    __th_24 = xa_be_a64_store_gpr(d2, 16, __th_23)
+    __th_25 = xa_be_a64_emit_load_off(sym("x"), 16, 29, t3, 17, __th_24)
+    return xa_be_a64_store_gpr(d3, 16, __th_25)
+
+# Lowers privileged & ISA AArch64 `l.isa` instructions (`mrs`/`msr`, `rndr`/`rndrrs`, `hvc0`/`smc0`, `wfi`,
+# cache maintenance by VA, and explicit barriers); fails closed on non-AArch64 or disallowed sysregs.
+def xa_be_a64_lower_isa(ins, dsts, args, loc_map, vmap, fr, data_map, st):
+    attrs = xa_air_inst_attrs(ins)
+    ka = xa_air_v_get_attr(attrs, "isa")
+    kind = (tail(ka) if ((not (ka is None)) and stringp(tail(ka))) else "")
+    if al_equal(kind, "a64-mrs"):
+        sa = xa_air_v_get_attr(attrs, "sysreg")
+        sname = (tail(sa) if ((not (sa is None)) and stringp(tail(sa))) else "")
+        sinfo = xa_air_a64_sysreg_info(sname)
+        _ok = (
+            True
+            if ((not (sinfo is None)) and (not al_equal(nth(1, sinfo), "wo")))
+            else raise_err(("xa_be_a64: disallowed mrs sysreg " + sname))
+        )
+        d0 = xa_be_a64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr)
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("mrs-sysreg"), 16, nth(0, sinfo)], __th_1)
+        return xa_be_a64_store_gpr(d0, 16, __th_2)
+    elif al_equal(kind, "a64-msr"):
+        sa = xa_air_v_get_attr(attrs, "sysreg")
+        sname = (tail(sa) if ((not (sa is None)) and stringp(tail(sa))) else "")
+        sinfo = xa_air_a64_sysreg_info(sname)
+        _ok = (
+            True
+            if ((not (sinfo is None)) and (not al_equal(nth(1, sinfo), "ro")))
+            else raise_err(("xa_be_a64: disallowed msr sysreg " + sname))
+        )
+        __th_1 = st
+        __th_2 = xa_be_a64_load_op_gpr(nth(0, args), 16, loc_map, vmap, fr, None, data_map, __th_1)
+        return xa_be_a64_emit([sym("msr-sysreg"), 16, nth(0, sinfo)], __th_2)
+    elif (al_equal(kind, "a64-rndr") or al_equal(kind, "a64-rndrrs")):
+        d0 = xa_be_a64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr)
+        d1 = xa_be_a64_isa_dst_xloc(dsts, 1, loc_map, vmap, fr)
+        enc = (22816 if al_equal(kind, "a64-rndr") else 22817)
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("mrs-sysreg"), 16, enc], __th_1)
+        __th_3 = xa_be_a64_emit([sym("cset"), 17, "ne"], __th_2)
+        __th_4 = xa_be_a64_store_gpr(d0, 16, __th_3)
+        return xa_be_a64_store_gpr(d1, 17, __th_4)
+    elif al_equal(kind, "a64-hvc0"):
+        return xa_be_a64_lower_isa_smccc(sym("hvc"), dsts, args, loc_map, vmap, fr, data_map, st)
+    elif al_equal(kind, "a64-smc0"):
+        return xa_be_a64_lower_isa_smccc(sym("smc"), dsts, args, loc_map, vmap, fr, data_map, st)
+    elif al_equal(kind, "a64-wfi"):
+        return xa_be_a64_emit([sym("wfi")], st)
+    elif al_equal(kind, "a64-dsb-sy"):
+        return xa_be_a64_emit([sym("dsb-sy")], st)
+    elif al_equal(kind, "a64-dsb-ish"):
+        return xa_be_a64_emit([sym("dsb-ish")], st)
+    elif al_equal(kind, "a64-dsb-ishst"):
+        return xa_be_a64_emit([sym("dsb-ishst")], st)
+    elif al_equal(kind, "a64-isb"):
+        return xa_be_a64_emit([sym("isb")], st)
+    elif (al_equal(kind, "a64-dc-cvac") or
+        al_equal(kind, "a64-dc-civac") or
+        al_equal(kind, "a64-dc-ivac") or
+        al_equal(kind, "a64-ic-ivau")):
+        mop = (sym("dc-cvac") if al_equal(kind, "a64-dc-cvac") else (sym("dc-civac") if al_equal(kind, "a64-dc-civac") else (sym("dc-ivac") if al_equal(kind, "a64-dc-ivac") else sym("ic-ivau"))))
+        __th_1 = st
+        __th_2 = xa_be_a64_load_op_gpr(nth(0, args), 16, loc_map, vmap, fr, None, data_map, __th_1)
+        return xa_be_a64_emit([mop, 16], __th_2)
+    else:
+        raise RuntimeError(("xa_be_a64: unsupported or wrong-arch l.isa kind: " + kind))
 

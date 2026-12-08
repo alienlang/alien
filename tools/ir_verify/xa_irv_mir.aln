@@ -1,4 +1,3 @@
-
 ;;; ============================================================================
 ;;; Section 9: AIR-Lowered x86-64 MIR CFG & R1-R4 Frame/GC-Root Verifier
 ;;; ============================================================================
@@ -333,6 +332,16 @@
             (else nil))
           (xav-amir-rt-data-global-p lbl c3)))))
 
+;; Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`).
+(def- xav-amir-check-d4a-isa (ins (fn-name str) (idx i64) (strict-p bool) (op i64) (alen i64)) -> (? str)
+  (cond
+    ((or (fx= op 235) (fx= op 236))
+     (if (and (fx= alen 2) (xav-reg-ok-p (xav-i1 ins)))
+       nil (cat fn-name "@" (str idx) ": invalid rdrand/rdseed operand in op " (str op))))
+    (strict-p (cat fn-name "@" (str idx) ": forbidden privileged ISA op under --strict-unpriv: " (str op)))
+    ((not (fx= alen 1)) (cat fn-name "@" (str idx) ": unexpected operands on 0-arg op " (str op)))
+    (t nil)))
+
 ;; Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 ;; Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 ;; minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
@@ -344,8 +353,8 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 226) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..226: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 237) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..237: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
            (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
@@ -458,6 +467,8 @@
            (if strict-p
              (cat fn-name "@" (str idx) ": forbidden raw syscall under --strict-unpriv")
              (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries)))
+          ((227 228 229 230 231 232 233 234 235 236 237)
+           (xav-amir-check-d4a-isa ins fn-name idx strict-p op alen))
           (183
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 63))
              nil (cat fn-name "@" (str idx) ": rotate immediate out of 0..63 in op 183")))
@@ -1043,7 +1054,7 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 226) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+       (if (or (not (numberp op)) (< op 0) (> op 237) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)

@@ -172,16 +172,20 @@ function xavA64PrivOpP(op) {
     case sym("hvc"):
     case sym("smc"):
     case sym("eret"):
+    case sym("wfi"):
     case sym("msr"):
     case sym("mrs"):
     case sym("msr-tpidr"):
     case sym("mrs-tpidr"):
     case sym("mrs-ctr-el0"):
     case sym("mrs-cntvct"):
+    case sym("mrs-sysreg"):
+    case sym("msr-sysreg"):
     case sym("dc-cvau"):
     case sym("dc-zva"):
     case sym("dc-civac"):
     case sym("dc-cvac"):
+    case sym("dc-ivac"):
     case sym("ic-ivau"):
     case sym("ic-iallu"):
     case sym("sys"):
@@ -1038,6 +1042,7 @@ function xavA64ChkInstG2(ins, fnName, idx, op, n) {
     case sym("dmb-oshld"):
     case sym("dmb-osh"):
     case sym("dsb-ish"):
+    case sym("dsb-ishst"):
     case sym("dsb-sy"):
     case sym("isb"):
     case sym("yield"):
@@ -1248,6 +1253,8 @@ function xavA64ChkInstG2(ins, fnName, idx, op, n) {
 function xavA64CheckInstOp(ins, fnName, idx, prevTrapBl) {
   if ((!pairp(ins))) {
     return (fnName + "@" + al_str(idx) + ": non-list AArch64 instruction");
+  } else if (al_truthy(xavA64D4aPrivOpP(head(ins)))) {
+    return xavA64ChkD4aOp(ins, fnName, idx);
   } else if (al_truthy(xavA64PrivOpP(head(ins)))) {
     return (fnName + "@" + al_str(idx) + ": forbidden privileged/system instruction: " + al_str(head(ins)));
   } else if ((al_eq(head(ins), sym("brk")) && (!al_truthy(prevTrapBl)))) {
@@ -1543,11 +1550,18 @@ function xavA64GprWriteMask(ins) {
     case sym("dmb-oshld"):
     case sym("dmb-osh"):
     case sym("dsb-ish"):
+    case sym("dsb-ishst"):
     case sym("dsb-sy"):
     case sym("isb"):
+    case sym("wfi"):
     case sym("yield"):
     case sym("clrex"):
     case sym("brk"):
+    case sym("msr-sysreg"):
+    case sym("dc-cvac"):
+    case sym("dc-civac"):
+    case sym("dc-ivac"):
+    case sym("ic-ivau"):
     case sym("cmp-sp"):
     case sym("cmp-r-asr63"):
     case sym("cmp-r-lsl"):
@@ -1688,6 +1702,11 @@ function xavA64GprWriteMask(ins) {
     {
       return (262143n | xavBit(30n));
     }
+    case sym("hvc"):
+    case sym("smc"):
+    {
+      return 262143n;
+    }
     case sym("stp-pre"):
     {
       const rb = xavI3(ins);
@@ -1813,12 +1832,22 @@ function xavA64GprValReadMask(ins) {
     }
     case sym("stur-x"):
     case sym("str-x"):
+    case sym("msr-sysreg"):
+    case sym("dc-cvac"):
+    case sym("dc-civac"):
+    case sym("dc-ivac"):
+    case sym("ic-ivau"):
     {
       return xavA64RegBit(xavI1(ins), null);
     }
     case sym("cmp-i"):
     {
       return xavA64RegBit(xavI1(ins), true);
+    }
+    case sym("hvc"):
+    case sym("smc"):
+    {
+      return 15n;
     }
     case sym("ret"):
     case sym("nop"):
@@ -1828,13 +1857,16 @@ function xavA64GprValReadMask(ins) {
     case sym("dmb-oshld"):
     case sym("dmb-osh"):
     case sym("dsb-ish"):
+    case sym("dsb-ishst"):
     case sym("dsb-sy"):
     case sym("isb"):
+    case sym("wfi"):
     case sym("yield"):
     case sym("clrex"):
     case sym("brk"):
     case sym("movn"):
     case sym("cset"):
+    case sym("mrs-sysreg"):
     case sym("adr-lbl"):
     case sym("adr-ldr-x"):
     case sym("ldr-w"):
@@ -6682,7 +6714,7 @@ function xavA64VerifyFormRt(form, rtTbls) {
       } else if ((mirFns === null)) {
         return [true, "OK", al_wrap((nfH + nfL)), 0n, 0n];
       } else {
-        const dup = xavA64DupEntryErr(mirFns, new Map(), (al_truthy(strictP) ? al_equal(mode, "a64-alien-s") : null));
+        const dup = xavA64DupEntryErr(mirFns, new Map(), al_equal(mode, "a64-alien-s"));
         if ((!(dup === null))) {
           return [null, ("[" + mode + " A64-MIR] " + dup), al_wrap((nfH + nfL)), 0n, 0n];
         } else {

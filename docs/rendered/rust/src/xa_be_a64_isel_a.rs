@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 128 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3555,5 +3555,117 @@ pub fn xa_be_a64_tier2_dump_ev(afn: Val, ir_list: Val) -> Val {
     let cs = (if (ob > 0) { xa_be_a64_t2_scan_calls(ir_list, 0, None, None) } else { None });
     let afn_sec = concat("(air-fn ", concat(xa_ir_sexp_esc(xa_air_fn_name(afn)), ") "));
     concat(afn_sec, xa_be_t2_fmt_section(afn, tgt, ob, ec, cs))
+}
+
+/// Resolves the `i`-th destination `xloc` of a multi-dst AArch64 `l.isa` instruction.
+// local
+fn xa_be_a64_isa_dst_xloc(dsts: Val, i: Val, loc_map: Val, vmap: Val, fr: Val) -> Val {
+    xa_be_a64_vreg_loc(xa_air_v_dst_name(nth(i, dsts)), loc_map, vmap, fr)
+}
+
+/// Lowers AArch64 `hvc #0` / `smc #0` (SMCCC `x0..x3` -> `x0..x3`) using frame temp slots to avoid overlaps.
+// local
+fn xa_be_a64_lower_isa_smccc(op: Val, dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let d0 = xa_be_a64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr);
+    let d1 = xa_be_a64_isa_dst_xloc(dsts, 1, loc_map, vmap, fr);
+    let d2 = xa_be_a64_isa_dst_xloc(dsts, 2, loc_map, vmap, fr);
+    let d3 = xa_be_a64_isa_dst_xloc(dsts, 3, loc_map, vmap, fr);
+    let t0 = xa_be_a64_fr_tmp0(fr);
+    let t1 = xa_be_a64_fr_tmp1(fr);
+    let t2 = xa_be_a64_fr_tmp2(fr);
+    let t3 = xa_be_a64_fr_tmp3(fr);
+    let __th_1 = st;
+    let __th_2 = xa_be_a64_load_op_gpr(nth(0, args), 16, loc_map, vmap, fr, None, data_map, __th_1);
+    let __th_3 = xa_be_a64_emit_store_off(sym("x"), 16, 29, t0, 17, __th_2);
+    let __th_4 = xa_be_a64_load_op_gpr(nth(1, args), 16, loc_map, vmap, fr, None, data_map, __th_3);
+    let __th_5 = xa_be_a64_emit_store_off(sym("x"), 16, 29, t1, 17, __th_4);
+    let __th_6 = xa_be_a64_load_op_gpr(nth(2, args), 16, loc_map, vmap, fr, None, data_map, __th_5);
+    let __th_7 = xa_be_a64_emit_store_off(sym("x"), 16, 29, t2, 17, __th_6);
+    let __th_8 = xa_be_a64_load_op_gpr(nth(3, args), 16, loc_map, vmap, fr, None, data_map, __th_7);
+    let __th_9 = xa_be_a64_emit_store_off(sym("x"), 16, 29, t3, 17, __th_8);
+    let __th_10 = xa_be_a64_emit_load_off(sym("x"), 0, 29, t0, 17, __th_9);
+    let __th_11 = xa_be_a64_emit_load_off(sym("x"), 1, 29, t1, 17, __th_10);
+    let __th_12 = xa_be_a64_emit_load_off(sym("x"), 2, 29, t2, 17, __th_11);
+    let __th_13 = xa_be_a64_emit_load_off(sym("x"), 3, 29, t3, 17, __th_12);
+    let __th_14 = xa_be_a64_emit(vec![op, 0], __th_13);
+    let __th_15 = xa_be_a64_emit_store_off(sym("x"), 0, 29, t0, 17, __th_14);
+    let __th_16 = xa_be_a64_emit_store_off(sym("x"), 1, 29, t1, 17, __th_15);
+    let __th_17 = xa_be_a64_emit_store_off(sym("x"), 2, 29, t2, 17, __th_16);
+    let __th_18 = xa_be_a64_emit_store_off(sym("x"), 3, 29, t3, 17, __th_17);
+    let __th_19 = xa_be_a64_emit_load_off(sym("x"), 16, 29, t0, 17, __th_18);
+    let __th_20 = xa_be_a64_store_gpr(d0, 16, __th_19);
+    let __th_21 = xa_be_a64_emit_load_off(sym("x"), 16, 29, t1, 17, __th_20);
+    let __th_22 = xa_be_a64_store_gpr(d1, 16, __th_21);
+    let __th_23 = xa_be_a64_emit_load_off(sym("x"), 16, 29, t2, 17, __th_22);
+    let __th_24 = xa_be_a64_store_gpr(d2, 16, __th_23);
+    let __th_25 = xa_be_a64_emit_load_off(sym("x"), 16, 29, t3, 17, __th_24);
+    xa_be_a64_store_gpr(d3, 16, __th_25)
+}
+
+/// Lowers privileged & ISA AArch64 `l.isa` instructions (`mrs`/`msr`, `rndr`/`rndrrs`, `hvc0`/`smc0`, `wfi`,
+/// cache maintenance by VA, and explicit barriers); fails closed on non-AArch64 or disallowed sysregs.
+pub fn xa_be_a64_lower_isa(ins: Val, dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let attrs = xa_air_inst_attrs(ins);
+    let ka = xa_air_v_get_attr(attrs, "isa");
+    let kind = (if ((!ka.is_none()) && stringp(tail(ka))) { tail(ka) } else { "" });
+    if (kind == "a64-mrs") {
+        let sa = xa_air_v_get_attr(attrs, "sysreg");
+        let sname = (if ((!sa.is_none()) && stringp(tail(sa))) { tail(sa) } else { "" });
+        let sinfo = xa_air_a64_sysreg_info(sname);
+        let _ok = if ((!sinfo.is_none()) && (!(nth(1, sinfo) == "wo"))) {
+            true
+        } else {
+            panic!("{}", concat("xa_be_a64: disallowed mrs sysreg ", sname))
+        };
+        let d0 = xa_be_a64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr);
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("mrs-sysreg"), 16, nth(0, sinfo)], __th_1);
+        xa_be_a64_store_gpr(d0, 16, __th_2)
+    } else if (kind == "a64-msr") {
+        let sa = xa_air_v_get_attr(attrs, "sysreg");
+        let sname = (if ((!sa.is_none()) && stringp(tail(sa))) { tail(sa) } else { "" });
+        let sinfo = xa_air_a64_sysreg_info(sname);
+        let _ok = if ((!sinfo.is_none()) && (!(nth(1, sinfo) == "ro"))) {
+            true
+        } else {
+            panic!("{}", concat("xa_be_a64: disallowed msr sysreg ", sname))
+        };
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_load_op_gpr(nth(0, args), 16, loc_map, vmap, fr, None, data_map, __th_1);
+        xa_be_a64_emit(vec![sym("msr-sysreg"), 16, nth(0, sinfo)], __th_2)
+    } else if ((kind == "a64-rndr") || (kind == "a64-rndrrs")) {
+        let d0 = xa_be_a64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr);
+        let d1 = xa_be_a64_isa_dst_xloc(dsts, 1, loc_map, vmap, fr);
+        let enc = (if (kind == "a64-rndr") { 22816 } else { 22817 });
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("mrs-sysreg"), 16, enc], __th_1);
+        let __th_3 = xa_be_a64_emit(vec![sym("cset"), 17, "ne"], __th_2);
+        let __th_4 = xa_be_a64_store_gpr(d0, 16, __th_3);
+        xa_be_a64_store_gpr(d1, 17, __th_4)
+    } else if (kind == "a64-hvc0") {
+        xa_be_a64_lower_isa_smccc(sym("hvc"), dsts, args, loc_map, vmap, fr, data_map, st)
+    } else if (kind == "a64-smc0") {
+        xa_be_a64_lower_isa_smccc(sym("smc"), dsts, args, loc_map, vmap, fr, data_map, st)
+    } else if (kind == "a64-wfi") {
+        xa_be_a64_emit(vec![sym("wfi")], st)
+    } else if (kind == "a64-dsb-sy") {
+        xa_be_a64_emit(vec![sym("dsb-sy")], st)
+    } else if (kind == "a64-dsb-ish") {
+        xa_be_a64_emit(vec![sym("dsb-ish")], st)
+    } else if (kind == "a64-dsb-ishst") {
+        xa_be_a64_emit(vec![sym("dsb-ishst")], st)
+    } else if (kind == "a64-isb") {
+        xa_be_a64_emit(vec![sym("isb")], st)
+    } else if ((kind == "a64-dc-cvac") ||
+        (kind == "a64-dc-civac") ||
+        (kind == "a64-dc-ivac") ||
+        (kind == "a64-ic-ivau")) {
+        let mop = (if (kind == "a64-dc-cvac") { sym("dc-cvac") } else { (if (kind == "a64-dc-civac") { sym("dc-civac") } else { (if (kind == "a64-dc-ivac") { sym("dc-ivac") } else { sym("ic-ivau") }) }) });
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_load_op_gpr(nth(0, args), 16, loc_map, vmap, fr, None, data_map, __th_1);
+        xa_be_a64_emit(vec![mop, 16], __th_2)
+    } else {
+        panic!("{}", concat("xa_be_a64: unsupported or wrong-arch l.isa kind: ", kind));
+    }
 }
 

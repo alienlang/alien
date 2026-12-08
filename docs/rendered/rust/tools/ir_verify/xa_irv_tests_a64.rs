@@ -247,15 +247,15 @@ fn xav_a64_neg_priv_cases() -> Vec<Val> {
         ],
         vec![
             "a64-neg-priv-hvc",
-            None,
+            true,
             xav_a64_dump("xfn_a64n2", vec![vec![sym("lbl"), "xfn_a64n2"], vec![sym("hvc"), 0], vec![sym("ret")]]),
-            "forbidden privileged/system instruction: hvc"
+            "forbidden privileged/system instruction under --strict-unpriv: hvc"
         ],
         vec![
             "a64-neg-priv-smc",
-            None,
+            true,
             xav_a64_dump("xfn_a64n3", vec![vec![sym("lbl"), "xfn_a64n3"], vec![sym("smc"), 0], vec![sym("ret")]]),
-            "forbidden privileged/system instruction: smc"
+            "forbidden privileged/system instruction under --strict-unpriv: smc"
         ],
         vec![
             "a64-neg-priv-msr-tpidr",
@@ -306,6 +306,24 @@ fn xav_a64_neg_priv_cases() -> Vec<Val> {
                 vec![sym("ret")]
             ]),
             "unvalidated indirect call blr x0"
+        ],
+        vec![
+            "a64-neg-d4a-mrs-disallowed-sysreg",
+            None,
+            xav_a64_dump("xfn_a64n11", vec![vec![sym("lbl"), "xfn_a64n11"], vec![sym("mrs-sysreg"), 0, 16512], vec![sym("ret")]]),
+            "disallowed mrs-sysreg encoding: 16512"
+        ],
+        vec![
+            "a64-neg-d4a-msr-readonly-sysreg",
+            None,
+            xav_a64_dump("xfn_a64n12", vec![vec![sym("lbl"), "xfn_a64n12"], vec![sym("msr-sysreg"), 0, 22816], vec![sym("ret")]]),
+            "disallowed msr-sysreg encoding: 22816"
+        ],
+        vec![
+            "a64-neg-d4a-msr-from-x28",
+            None,
+            xav_a64_dump("xfn_a64n13", vec![vec![sym("lbl"), "xfn_a64n13"], vec![sym("msr-sysreg"), 28, 24345], vec![sym("ret")]]),
+            "forbidden msr-sysreg from x28"
         ]
     ]
 }
@@ -875,9 +893,9 @@ fn xav_a64_neg_hardening_cases() -> Vec<Val> {
         ],
         vec![
             "a64-neg-m3-dc-civac",
-            None,
+            true,
             xav_a64_dump("xfn_a64m3g", vec![vec![sym("lbl"), "xfn_a64m3g"], vec![sym("dc-civac"), 0], vec![sym("ret")]]),
-            "forbidden privileged/system instruction: dc-civac"
+            "forbidden privileged/system instruction under --strict-unpriv: dc-civac"
         ],
         vec![
             "a64-neg-m3-mrs-cntvct",

@@ -133,7 +133,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         5 => {
             6
         }
-        6 | 8 | 52 | 53 | 54 | 68 | 75 => {
+        6 | 8 | 52 | 53 | 54 | 68 | 75 | 228 | 231 | 233 | 234 => {
             2
         }
         7 | 9 | 69 | 79 | 80 | 92 | 93 => {
@@ -154,13 +154,13 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         20 => {
             xa_pushi_size(nth(1, ins))
         }
-        21 => {
+        21 | 227 | 229 | 230 | 232 | 237 => {
             1
         }
         34 | 35 | 36 => {
             xa_shiftri_size(nth(2, ins))
         }
-        37 | 76 | 78 | 139 => {
+        37 | 76 | 78 | 139 | 235 | 236 => {
             4
         }
         189 => {
@@ -1225,6 +1225,41 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         }
         215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
             xa_enc_fpx_raw(op, ins, acc)
+        }
+        227 => {
+            cons(xa_pk1(236), acc)
+        }
+        228 => {
+            cons(xa_pk2(102, 237), acc)
+        }
+        229 => {
+            cons(xa_pk1(237), acc)
+        }
+        230 => {
+            cons(xa_pk1(238), acc)
+        }
+        231 => {
+            cons(xa_pk2(102, 239), acc)
+        }
+        232 => {
+            cons(xa_pk1(239), acc)
+        }
+        233 => {
+            cons(xa_pk2(15, 50), acc)
+        }
+        234 => {
+            cons(xa_pk2(15, 48), acc)
+        }
+        235 => {
+            let r = xa_chk_reg16(nth(1, ins), "rdrand");
+            cons(xa_pk4((72 | xa_reg_hi(r)), 15, 199, (240 | (r & 7))), acc)
+        }
+        236 => {
+            let r = xa_chk_reg16(nth(1, ins), "rdseed");
+            cons(xa_pk4((72 | xa_reg_hi(r)), 15, 199, (248 | (r & 7))), acc)
+        }
+        237 => {
+            cons(xa_pk1(244), acc)
         }
         189 => {
             xa_enc_tzcnt_raw(nth(1, ins), nth(2, ins), acc)

@@ -108,14 +108,14 @@
     (list "a64-neg-priv-svc" nil
       (xav-a64-dump "xfn_a64n1" '((lbl "xfn_a64n1") (movz 8 93 0) (svc 0) (ret)))
       "forbidden privileged/system instruction: svc")
-    ;; N2: privileged hvc hypervisor call
-    (list "a64-neg-priv-hvc" nil
+    ;; N2: privileged hvc hypervisor call (rejected under --strict-unpriv)
+    (list "a64-neg-priv-hvc" t
       (xav-a64-dump "xfn_a64n2" '((lbl "xfn_a64n2") (hvc 0) (ret)))
-      "forbidden privileged/system instruction: hvc")
-    ;; N3: privileged smc secure monitor call
-    (list "a64-neg-priv-smc" nil
+      "forbidden privileged/system instruction under --strict-unpriv: hvc")
+    ;; N3: privileged smc secure monitor call (rejected under --strict-unpriv)
+    (list "a64-neg-priv-smc" t
       (xav-a64-dump "xfn_a64n3" '((lbl "xfn_a64n3") (smc 0) (ret)))
-      "forbidden privileged/system instruction: smc")
+      "forbidden privileged/system instruction under --strict-unpriv: smc")
     ;; N4: privileged msr-tpidr system register write
     (list "a64-neg-priv-msr-tpidr" nil
       (xav-a64-dump "xfn_a64n4" '((lbl "xfn_a64n4") (msr-tpidr 0) (ret)))
@@ -145,7 +145,19 @@
       (xav-a64-dump "xfn_a64n10"
         '((lbl "xfn_a64n10") (stp-pre 29 30 31 -2) (mov-rr 29 31)
           (blr 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-      "unvalidated indirect call blr x0")))
+      "unvalidated indirect call blr x0")
+    ;; N11: D4a disallowed sysreg SCTLR_EL1 (16512) rejected even in non-strict mode
+    (list "a64-neg-d4a-mrs-disallowed-sysreg" nil
+      (xav-a64-dump "xfn_a64n11" '((lbl "xfn_a64n11") (mrs-sysreg 0 16512) (ret)))
+      "disallowed mrs-sysreg encoding: 16512")
+    ;; N12: D4a msr to read-only RNDR (22816) rejected even in non-strict mode
+    (list "a64-neg-d4a-msr-readonly-sysreg" nil
+      (xav-a64-dump "xfn_a64n12" '((lbl "xfn_a64n12") (msr-sysreg 0 22816) (ret)))
+      "disallowed msr-sysreg encoding: 22816")
+    ;; N13: D4a msr from TC register x28 rejected even in non-strict mode
+    (list "a64-neg-d4a-msr-from-x28" nil
+      (xav-a64-dump "xfn_a64n13" '((lbl "xfn_a64n13") (msr-sysreg 28 24345) (ret)))
+      "forbidden msr-sysreg from x28")))
 
 ;; Negative AArch64 MIR fixtures group 2: stack alignment, frame pairing, below-SP writes, x29/x30 & callee-saved.
 (def- xav-a64-neg-frame-cases () -> list
@@ -402,8 +414,8 @@
       "forbidden privileged/system instruction: braa")
     (list "a64-neg-m3-dc-zva" nil (xav-a64-dump "xfn_a64m3f" '((lbl "xfn_a64m3f") (dc-zva 0) (ret)))
       "forbidden privileged/system instruction: dc-zva")
-    (list "a64-neg-m3-dc-civac" nil (xav-a64-dump "xfn_a64m3g" '((lbl "xfn_a64m3g") (dc-civac 0) (ret)))
-      "forbidden privileged/system instruction: dc-civac")
+    (list "a64-neg-m3-dc-civac" t (xav-a64-dump "xfn_a64m3g" '((lbl "xfn_a64m3g") (dc-civac 0) (ret)))
+      "forbidden privileged/system instruction under --strict-unpriv: dc-civac")
     (list "a64-neg-m3-mrs-cntvct" nil (xav-a64-dump "xfn_a64m3h" '((lbl "xfn_a64m3h") (mrs-cntvct 0) (ret)))
       "forbidden privileged/system instruction: mrs-cntvct")
     (list "a64-neg-m3-sys" nil (xav-a64-dump "xfn_a64m3i" '((lbl "xfn_a64m3i") (sys 0 0 0 0) (ret)))

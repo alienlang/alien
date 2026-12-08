@@ -2074,7 +2074,20 @@ function xaAirRaBridgeInst(ins, vmap, vrepM, target) {
     )
   );
   const sysP = al_equal(opstr, "l.sys");
-  const clobbers = (al_truthy(extCallP) ? append(xaAirRaTgtAllCaller(target), xaAirRaTgtRoot(target)) : ((al_truthy(callP) || al_truthy(arenaExitP) || al_truthy(safepointP) || al_truthy(arenaEnterP)) ? xaAirRaTgtAllCaller(target) : (al_truthy(inNursP) ? ["r10", "flags"] : ((al_truthy(x64P) && al_truthy(sysP)) ? ["rax", "rcx", "r11"] : (al_truthy(sysP) ? xaAirRaTgtScratch(target) : ((al_truthy(x64P) && (al_truthy(sdivP) || al_truthy(mulClobP))) ? ["rax", "rdx"] : null))))));
+  const isaP = al_equal(opstr, "l.isa");
+  const isaKind = (
+    al_truthy(isaP)
+      ? (() => {
+        const ka = xaAirVGetAttr(xaAirInstAttrs(ins), "isa");
+        if (((!(ka === null)) && stringp(tail(ka)))) {
+          return tail(ka);
+        } else {
+          return "";
+        }
+      })()
+      : ""
+  );
+  const clobbers = (al_truthy(extCallP) ? append(xaAirRaTgtAllCaller(target), xaAirRaTgtRoot(target)) : ((al_truthy(callP) || al_truthy(arenaExitP) || al_truthy(safepointP) || al_truthy(arenaEnterP)) ? xaAirRaTgtAllCaller(target) : (al_truthy(inNursP) ? ["r10", "flags"] : ((al_truthy(x64P) && al_truthy(isaP)) ? ["rax", "rcx", "rdx", "flags"] : ((al_truthy(isaP) && (al_equal(isaKind, "a64-hvc0") || al_equal(isaKind, "a64-smc0"))) ? cons("flags", xaAirRaTgtAllCaller(target)) : ((al_truthy(isaP) && (al_equal(isaKind, "a64-rndr") || al_equal(isaKind, "a64-rndrrs"))) ? cons("flags", xaAirRaTgtScratch(target)) : (al_truthy(isaP) ? xaAirRaTgtScratch(target) : ((al_truthy(x64P) && al_truthy(sysP)) ? ["rax", "rcx", "r11"] : (al_truthy(sysP) ? xaAirRaTgtScratch(target) : ((al_truthy(x64P) && (al_truthy(sdivP) || al_truthy(mulClobP))) ? ["rax", "rdx"] : null))))))))));
   const uses = xaAirRaBridgeBuildUsesRaw(rawArgs, 0n, vmap, vrepM, opstr, target, callP, cloCallP, x64P, 0n, 0n, null);
   const tied0Ok = (
     al_truthy(x64P)
