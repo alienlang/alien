@@ -429,6 +429,7 @@
      (cat fn-name "@" (str idx) ": forbidden transfer to data/closure label: " tgt))
     ((xav-str-starts-with-p tgt "rt_")
      (cond
+       ((fx> (xav-amir-vec-scratch-size tgt) 0) (cat fn-name "@" (str idx) ": x86-64-only scratch helper on AArch64: " tgt))
        ((not (xav-amir-rt-callable-p tgt))
         (cat fn-name "@" (str idx) ": non-user-callable runtime routine: " tgt))
        ((and strict-p (not (xav-amir-rt-strict-unpriv-p tgt)))
@@ -454,7 +455,8 @@
     ((or (xav-amir-rt-reserved-lbl-p lbl) (xav-amir-rt-tramp-code-lbl-p lbl))
      (cat fn-name "@" (str idx) ": forbidden adr-lbl of runtime or trampoline label: " lbl))
     ((and (xav-str-starts-with-p lbl "rt_") (not (xav-str-starts-with-p lbl "rt_clo_"))
-          (not (xav-str-starts-with-p lbl "rt_acr_clo_")) (not (xav-amir-rt-callable-p lbl)))
+          (not (xav-str-starts-with-p lbl "rt_acr_clo_"))
+          (or (not (xav-amir-rt-callable-p lbl)) (fx> (xav-amir-vec-scratch-size lbl) 0)))
      (cat fn-name "@" (str idx) ": forbidden adr-lbl of runtime data or internal label: " lbl))
     ((and strict-p (not (xav-amir-clo-strict-unpriv-p lbl)))
      (cat fn-name "@" (str idx) ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: " lbl))
