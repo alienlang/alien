@@ -161,7 +161,7 @@ function xclA64Dpi(w) {
   const k = xclAb(w, 23n, 3n);
   const s = al_bool((xclAb(w, 29n, 1n) === 1n));
   if ((k < 2n)) {
-    return xclPub(4n, xclAz(rd), -1n, "adr");
+    return xclIns(4n, 12n, xclAz(rd), null, [-2n, -1n, 0n, 0n, 0n, 1n], -1n, "adr");
   } else if ((k === 2n)) {
     const imm = al_wrap((xclAb(w, 10n, 12n) << (((xclAb(w, 22n, 1n) === 1n) ? 12n : 0n) & 63n)));
     const sub = al_bool((xclAb(w, 30n, 1n) === 1n));
