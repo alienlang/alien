@@ -44,6 +44,7 @@
 (import dw.codec_parquet)
 (import dw.parquet_footer_fast)
 (import parquet_meta :as pqm)
+(import parquet_pages :as pqp)
 (import dw.parquet_scan)
 (import dw.htap_delta)
 (import thrift_compact)
@@ -2778,6 +2779,62 @@
     (and ok10k dup-rej)))
 
 ;; Regressions for malformed Parquet footer fast==reference parity and HTAP ingest validation/byte-cap edge cases.
+;; Helper: decode hex string or return empty string on error.
+(def- w10-hex-bytes ((hx str)) -> str
+  (match (crypto/hex-decode hx) ((result/Ok s) s) ((result/Err _) "")))
+
+;; Verify fast Parquet footer/page edge cases: 61-bit varint overflow fallback, parse-ph1 bool CRC tag,
+;; overlong >5-byte RLE varint rejection, and >max-entries row cap fallback.
+(def- w10-audit-parquet-fast-edge-ok () -> bool
+  (let* (;; 1. Statistics.null_count = 2^60 (ZigZag u = 2^61): fast path must fall back (never wrap to 0).
+         (f-nc60 (w10-hex-bytes "1502192c480172150200150c2500180178001602191c191c3c150c19150019180178150016021610161026083c36808080808080808020000000160816020000"))
+         (nc60-ok (and (null (dw.parquet_footer_fast/dw-pq-open-footer-fast f-nc60 64))
+                       (match (pqm/open-footer-bytes f-nc60 64 4000000)
+                         ((result/Ok rf)
+                          (let ((nc (pqm/stats-null-count (pqm/chunk-stats (vec-ref (pqm/group-chunks (vec-ref (pqm/file-groups rf) 0)) 0)))))
+                            (and (not (null nc)) (> nc 0))))
+                         ((result/Err _) nil))))
+         ;; 2. Statistics.null_count = 2^59 (ZigZag u = 2^60): fast path must fall back (never wrap negative to nil).
+         (f-nc59 (w10-hex-bytes "1502192c480172150200150c2500180178001602191c191c3c150c19150019180178150016021610161026083c36808080808080808010000000160816020000"))
+         (nc59-ok (and (null (dw.parquet_footer_fast/dw-pq-open-footer-fast f-nc59 64))
+                       (match (pqm/open-footer-bytes f-nc59 64 4000000)
+                         ((result/Ok rf)
+                          (let ((nc (pqm/stats-null-count (pqm/chunk-stats (vec-ref (pqm/group-chunks (vec-ref (pqm/file-groups rf) 0)) 0)))))
+                            (and (not (null nc)) (> nc 0))))
+                         ((result/Err _) nil))))
+         ;; 3. ColumnMetaData.data_page_offset = 2^60 + 4 (ZigZag u = 2^61 + 8): both parsers must reject/fallback.
+         (f-doff (w10-hex-bytes "1502192c480172150200150c2500180178001602191c191c3c150c191500191801781500160216101610268880808080808080200000160816020000"))
+         (doff-ok (and (null (dw.parquet_footer_fast/dw-pq-open-footer-fast f-doff 64))
+                       (result/err-p (pqm/open-footer-bytes f-doff 64 4000000))))
+         ;; 4. PageHeader fid 4 (crc) with Thrift Compact bool tag 1/2 must fall back and fail CRC verification.
+         (lf-req (pqm/make-leaf (list "x") 0 1 0 0 0 (pqm/NoLogical) -1 -1))
+         (lf-opt (pqm/make-leaf (list "x") 0 1 0 1 0 (pqm/NoLogical) -1 -1))
+         (bg (pqp/make-budget 1048576 16 1024))
+         (ph-b1 (w10-hex-bytes "150015081508111c150215001506150600002a000000"))
+         (ch-b1 (pqm/make-chunk lf-req 0 1 0 (len ph-b1) 0 -1 (len ph-b1) (pqm/no-stats) nil -1))
+         (ph-b2 (w10-hex-bytes "15001508150812002a000000"))
+         (ch-b2 (pqm/make-chunk lf-req 0 1 0 (len ph-b2) 0 -1 (len ph-b2) (pqm/no-stats) nil -1))
+         (ph-bool-ok (and (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI32) ph-b1 ch-b1 1))
+                          (result/err-p (pqp/scan-chunk ph-b1 ch-b1 bg))
+                          (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI32) ph-b2 ch-b2 1))
+                          (result/err-p (pqp/scan-chunk ph-b2 ch-b2 bg))))
+         ;; 5. Overlong 6-byte RLE varint in nullable V1 def-levels must fall back (matching parquet_pages/fill-levels u32 reject).
+         (rle6 (w10-hex-bytes "1500151e151e2c1502150015061506000007000000828080808000012a000000"))
+         (ch-rle6 (pqm/make-chunk lf-opt 0 1 0 (len rle6) 0 -1 (len rle6) (pqm/no-stats) nil -1))
+         (rle6-ok (and (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI32) rle6 ch-rle6 1))
+                       (match (pqp/scan-chunk rle6 ch-rle6 bg)
+                         ((result/Err _) t)
+                         ((result/Ok sc6)
+                          (fx< (i64-vec-ref (pqp/fill-levels (pqp/scan-pages sc6) nil 1 (i64-vec-make 1 1)) 0) 0)))))
+         ;; 6. Valid nullable V1 PLAIN page still decodes via fast path; rows > 33554431 cap falls back.
+         (rle-ok-b (w10-hex-bytes "1500151415142c150215001506150600000200000002012a000000"))
+         (ch-rle-ok (pqm/make-chunk lf-opt 0 1 0 (len rle-ok-b) 0 -1 (len rle-ok-b) (pqm/no-stats) nil -1))
+         (rle-good (match (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI32) rle-ok-b ch-rle-ok 1)
+                     ((dw.column/ChunkI32 v nil) (and (fx= (i32-vec-len v) 1) (fx= (i32-vec-ref v 0) 42)))
+                     (_ nil)))
+         (cap-ok (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI32) rle-ok-b ch-rle-ok 33554432))))
+    (and nc60-ok nc59-ok doff-ok ph-bool-ok rle6-ok rle-good cap-ok)))
+
 (def- w10-audit-parquet-htap-parity-ok () -> bool
   (let* ((enc-fmd (lambda ((root thrift_compact/Compact) (leaf thrift_compact/Compact) (cm thrift_compact/Compact))
                     (let* ((cc (thrift_compact/Fields (map-put (make-map) 3 cm)))
@@ -2885,6 +2942,7 @@
          (valid-ok (result/ok-p (dw.htap_delta/dw-delta-ingest-rows dt-v 1
                      (list (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI64 7) (dw.schema/DwValStr "ok") (dw.schema/DwValNull))))))))
     (and r-noname l-noname l-pt8 l-flba0 l-negct bad-stats fake-stop dup-fid flba-ok bool-v1-ok bool-v2-ok
+         (w10-audit-parquet-fast-edge-ok)
          short-rej wide-rej type-rej null-rej dec-rej cell-rej st-null-rej valid-ok)))
 
 ;; Helper: fill `n` i64 ids `[base .. base+n)` into affine vector `v`.
