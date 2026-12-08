@@ -46,6 +46,12 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
                   outAmbc:(NSData **)outAmbc;
 - (void)showDevErrorHud:(NSString *)message;
 - (void)clearDevErrorHud;
+/* Dev-only AmDevTape: checkpoint committed State and record every committed
+ * gesture turn, then replay them against edited AMBC (AMDV REPLAY_AMBC). */
+- (int)startGestureTape;
+- (void)stopGestureTape;
+- (uint32_t)gestureTapeCount;
+- (int)hotReloadReplayTapeWithBytecodeData:(NSData *)data flags:(uint32_t)flags;
 #endif
 - (UIScrollView *)primaryScrollView;
 /* Per-instance native escape hatches (default-deny; zero SwiftUI link dep). */

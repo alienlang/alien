@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import { decodeAmbp } from '../../ext/touch/web/am_web_codec.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const runner = join(root, 'build/alien-run');
@@ -21,6 +22,9 @@ const exportNames = [
   'load_bytecode', 'step', 'provide_measures', 'commit', 'abort', 'emit_recovery_reset',
   'read_effects', 'ack_effects', 'committed_view_epoch', 'committed_code_epoch', 'committed_frame_seq',
 ];
+const devExportNames = ['hot_reload', 'hot_reload_live', 'apply_delta', 'tape_start', 'tape_stop', 'tape_count',
+  'tape_replay_reload'];
+const RELOAD_DIFF_AUTO_MIGRATE = 3;
 
 function run(script, ...args) {
   const result = spawnSync(runner, [script, ...args], { cwd: root, encoding: 'utf8', timeout: 120_000 });
@@ -83,7 +87,13 @@ function illegalCalls(w, state, dev) {
     rejects(w, 'emit_recovery_reset', readyError);
     rejects(w, 'read_effects', readyError);
     rejects(w, 'ack_effects', readyError);
-    if (dev) rejects(w, 'hot_reload', readyError, bad, bad);
+    if (dev) {
+      rejects(w, 'hot_reload', readyError, bad, bad);
+      rejects(w, 'hot_reload_live', readyError, bad, bad, 0);
+      rejects(w, 'apply_delta', readyError, bad, bad);
+      rejects(w, 'tape_start', readyError);
+      rejects(w, 'tape_replay_reload', readyError, bad, 0);
+    }
   }
   if (state !== MEASURE) rejects(w, 'provide_measures', INVALID, 0n, bad);
   if (state !== PATCH) rejects(w, 'commit', INVALID, 0n);
@@ -240,6 +250,75 @@ function exerciseCounter(w, counter, dev, profile = LEGACY) {
     assert.equal(w.am_wasm_committed_code_epoch(), epoch + 1);
   }
   return first;
+}
+
+// Dev-only AmDevTape: only committed step turns are recorded; a replay re-runs them
+// through the staged AMBC's update(), and a trap rolls back to the committed frame.
+function tapBatch(w, node) {
+  const b = batch(w, 2);
+  b.writeUInt32LE(node, 24);
+  b.writeUInt32LE(1, 28);
+  return b;
+}
+
+function labels(patch) {
+  return decodeAmbp(patch, LEGACY).ops.filter((o) => o.op === 9).map((o) => o.str);
+}
+
+function exerciseTape(w, counter, double, trap) {
+  assert.equal(w.am_wasm_init(LEGACY, 0, WIDGET), 0);
+  const fresh = w.memory.buffer.byteLength;
+  assert.equal(w.am_wasm_tape_count(), 0);
+  assert.equal(w.am_wasm_load_bytecode(stage(w, BC, counter)), 0);
+  const mount = untilPatch(w, w.am_wasm_step(stage(w, AMEV, batch(w, 1))));
+  const bind = decodeAmbp(mount, LEGACY).ops.find((o) => o.op === 11 && o.ev === 2 && o.handler === 1);
+  assert(bind, 'counter tap binding');
+  commit(w);
+  const tap = () => untilPatch(w, w.am_wasm_step(stage(w, AMEV, tapBatch(w, bind.id))));
+  assert.equal(w.am_wasm_tape_replay_reload(stage(w, BC, double), RELOAD_DIFF_AUTO_MIGRATE), INVALID);
+  assert.equal(w.am_wasm_tape_start(), 0);
+  assert(w.memory.buffer.byteLength > fresh, 'tape pages grow past the tier budget');
+  for (let i = 0; i < 3; i++) { tap(); commit(w); }
+  tap();
+  assert.equal(w.am_wasm_abort(out(w).token, 1), 0);
+  assert.equal(w.am_wasm_tape_count(), 3, 'committed taps only');
+  const epoch = w.am_wasm_committed_code_epoch();
+  const replay = untilPatch(w, w.am_wasm_tape_replay_reload(stage(w, BC, double), RELOAD_DIFF_AUTO_MIGRATE));
+  assert.deepEqual(labels(replay), ['Count: 6'], 'checkpoint 0 + 3 replayed taps of +2');
+  commit(w);
+  assert.equal(w.am_wasm_committed_code_epoch(), epoch + 1);
+  assert.equal(w.am_wasm_tape_count(), 3, 'a replay never re-records its history');
+  const seq = w.am_wasm_committed_frame_seq();
+  assert.equal(w.am_wasm_tape_replay_reload(stage(w, BC, trap), RELOAD_DIFF_AUTO_MIGRATE), -3);
+  const o = out(w);
+  assert.equal(o.meta1, 1, 'the first recorded turn trapped');
+  assert.equal(w.am_wasm_turn_state(), IDLE);
+  assert.equal(w.am_wasm_committed_code_epoch(), epoch + 1);
+  assert.equal(w.am_wasm_committed_frame_seq(), seq);
+  assert.deepEqual(labels(tap()), ['Count: 8'], 'rolled back to the +2 code');
+  commit(w);
+  assert.equal(w.am_wasm_tape_count(), 4);
+  assert.equal(w.am_wasm_tape_stop(), 0);
+  tap(); commit(w);
+  assert.equal(w.am_wasm_tape_count(), 4, 'stopped tape records nothing');
+  untilPatch(w, w.am_wasm_hot_reload_live(stage(w, BC, counter), 0, RELOAD_DIFF_AUTO_MIGRATE));
+  commit(w);
+  assert.equal(w.am_wasm_committed_code_epoch(), epoch + 2);
+  const identity = Buffer.alloc(84);
+  identity.write('AMDP');
+  identity.writeUInt16LE(1, 4);
+  counter.copy(identity, 8, counter.length - 32);
+  counter.copy(identity, 40, counter.length - 32);
+  assert.equal(w.am_wasm_apply_delta(0, identity.length), INVALID);
+  const both = Buffer.concat([counter, identity]);
+  assert.equal(w.am_wasm_apply_delta(counter.length, stage(w, AMEV, both) - counter.length), 0);
+  assert.deepEqual(borrowed(w), counter, 'identity AMDP rebuilds the base AMBC');
+  identity[50] ^= 1;
+  assert(w.am_wasm_apply_delta(counter.length, stage(w, AMEV, Buffer.concat([counter, identity])) - counter.length) < 0);
+  w.am_wasm_destroy();
+  assert.equal(w.am_wasm_init(LEGACY, 0, WIDGET), 0);
+  assert.equal(w.am_wasm_tape_count(), 0, 'destroy drops the tape');
+  w.am_wasm_destroy();
 }
 
 // Verify profile admission for Wave 3 (DEEP_LINK) and UI (PINCH) wire events.
@@ -658,6 +737,10 @@ assert(Number(process.versions.node.split('.')[0]) >= 22, 'requires Node 22 or l
 const tmp = mkdtempSync(join(tmpdir(), 'alien-slice-w-'));
 try {
   const counter = fixture(tmp, 'counter');
+  const counterSource = readFileSync(join(root, 'examples/touch/counter.aln'), 'utf8');
+  const double = fixture(tmp, 'counter-double', counterSource.replace('(+ (State-count s) 1)', '(+ (State-count s) 2)'));
+  const divTrap = fixture(tmp, 'counter-trap',
+    counterSource.replace('(+ (State-count s) 1)', '(/ 1 (- (State-count s) (State-count s)))'));
   const effects = fixture(tmp, 'effects', effectSource);
   const edge = fixture(tmp, 'depth-256', treeSource(255, 1));
   const treeOverflow = fixture(tmp, 'tree-257', treeSource(255, 2));
@@ -667,7 +750,9 @@ try {
     const log = run('ext/touch/web/build_wasm.aln', dev ? '--dev' : '--release', '--out-dir', tmp);
     const file = dev ? 'alien_touch_vm_dev.wasm' : 'alien_touch_vm.wasm';
     const bytes = readFileSync(join(tmp, file));
-    if (!dev) assert(!bytes.includes(Buffer.from('hot_reload')), 'Release retains a hot reload symbol');
+    if (!dev) {
+      for (const sym of ['hot_reload', 'tape_', 'apply_delta']) assert(!bytes.includes(Buffer.from(sym)), `Release retains ${sym}`);
+    }
     const metrics = log.match(/raw=(\d+) gzip=(\d+) stack=(\d+) bytes/u);
     assert(metrics, log);
     assert.equal(Number(metrics[1]), bytes.length);
@@ -676,7 +761,7 @@ try {
     assert(Number(metrics[3]) > 0 && Number(metrics[3]) <= 192 * 1024);
     const { module: mod, instance } = await WebAssembly.instantiate(bytes, {});
     const expected = exportNames.map(n => [`am_wasm_${n}`, 'function']);
-    if (dev) expected.push(['am_wasm_hot_reload', 'function']);
+    if (dev) expected.push(...devExportNames.map(n => [`am_wasm_${n}`, 'function']));
     expected.push(['memory', 'memory']);
     assert.deepEqual(WebAssembly.Module.imports(mod), []);
     assert.deepEqual(WebAssembly.Module.exports(mod).map(e => [e.name, e.kind]).sort(), expected.sort());
@@ -708,6 +793,7 @@ try {
     exerciseDepth(await fresh(), treeOverflow, INVALID);
     exerciseDepth(await fresh(), vmOverflow, STACK);
     exercisePoison(await fresh());
+    if (dev) exerciseTape(await fresh(), counter, double, divTrap);
     process.stdout.write(log);
   }
   nativeParity(tmp, firstRelease);
