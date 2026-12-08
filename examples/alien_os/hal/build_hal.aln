@@ -57,11 +57,15 @@
   (cond ((null ps) nil) ((equal (car (car ps)) name) (car ps)) (t (profile-row name (cdr ps)))))
 
 ;; Effective list field i (4 roots, 5 sys, 8 syms) of profile name with inheritance through extends; the deny
-;; list (6) is inherited only by board rows, which select within their base.
+;; list (6) is inherited only by board rows, and syms (8) are inherited by board and optional rows, not by
+;; another base profile (so T1 does not inherit T0's read-only flash bans).
 (def- eff ((name str) (ps (list any)) (i i64) (n i64)) -> (list any)
   (let ((r (profile-row name ps)))
     (if (or (null r) (fx> n 8)) nil
-      (union (if (or (equal (at-l r 2) "") (and (fx= i 6) (not (equal (at-l r 1) "board")))) nil (eff (at-l r 2) ps i (fx+ n 1)))
+      (union (if (or (equal (at-l r 2) "") (and (fx= i 6) (not (equal (at-l r 1) "board")))
+                     (and (fx= i 8) (equal (at-l r 1) "base")))
+               nil
+               (eff (at-l r 2) ps i (fx+ n 1)))
              (at-l r i)))))
 
 ;; True iff string s matches glob p, where each "*" matches any run of bytes.
