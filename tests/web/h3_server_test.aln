@@ -225,6 +225,49 @@
     (check "w4 alt-svc port 0 rejected" (equal (ok-str (h3s/h3-alt-svc-header 0 60)) "ERR"))
     13))
 
+;; Static QPACK HEADERS for a POST request or its 200 response.
+(def- message-head ((response bool)) -> str
+  (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section
+    (if response (list (cons ":status" "200"))
+      (list (cons ":method" "POST") (cons ":scheme" "https") (cons ":path" "/")))))))
+
+;; Small nonempty DATA frames do not spend the ignorable-frame budget, even across buffer growth.
+(def- test-small-data () -> i64
+  (let* ((pair-wire (cat (h3/h3-encode-frame (h3/H3Data "abcd")) (h3/h3-encode-frame (h3/H3Data "WXYZ"))))
+         (data (bytes-concat (repeat-pieces pair-wire 4500 nil)))
+         (want (bytes-concat (repeat-pieces "abcdWXYZ" 4500 nil)))
+         (rq (h3/h3-parse-request (cat (message-head nil) data)))
+         (sh (message-head t)))
+    (check "H3 request assembles 9,000 small DATA frames in order" (and (not (null rq)) (equal (h3/h3request-body rq) want)))
+    (check "H3 response assembles 9,000 small DATA frames in order" (equal (body-of (h3/h3-parse-response (cat sh data) nil)) want))
+    (check "H3 incremental scan counts all 36,000 DATA bytes" (fx= (h3/h3-scan-data-bytes (list sh data)) 36000))
+    3))
+
+;; Empty DATA and extensions spend a single shared budget; exhausting it is not a connection error.
+(def- test-frame-budget () -> i64
+  (let* ((empty (h3/h3-encode-frame (h3/H3Data "")))
+         (ext (h3/h3-encode-frame (h3/H3Unknown 65 "x")))
+         (rh (message-head nil)) (sh (message-head t))
+         (data (h3/h3-encode-frame (h3/H3Data "payload")))
+         (ignored (bytes-concat (repeat-pieces (cat empty ext) 4096 nil)))
+         (big (cat ignored ext))
+         (rq (h3/h3-parse-request (cat rh ignored data)))
+         (rp (h3/h3-parse-response (cat sh ignored data) nil)))
+    (check "H3 request keeps DATA after 8,192 empty/ignorable frames" (and (not (null rq)) (equal (h3/h3request-body rq) "payload")))
+    (check "H3 response keeps DATA after 8,192 empty/ignorable frames" (equal (body-of rp) "payload"))
+    (check "H3 scanner keeps DATA after 8,192 empty/ignorable frames" (fx= (h3/h3-scan-data-bytes (list sh ignored data)) 7))
+    (check "H3 request refuses the 8,193rd ignorable frame" (null (h3/h3-parse-request (cat rh big))))
+    (check "H3 response refuses the 8,193rd ignorable frame" (null (h3/h3-parse-response (cat sh big data) nil)))
+    (check "H3 scanner reports frame-budget exhaustion even with a split frame header"
+      (fx= (h3/h3-scan-data-bytes (list sh ignored (sub ext 0 1) (sub ext 1 (len ext)))) -2))
+    (check "H3 frame-budget exhaustion does not close the connection" (fx= (h3/h3-request-frame-check (cat rh big) nil) 0))
+    (check "H3 DATA is still illegal before HEADERS, even if empty" (null (h3/h3-parse-request (cat empty rh))))
+    8))
+
+;; Build a bounded wire fixture from repeated frame pairs without repeated string concatenation.
+(def- repeat-pieces ((piece str) (n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (repeat-pieces piece (fx- n 1) (cons piece acc))))
+
 ;; ---------------------------------------------------------------------------
 ;; Live HTTP/3 over UDP loopback
 ;; ---------------------------------------------------------------------------
@@ -617,5 +660,5 @@
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
   (let* ((units (fx+ (test-alt-svc) (fx+ (test-early-data) (fx+ (test-fields) (fx+ (test-status-host-cfg) (fx+ (test-admit-finalize) (test-w4-framing)))))))
          (reqs (fx+ (run-live) (fx+ (run-bound) (fx+ (run-pool-hygiene) (run-gate-timeout-leak))))))
-    (print (cat "PASS h3_server_test: units=" (str units) " live-requests=" (str reqs)))
+    (print (cat "PASS h3_server_test: units=" (str (fx+ units (fx+ (test-small-data) (test-frame-budget)))) " live-requests=" (str reqs)))
     0))
