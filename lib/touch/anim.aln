@@ -116,14 +116,16 @@
 
   ;; Validate that spring parameters are finite and physically well-posed.
   (def- spring-cfg-valid? ((cfg SpringConfig)) -> bool
-    (let ((k (springconfig-stiffness cfg))
-          (c (springconfig-damping cfg))
-          (m (springconfig-mass cfg))
-          (pe (springconfig-pos-eps cfg))
-          (ve (springconfig-vel-eps cfg)))
+    (let* ((k (springconfig-stiffness cfg))
+           (c (springconfig-damping cfg))
+           (m (springconfig-mass cfg))
+           (pe (springconfig-pos-eps cfg))
+           (ve (springconfig-vel-eps cfg))
+           (km (if (f64> m 0.0) (f64/ k m) 0.0))
+           (gm (if (f64> m 0.0) (f64* (f64/ c m) 0.5) 0.0)))
       (and (f-finite? k) (f-finite? c) (f-finite? m) (f-finite? pe) (f-finite? ve)
            (f64> k 0.0) (f>= c 0.0) (f64> m 0.0) (f>= pe 0.0) (f>= ve 0.0)
-           (f-finite? (f64/ k m)) (f-finite? (f64/ c (f64* 2.0 m))))))
+           (f-finite? km) (f64> km 0.0) (f-finite? gm))))
 
   ;; Snappy spring preset (zeta ~= 0.90) for crisp interactive UI transitions.
   (def spring-snappy () -> SpringConfig
@@ -194,19 +196,26 @@
       (finish-spring x-new v-new target pos-eps vel-eps)))
 
   ;; Analytical over-damped branch (zeta > 1) with dual negative real roots.
-  (def- step-overdamped ((x0 f64) (v0 f64) (target f64) (w0 f64) (zeta f64)
+  (def- step-overdamped ((x0 f64) (v0 f64) (target f64) (w0 f64) (zeta f64) (k f64) (c f64)
                          (pos-eps f64) (vel-eps f64) (dt-s f64)) -> SpringState
-    (let* ((sz (f64sqrt (f64- (f64* zeta zeta) 1.0)))
-           (r1 (f64/ (f64- 0.0 w0) (f64+ zeta sz)))
-           (r2 (f64- 0.0 (f64* w0 (f64+ zeta sz))))
-           (diff (f64- r1 r2))
-           (c1 (f64/ (f64- v0 (f64* r2 x0)) diff))
-           (c2 (f64/ (f64- (f64* r1 x0) v0) diff))
-           (e1 (m/exp (f64* r1 dt-s)))
-           (e2 (m/exp (f64* r2 dt-s)))
-           (x-new (f64+ (f64* c1 e1) (f64* c2 e2)))
-           (v-new (f64+ (f64* (f64* c1 r1) e1) (f64* (f64* c2 r2) e2))))
-      (finish-spring x-new v-new target pos-eps vel-eps)))
+    (let* ((sz (if (f64> zeta 1.0e8) zeta (f64sqrt (f64- (f64* zeta zeta) 1.0))))
+           (zs (f64+ zeta sz))
+           (r1 (f64/ (f64- 0.0 w0) zs))
+           (r2 (f64- 0.0 (f64* w0 zs)))
+           (diff (f64- r1 r2)))
+      (if (or (not (f-finite? diff)) (f<= diff 0.0))
+        (let* ((r1-slow (if (f64> c 0.0) (f64/ (f64- 0.0 k) c) 0.0))
+               (e1 (m/exp (f64* r1-slow dt-s)))
+               (x-new (f64* x0 e1))
+               (v-new (f64* (f64* x0 r1-slow) e1)))
+          (finish-spring x-new v-new target pos-eps vel-eps))
+        (let* ((c1 (f64/ (f64- v0 (f64* r2 x0)) diff))
+               (c2 (f64/ (f64- (f64* r1 x0) v0) diff))
+               (e1 (m/exp (f64* r1 dt-s)))
+               (e2 (m/exp (f64* r2 dt-s)))
+               (x-new (f64+ (f64* c1 e1) (f64* c2 e2)))
+               (v-new (f64+ (f64* (f64* c1 r1) e1) (f64* (f64* c2 r2) e2))))
+          (finish-spring x-new v-new target pos-eps vel-eps)))))
 
   ;; Advance an analytical damped harmonic oscillator by dt-us microseconds.
   (def spring-step ((st SpringState) (cfg SpringConfig) (dt-us i64)) -> SpringState
@@ -229,15 +238,17 @@
                 (c (springconfig-damping cfg))
                 (m (springconfig-mass cfg))
                 (w0 (f64sqrt (f64/ k m)))
-                (gamma (f64/ c (f64* 2.0 m)))
+                (gamma (f64* (f64/ c m) 0.5))
                 (zeta (if (f64> w0 0.0) (f64/ gamma w0) 1.0))
                 (x0 (f64- pos target))
                 (pe (springconfig-pos-eps cfg))
                 (ve (springconfig-vel-eps cfg)))
            (cond
+             ((or (not (f-finite? w0)) (f<= w0 0.0) (not (f-finite? gamma)) (not (f-finite? zeta)))
+              (make-springstate target 0.0 target t))
              ((f64< zeta 0.999999) (step-underdamped x0 vel target w0 gamma zeta pe ve dt-s))
              ((f<= zeta 1.000001) (step-critical x0 vel target w0 pe ve dt-s))
-             (t (step-overdamped x0 vel target w0 zeta pe ve dt-s))))))))
+             (t (step-overdamped x0 vel target w0 zeta k c pe ve dt-s))))))))
 
   ;; Exact Apple UIScrollView rubber-band displacement function, odd-symmetric and bounded by +/-dim.
   (def rubber-band ((offset f64) (dim f64) (coeff f64)) -> f64
@@ -246,7 +257,9 @@
       0.0
       (let* ((sign (if (f64< offset 0.0) -1.0 1.0))
              (a (f-abs offset))
-             (disp (f64* (f64- 1.0 (f64/ 1.0 (f64+ (f64/ (f64* a coeff) dim) 1.0))) dim)))
+             (r0 (f64/ (f64* a coeff) dim))
+             (ratio (if (f-finite? r0) r0 (f64* (f64/ a dim) coeff)))
+             (disp (f64* (f64- 1.0 (f64/ 1.0 (f64+ ratio 1.0))) dim)))
         (f64* sign disp))))
 
   ;; Construct default unbounded iOS-style exponential decay configuration.
@@ -289,6 +302,21 @@
            (disp (if done bound (decay-display np cfg))))
       (make-decaystate np nv bound t done disp)))
 
+  ;; Validate decay configuration parameters matching ext/touch/core/am_anim.c.
+  (def- decay-cfg-valid? ((cfg DecayConfig)) -> bool
+    (let ((d (decayconfig-decel-per-ms cfg))
+          (ve (decayconfig-vel-eps cfg))
+          (lo (decayconfig-min-bound cfg))
+          (hi (decayconfig-max-bound cfg))
+          (rdim (decayconfig-rubber-dim cfg))
+          (rcoeff (decayconfig-rubber-coeff cfg)))
+      (and (f-finite? d) (f64> d 0.0) (f64< d 1.0)
+           (f-finite? ve) (f>= ve 0.0)
+           (or (not (decayconfig-has-bounds cfg))
+               (and (f-finite? lo) (f-finite? hi) (f<= lo hi)
+                    (or (not (decayconfig-bounce-back cfg))
+                        (and (f-finite? rdim) (f64> rdim 0.0) (f-finite? rcoeff) (f64> rcoeff 0.0))))))))
+
   ;; Advance exponential friction fling decay with optional bounds, rubber-band, and bounce-back.
   (def decay-step ((st DecayState) (cfg DecayConfig) (dt-us i64)) -> DecayState
     (let ((pos (decaystate-pos st))
@@ -301,9 +329,9 @@
           (hi (decayconfig-max-bound cfg)))
       (cond
         ((decaystate-settled st) st)
-        ((or (not (f-finite? pos)) (not (f-finite? vel))
-             (not (f-finite? d)) (f<= d 0.0) (f>= d 1.0))
-         (make-decaystate 0.0 0.0 0.0 nil t 0.0))
+        ((or (not (f-finite? pos)) (not (f-finite? vel)) (not (decay-cfg-valid? cfg)))
+         (let ((sp (if (f-finite? pos) pos 0.0)))
+           (make-decaystate sp 0.0 sp nil t sp)))
         ((decaystate-in-bounce st)
          (step-decay-bounce pos vel (decaystate-target st) cfg dt-us))
         ((and bounded (or (f64< pos lo) (f64> pos hi)))
@@ -315,9 +343,15 @@
          (let* ((raw-dt (if (<= dt-us 0) 0.0 (f64* (f64 dt-us) 1.0e-6)))
                 (dt-s (if (f64> raw-dt 60.0) 60.0 raw-dt))
                 (k (f64* -1000.0 (m/log d)))
-                (decay (if (and (f64> dt-s 0.0) (f64> k 0.0)) (m/exp (f64- 0.0 (f64* k dt-s))) 1.0))
+                (u (f64* k dt-s))
+                (decay (if (and (f64> dt-s 0.0) (f64> k 0.0)) (m/exp (f64- 0.0 u)) 1.0))
                 (v1 (f64* vel decay))
-                (dx (if (f64> k 0.0) (f64/ (f64- vel v1) k) 0.0))
+                (dx (cond
+                      ((or (f<= dt-s 0.0) (f<= k 0.0)) 0.0)
+                      ((f64< u 1.0e-4)
+                       (f64* (f64* vel dt-s)
+                             (f64- 1.0 (f64* u (f64- 0.5 (f64* u (f64- (f64/ 1.0 6.0) (f64/ u 24.0))))))))
+                      (t (f64/ (f64- vel v1) k))))
                 (p1 (f64+ pos dx)))
            (cond
              ((or (not (f-finite? p1)) (not (f-finite? v1)))
@@ -343,16 +377,16 @@
 
   ;; Linear scan selecting the detent closest to the projected resting position.
   (def- pick-detent-loop ((proj f64) (detents (vec f64)) (i i64) (n i64)
-                          (best-idx i64) (best-dist f64)) -> i64
+                          (found bool) (best-idx i64) (best-hdist f64)) -> i64
     (if (>= i n)
       best-idx
       (let ((d (at detents i)))
         (if (not (f-finite? d))
-          (pick-detent-loop proj detents (+ i 1) n best-idx best-dist)
-          (let ((dist (f-abs (f64- d proj))))
-            (if (f64< dist best-dist)
-              (pick-detent-loop proj detents (+ i 1) n i dist)
-              (pick-detent-loop proj detents (+ i 1) n best-idx best-dist)))))))
+          (pick-detent-loop proj detents (+ i 1) n found best-idx best-hdist)
+          (let ((hdist (f-abs (f64- (f64* d 0.5) (f64* proj 0.5)))))
+            (if (or (not found) (f64< hdist best-hdist))
+              (pick-detent-loop proj detents (+ i 1) n t i hdist)
+              (pick-detent-loop proj detents (+ i 1) n found best-idx best-hdist)))))))
 
   ;; Return the index of the detent nearest to the velocity-projected resting point.
   (def pick-detent ((pos f64) (vel f64) (decel-per-ms f64) (detents (vec f64))) -> i64
@@ -360,27 +394,45 @@
       (if (<= n 0)
         0
         (let ((proj (project-resting pos vel decel-per-ms)))
-          (pick-detent-loop proj detents 0 n 0 1.7976931348623157e+308)))))
+          (pick-detent-loop proj detents 0 n nil 0 1.7976931348623157e+308)))))
 
   ;; Project onto detents and return the winning detent plus a velocity-matched spring state.
   (def snap-detent ((pos f64) (vel f64) (decel-per-ms f64) (detents (vec f64))) -> DetentSnap
-    (if (<= (len detents) 0)
-      (make-detentsnap 0 pos (spring-start pos vel pos))
-      (let* ((idx (pick-detent pos vel decel-per-ms detents))
-             (target (at detents idx)))
-        (make-detentsnap idx target (spring-start pos vel target)))))
+    (let ((safe-pos (if (f-finite? pos) pos 0.0)))
+      (if (<= (len detents) 0)
+        (make-detentsnap 0 safe-pos (spring-start pos vel safe-pos))
+        (let* ((idx (pick-detent pos vel decel-per-ms detents))
+               (raw-t (at detents idx))
+               (target (if (f-finite? raw-t) raw-t safe-pos)))
+          (make-detentsnap idx target (spring-start pos vel target))))))
+
+  ;; Validate that all 6 geometry fields of a HeroRect are finite.
+  (def- hero-rect-valid? ((r HeroRect)) -> bool
+    (and (f-finite? (herorect-x r)) (f-finite? (herorect-y r)) (f-finite? (herorect-w r))
+         (f-finite? (herorect-h r)) (f-finite? (herorect-radius r)) (f-finite? (herorect-opacity r))))
+
+  ;; Overflow-safe linear interpolation between finite endpoints a and b at parameter u.
+  (def- safe-lerp ((a f64) (b f64) (u f64)) -> f64
+    (let ((r0 (f64+ a (f64* (f64- b a) u))))
+      (if (f-finite? r0)
+        r0
+        (let ((r1 (f64+ (f64* a (f64- 1.0 u)) (f64* b u))))
+          (cond
+            ((f-finite? r1) r1)
+            ((f64< u 0.5) a)
+            (t b))))))
 
   ;; Evaluate shared-element hero geometry at scalar spring progress p.
   (def hero-eval ((from HeroRect) (to HeroRect) (progress f64)) -> HeroRect
-    (if (not (f-finite? progress))
+    (if (or (not (hero-rect-valid? from)) (not (hero-rect-valid? to)) (not (f-finite? progress)))
       (make-herorect 0.0 0.0 0.0 0.0 0.0 0.0)
       (let* ((t (f-clamp progress -0.5 1.5))
-             (rx (f64+ (herorect-x from) (f64* (f64- (herorect-x to) (herorect-x from)) t)))
-             (ry (f64+ (herorect-y from) (f64* (f64- (herorect-y to) (herorect-y from)) t)))
-             (rw (f64+ (herorect-w from) (f64* (f64- (herorect-w to) (herorect-w from)) t)))
-             (rh (f64+ (herorect-h from) (f64* (f64- (herorect-h to) (herorect-h from)) t)))
-             (rr (f64+ (herorect-radius from) (f64* (f64- (herorect-radius to) (herorect-radius from)) t)))
-             (ro (f64+ (herorect-opacity from) (f64* (f64- (herorect-opacity to) (herorect-opacity from)) t))))
+             (rx (safe-lerp (herorect-x from) (herorect-x to) t))
+             (ry (safe-lerp (herorect-y from) (herorect-y to) t))
+             (rw (safe-lerp (herorect-w from) (herorect-w to) t))
+             (rh (safe-lerp (herorect-h from) (herorect-h to) t))
+             (rr (safe-lerp (herorect-radius from) (herorect-radius to) t))
+             (ro (safe-lerp (herorect-opacity from) (herorect-opacity to) t)))
         (make-herorect rx ry
                        (if (f64< rw 0.0) 0.0 rw)
                        (if (f64< rh 0.0) 0.0 rh)
@@ -426,32 +478,39 @@
           (find-segment x inputs mid hi)
           (find-segment x inputs lo mid)))))
 
+  ;; Overflow-safe linear extrapolation along segment (x0, y0) -> (x1, y1) anchored at (xa, ya).
+  (def- extrap-edge ((x f64) (x0 f64) (x1 f64) (y0 f64) (y1 f64) (xa f64) (ya f64)) -> f64
+    (let ((dx (f64- x1 x0)))
+      (cond
+        ((f64= dx 0.0) ya)
+        ((not (f-finite? dx))
+         (let* ((hdx (f64- (f64* x1 0.5) (f64* x0 0.5)))
+                (hdy (f64- (f64* y1 0.5) (f64* y0 0.5)))
+                (hx (f64- (f64* x 0.5) (f64* xa 0.5)))
+                (res (f64+ ya (f64* (f64/ hx hdx) (f64* 2.0 hdy)))))
+           (if (f-finite? res) res ya)))
+        (t
+         (let* ((slope (f64/ (f64- y1 y0) dx))
+                (res (f64+ ya (f64* (f64- x xa) slope))))
+           (if (f-finite? res) res ya))))))
+
   ;; Scroll-linked piecewise interpolation over monotonic keyframes with 'clamp/'extend and ease shaping.
   (def interp-piecewise ((x f64) (inputs (vec f64)) (outputs (vec f64))
                          (mode sym) (ease sym)) -> f64
     (let ((n (len inputs)))
       (cond
         ((or (not (= n (len outputs))) (<= n 0) (not (f-finite? x))) 0.0)
-        ((= n 1) (if (f-finite? (at outputs 0)) (at outputs 0) 0.0))
+        ((= n 1) (if (and (f-finite? (at inputs 0)) (f-finite? (at outputs 0))) (at outputs 0) 0.0))
         ((not (keyframes-valid? inputs outputs 0 n)) 0.0)
         ((f<= x (at inputs 0))
          (if (equal mode 'extend)
-           (let ((dx (f64- (at inputs 1) (at inputs 0))))
-             (if (f64= dx 0.0)
-               (at outputs 0)
-               (let* ((slope (f64/ (f64- (at outputs 1) (at outputs 0)) dx))
-                      (res (f64+ (at outputs 0) (f64* (f64- x (at inputs 0)) slope))))
-                 (if (f-finite? res) res (at outputs 0)))))
+           (extrap-edge x (at inputs 0) (at inputs 1) (at outputs 0) (at outputs 1) (at inputs 0) (at outputs 0))
            (at outputs 0)))
         ((f>= x (at inputs (- n 1)))
          (let ((last (- n 1)))
            (if (equal mode 'extend)
-             (let ((dx (f64- (at inputs last) (at inputs (- last 1)))))
-               (if (f64= dx 0.0)
-                 (at outputs last)
-                 (let* ((slope (f64/ (f64- (at outputs last) (at outputs (- last 1))) dx))
-                        (res (f64+ (at outputs last) (f64* (f64- x (at inputs last)) slope))))
-                   (if (f-finite? res) res (at outputs last)))))
+             (extrap-edge x (at inputs (- last 1)) (at inputs last)
+                          (at outputs (- last 1)) (at outputs last) (at inputs last) (at outputs last))
              (at outputs last))))
         (t
          (let* ((lo (find-segment x inputs 0 (- n 1)))
@@ -460,9 +519,14 @@
                 (y0 (at outputs lo))
                 (y1 (at outputs (+ lo 1)))
                 (span (f64- x1 x0))
-                (t-norm (if (f64> span 0.0) (f64/ (f64- x x0) span) 0.0))
+                (t-norm (cond
+                          ((not (f-finite? span))
+                           (let ((hspan (f64- (f64* x1 0.5) (f64* x0 0.5))))
+                             (if (f64> hspan 0.0) (f64/ (f64- (f64* x 0.5) (f64* x0 0.5)) hspan) 0.0)))
+                          ((f64> span 0.0) (f64/ (f64- x x0) span))
+                          (t 0.0)))
                 (u (apply-ease t-norm ease)))
-           (f64+ y0 (f64* (f64- y1 y0) u)))))))
+           (safe-lerp y0 y1 u))))))
 
   ;; Convert a finite f64 value to saturated rounded fixed-point int32 with the given scale.
   (def- to-fixed ((val f64) (scale f64)) -> i64
