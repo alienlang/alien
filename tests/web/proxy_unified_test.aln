@@ -1215,7 +1215,7 @@
     (and (fx>= t16 0) (fx>= t64 0) (fx< t64 (fx* 8 (if (fx< t16 50000) 50000 t16))))))
 
 ;; Pin the right-to-left Forwarded walk's invariants: the max-hops bound (within a line and across lines),
-;; continuation onto earlier header lines, X-Forwarded-Proto/Host trust only when no element remains to the left,
+;; continuation onto earlier header lines, dialect isolation from X-Forwarded-Proto/Host in Forwarded mode,
 ;; and an architecture-independent linear-time ratio for 16 KB vs 64 KB escape-run and quoted-span values.
 (def- test-fwd-walk-invariants () -> i64 !io
   (let* ((cfg (proxy/trusted-proxy-private-cfg 4))
@@ -1237,6 +1237,8 @@
                     (list (cons "Forwarded" "for=203.0.113.9")
                           (cons "X-Forwarded-Proto" "https")
                           (cons "X-Forwarded-Host" "xfh.example.com"))))
+         (r-alone-fwd (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                        (list (cons "Forwarded" "for=203.0.113.9;proto=https;host=fwd.example.com"))))
          (ci-chain1 (proxy/proxy-extract-client r-chain cfg1))
          (ci-chain4 (proxy/proxy-extract-client r-chain cfg))
          (ci-lines1 (proxy/proxy-extract-client r-lines cfg1))
@@ -1244,6 +1246,7 @@
          (ci-left (proxy/proxy-extract-client r-left cfg))
          (ci-left-line (proxy/proxy-extract-client r-left-line cfg))
          (ci-alone (proxy/proxy-extract-client r-alone cfg))
+         (ci-alone-fwd (proxy/proxy-extract-client r-alone-fwd cfg))
          (esc16 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
                   (list (cons "Forwarded" (make-repeated-str "for=\"" "\\a" 8175 "\"")))))
          (esc64 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
@@ -1263,31 +1266,51 @@
            (equal (proxy/clientinfo-proto ci-left) "http")
            (equal (proxy/clientinfo-host ci-left) "safe.example.com")
            (equal (proxy/clientinfo-proto ci-left-line) "http")))
-    (chk "fwd-xf-trusted-when-client-leftmost"
-      (and (equal (proxy/clientinfo-proto ci-alone) "https")
-           (equal (proxy/clientinfo-host ci-alone) "xfh.example.com")))
+    (chk "fwd-ignores-xf-proto-host-when-client-leftmost"
+      (and (equal (proxy/clientinfo-client-ip ci-alone) "203.0.113.9")
+           (equal (proxy/clientinfo-proto ci-alone) "http")
+           (equal (proxy/clientinfo-host ci-alone) "safe.example.com")))
+    (chk "fwd-trusted-proto-host-when-client-leftmost"
+      (and (equal (proxy/clientinfo-client-ip ci-alone-fwd) "203.0.113.9")
+           (equal (proxy/clientinfo-proto ci-alone-fwd) "https")
+           (equal (proxy/clientinfo-host ci-alone-fwd) "fwd.example.com")))
     (chk "fwd-escape-run-linear-ratio" (fwd-linear-ratio-p esc16 esc64 cfg "10.0.0.1"))
     (chk "fwd-quoted-span-linear-ratio" (fwd-linear-ratio-p qsp16 qsp64 cfg "10.0.0.1"))
-    8))
+    9))
 
-;; C3-H1 regression: keep X-Forwarded-For and RFC 7239 Forwarded mutually exclusive, reject proto=/host=
-;; from malformed Forwarded hops without valid for=, and require full chain trust before accepting Forwarded proto/host.
+;; C3-H1 + C4-M1 regressions: fail closed when X-Forwarded-For and RFC 7239 Forwarded are mixed, isolate
+;; Forwarded mode from X-Forwarded-Proto/Host, reject proto=/host= from malformed Forwarded hops, and require full trust.
 (def- test-fwd-dialect-and-malformed-regress () -> i64
   (let* ((cfg1 (proxy/trusted-proxy-private-cfg 1))
          (cfg3 (proxy/trusted-proxy-private-cfg 3))
-         ;; Trigger A1: XFF proxy with no XFP/XFH must never fall back to client-sent Forwarded.
+         ;; Trigger A1: mixed XFF + Forwarded fails closed to peer IP and defaults.
          (r-a1 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
                  (list (cons "X-Forwarded-For" "203.0.113.5")
                        (cons "Forwarded" "proto=https;host=evil.attacker.test"))))
-         ;; Trigger A2: XFF with untrusted left hop + matching Forwarded must reject Forwarded proto/host.
+         ;; Trigger A2: mixed XFF (with untrusted left hop) + Forwarded fails closed to peer IP and defaults.
          (r-a2 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
                  (list (cons "X-Forwarded-For" "8.8.8.8, 203.0.113.5")
                        (cons "Forwarded" "for=203.0.113.5;proto=https;host=evil.attacker.test"))))
-         ;; Trigger A3: XFF + XFP without XFH must not fall back to Forwarded host=.
+         ;; Trigger A3: mixed XFF + XFP + Forwarded fails closed to peer IP and defaults.
          (r-a3 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
                  (list (cons "X-Forwarded-For" "203.0.113.5")
                        (cons "X-Forwarded-Proto" "https")
                        (cons "Forwarded" "host=evil.attacker.test"))))
+         ;; C4-M1 Case A: Forwarded-only proxy + client-injected XFF/XFH/XFP fails closed to peer IP + defaults.
+         (r-c4a (mk-req (wt/ProtoH1) "10.0.0.1" "default.example.com"
+                  (list (cons "Forwarded" "for=203.0.113.5;host=safe.example.com;proto=http")
+                        (cons "X-Forwarded-For" "1.1.1.1")
+                        (cons "X-Forwarded-Host" "evil.attacker.test")
+                        (cons "X-Forwarded-Proto" "https"))))
+         ;; C4-M1 Case B: Forwarded-only proxy + client-injected XFH keeps Forwarded ip/proto/host.
+         (r-c4b (mk-req (wt/ProtoH1) "10.0.0.1" "default.example.com"
+                  (list (cons "Forwarded" "for=203.0.113.5;host=safe.example.com;proto=http")
+                        (cons "X-Forwarded-Host" "evil.attacker.test"))))
+         ;; C4-M1 Case B2: Forwarded-only proxy + client-injected XFP and XFH keeps Forwarded ip/proto/host.
+         (r-c4b2 (mk-req (wt/ProtoH1) "10.0.0.1" "default.example.com"
+                   (list (cons "Forwarded" "for=203.0.113.5;host=safe.example.com;proto=http")
+                         (cons "X-Forwarded-Proto" "https")
+                         (cons "X-Forwarded-Host" "evil.attacker.test"))))
          ;; Trigger B1: malformed Forwarded for=not-an-ip must not leak proto= or host=.
          (r-b1 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
                  (list (cons "Forwarded" "for=not-an-ip;proto=https;host=evil.attacker.test"))))
@@ -1303,22 +1326,43 @@
          (ci-a1 (proxy/proxy-extract-client r-a1 cfg1))
          (ci-a2 (proxy/proxy-extract-client r-a2 cfg1))
          (ci-a3 (proxy/proxy-extract-client r-a3 cfg1))
+         (ci-c4a (proxy/proxy-extract-client r-c4a cfg1))
+         (ci-c4b (proxy/proxy-extract-client r-c4b cfg1))
+         (ci-c4b2 (proxy/proxy-extract-client r-c4b2 cfg1))
          (ci-b1 (proxy/proxy-extract-client r-b1 cfg1))
          (ci-b2 (proxy/proxy-extract-client r-b2 cfg1))
          (ci-b3 (proxy/proxy-extract-client r-b3 cfg3))
          (ci-b4 (proxy/proxy-extract-client r-b4 cfg3)))
-    (chk "c3-h1-xff-no-fwd-fallback"
-      (and (equal (proxy/clientinfo-client-ip ci-a1) "203.0.113.5")
+    (chk "c3-h1-mixed-xff-fwd-fails-closed-a1"
+      (and (proxy/clientinfo-trusted-p ci-a1)
+           (equal (proxy/clientinfo-client-ip ci-a1) "10.0.0.1")
            (equal (proxy/clientinfo-proto ci-a1) "http")
            (equal (proxy/clientinfo-host ci-a1) "safe.example.com")))
-    (chk "c3-h1-xff-untrusted-no-fwd-fallback"
-      (and (equal (proxy/clientinfo-client-ip ci-a2) "203.0.113.5")
+    (chk "c3-h1-mixed-xff-fwd-fails-closed-a2"
+      (and (proxy/clientinfo-trusted-p ci-a2)
+           (equal (proxy/clientinfo-client-ip ci-a2) "10.0.0.1")
            (equal (proxy/clientinfo-proto ci-a2) "http")
            (equal (proxy/clientinfo-host ci-a2) "safe.example.com")))
-    (chk "c3-h1-xff-partial-xfp-no-fwd-host-fallback"
-      (and (equal (proxy/clientinfo-client-ip ci-a3) "203.0.113.5")
-           (equal (proxy/clientinfo-proto ci-a3) "https")
+    (chk "c3-h1-mixed-xff-fwd-fails-closed-a3"
+      (and (proxy/clientinfo-trusted-p ci-a3)
+           (equal (proxy/clientinfo-client-ip ci-a3) "10.0.0.1")
+           (equal (proxy/clientinfo-proto ci-a3) "http")
            (equal (proxy/clientinfo-host ci-a3) "safe.example.com")))
+    (chk "c4-m1-case-a-mixed-fwd-xff-fails-closed"
+      (and (proxy/clientinfo-trusted-p ci-c4a)
+           (equal (proxy/clientinfo-client-ip ci-c4a) "10.0.0.1")
+           (equal (proxy/clientinfo-proto ci-c4a) "http")
+           (equal (proxy/clientinfo-host ci-c4a) "default.example.com")))
+    (chk "c4-m1-case-b-fwd-ignores-xfh"
+      (and (proxy/clientinfo-trusted-p ci-c4b)
+           (equal (proxy/clientinfo-client-ip ci-c4b) "203.0.113.5")
+           (equal (proxy/clientinfo-proto ci-c4b) "http")
+           (equal (proxy/clientinfo-host ci-c4b) "safe.example.com")))
+    (chk "c4-m1-case-b2-fwd-ignores-xfp-and-xfh"
+      (and (proxy/clientinfo-trusted-p ci-c4b2)
+           (equal (proxy/clientinfo-client-ip ci-c4b2) "203.0.113.5")
+           (equal (proxy/clientinfo-proto ci-c4b2) "http")
+           (equal (proxy/clientinfo-host ci-c4b2) "safe.example.com")))
     (chk "c3-h1-fwd-malformed-for-no-proto-host-leak"
       (and (equal (proxy/clientinfo-client-ip ci-b1) "10.0.0.1")
            (equal (proxy/clientinfo-proto ci-b1) "http")
@@ -1335,7 +1379,7 @@
       (and (equal (proxy/clientinfo-client-ip ci-b4) "203.0.113.5")
            (equal (proxy/clientinfo-proto ci-b4) "http")
            (equal (proxy/clientinfo-host ci-b4) "safe.example.com")))
-    7))
+    10))
 
 ;; Run all pure unit tests and live ACR loopback tests for web.proxy and web.unified.
 (def main () -> i64 (!io !fs-ro !actors !try)
