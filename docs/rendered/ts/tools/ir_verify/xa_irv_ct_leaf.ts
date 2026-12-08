@@ -137,7 +137,7 @@ export function xclJoin(a: bigint, b: bigint): bigint {
     return 2n;
   } else if (((xclK(a) === 5n) && (xclK(b) === 5n))) {
     return xclSpv(xclMin(xclSplo(a), xclSplo(b)), xclMax(xclSphi(a), xclSphi(b)));
-  } else if ((al_truthy(xclStkP(a)) || al_truthy(xclStkP(b)))) {
+  } else if ((al_truthy(xclStkP(a)) || al_truthy(xclStkP(b)) || (a === 7n) || (b === 7n))) {
     return 4n;
   } else if (((a === 0n) || (b === 0n) || (a === 3n) || (b === 3n))) {
     return 0n;
@@ -167,13 +167,13 @@ export function xclWiden(old: bigint, new_: bigint): bigint {
 }
 
 /**
- * Result of an arithmetic instruction over value v: stack pointers become X, context/global provenance becomes
- * M (0: may alias context/global -- loads as secret, forbids secret stores), and scalar bounds are dropped.
+ * Result of an arithmetic instruction over value v: stack pointers and wide-pointer upper sentinel (7) become X (4),
+ * context/global provenance becomes M (0: may alias context/global -- loads as secret, forbids secret stores).
  */
 export function xclNorm(v: bigint): bigint {
   if ((v === 2n)) {
     return 2n;
-  } else if (al_truthy(xclStkP(v))) {
+  } else if ((al_truthy(xclStkP(v)) || (v === 7n))) {
     return 4n;
   } else if (((v === 3n) || (v === 0n))) {
     return 0n;
@@ -330,7 +330,7 @@ export function xclEa(st: unknown, mem: unknown): unknown {
   const xv = ((x >= 0n) ? xclRv(st, x) : xclPv(0n));
   if (((bv === 2n) || (xv === 2n))) {
     return [5n, 0n, 0n];
-  } else if ((b === -2n)) {
+  } else if (((b === -2n) || ((b === -1n) && (x === -1n)))) {
     return [4n, 0n, 0n];
   } else if (al_truthy(xclStkP(xv))) {
     return [1n, 0n, 0n];
@@ -515,6 +515,8 @@ export function xclStore(st: unknown, ea: unknown, w: bigint, v: bigint, sp: big
     return cons(st, "secret stored to pc-relative global memory");
   } else if (((v === 2n) && (k === 6n))) {
     return cons(st, "secret stored through a pointer that may alias context or global memory");
+  } else if ((((v === 3n) || (v === 0n)) && ((k === 2n) || (k === 4n) || (k === 6n)))) {
+    return cons(st, "context/global pointer stored into public-read memory");
   } else if ((k === 5n)) {
     return cons(st, "secret-indexed memory access");
   } else {
@@ -1962,9 +1964,9 @@ export function xclX860f(code: string, p0: bigint, q: bigint, end: bigint, addr:
     } else if ((b === 58n)) {
       return xclX860f3a(code, p0, al_wrap((q + 1n)), end, pf, rex);
     } else if ((b === 162n)) {
-      return xclPub(n1, [0n, 1n, 2n, 3n], -1n, "cpuid");
+      return xclIns(n1, 0n, [0n, 1n, 2n, 3n], [0n, 1n], null, -1n, "cpuid");
     } else if (((b === 1n) && (al_wrap((q + 1n)) < end) && (al_at(code, al_wrap((q + 1n))) === 208n))) {
-      return xclPub(al_wrap((n1 + 1n)), [0n, 2n], -1n, "xgetbv");
+      return xclIns(al_wrap((n1 + 1n)), 0n, [0n, 2n], [1n], null, -1n, "xgetbv");
     } else if (((b >= 128n) && (b < 144n))) {
       if ((al_wrap((q + 5n)) > end)) {
         return xclBad(0n, "truncated");
@@ -2678,11 +2680,11 @@ export function xclSyms(s: string, shoff: bigint, shnum: bigint, so: bigint, str
         )
         : null
     );
-    const nm = (al_truthy(good) ? xclCstr(s, al_wrap((stro + bytesU32At(s, e)))) : "");
-    const rec = (al_truthy(good) ? [foff, val, sz] : null);
-    const prev = (al_truthy(good) ? (acc.get(nm) ?? null) : null);
-    const nextV = (((prev === null) || al_equal(prev, rec)) ? rec : sym("dup"));
-    return xclSyms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1n)), n, (al_truthy(good) ? mapPut(acc, nm, nextV) : acc));
+    const nm = (al_truthy(ok) ? xclCstr(s, al_wrap((stro + bytesU32At(s, e)))) : "");
+    const rec = (al_truthy(good) ? [foff, val, sz] : sym("bad"));
+    const prev = (al_truthy(ok) ? (acc.get(nm) ?? null) : null);
+    const nextV = ((!al_truthy(good)) ? sym("bad") : (al_eq(prev, sym("bad")) ? sym("bad") : (((prev === null) || al_equal(prev, rec)) ? rec : sym("dup"))));
+    return xclSyms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1n)), n, ((al_truthy(ok) && (al_len(nm) > 0n)) ? mapPut(acc, nm, nextV) : acc));
   }
 }
 
@@ -2763,6 +2765,9 @@ export function xclRunSyms(s: string, arch: string, syms: unknown, names: unknow
       }
     } else if (al_eq(e, sym("dup"))) {
       print(("CT-LEAF FAIL " + arch + " " + nm + ": duplicate executable symbol definitions"));
+      return xclRunSyms(s, arch, syms, tail(names), req, null, al_wrap((cnt + 1n)));
+    } else if (al_eq(e, sym("bad"))) {
+      print(("CT-LEAF FAIL " + arch + " " + nm + ": symbol failed executable PT_LOAD/section validation"));
       return xclRunSyms(s, arch, syms, tail(names), req, null, al_wrap((cnt + 1n)));
     } else {
       const pol = (() => {
