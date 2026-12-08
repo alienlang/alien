@@ -1,0 +1,281 @@
+#!/usr/bin/env alien-run
+;;; tests/run_sanitizers_test.aln -- Sanitizer gate for the shipped C sources: the Stage-0 bootstrap VM and the
+;;; standalone AlienTouch C11 core harnesses, built with -Wall -Wextra -Werror and run under ASan+UBSan and under
+;;; runtime-free trapping UBSan (plus a Valgrind leak check of a Stage-0 evaluation when valgrind is installed).
+;;; Usage (from the repo root): ./tests/run_sanitizers_test.aln [--strict]
+;;;   A tier whose sanitizer runtime is unavailable prints [SKIP] and the run still exits 0; --strict makes a missing
+;;;   ASan+UBSan runtime (or no usable tier at all) a failure. The ML C harnesses are not built here: they include the
+;;;   whole ext/ml/alien_ml_rt.c (a minute or more per sanitized compile) and run under tests/ml/run_ml_tests.aln.
+
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
+
+;; One sanitizer tier: display name, short file tag, resolved compiler, and instrumentation flags.
+(struct Tier (name str) (tag str) (cc str) (flags (list str)))
+
+;; One planned check: parallel job spec plus the stdout text it must contain ("" means exit status only).
+(struct Check (spec any) (want str))
+
+;; Strict-warning build flags shared by every tier and target.
+(def- strict-flags () -> (list str)
+  (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-fno-omit-frame-pointer"))
+
+;; ASan+UBSan instrumentation (first report is fatal) used for the probe and the real builds.
+(def- asan-flags () -> (list str)
+  (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+
+;; Trapping UBSan needs no sanitizer runtime library, so it still runs on hosts that lack libasan/libubsan.
+(def- trap-flags () -> (list str)
+  (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+
+;; Runtime options for sanitized runs. Stage-0 and the Touch harnesses free every heap block before exit (Valgrind
+;; reports "All heap blocks were freed"), so LeakSanitizer stays enabled.
+(def- san-env () -> any
+  (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+        (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1")))
+
+;; AlienTouch C11 core translation units linked into every Touch harness.
+(def- touch-core () -> (list str)
+  (list "am_codec" "am_layout" "am_reconcile" "am_reload" "am_runtime" "am_vm"))
+
+;; Argument-free Touch harnesses that need no GPU, GUI SDK, or generated fixtures, paired with their pass marker.
+(def- touch-harnesses () -> (list (list str))
+  (list (list "test_wave1b_core" "0 failures")
+        (list "test_ui_v1_core" "[PASS]")
+        (list "test_r60_view_order_regress" "0 mismatches")
+        (list "test_r79_vnode_admission" "0 mismatches")
+        (list "test_wave3_amev_validation" "[PASS]")))
+
+;; Small Stage-0 evaluation smokes as (source expected-stdout-file); t15 carries its expectation inline.
+(def- stage0-smokes () -> (list (list str))
+  (list (list "tests/stage0_t15_smoke.aln" "")
+        (list "tests/stage0_t18_parse.aln" "tests/stage0_t18_parse.expected")
+        (list "tests/stage0_t18b_parse.aln" "tests/stage0_t18b_parse.expected")
+        (list "tests/stage0_t21a_parse.aln" "tests/stage0_t21a_parse.expected")))
+
+;; Expected stdout of a Stage-0 smoke: the `.expected` file, else the `;; Expected output:` line of the source.
+(def- smoke-want ((src str) (exp str)) -> str !fs-ro
+  (if (fx> (len exp) 0)
+    (s/trim (read-file exp))
+    (let* ((txt (read-file src))
+           (tag ";; Expected output: ")
+           (p (s/index-of txt tag))
+           (st (fx+ p (len tag)))
+           (nl (string-find txt "\n" st)))
+      (if (fx< p 0) "" (s/trim (sub txt st (if (fx< nl 0) (len txt) nl)))))))
+
+;; Probe one tier's flags and return the Tier, or print `[SKIP] <name>: <reason>` and return nil.
+(def- probe-tier ((name str) (tag str) (flags (list str))) -> (? Tier) (!io !fs-ro !exec)
+  (let ((p (sp/probe-sanitizer-flags flags nil)))
+    (if (eq (car p) 'ok)
+      (progn (print (cat "  " name ": " (cdr p))) (make-tier name tag (cdr p) flags))
+      (progn (print (cat "[SKIP] " name ": " (cdr p))) nil))))
+
+;; Path of a tier-specific artifact inside the work directory.
+(def- art ((wd str) (t0 Tier) (stem str)) -> str
+  (sh/path-join wd (cat (tier-tag t0) "_" stem)))
+
+;; Compiler argv prefix of one tier: compiler, strict warnings, then the tier's sanitizer flags.
+(def- tier-base ((t0 Tier)) -> (list str)
+  (cons (tier-cc t0) (append (strict-flags) (tier-flags t0))))
+
+;; Compile jobs for the Touch core objects of one tier, prepended to acc in order.
+(def- core-obj-specs ((wd str) (t0 Tier) (us (list str)) (acc (list any))) -> (list any)
+  (if (null us)
+    acc
+    (let ((u (car us)))
+      (core-obj-specs wd t0 (cdr us)
+        (append acc
+                (list (vec (cat (tier-name t0) " touch " u ".o")
+                           (append (tier-base t0)
+                                   (list "-Iext/touch/core" "-pthread" "-c" (cat "ext/touch/core/" u ".c")
+                                         "-o" (art wd t0 (cat u ".o"))))
+                           nil nil 300)))))))
+
+;; Compile jobs of one tier: the Stage-0 VM executable and each Touch core object.
+(def- compile-specs ((wd str) (t0 Tier)) -> (list any)
+  (core-obj-specs wd t0 (touch-core)
+    (list (vec (cat (tier-name t0) " stage0_vm build")
+               (append (tier-base t0) (list "-o" (art wd t0 "stage0_vm") "tools/bootstrap/stage0_vm.c" "-lm"))
+               nil nil 300))))
+
+;; Paths of one tier's prebuilt Touch core objects.
+(def- core-objs ((wd str) (t0 Tier) (us (list str)) (acc (list str))) -> (list str)
+  (if (null us)
+    (reverse acc)
+    (core-objs wd t0 (cdr us) (cons (art wd t0 (cat (car us) ".o")) acc))))
+
+;; Link jobs of one tier: each Touch harness against the tier's prebuilt core objects.
+(def- link-specs ((wd str) (t0 Tier) (hs (list (list str))) (acc (list any))) -> (list any)
+  (if (null hs)
+    (reverse acc)
+    (let ((h (car (car hs))))
+      (link-specs wd t0 (cdr hs)
+        (cons (vec (cat (tier-name t0) " touch " h " build")
+                   (append (tier-base t0)
+                           (cons "-Iext/touch/core"
+                                 (cons "-pthread"
+                                       (cons (cat "tests/touch/" h ".c")
+                                             (append (core-objs wd t0 (touch-core) nil)
+                                                     (list "-o" (art wd t0 h)))))))
+                   nil nil 300)
+              acc)))))
+
+;; Stage-0 evaluation checks of one tier, one per smoke source.
+(def- smoke-checks ((vm str) (nm str) (sms (list (list str))) (acc (list Check))) -> (list Check) !fs-ro
+  (if (null sms)
+    (reverse acc)
+    (let ((sm (car sms)))
+      (smoke-checks vm nm (cdr sms)
+        (cons (make-check (vec (cat nm " stage0_vm eval " (car sm)) (list vm (car sm) "(main)") (san-env) nil 120)
+                          (smoke-want (car sm) (cadr sm)))
+              acc)))))
+
+;; Touch harness run checks of one tier.
+(def- touch-checks ((wd str) (t0 Tier) (hs (list (list str))) (acc (list Check))) -> (list Check)
+  (if (null hs)
+    (reverse acc)
+    (let ((h (car hs)))
+      (touch-checks wd t0 (cdr hs)
+        (cons (make-check (vec (cat (tier-name t0) " touch " (car h)) (list (art wd t0 (car h))) (san-env) nil 120)
+                          (cadr h))
+              acc)))))
+
+;; Run checks of one tier: Stage-0 --self-test, the Stage-0 evaluation smokes, and every Touch harness.
+(def- run-checks ((wd str) (t0 Tier)) -> (list Check) !fs-ro
+  (let ((vm (art wd t0 "stage0_vm"))
+        (nm (tier-name t0)))
+    (cons (make-check (vec (cat nm " stage0_vm --self-test") (list vm "--self-test") (san-env) nil 300)
+                      "[stage0_vm --self-test] PASS")
+          (append (smoke-checks vm nm (stage0-smokes) nil)
+                  (touch-checks wd t0 (touch-harnesses) nil)))))
+
+;; Valgrind leak + memcheck of one Stage-0 evaluation with the trapping-UBSan binary (ASan binaries cannot run under
+;; Valgrind), or nil when valgrind or that tier is unavailable.
+(def- valgrind-checks ((wd str) (trap (? Tier)) (vg (? str))) -> (list Check) !fs-ro
+  (if (or (null trap) (null vg))
+    nil
+    (list (make-check (vec "Valgrind stage0_vm eval tests/stage0_t15_smoke.aln"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
+                                 "--error-exitcode=99" (art wd trap "stage0_vm") "tests/stage0_t15_smoke.aln" "(main)")
+                           nil nil 300)
+                      (smoke-want "tests/stage0_t15_smoke.aln" "")))))
+
+;; Print the last 12 lines of a failing job's output so the diagnostic stays readable.
+(def- print-tail ((ls (list str)) (skip i64)) -> bool !io
+  (cond
+    ((null ls) t)
+    ((fx> skip 0) (print-tail (cdr ls) (fx- skip 1)))
+    (t (progn (print (cat "    " (car ls))) (print-tail (cdr ls) 0)))))
+
+;; Report one parallel result as [PASS]/[FAIL], requiring rc 0 and the expected stdout text; true on pass.
+(def- report-one ((r any) (want str)) -> bool !io
+  (let* ((out (at r 2))
+         (ok (and (fx= (at r 1) 0) (or (fx= (len want) 0) (fx>= (s/index-of out want) 0)))))
+    (if ok
+      (print (cat "[PASS] " (at r 0) " (" (str (at r 4)) " ms)"))
+      (let ((ls (s/split-lines (cat out "\n" (at r 3)))))
+        (print (cat "[FAIL] " (at r 0) " (rc=" (str (at r 1)) (if (fx> (len want) 0) (cat ", want: " want) "") ")"))
+        (print-tail ls (fx- (length ls) 12))))
+    ok))
+
+;; Report results in submission order against their expectations; returns the failure count.
+(def- report ((res (list any)) (wants (list str)) (bad i64)) -> i64 !io
+  (if (null res)
+    bad
+    (report (cdr res) (cdr wants) (if (report-one (car res) (car wants)) bad (fx+ bad 1)))))
+
+;; One "" expectation per job, for phases that check exit status only.
+(def- no-wants ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs) acc (no-wants (cdr xs) (cons "" acc))))
+
+;; Run a job list on up to 16 parallel workers and report it by exit status; returns the failure count.
+(def- run-phase ((specs (list any))) -> i64 (!io !fs-ro !exec !actors !try)
+  (report (sh/run-parallel 16 specs) (no-wants specs nil) 0))
+
+;; Concatenate the compile, link, or run jobs of every tier selected by `kind`.
+(def- tier-jobs ((wd str) (tiers (list Tier)) (kind sym) (acc (list any))) -> (list any) !fs-ro
+  (if (null tiers)
+    acc
+    (let ((t0 (car tiers)))
+      (tier-jobs wd (cdr tiers) kind
+        (append acc
+                (cond
+                  ((eq kind 'compile) (compile-specs wd t0))
+                  ((eq kind 'link) (link-specs wd t0 (touch-harnesses) nil))
+                  (t (run-checks wd t0))))))))
+
+;; Job specs of a check list, in order.
+(def- check-specs ((cs (list Check)) (acc (list any))) -> (list any)
+  (if (null cs) (reverse acc) (check-specs (cdr cs) (cons (check-spec (car cs)) acc))))
+
+;; Expected stdout texts of a check list, in order.
+(def- check-wants ((cs (list Check)) (acc (list str))) -> (list str)
+  (if (null cs) (reverse acc) (check-wants (cdr cs) (cons (check-want (car cs)) acc))))
+
+;; Build every available tier, then run all checks in parallel; returns the failure count.
+(def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs-ro !exec !actors !try)
+  (let ((cbad (run-phase (tier-jobs wd tiers 'compile nil))))
+    (if (fx> cbad 0)
+      cbad
+      (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))
+        (if (fx> lbad 0)
+          lbad
+          (let ((checks (append (tier-jobs wd tiers 'run nil) (valgrind-checks wd trap vg))))
+            (report (sh/run-parallel 16 (check-specs checks nil)) (check-wants checks nil) 0)))))))
+
+;; Keep the string entries of xs (resolved tool paths), in order.
+(def- strings-of ((xs (list any)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((stringp (car xs)) (strings-of (cdr xs) (cons (car xs) acc)))
+    (t (strings-of (cdr xs) acc))))
+
+;; Keep the non-nil tiers of xs, in order.
+(def- tiers-of ((xs (list (? Tier))) (acc (list Tier))) -> (list Tier)
+  (if (null xs)
+    (reverse acc)
+    (let ((t0 (car xs)))
+      (if (null t0)
+        (tiers-of (cdr xs) acc)
+        (tiers-of (cdr xs) (cons t0 acc))))))
+
+;; Print the resolved compilers found by the preflight.
+(def- print-ccs ((ccs (list str))) -> bool !io
+  (if (null ccs) t (progn (print (cat "  compiler: " (car ccs))) (print-ccs (cdr ccs)))))
+
+;; Final verdict: failures (or a --strict missing ASan+UBSan toolchain) exit 1; skips are reported, never PASS-counted.
+(def- verdict ((bad i64) (strict-bad bool) (nskip i64)) -> i64 !io
+  (cond
+    ((fx> bad 0) (progn (print "[FAIL] run_sanitizers_test") 1))
+    (strict-bad (progn (print "[FAIL] run_sanitizers_test: --strict requires a working ASan+UBSan toolchain") 1))
+    ((fx> nskip 0) (progn (print (cat "[PASS] run_sanitizers_test PASSED WITH " (str nskip) " SKIP(S)")) 0))
+    (t (progn (print "[PASS] run_sanitizers_test ALL PASSED") 0))))
+
+;; Gate entry point: preflight compilers, probe tiers, run inside a private temp dir, and print the verdict.
+(def xa-cli-main () (!io !fs !fs-ro !exec !actors !try)
+  (let* ((strict (not (null (member "--strict" (cdr (sys-argv))))))
+         (t0 (sys-time-ns)))
+    (if (not (sh/file-p "tools/bootstrap/stage0_vm.c"))
+      (progn (print "[FAIL] run_sanitizers_test: run from the repo root (tools/bootstrap/stage0_vm.c not found)") 1)
+      (let* ((_h (print "--- preflight (cc/clang/gcc; optional valgrind) ---"))
+             (ccs (strings-of (list (sh/which "cc") (sh/which "clang") (sh/which "gcc")) nil))
+             (_c (print-ccs ccs))
+             (_n (if (null ccs) (print "  (no cc/clang/gcc on PATH; probing env overrides)") nil))
+             (asan (probe-tier "ASan+UBSan" "asan" (asan-flags)))
+             (trap (probe-tier "UBSan-trap" "trap" (trap-flags)))
+             (vg (sh/which "valgrind"))
+             (vg-run (and (not (null vg)) (not (null trap))))
+             (_v (cond
+                   ((null vg) (print "[SKIP] Valgrind stage0_vm leak check: valgrind not found"))
+                   ((null trap) (print "[SKIP] Valgrind stage0_vm leak check: UBSan-trap tier unavailable"))
+                   (t (print (cat "  valgrind: " vg)))))
+             (tiers (tiers-of (list asan trap) nil))
+             (nskip (fx+ (if (null asan) 1 0) (fx+ (if (null trap) 1 0) (if vg-run 0 1))))
+             (bad (if (null tiers)
+                    0
+                    (sh/with-temp-dir "alien-san" (lambda ((wd str)) -> i64 (run-tiers wd tiers trap vg)))))
+             (ms (fx/ (- (sys-time-ns) t0) 1000000)))
+        (print (cat "SUMMARY: fail=" (str bad) " SKIP=" (str nskip) (if strict " (strict)" "") " in " (str ms) " ms"))
+        (verdict bad (and strict (or (null asan) (null tiers))) nskip)))))
