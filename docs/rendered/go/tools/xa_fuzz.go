@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 166 fns, 0 structs | 50 effectful]
+// [Alien pure view (go) | 167 fns, 0 structs | 51 effectful]
 // effects: sys-exec=13, spawn=1
 package alien
 
@@ -3560,6 +3560,7 @@ func xafPrintHelp() int64 {
 	print("  --lean <path>         Lean extractor binary (default: next to this executable: alien-lean)")
 	print("  --lean-bin <path>     Lean 4 binary (fails closed if non-executable; auto-detects when omitted)")
 	print("  --lean-oracle         Require Lean 4 differential oracle (fails closed if lean/alien-lean unavailable)")
+	print("  --keep-workspace      Preserve temporary workspace directory on failure (also ALIEN_FUZZ_KEEP_WORK=1)")
 	print("  --self-test           Run deterministic curated + random + batch JIT fuzz suite")
 	print("  --help, -h            Show this help message")
 	return 0
@@ -3658,9 +3659,10 @@ func xafDefaultCfg() XafzCfg {
 	m_13 := alPut(m_12, "lean", nil)
 	m_14 := alPut(m_13, "lean-bin", nil)
 	m_15 := alPut(m_14, "lean-oracle", nil)
-	m_16 := alPut(m_15, "self-test", nil)
-	m_17 := alPut(m_16, "help", nil)
-	return m_17
+	m_16 := alPut(m_15, "keep-workspace", nil)
+	m_17 := alPut(m_16, "self-test", nil)
+	m_18 := alPut(m_17, "help", nil)
+	return m_18
 }
 
 // Map a numeric flag to its (max-value . error-prefix) validation spec, or nil for any other argument;
@@ -3728,6 +3730,8 @@ func xafParseArgsLoop(args XafzStrList, cfg XafzCfg) XafzOkAny {
 			return xafParseArgsLoop(rem, alPut(cfg, "ir-verify-mode", alSym("off")))
 		} else if alEqual(a, "--lean-oracle") {
 			return xafParseArgsLoop(rem, alPut(cfg, "lean-oracle", true))
+		} else if alEqual(a, "--keep-workspace") {
+			return xafParseArgsLoop(rem, alPut(cfg, "keep-workspace", true))
 		} else if alEqual(a, "--self-test") {
 			return xafParseArgsLoop(rem, alPut(cfg, "self-test", true))
 		} else {
@@ -3799,14 +3803,16 @@ func xafMktempDir() XafzOkStr {
 	}
 }
 
-// Remove the temporary fuzz workspace on pass, or preserve it on failure so failing reproducers stay on disk.
+// Remove the temporary fuzz workspace unless keep-work is set on failure, then print the final pass/fail banner.
+// local
 // !caps: (!io !exec)
-func xafCleanupAndExit(td *string, t0 any, okP any, msg string) int64 {
+func xafCleanupAndExitOpt(td *string, t0 any, okP any, msg string, keepWork bool) int64 {
 	ms := xafMsSince(t0)
+	preserve := alAnd((!alTruthy(okP)), func() any { return keepWork })
+	if ((!alTruthy(preserve)) && (!(td == nil)) && (alLen(td) > 0) && (alAt(td, 0) == 47)) {
+		sysExec([]any{"/bin/rm", "-rf", "--", td}, "")
+	}
 	if alTruthy(okP) {
-		if ((!(td == nil)) && (alLen(td) > 0) && (alAt(td, 0) == 47)) {
-			sysExec([]any{"/bin/rm", "-rf", "--", td}, "")
-		}
 		if stringp(okP) {
 			print(alCat("FUZZ PASSED WITH SKIPPED CHECKS (", okP, ") (", alStr(ms), " ms): ", msg))
 		} else {
@@ -3815,17 +3821,23 @@ func xafCleanupAndExit(td *string, t0 any, okP any, msg string) int64 {
 		return 0
 	} else {
 		print(alCat("FUZZ FAIL (", alStr(ms), " ms): ", msg))
-		if ((!(td == nil)) && (alLen(td) > 0)) {
+		if (alTruthy(preserve) && (!(td == nil)) && (alLen(td) > 0)) {
 			print(alCat("  reproducer workspace preserved at: ", td))
 		}
 		return 1
 	}
 }
 
+// Default workspace cleanup/exit honoring ALIEN_FUZZ_KEEP_WORK=1 on failure (zero leak by default).
+// !caps: (!io !fs-ro !exec !try)
+func xafCleanupAndExit(td *string, t0 any, okP any, msg string) int64 {
+	return xafCleanupAndExitOpt(td, t0, okP, msg, alEqual(xafGetenv("ALIEN_FUZZ_KEEP_WORK"), "1"))
+}
+
 // Finalize a completed fuzz run: fail closed when explicit --lean-oracle executed 0 checks, surface IR skips, and print summary.
 // local
 // !caps: (!io !exec)
-func xafFinishRun(td string, t0 any, cfg XafzCfg, selfTest bool, count int64, jitN int64, expLeanOracle bool, leanSkip bool, leanSkipWhy string, irSkip bool, skipBanner any, rv []any) int64 {
+func xafFinishRun(td string, t0 any, cfg XafzCfg, selfTest bool, count int64, jitN int64, expLeanOracle bool, leanSkip bool, leanSkipWhy string, irSkip bool, skipBanner any, keepWork bool, rv []any) int64 {
 	runErr := alAt(rv, 0)
 	leanC1 := alAt(rv, 1)
 	irC1 := alAt(rv, 2)
@@ -3835,24 +3847,26 @@ func xafFinishRun(td string, t0 any, cfg XafzCfg, selfTest bool, count int64, ji
 	irSk := alAt(rv, 6)
 	seedS := alStr(alGet(cfg, "seed"))
 	if (!(runErr == nil)) {
-		return xafCleanupAndExit(td, t0, nil, alCat(runErr, " (seed=", seedS, ")"))
+		return xafCleanupAndExitOpt(td, t0, nil, alCat(runErr, " (seed=", seedS, ")"), keepWork)
 	} else if (alTruthy(expLeanOracle) && (leanC1 <= 0)) {
-		return xafCleanupAndExit(
+		return xafCleanupAndExitOpt(
 			td,
 			t0,
 			nil,
 			alCat("[FAIL] --lean-oracle requested but 0 Lean oracle comparisons executed (seed=", seedS, " count=", alStr(count), ")"),
+			keepWork,
 		)
 	} else {
 		curN := func() any { if alTruthy(selfTest) { return xafListLen(xafCuratedCases()) }; return 0 }()
 		tot := alWrap((alWrap((curN + count)) + jitN))
 		irSkNote := alCat("alien-ir-verify skipped ", alStr(irSk), " sub-check(s)")
 		banner := func() any { if (irSk > 0) { return func() any { if stringp(skipBanner) { return alCat(skipBanner, "; ", irSkNote) }; return irSkNote }() }; return skipBanner }()
-		return xafCleanupAndExit(
+		return xafCleanupAndExitOpt(
 			td,
 			t0,
 			banner,
 			alCat("cases=", alStr(tot), " curated=", alStr(curN), " random=", alStr(count), " seed=", seedS, " lean_oracles=", alStr(leanC1), func() any { if alTruthy(leanSkip) { return alCat("(SKIPPED: ", leanSkipWhy, ")") }; return "" }(), " air_eval=", alStr(airC1), " ir_verified=", alStr(irC1), func() any { if alTruthy(irSkip) { return "(SKIPPED: alien-ir-verify not found)" }; return "" }(), " ir_skips=", alStr(irSk), " jit_batch=", alStr(jitN), " tier2_seccomp=", alStr(t2N), " jit_eval=", alStr(jeN), " mismatches=0 crashes=0"),
+			keepWork,
 		)
 	}
 }
@@ -3982,6 +3996,7 @@ func xaCliMain() int64 {
 					cfg1 := alPut(cfg0, "lean-bin", leanBin)
 					cfg2 := alPut(cfg1, "lean-oracle", wantLean)
 					cfg := alPut(cfg2, "ir-verify", wantIr)
+					keepWork := ((!(alGet(cfg0, "keep-workspace") == nil)) || alEqual(xafGetenv("ALIEN_FUZZ_KEEP_WORK"), "1"))
 					tdRes := xafMktempDir()
 					if (alHead(tdRes) == nil) {
 						print(alCat("alien-fuzz: ", alTail(tdRes)))
@@ -3995,11 +4010,12 @@ func xaCliMain() int64 {
 							},
 						)
 						if (!(vecp(tr) && alEq(alAt(tr, 0), alSym("ok")))) {
-							return xafCleanupAndExit(
+							return xafCleanupAndExitOpt(
 								td,
 								t0,
 								nil,
 								alCat("fuzz runtime error: ", alStr(alVecGetOr(tr, 1, nil)), " (seed=", alStr(alGet(cfg, "seed")), ")"),
+								keepWork,
 							)
 						} else {
 							return xafFinishRun(
@@ -4014,6 +4030,7 @@ func xaCliMain() int64 {
 								leanSkipWhy,
 								irSkip,
 								skipBanner,
+								keepWork,
 								alAt(tr, 1),
 							)
 						}

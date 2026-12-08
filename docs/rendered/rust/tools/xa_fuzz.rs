@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 166 fns, 0 structs | 50 effectful]
+// [Alien pure view (rust) | 167 fns, 0 structs | 51 effectful]
 // effects: sys-exec=13, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3259,6 +3259,7 @@ pub fn xaf_print_help() -> i64 {
     print("  --lean <path>         Lean extractor binary (default: next to this executable: alien-lean)");
     print("  --lean-bin <path>     Lean 4 binary (fails closed if non-executable; auto-detects when omitted)");
     print("  --lean-oracle         Require Lean 4 differential oracle (fails closed if lean/alien-lean unavailable)");
+    print("  --keep-workspace      Preserve temporary workspace directory on failure (also ALIEN_FUZZ_KEEP_WORK=1)");
     print("  --self-test           Run deterministic curated + random + batch JIT fuzz suite");
     print("  --help, -h            Show this help message");
     0
@@ -3361,9 +3362,10 @@ pub fn xaf_default_cfg() -> XafzCfg {
     let m_13 = map_put(m_12, "lean", None);
     let m_14 = map_put(m_13, "lean-bin", None);
     let m_15 = map_put(m_14, "lean-oracle", None);
-    let m_16 = map_put(m_15, "self-test", None);
-    let m_17 = map_put(m_16, "help", None);
-    m_17
+    let m_16 = map_put(m_15, "keep-workspace", None);
+    let m_17 = map_put(m_16, "self-test", None);
+    let m_18 = map_put(m_17, "help", None);
+    m_18
 }
 
 /// Map a numeric flag to its (max-value . error-prefix) validation spec, or nil for any other argument;
@@ -3431,6 +3433,8 @@ pub fn xaf_parse_args_loop(args: XafzStrList, cfg: XafzCfg) -> XafzOkAny {
             xaf_parse_args_loop(rem, map_put(cfg, "ir-verify-mode", sym("off")))
         } else if (a == "--lean-oracle") {
             xaf_parse_args_loop(rem, map_put(cfg, "lean-oracle", true))
+        } else if (a == "--keep-workspace") {
+            xaf_parse_args_loop(rem, map_put(cfg, "keep-workspace", true))
         } else if (a == "--self-test") {
             xaf_parse_args_loop(rem, map_put(cfg, "self-test", true))
         } else {
@@ -3502,14 +3506,16 @@ pub fn xaf_mktemp_dir() -> XafzOkStr {
     }
 }
 
-/// Remove the temporary fuzz workspace on pass, or preserve it on failure so failing reproducers stay on disk.
+/// Remove the temporary fuzz workspace unless keep-work is set on failure, then print the final pass/fail banner.
+// local
 // !caps: (!io !exec)
-pub fn xaf_cleanup_and_exit(td: Option<String>, t0: Val, ok_p: Val, msg: String) -> i64 {
+fn xaf_cleanup_and_exit_opt(td: Option<String>, t0: Val, ok_p: Val, msg: String, keep_work: bool) -> i64 {
     let ms = xaf_ms_since(t0);
+    let preserve = (if (!al_truthy(&(ok_p))) { keep_work } else { None });
+    if ((!al_truthy(&(preserve))) && (!td.is_none()) && (td.len() > 0) && (al_at(td, 0) == 47)) {
+        sys_exec(vec!["/bin/rm", "-rf", "--", td], "");
+    }
     if al_truthy(&(ok_p)) {
-        if ((!td.is_none()) && (td.len() > 0) && (al_at(td, 0) == 47)) {
-            sys_exec(vec!["/bin/rm", "-rf", "--", td], "");
-        }
         if stringp(ok_p) {
             print(concat("FUZZ PASSED WITH SKIPPED CHECKS (", ok_p, ") (", ms.to_string(), " ms): ", msg));
         } else {
@@ -3518,17 +3524,23 @@ pub fn xaf_cleanup_and_exit(td: Option<String>, t0: Val, ok_p: Val, msg: String)
         0
     } else {
         print(concat("FUZZ FAIL (", ms.to_string(), " ms): ", msg));
-        if ((!td.is_none()) && (td.len() > 0)) {
+        if (al_truthy(&(preserve)) && (!td.is_none()) && (td.len() > 0)) {
             print(concat("  reproducer workspace preserved at: ", td));
         }
         1
     }
 }
 
+/// Default workspace cleanup/exit honoring ALIEN_FUZZ_KEEP_WORK=1 on failure (zero leak by default).
+// !caps: (!io !fs-ro !exec !try)
+pub fn xaf_cleanup_and_exit(td: Option<String>, t0: Val, ok_p: Val, msg: String) -> i64 {
+    xaf_cleanup_and_exit_opt(td, t0, ok_p, msg, (xaf_getenv("ALIEN_FUZZ_KEEP_WORK") == "1"))
+}
+
 /// Finalize a completed fuzz run: fail closed when explicit --lean-oracle executed 0 checks, surface IR skips, and print summary.
 // local
 // !caps: (!io !exec)
-fn xaf_finish_run(td: String, t0: Val, cfg: XafzCfg, self_test: bool, count: i64, jit_n: i64, exp_lean_oracle: bool, lean_skip: bool, lean_skip_why: String, ir_skip: bool, skip_banner: Val, rv: Vec<Val>) -> i64 {
+fn xaf_finish_run(td: String, t0: Val, cfg: XafzCfg, self_test: bool, count: i64, jit_n: i64, exp_lean_oracle: bool, lean_skip: bool, lean_skip_why: String, ir_skip: bool, skip_banner: Val, keep_work: bool, rv: Vec<Val>) -> i64 {
     let run_err = al_at(rv, 0);
     let lean_c1 = al_at(rv, 1);
     let ir_c1 = al_at(rv, 2);
@@ -3538,9 +3550,9 @@ fn xaf_finish_run(td: String, t0: Val, cfg: XafzCfg, self_test: bool, count: i64
     let ir_sk = al_at(rv, 6);
     let seed_s = cfg.get("seed").to_string();
     if (!run_err.is_none()) {
-        xaf_cleanup_and_exit(td, t0, None, concat(run_err, " (seed=", seed_s, ")"))
+        xaf_cleanup_and_exit_opt(td, t0, None, concat(run_err, " (seed=", seed_s, ")"), keep_work)
     } else if (al_truthy(&(exp_lean_oracle)) && (lean_c1 <= 0)) {
-        xaf_cleanup_and_exit(td, t0, None, concat("[FAIL] --lean-oracle requested but 0 Lean oracle comparisons executed (seed=", seed_s, " count=", count.to_string(), ")"))
+        xaf_cleanup_and_exit_opt(td, t0, None, concat("[FAIL] --lean-oracle requested but 0 Lean oracle comparisons executed (seed=", seed_s, " count=", count.to_string(), ")"), keep_work)
     } else {
         let cur_n = (if al_truthy(&(self_test)) { xaf_list_len(xaf_curated_cases()) } else { 0 });
         let tot = al_wrap((al_wrap((cur_n + count)) + jit_n));
@@ -3550,7 +3562,7 @@ fn xaf_finish_run(td: String, t0: Val, cfg: XafzCfg, self_test: bool, count: i64
         } else {
             skip_banner
         };
-        xaf_cleanup_and_exit(td, t0, banner, concat("cases=", tot.to_string(), " curated=", cur_n.to_string(), " random=", count.to_string(), " seed=", seed_s, " lean_oracles=", lean_c1.to_string(), (if al_truthy(&(lean_skip)) { concat("(SKIPPED: ", lean_skip_why, ")") } else { "" }), " air_eval=", air_c1.to_string(), " ir_verified=", ir_c1.to_string(), (if al_truthy(&(ir_skip)) { "(SKIPPED: alien-ir-verify not found)" } else { "" }), " ir_skips=", ir_sk.to_string(), " jit_batch=", jit_n.to_string(), " tier2_seccomp=", t2_n.to_string(), " jit_eval=", je_n.to_string(), " mismatches=0 crashes=0"))
+        xaf_cleanup_and_exit_opt(td, t0, banner, concat("cases=", tot.to_string(), " curated=", cur_n.to_string(), " random=", count.to_string(), " seed=", seed_s, " lean_oracles=", lean_c1.to_string(), (if al_truthy(&(lean_skip)) { concat("(SKIPPED: ", lean_skip_why, ")") } else { "" }), " air_eval=", air_c1.to_string(), " ir_verified=", ir_c1.to_string(), (if al_truthy(&(ir_skip)) { "(SKIPPED: alien-ir-verify not found)" } else { "" }), " ir_skips=", ir_sk.to_string(), " jit_batch=", jit_n.to_string(), " tier2_seccomp=", t2_n.to_string(), " jit_eval=", je_n.to_string(), " mismatches=0 crashes=0"), keep_work)
     }
 }
 
@@ -3669,6 +3681,7 @@ pub fn xa_cli_main() -> i64 {
                     let cfg1 = map_put(cfg0, "lean-bin", lean_bin);
                     let cfg2 = map_put(cfg1, "lean-oracle", want_lean);
                     let cfg = map_put(cfg2, "ir-verify", want_ir);
+                    let keep_work = ((!cfg0.get("keep-workspace").is_none()) || (xaf_getenv("ALIEN_FUZZ_KEEP_WORK") == "1"));
                     let td_res = xaf_mktemp_dir();
                     if head(td_res).is_none() {
                         print(concat("alien-fuzz: ", tail(td_res)));
@@ -3686,9 +3699,9 @@ pub fn xa_cli_main() -> i64 {
                             })
                         );
                         if (!(vecp(tr) && al_eq(al_at(tr, 0), sym("ok")))) {
-                            xaf_cleanup_and_exit(td, t0, None, concat("fuzz runtime error: ", (al_vec_get_or(tr, 1, None)).to_string(), " (seed=", cfg.get("seed").to_string(), ")"))
+                            xaf_cleanup_and_exit_opt(td, t0, None, concat("fuzz runtime error: ", (al_vec_get_or(tr, 1, None)).to_string(), " (seed=", cfg.get("seed").to_string(), ")"), keep_work)
                         } else {
-                            xaf_finish_run(td, t0, cfg, self_test, count, jit_n, exp_lean_oracle, lean_skip, lean_skip_why, ir_skip, skip_banner, al_at(tr, 1))
+                            xaf_finish_run(td, t0, cfg, self_test, count, jit_n, exp_lean_oracle, lean_skip, lean_skip_why, ir_skip, skip_banner, keep_work, al_at(tr, 1))
                         }
                     }
                 }

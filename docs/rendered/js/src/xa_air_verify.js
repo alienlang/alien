@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 123 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3554,7 +3554,146 @@ function xaAirVExternCloSig(name, fnMap) {
   return xaSbGetVal(name, xaSbGetVal(sym("xa-verify-extern-sigs"), fnMap));
 }
 
-/** Require a known local target, or a capture-free registered builtin or XAO sibling. */
+/** Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass. */
+// local
+function xaAirVAcrCloTargetP(name) {
+  return (
+    al_truthy(stringEqAt(name, 0n, "__acr_b_"))
+      ? (() => {
+        const s = al_sub(name, 8n, al_len(name));
+        return (
+          al_equal(s, "self") ||
+          (
+            al_equal(s, "spawn") ||
+            (
+              al_equal(s, "send") ||
+              (
+                al_equal(s, "recv") ||
+                (
+                  al_equal(s, "recv_timeout") ||
+                  (
+                    al_equal(s, "recv_mbox_raw") ||
+                    (
+                      al_equal(s, "monitor") ||
+                      (
+                        al_equal(s, "read_file") ||
+                        (
+                          al_equal(s, "write_file") ||
+                          (
+                            al_equal(s, "append_file") ||
+                            (
+                              al_equal(s, "bytes_write_file") ||
+                              (
+                                al_equal(s, "fd_flock") ||
+                                (
+                                  al_equal(s, "fd_fdatasync") ||
+                                  (
+                                    al_equal(s, "fd_fsync_dir") ||
+                                    (
+                                      al_equal(s, "sys_stat") ||
+                                      (
+                                        al_equal(s, "sys_mkdir") ||
+                                        (
+                                          al_equal(s, "sys_rename") ||
+                                          (
+                                            al_equal(s, "sys_unlink") ||
+                                            (
+                                              al_equal(s, "read_line") ||
+                                              (
+                                                al_equal(s, "sys_exec") ||
+                                                (
+                                                  al_equal(s, "proc_spawn") ||
+                                                  (
+                                                    al_equal(s, "proc_write") ||
+                                                    (
+                                                      al_equal(s, "proc_read_line") ||
+                                                      (
+                                                        al_equal(s, "proc_wait") ||
+                                                        (
+                                                          al_equal(s, "sys_lstat") ||
+                                                          (
+                                                            al_equal(s, "sys_readlink") ||
+                                                            (
+                                                              al_equal(s, "sys_getcwd") ||
+                                                              (
+                                                                al_equal(s, "sys_readdir") ||
+                                                                (
+                                                                  al_equal(s, "unix_listen") ||
+                                                                  (
+                                                                    al_equal(s, "unix_connect") ||
+                                                                    (
+                                                                      al_equal(s, "unix_accept") ||
+                                                                      (
+                                                                        al_equal(s, "unix_read_line") ||
+                                                                        (
+                                                                          al_equal(s, "unix_read_line_bounded") ||
+                                                                          (
+                                                                            al_equal(s, "unix_write") ||
+                                                                            (
+                                                                              al_equal(s, "unix_write_bounded") ||
+                                                                              (
+                                                                                al_equal(s, "unix_close") ||
+                                                                                (
+                                                                                  al_equal(s, "future") ||
+                                                                                  (
+                                                                                    al_equal(s, "force") ||
+                                                                                    (
+                                                                                      al_equal(s, "pmap") ||
+                                                                                      (
+                                                                                        al_equal(s, "pmap_vec") ||
+                                                                                        (
+                                                                                          al_equal(s, "pfold") ||
+                                                                                          (
+                                                                                            al_equal(s, "par_run") ||
+                                                                                            (al_equal(s, "node_listen") || (al_equal(s, "node_connect") || al_equal(s, "shm_ring_call")))
+                                                                                          )
+                                                                                        )
+                                                                                      )
+                                                                                    )
+                                                                                  )
+                                                                                )
+                                                                              )
+                                                                            )
+                                                                          )
+                                                                        )
+                                                                      )
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        );
+      })()
+      : null
+  );
+}
+
+/** Require a known local target, or a capture-free registered builtin, ACR builtin, or XAO sibling. */
 function xaAirVBoxedCloTargetP(args, fnMap) {
   const name = xaAirVOpArg1(head(args));
   if ((!stringp(name))) {
@@ -3565,13 +3704,16 @@ function xaAirVBoxedCloTargetP(args, fnMap) {
     if ((fn === null)) {
       return (
         (tail(args) === null)
-          ? (
-            ((alias === null) && (!(xaAirVExternCloSig(name, fnMap) === null)))
-              ? true
-              : (() => {
-                const bi = xaBuiltinInfo((al_truthy(alias) ? al_sub(name, 7n, al_len(name)) : name));
-                return (pairp(bi) && al_bool((!(nth(2n, bi) === null))));
-              })()
+          ? al_or(
+            xaAirVAcrCloTargetP(name),
+            () => (
+              ((alias === null) && (!(xaAirVExternCloSig(name, fnMap) === null)))
+                ? true
+                : (() => {
+                  const bi = xaBuiltinInfo((al_truthy(alias) ? al_sub(name, 7n, al_len(name)) : name));
+                  return (pairp(bi) && al_bool((!(nth(2n, bi) === null))));
+                })()
+            )
           )
           : null
       );

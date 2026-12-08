@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3685,7 +3685,146 @@ fn xa_air_v_extern_clo_sig(name: Val, fn_map: Val) -> Val {
     xa_sb_get_val(name, xa_sb_get_val(sym("xa-verify-extern-sigs"), fn_map))
 }
 
-/// Require a known local target, or a capture-free registered builtin or XAO sibling.
+/// Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
+// local
+fn xa_air_v_acr_clo_target_p(name: Val) -> Val {
+    if al_truthy(&(string_eq_at(name, 0, "__acr_b_"))) {
+        {
+            let s = (&name[8..name.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            (
+                (s == "self") ||
+                (
+                    (s == "spawn") ||
+                    (
+                        (s == "send") ||
+                        (
+                            (s == "recv") ||
+                            (
+                                (s == "recv_timeout") ||
+                                (
+                                    (s == "recv_mbox_raw") ||
+                                    (
+                                        (s == "monitor") ||
+                                        (
+                                            (s == "read_file") ||
+                                            (
+                                                (s == "write_file") ||
+                                                (
+                                                    (s == "append_file") ||
+                                                    (
+                                                        (s == "bytes_write_file") ||
+                                                        (
+                                                            (s == "fd_flock") ||
+                                                            (
+                                                                (s == "fd_fdatasync") ||
+                                                                (
+                                                                    (s == "fd_fsync_dir") ||
+                                                                    (
+                                                                        (s == "sys_stat") ||
+                                                                        (
+                                                                            (s == "sys_mkdir") ||
+                                                                            (
+                                                                                (s == "sys_rename") ||
+                                                                                (
+                                                                                    (s == "sys_unlink") ||
+                                                                                    (
+                                                                                        (s == "read_line") ||
+                                                                                        (
+                                                                                            (s == "sys_exec") ||
+                                                                                            (
+                                                                                                (s == "proc_spawn") ||
+                                                                                                (
+                                                                                                    (s == "proc_write") ||
+                                                                                                    (
+                                                                                                        (s == "proc_read_line") ||
+                                                                                                        (
+                                                                                                            (s == "proc_wait") ||
+                                                                                                            (
+                                                                                                                (s == "sys_lstat") ||
+                                                                                                                (
+                                                                                                                    (s == "sys_readlink") ||
+                                                                                                                    (
+                                                                                                                        (s == "sys_getcwd") ||
+                                                                                                                        (
+                                                                                                                            (s == "sys_readdir") ||
+                                                                                                                            (
+                                                                                                                                (s == "unix_listen") ||
+                                                                                                                                (
+                                                                                                                                    (s == "unix_connect") ||
+                                                                                                                                    (
+                                                                                                                                        (s == "unix_accept") ||
+                                                                                                                                        (
+                                                                                                                                            (s == "unix_read_line") ||
+                                                                                                                                            (
+                                                                                                                                                (s == "unix_read_line_bounded") ||
+                                                                                                                                                (
+                                                                                                                                                    (s == "unix_write") ||
+                                                                                                                                                    (
+                                                                                                                                                        (s == "unix_write_bounded") ||
+                                                                                                                                                        (
+                                                                                                                                                            (s == "unix_close") ||
+                                                                                                                                                            (
+                                                                                                                                                                (s == "future") ||
+                                                                                                                                                                (
+                                                                                                                                                                    (s == "force") ||
+                                                                                                                                                                    (
+                                                                                                                                                                        (s == "pmap") ||
+                                                                                                                                                                        (
+                                                                                                                                                                            (s == "pmap_vec") ||
+                                                                                                                                                                            (
+                                                                                                                                                                                (s == "pfold") ||
+                                                                                                                                                                                (
+                                                                                                                                                                                    (s == "par_run") ||
+                                                                                                                                                                                    ((s == "node_listen") || ((s == "node_connect") || (s == "shm_ring_call")))
+                                                                                                                                                                                )
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        }
+    } else {
+        None
+    }
+}
+
+/// Require a known local target, or a capture-free registered builtin, ACR builtin, or XAO sibling.
 pub fn xa_air_v_boxed_clo_target_p(args: Val, fn_map: Val) -> Val {
     let name = xa_air_v_op_arg1(head(args));
     if (!stringp(name)) {
@@ -3695,20 +3834,23 @@ pub fn xa_air_v_boxed_clo_target_p(args: Val, fn_map: Val) -> Val {
         let fn_ = (if al_truthy(&(alias)) { None } else { xa_sb_get_val(name, fn_map) });
         if fn_.is_none() {
             if tail(args).is_none() {
-                if (alias.is_none() && (!(xa_air_v_extern_clo_sig(name, fn_map)).is_none())) {
-                    true
-                } else {
-                    {
-                        let bi = xa_builtin_info(
-                            if al_truthy(&(alias)) {
-                                (&name[7..name.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                            } else {
-                                name
-                            }
-                        );
-                        (pairp(bi) && (!(nth(2, bi)).is_none()))
+                al_or(
+                    xa_air_v_acr_clo_target_p(name),
+                    || if (alias.is_none() && (!(xa_air_v_extern_clo_sig(name, fn_map)).is_none())) {
+                        true
+                    } else {
+                        {
+                            let bi = xa_builtin_info(
+                                if al_truthy(&(alias)) {
+                                    (&name[7..name.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                                } else {
+                                    name
+                                }
+                            );
+                            (pairp(bi) && (!(nth(2, bi)).is_none()))
+                        }
                     }
-                }
+                )
             } else {
                 None
             }
