@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 107 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 108 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2304,9 +2304,9 @@ function xaBeX64RaOpXmm(op, vmap, locMap) {
  * True when 256-bit instruction `ins` of AIR-L function data `valtbl` has no register-resident lowering under the
  * allocation (`vmap`, `loc-map`), mirroring the fast path's failure tests (xa-be-x64-emit-v-fast): a vector operand or
  * result outside the vector registers, a v.load / v.store without an address form (xa-be-x64-v-mem-form: both its
- * base and its variable offset outside the general registers, say), a broadcast of neither an `f64` variable nor an
- * `f64` literal, or any other 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit
- * instructions are never reported.
+ * base and its variable offset outside the general registers, say), an add / sub / mul / div / xor / or without a VEX
+ * form for its lane type, a broadcast without a register-resident form (xa-be-x64-wide-bcast-bad-p), or any other
+ * 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit instructions are never reported.
  */
 function xaBeX64WideInstBadP(ins, valtbl, vmap, locMap) {
   const opstr = al_str(xaAirInstOp(ins));
@@ -2336,7 +2336,9 @@ function xaBeX64WideInstBadP(ins, valtbl, vmap, locMap) {
   } else if ((al_equal(opstr, "v.add") ||
     al_equal(opstr, "v.sub") ||
     al_equal(opstr, "v.mul") ||
-    al_equal(opstr, "v.div"))) {
+    al_equal(opstr, "v.div") ||
+    al_equal(opstr, "v.xor") ||
+    al_equal(opstr, "v.or"))) {
     return (
       al_bool((!pairp(tail(args)))) ||
       (
@@ -2350,11 +2352,40 @@ function xaBeX64WideInstBadP(ins, valtbl, vmap, locMap) {
   } else if (al_equal(opstr, "v.sqrt")) {
     return (al_bool((!pairp(rem))) || al_bool((xaBeX64RaOpXmm(head(rem), vmap, locMap) < 0n)));
   } else if (al_equal(opstr, "v.broadcast")) {
-    return al_bool((!(pairp(rem) &&
-      al_equal(nth(0n, xaBeX64VecInfo(d0Ty)), "f64") &&
-      (al_eq(xaAirVOpTag(head(rem)), sym("var")) || al_eq(xaAirVOpTag(head(rem)), sym("imm-f"))))));
+    return xaBeX64WideBcastBadP(rem, d0Ty, vmap, locMap);
   } else {
     return true;
+  }
+}
+
+/**
+ * True when a 256-bit `v.broadcast` of the scalar operand `(car rem)` into `d0-ty` has no register-resident lowering
+ * under the allocation, mirroring the 32-byte cases of xa-be-x64-v-fast-broadcast: a zero splat always lowers, an
+ * `f64` lane takes a variable (in a register or a slot) or a literal, an `f32` lane a variable, an `i32` / `i64` lane a
+ * variable or an integer literal (through r11 when not in a general register), and an `i8` lane only a scalar held in a
+ * general register.
+ */
+function xaBeX64WideBcastBadP(rem, d0Ty, vmap, locMap) {
+  if ((!pairp(rem))) {
+    return true;
+  } else {
+    const src = head(rem);
+    const tag = xaAirVOpTag(src);
+    const ety = nth(0n, xaBeX64VecInfo(d0Ty));
+    if (((al_eq(tag, sym("imm-i")) && al_equal(xaAirVOpArg1(src), 0n)) ||
+      (al_eq(tag, sym("imm-f")) && al_equal(xaAirVOpArg1(src), "0.0")))) {
+      return null;
+    } else if (al_equal(ety, "f64")) {
+      return al_bool((!(al_eq(tag, sym("var")) || al_eq(tag, sym("imm-f")))));
+    } else if (al_equal(ety, "f32")) {
+      return al_bool((!(al_eq(tag, sym("var")))));
+    } else if ((al_equal(ety, "i32") || al_equal(ety, "i64"))) {
+      return al_bool((!(al_eq(tag, sym("var")) || al_eq(tag, sym("imm-i")))));
+    } else if (al_equal(ety, "i8")) {
+      return al_bool((xaBeX64RaOpGpr(src, vmap, locMap) < 0n));
+    } else {
+      return true;
+    }
   }
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 107 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 108 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2026,9 +2026,9 @@ def xa_be_x64_ra_op_xmm(op, vmap, loc_map):
 # True when 256-bit instruction `ins` of AIR-L function data `valtbl` has no register-resident lowering under the
 # allocation (`vmap`, `loc-map`), mirroring the fast path's failure tests (xa-be-x64-emit-v-fast): a vector operand or
 # result outside the vector registers, a v.load / v.store without an address form (xa-be-x64-v-mem-form: both its
-# base and its variable offset outside the general registers, say), a broadcast of neither an `f64` variable nor an
-# `f64` literal, or any other 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit
-# instructions are never reported.
+# base and its variable offset outside the general registers, say), an add / sub / mul / div / xor / or without a VEX
+# form for its lane type, a broadcast without a register-resident form (xa-be-x64-wide-bcast-bad-p), or any other
+# 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit instructions are never reported.
 def xa_be_x64_wide_inst_bad_p(ins, valtbl, vmap, loc_map):
     opstr = str(xa_air_inst_op(ins))
     args = xa_air_inst_args(ins)
@@ -2058,7 +2058,9 @@ def xa_be_x64_wide_inst_bad_p(ins, valtbl, vmap, loc_map):
     elif (al_equal(opstr, "v.add") or
         al_equal(opstr, "v.sub") or
         al_equal(opstr, "v.mul") or
-        al_equal(opstr, "v.div")):
+        al_equal(opstr, "v.div") or
+        al_equal(opstr, "v.xor") or
+        al_equal(opstr, "v.or")):
         return (
             al_bool((not pairp(tail(args)))) or
             (
@@ -2072,12 +2074,35 @@ def xa_be_x64_wide_inst_bad_p(ins, valtbl, vmap, loc_map):
     elif al_equal(opstr, "v.sqrt"):
         return (al_bool((not pairp(rem))) or al_bool((xa_be_x64_ra_op_xmm(head(rem), vmap, loc_map) < 0)))
     elif al_equal(opstr, "v.broadcast"):
-        return al_bool((not (pairp(rem) and
-            al_equal(nth(0, xa_be_x64_vec_info(d0_ty)), "f64") and
-            (al_eq(xa_air_v_op_tag(head(rem)), sym("var")) or
-                al_eq(xa_air_v_op_tag(head(rem)), sym("imm-f"))))))
+        return xa_be_x64_wide_bcast_bad_p(rem, d0_ty, vmap, loc_map)
     else:
         return True
+
+# True when a 256-bit `v.broadcast` of the scalar operand `(car rem)` into `d0-ty` has no register-resident lowering
+# under the allocation, mirroring the 32-byte cases of xa-be-x64-v-fast-broadcast: a zero splat always lowers, an
+# `f64` lane takes a variable (in a register or a slot) or a literal, an `f32` lane a variable, an `i32` / `i64` lane a
+# variable or an integer literal (through r11 when not in a general register), and an `i8` lane only a scalar held in a
+# general register.
+def xa_be_x64_wide_bcast_bad_p(rem, d0_ty, vmap, loc_map):
+    if (not pairp(rem)):
+        return True
+    else:
+        src = head(rem)
+        tag = xa_air_v_op_tag(src)
+        ety = nth(0, xa_be_x64_vec_info(d0_ty))
+        if ((al_eq(tag, sym("imm-i")) and al_equal(xa_air_v_op_arg1(src), 0)) or
+            (al_eq(tag, sym("imm-f")) and al_equal(xa_air_v_op_arg1(src), "0.0"))):
+            return None
+        elif al_equal(ety, "f64"):
+            return al_bool((not (al_eq(tag, sym("var")) or al_eq(tag, sym("imm-f")))))
+        elif al_equal(ety, "f32"):
+            return al_bool((not al_eq(tag, sym("var"))))
+        elif (al_equal(ety, "i32") or al_equal(ety, "i64")):
+            return al_bool((not (al_eq(tag, sym("var")) or al_eq(tag, sym("imm-i")))))
+        elif al_equal(ety, "i8"):
+            return al_bool((xa_be_x64_ra_op_gpr(src, vmap, loc_map) < 0))
+        else:
+            return True
 
 # True when the base and offset `rem` (then tail `ext`) of a 256-bit v.load / v.store have no address form
 # (xa-be-x64-v-mem-form) under the allocation.

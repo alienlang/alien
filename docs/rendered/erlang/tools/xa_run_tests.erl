@@ -3210,6 +3210,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "avx2-wide-map",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "avx2wide",
+                xrt_aln_script(Repo, "tests/compiler/avx2_wide_map_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "p12-typefacts",
             "",
             al_vec([
