@@ -702,6 +702,57 @@
         (list 117 1017 1117 117 2100 100)
         env))))
 
+;; Part 10: a type parameter keeps the first type that reaches it, and a later argument type consistent with it when
+;; either mentions `any` (`any` and `(? any)` matching anything) keeps the binding complete, as compiled code infers
+;; it: `(fc u y 2)` with `y : any`, the other orders and `(? c)` over `c := any` specialize at `UserId` (100), and one
+;; argument over the same parameter twice, such as `(P2 (? any) i64)` at `(P2 (? a) a)`, keeps `a` bound to `any`,
+;; which implements no trait.
+(def- xae-test-t21a-traits-anyb () (!io !fs !net !exec !actors !jit !try)
+  (let ((env (xae-make-env))
+        (mx (xae-t21a-mx-hdr))
+        (na "Type error: type any does not implement trait w"))
+    (and
+      (xae-assert-run "t21a-anyb-hold"
+        "(newtype UserId i64) (struct (P2 a b) (l a) (r b)) (trait (W a) (w ((x a)) -> i64))
+         (impl (W i64) (def w ((x i64)) -> i64 7)) (impl (W UserId) (def w ((x UserId)) -> i64 100))
+         (def (fc (a W) c) ((x a) (y c) (z c)) -> i64 (w x)) (def (fp (a W) c) ((x a) (y (P2 c c))) -> i64 (w x))
+         (def (fq (a W) c) ((x a) (y c) (z (? c))) -> i64 (w x)) (def (fo (a W) c) ((x a) (y (P2 c (? c)))) -> i64 (w x))
+         (let (((u UserId) (make-userid 1)) ((y any) 1) ((pa (P2 any i64)) (make-p2 1 2)) ((oa (? any)) nil)
+               ((oi (? i64)) nil) ((pb (P2 i64 any)) (make-p2 1 2)) ((ps (P2 (? any) i64)) (make-p2 nil 2)))
+           (list (fc u y 2) (fp u pa) (fc u 1 y) (fp u pb) (fc u oa oi) (fc u oi oa) (fc u oa 2) (fc u 2 oa) (fp u ps)
+                 (fq u y 6) (fo u pa)))"
+        (list 100 100 100 100 100 100 100 100 100 100 100)
+        env)
+      (xae-assert-run "t21a-anyb-opt-hold"
+        (cat mx "(def (ga (a W)) ((x a) (y a)) -> i64 (w y)) (def (gp (a W)) ((x (P2 a a))) -> i64 (w (P2-l x)))
+                 (def (gr (a W)) ((x (P2 a (? a)))) -> i64 (w (P2-r x)))
+                 (let (((oi (? i64)) nil) ((oa (? any)) nil) ((q (P2 (Id i64) (Id any))) (make-p2 (make-id 1) (make-id 2)))
+                       ((r (P2 i64 (? any))) (make-p2 5 nil)))
+                   (list (ga oi oa) (gp q) (gr r)))")
+        (list 42 301 42)
+        env)
+      (xae-assert-err-msg "t21a-anyb-opt-call"
+        (cat mx "(def (g (a W)) ((x (P2 (? a) a))) -> i64 (w (P2-l x))) (let (((p (P2 (? any) i64)) (make-p2 nil 5))) (g p))")
+        na env)
+      (xae-assert-err-msg "t21a-anyb-opt-pack"
+        (cat mx "(def (g (a W)) ((x (P2 (? a) a))) -> i64 (via (pack-dyn W x)))
+                 (let (((p (P2 (? any) i64)) (make-p2 nil 5))) (g p))")
+        na env)
+      (xae-assert-err-msg "t21a-anyb-id-pack"
+        (cat mx "(def (g (a W)) ((x (P2 (Id a) a))) -> i64 (via (pack-dyn W x)))
+                 (let (((p (P2 (Id any) i64)) (make-p2 (make-id 1) 5))) (g p))")
+        na env)
+      (xae-assert-err-msg "t21a-anyb-pair-pack"
+        (cat mx "(def (g (a W)) ((x (pair (? a) a))) -> i64 (via (pack-dyn W x))) (let (((p (pair (? any) i64)) (cons nil 5))) (g p))")
+        na env)
+      (xae-assert-err-msg "t21a-anyb-any-opt"
+        (cat mx "(def (g (a W)) ((x (P2 a (? a)))) -> i64 (w (P2-r x))) (let (((p (P2 any (? i64))) (make-p2 5 nil))) (g p))")
+        na env)
+      (xae-assert-err-msg "t21a-anyb-id-any"
+        (cat mx "(def (g (a W)) ((x (P2 a a))) -> i64 (w (P2-l x)))
+                 (let (((p (P2 (Id any) (Id i64))) (make-p2 (make-id 1) (make-id 2)))) (g p))")
+        "Type error: type (id any) does not implement trait w" env))))
+
 ;; Suite 23: Wave-T21 Pillar A compiler-native nominal newtypes.
 (def xae-test-t21a () (!io !fs !net !exec !actors !jit !try)
   (and
@@ -713,4 +764,5 @@
     (xae-test-t21a-traits-cs)
     (xae-test-t21a-traits-closed)
     (xae-test-t21a-traits-entail)
-    (xae-test-t21a-traits-bind)))
+    (xae-test-t21a-traits-bind)
+    (xae-test-t21a-traits-anyb)))
