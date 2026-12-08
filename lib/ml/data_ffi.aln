@@ -1,0 +1,143 @@
+;;; lib/ml/data_ffi.aln -- Session-owned, asynchronous ALDW batches for native Alien-ML.
+;;; Use --link-exe with libalien_ml_rt. Kept separate from ml.data so the pure
+;;; shard readers can still build without a native library or !ffi.
+
+(module ml.data_ffi
+  (import ml.runtime_ffi :as rtf)
+  (export AldwConfig make-aldwconfig AldwTargets make-aldwtargets
+          AldwStream aldwstream-p AldwBatch aldwbatch-p aldwbatch-sequence aldwbatch-sparse-ids
+          aldw-open aldw-next-batch aldw-close)
+
+  ;; Options copied at open. Table rows determine the table count; normalization
+  ;; contains the means followed by inverse standard deviations (narrowed to f32).
+  (struct AldwConfig
+    (batch-size i64)
+    (history-count i64)
+    (history-max-len i64)
+    (label-count i64)
+    (backend sym)
+    (repeat bool)
+    (offset-dtype sym)
+    (max-sparse-ids i64)
+    (max-history-ids i64)
+    (max-frame-bytes i64)
+    (hash-seed i64)
+    (table-rows i64-vec)
+    (normalization f64-vec))
+
+  ;; Existing tensor handles from the stream's session. Zero means a column with
+  ;; zero configured capacity; CSR offsets always need a target for the sentinel.
+  (struct AldwTargets
+    (dense i64)
+    (sparse-offsets i64)
+    (sparse-ids i64)
+    (history-ids i64)
+    (labels i64)
+    (weights i64))
+
+  ;; Opaque identifiers, never native pointers. Only the C session owns the stream.
+  (struct AldwStream (session-token i64) (id i64))
+
+  ;; Zero-based sequence and the number of written sparse IDs; the rest of that
+  ;; target is untouched. The other columns have fixed lengths from AldwConfig.
+  (struct AldwBatch (sequence i64) (sparse-ids i64))
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-last-error "alien_ml_ffi_last_error" () -> c-ptr)
+  (extern-c c-open "alien_ml_ffi_dw_open"
+            ((st c-ptr) (path c-str) (cfg c-ptr) (rows c-ptr) (nrows u64)
+             (norm c-ptr) (nnorm u64) (stream c-ptr)) -> i32)
+  (extern-c c-next "alien_ml_ffi_dw_next_batch"
+            ((st c-ptr) (stream i64) (targets c-ptr) (n u64) (batch c-ptr)) -> i32)
+  (extern-c c-close "alien_ml_ffi_dw_close" ((st c-ptr) (stream i64)) -> i32)
+
+  ;; Translate the session backend policy without passing unchecked symbols to C.
+  (def- backend-code ((backend sym)) -> i64
+    (cond ((eq backend 'auto) 0) ((eq backend 'cpu) 1) ((eq backend 'cuda) 2) (t -1)))
+
+  ;; The selected CSR offset dtype must match the ALDW frame flag and the target.
+  (def- offset-code ((dtype sym)) -> i64
+    (cond ((eq dtype 'i32) 2) ((eq dtype 'i64) 4) (t -1)))
+
+  ;; Marshal native-endian words without taking addresses of movable Alien objects.
+  (def- write-words ((p i64) (off i64) (xs (list i64))) -> i64 !ffi
+    (if (null xs)
+      off
+      (progn
+        (ffi-write-i64 p off (car xs))
+        (write-words p (fx+ off 8) (cdr xs)))))
+
+  ;; Read the thread-local runtime detail before any other runtime entry point.
+  (def- ffi-error ((op str) (rc i64)) -> (pair sym any) !ffi
+    (let ((msg (ffi-read-cstr (c-last-error) 512)))
+      (cons 'err (cat op ": " (str rc) " " (if (null msg) "" msg)))))
+
+  ;; Use one private allocation for the config, output cell and option arrays.
+  (def- open-with ((st i64) (path str) (c AldwConfig) (nr i64) (nn i64) (buf i64)) -> (pair sym any) !ffi
+    (let* ((id-cell (fx+ buf 104))
+           (rows (fx+ buf 112))
+           (norm (fx+ rows (fx* nr 8))))
+      (write-words buf 0
+                   (list (aldwconfig-batch-size c) (fx/ nn 2) nr (aldwconfig-history-count c)
+                         (aldwconfig-history-max-len c) (aldwconfig-label-count c)
+                         (backend-code (aldwconfig-backend c)) (if (aldwconfig-repeat c) 1 0)
+                         (offset-code (aldwconfig-offset-dtype c)) (aldwconfig-max-sparse-ids c)
+                         (aldwconfig-max-history-ids c) (aldwconfig-max-frame-bytes c) (aldwconfig-hash-seed c)))
+      (if (fx> nr 0) (ffi-write-i64-vec rows nr (aldwconfig-table-rows c)) 0)
+      (if (fx> nn 0) (ffi-write-f64-vec norm nn (aldwconfig-normalization c)) 0)
+      (let ((rc (c-open st path buf rows nr norm nn id-cell)))
+        (if (fx= rc 0)
+          (cons 'ok (make-aldwstream st (ffi-read-i64 id-cell 0)))
+          (ffi-error "aldw-open" rc)))))
+
+  ;; Start one stream on a live in-process session. The caller must keep the
+  ;; regular-file shard immutable; hash seed is sign-extended to 64 bits.
+  (def aldw-open ((session rtf/RtFfiSession) (path str) (config AldwConfig)) -> (pair sym any) !ffi
+    (let ((nr (i64-vec-len (aldwconfig-table-rows config)))
+          (nn (f64-vec-len (aldwconfig-normalization config))))
+      (cond
+        ((or (fx= (len path) 0) (fx>= (string-find path (bytes-byte 0) 0) 0))
+         (cons 'err "aldw-open: invalid path"))
+        ((or (fx< (backend-code (aldwconfig-backend config)) 0)
+             (fx< (offset-code (aldwconfig-offset-dtype config)) 0)
+             (fx> nr 4294967295) (fx> nn 8589934590) (not (fx= (fxmod nn 2) 0)))
+         (cons 'err "aldw-open: invalid backend, offset dtype or option length"))
+        (t
+         (let ((buf (c-malloc (fx+ 112 (fx* (fx+ nr nn) 8)))))
+           (if (fx= buf 0)
+             (cons 'err "aldw-open: scratch allocation failed")
+             (let ((res (open-with (rtf/rtffisession-st session) path config nr nn buf)))
+               (c-free buf)
+               res)))))))
+
+  ;; Poll and distinguish backpressure from end of input without leaking a slab
+  ;; lease or exposing a raw buffer pointer to Alien.
+  (def- next-with ((stream AldwStream) (targets AldwTargets) (buf i64)) -> (pair sym any) !ffi
+    (write-words buf 0
+                 (list (aldwtargets-dense targets) (aldwtargets-sparse-offsets targets)
+                       (aldwtargets-sparse-ids targets) (aldwtargets-history-ids targets)
+                       (aldwtargets-labels targets) (aldwtargets-weights targets)))
+    (let* ((out (fx+ buf 48))
+           (rc (c-next (aldwstream-session-token stream) (aldwstream-id stream) buf 6 out)))
+      (cond
+        ((fx= rc 0) (cons 'ok (make-aldwbatch (ffi-read-i64 out 0) (ffi-read-i64 out 8))))
+        ((fx= rc 2) (cons 'again nil))
+        ((fx= rc 3) (cons 'eof nil))
+        (t (ffi-error "aldw-next-batch" rc)))))
+
+  ;; Return (ok . AldwBatch), (again . nil), (eof . nil) or (err . message).
+  ;; CPU targets are ready on return; CUDA targets are ordered on the session's
+  ;; compute stream. Targets must have capacity for the configuration maxima.
+  (def aldw-next-batch ((stream AldwStream) (targets AldwTargets)) -> (pair sym any) !ffi
+    (let ((buf (c-malloc 64)))
+      (if (fx= buf 0)
+        (cons 'err "aldw-next-batch: scratch allocation failed")
+        (let ((res (next-with stream targets buf)))
+          (c-free buf)
+          res))))
+
+  ;; Stop reading and drain slab work. Does not free any of the target tensors.
+  (def aldw-close ((stream AldwStream)) -> (pair sym any) !ffi
+    (let ((rc (c-close (aldwstream-session-token stream) (aldwstream-id stream))))
+      (if (fx= rc 0) (cons 'ok 0) (ffi-error "aldw-close" rc)))))

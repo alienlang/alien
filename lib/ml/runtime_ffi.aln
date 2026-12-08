@@ -16,7 +16,9 @@
   (import str :as s)
   (import ml.num :as num)
   (import ml.bin_codec :as bc)
-  (export RtFfiSession rtffisession-p rtffisession-backend rtffisession-dir rtffisession-has-cpu-fused
+  (import ml.cuda_jagged_attn :as ja)
+  (export RtFfiSession rtffisession-p rtffisession-st rtffisession-backend rtffisession-dir rtffisession-has-cpu-fused
+          rtf-jagged-attn-fwd! rtf-jagged-attn-bwd! rtf-jagged-bmm!
           rtf-abi-version rtf-start rtf-stop rtf-raw-rpc rtf-rpc rtf-stats rtf-active-handles
           rtf-ping rtf-info rtf-sync rtf-reset-peak rtf-set-deterministic
           rtf-epoch-push rtf-epoch-pop rtf-epoch-keep! rtf-free
@@ -111,8 +113,8 @@
   ;; Bulk tensor scratch; larger transfers use a temporary malloc of the exact size.
   (def- data-cap-bytes () -> i64 4194304)
 
-  ;; Handle-array scratch: 3 x 1024 handles (PLAN_RUN inputs, donations and outputs; paged-attn handles).
-  (def- hbuf-slots () -> i64 1024)
+  ;; Handle-array scratch: 3 x 4096 handles, matching RT_PLAN_MAX_IO (inputs, donations, outputs).
+  (def- hbuf-slots () -> i64 4096)
 
   ;; Out-parameter cell: 64 bytes of out-parameters (an RtFfiTensorView is exactly 64), then an inline
   ;; buffer for small private transfers.
@@ -487,6 +489,30 @@
   (def- rtf-rpc-unit ((sess RtFfiSession) (cmd str)) -> (pair sym any) !ffi
     (let ((r (rtf-rpc sess cmd)))
       (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Dispatches a shared jagged command only after its wire tokens are validated.
+  (def- jagged-rpc! ((sess RtFfiSession) (cmd (pair sym any))) -> (pair sym any) !ffi
+    (if (eq (car cmd) 'err) cmd (rtf-rpc-unit sess (cdr cmd))))
+
+  ;; Runs eager BF16 or FP8 jagged attention forward (modes 0/1 softmax, 2/3 HSTU).
+  (def rtf-jagged-attn-fwd! ((sess RtFfiSession) (q i64) (k i64) (v i64) (cu-q i64) (cu-k i64)
+                             (out i64) (lse i64) (in-fmt sym) (out-fmt sym) (h i64) (hkv i64) (d i64)
+                             (mode i64) (eff-scale f64) (out-scale f64)) -> (pair sym any) !ffi
+    (jagged-rpc! sess (ja/ja-tc-fwd-cmd q k v cu-q cu-k out lse in-fmt out-fmt h hkv d mode eff-scale out-scale)))
+
+  ;; Runs eager BF16 or FP8 jagged attention backward into preallocated BF16 gradients.
+  (def rtf-jagged-attn-bwd! ((sess RtFfiSession) (q i64) (k i64) (v i64) (cu-q i64) (cu-k i64) (out i64) (lse i64)
+                             (dout i64) (delta i64) (dq i64) (dk i64) (dv i64) (in-fmt sym) (h i64) (hkv i64) (d i64)
+                             (mode i64) (qk-scale f64) (dp-scale f64) (dq-scale f64) (dk-scale f64) (dv-scale f64)
+                             (o-do-scale f64)) -> (pair sym any) !ffi
+    (jagged-rpc! sess (ja/ja-tc-bwd-cmd q k v cu-q cu-k out lse dout delta dq dk dv in-fmt h hkv d mode
+                                       qk-scale dp-scale dq-scale dk-scale dv-scale o-do-scale)))
+
+  ;; Multiplies packed jagged rows by one dense matrix per segment on CUDA.
+  (def rtf-jagged-bmm! ((sess RtFfiSession) (x i64) (y i64) (offsets i64) (out i64)
+                        (in-fmt sym) (out-fmt sym) (k i64) (n i64) (trans-y bool) (silu bool)
+                        (ab-scale f64) (out-inv-scale f64)) -> (pair sym any) !ffi
+    (jagged-rpc! sess (ja/ja-tc-dense-bmm-cmd x y offsets out in-fmt out-fmt k n trans-y silu ab-scale out-inv-scale)))
 
   ;; Returns (ok . (list active_handles active_bytes active_blobs)) straight from the RtState counters.
   (def rtf-stats ((sess RtFfiSession)) -> (pair sym any) !ffi

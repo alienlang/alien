@@ -981,6 +981,29 @@ On CUDA, [`ml.fuse_rt`](../lib/ml/fuse_rt.aln) exposes `ml-compile-fast-tbe!` to
   - DLPack exports reference CPU memory (not Vulkan handles) and can outlive the session; inspect `vulkan_dispatches`, `vulkan_active_handles`, and `vulkan_live_bytes` in `INFO`.
 - **Verification**: run `make test-ml-vulkan` on Linux (strict builds, no-ICD behavior, FP64 reference parity); set `ALIEN_ML_AARCH64_SYSROOT` to also cross-compile Linux AArch64 runtime objects.
 
+### 2.8 Native Alien-ML Bindings
+
+Build with `make ml-runtime` and link Alien programs against `libalien_ml_rt`.
+
+- [In-process plans](../lib/ml/runtime_ffi.aln) and [batched transfers](../lib/ml/rt_ffi_gpu.aln)
+  accept up to 4,096 handles per input, donation, or output array.
+- [Jagged Tensor Core calls](../lib/ml/cuda_jagged_attn.aln) expose full and causal softmax and
+  HSTU SiLU attention, forward and backward, plus jagged-dense BMM. In-process callers use
+  `rtf-jagged-attn-fwd!`, `rtf-jagged-attn-bwd!`, and `rtf-jagged-bmm!`. FP8 tensors carry
+  `u8` storage and an explicit format tag; the calls complete eagerly and reject graph capture.
+- [NCCL overlap](../lib/ml/rt_ffi_gpu.aln) uses `ffi-gpu-event-record!` after a gradient bucket is
+  ready, `ffi-gpu-nccl-allreduce-async!` on the communication stream, and
+  `ffi-gpu-stream-wait-event!` before the optimizer reads the reduced bucket. Submit in the same
+  order on every rank; keep input and output handles live through completion. The RPC transport
+  conservatively joins pending `RT_FFI_PLAN_ASYNC` replays on entry.
+- [Native optimizers](../lib/ml/cuda_optim_ffi.aln) expose AdamClippy V3, distributed Shampoo,
+  and indexed RowwiseAdagrad with session tensor handles. These bindings finish CUDA updates
+  on the active stream before returning. Create Shampoo state for the local
+  rank and destroy it when finished; the runtime also releases it on session teardown.
+- [Checkpoint conversion](../tools/aln/aln_ckpt_tool.aln) accepts legacy tight split manifests
+  and 256-byte-aligned `byte_offset` / `nbytes` manifests with lowercase dtype names.
+  `to-safetensors` writes only the specified tensor bytes, not the padding.
+
 ---
 
 ## Track 3: For Distributed Systems Engineers

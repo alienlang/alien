@@ -734,7 +734,8 @@
   (list (list "dw_stream" "ext/ml/test_rt_dw_stream.c" "")
         (list "shampoo" "ext/ml/test_rt_cuda_shampoo.c" "")
         (list "recsys_e2e" "ext/ml/alien_recsys_e2e.c" "--self-test-cpu")
-        (list "jagged_bmm_attn" "ext/ml/test_rt_cuda_jagged_bmm_attn.c" "")))
+        (list "jagged_bmm_attn" "ext/ml/test_rt_cuda_jagged_bmm_attn.c" "")
+        (list "jagged_rpc" "ext/ml/test_rt_ffi_jagged.c" "")))
 
 ;; Build one harness into td with the ml-runtime warning flags and run it, raising on any failure.
 (def- run-c-harness ((cc str) (td str) (h (list str))) -> bool (!fs !exec !try)
