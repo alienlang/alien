@@ -1092,6 +1092,46 @@
   (print "MVC W8 FULL-MAILBOX REPO TEST PASSED!")
   42)
 
+;; A3-M5 regression: under a 256 KiB aggregate live-total-bytes cap, two subscribed channels each publishing one
+;; 150 KiB patch never retain 300 KiB: eviction empties one 1-op ring (keeping total <= 256 KiB) while preserving
+;; its seq watermark so lagging subscribers cleanly receive SubResync.
+(def- test-r3-aggregate-ring-cap () -> bool (!io !actors !fs-ro !try)
+  (let* ((b (ms/stream-broker-start 4 16))
+         (o (ms/make-streambrokeropts t 72 262144 262144 4 1024 72 524288 1048576 1000 1024 256))
+         (_e (must "a3-m5 enable" (msl/stream-broker-enable-live-ns! b o)))
+         (lane (let ((l (ms/stream-broker-live-lane b))) (if (null l) (error "FAIL: a3-m5 no lane") l)))
+         (c1 "lv:m5:0123456789abcdef:aaaaaaaaaaaaaaaaaaaaaaa1")
+         (c2 "lv:m5:0123456789abcdef:aaaaaaaaaaaaaaaaaaaaaaa2")
+         (r1 (msl/stream-live-register lane 1 c1 (ms/make-streamliverecord "m5" "sid-live" "0123456789abcdef" 7 "t1" 1 0 'active) (dl2)))
+         (r2 (msl/stream-live-register lane 1 c2 (ms/make-streamliverecord "m5" "sid-live" "0123456789abcdef" 7 "t1" 1 0 'active) (dl2)))
+         (a1 (live-att b lane c1 80 2 (spawn-coll 80 nil)))
+         (a2 (live-att b lane c2 81 2 (spawn-coll 81 nil)))
+         (p1 (msl/stream-publish-live lane c1 (list (big-op c1 1 153600)) 3 (dl2)))
+         (p2 (msl/stream-publish-live lane c2 (list (big-op c2 1 153600)) 3 (dl2)))
+         (e1 (next-ev 80 2000)) (e2 (next-ev 81 2000))
+         (i1 (ms/stream-broker-info lane c1 0)) (i2 (ms/stream-broker-info lane c2 0))
+         (empty1 (and (not (null i1)) (fx> (ms/streaminfo-ring-oldest i1) (ms/streaminfo-ring-newest i1))))
+         (empty2 (and (not (null i2)) (fx> (ms/streaminfo-ring-oldest i2) (ms/streaminfo-ring-newest i2))))
+         (evicted-ch (if empty1 c1 c2))
+         (lag (live-att b lane evicted-ch 82 4 (spawn-coll 82 nil)))
+         (lag-ev (next-ev 82 2000))
+         (_m-cur (msl/stream-grant-mint-live lane (grant 83 7 1 "sid-live" evicted-ch 1) "t1" 1 1700000000 5 (dl2)))
+         (cur (att b 83 7 1 "sid-live" evicted-ch (spawn-coll 83 nil)))
+         (cur-ev (next-ev 83 80)))
+    (chk "a3-m5: both channels registered, subscribed, and published 150 KiB each"
+      (and (eq r1 'ok) (eq r2 'ok) (att-ok-p a1) (att-ok-p a2) (eq p1 'applied) (eq p2 'applied)
+           (equal e1 "op:1") (equal e2 "op:1")))
+    (chk "a3-m5: both channels preserve seq watermark 1"
+      (and (not (null i1)) (not (null i2)) (fx= (ms/streaminfo-broker-seq i1) 1) (fx= (ms/streaminfo-broker-seq i2) 1)))
+    (chk "a3-m5: aggregate 256 KiB cap evicts at least one 1-op 150 KiB ring (never retains 300 KiB)"
+      (or empty1 empty2))
+    (chk "a3-m5: lagging subscriber on evicted channel cleanly receives SubResync(1)"
+      (and (att-ok-p lag) (equal lag-ev "resync:1")))
+    (chk "a3-m5: up-to-date subscriber at watermark 1 attaches without resync"
+      (and (att-ok-p cur) (equal cur-ev "none")))
+    (ms/stream-broker-stop b)
+    t))
+
 ;; Run every section; 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (test-btree-after)
@@ -1112,6 +1152,7 @@
   (test-lane-qbytes)
   (test-lane-revoked-prune)
   (test-r2-lane)
+  (test-r3-aggregate-ring-cap)
   (test-sse-idle-credit-return)
   (test-prod-wrapped)
   (test-s8)
