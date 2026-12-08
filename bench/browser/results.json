@@ -18,24 +18,24 @@
       "amlb_v1": 2878
     },
     "parse_audit_us": {
-      "amlb": 38,
-      "aml": 352,
-      "legacy_html5_css4": 1185
+      "amlb": 35,
+      "aml": 354,
+      "legacy_html5_css4": 1221
     },
     "layout_us": {
-      "aml": 36,
-      "legacy": 25
+      "aml": 34,
+      "legacy": 23
     },
     "paint_720p_us": {
       "aml_full": 107,
-      "legacy": 84
+      "legacy": 82
     },
     "dirty_tile_1_of_15_us": {
       "aml_indexed": 11
     },
     "cold_first_frame_us": {
-      "amlb": 211,
-      "legacy_html5_css4": 1328
+      "amlb": 210,
+      "legacy_html5_css4": 1348
     },
     "amlp1_live_patch": {
       "wire_bytes": 30,
@@ -43,9 +43,9 @@
       "live_patch_e2e_us": 12
     },
     "reactive_ns": {
-      "amlv1": 144,
-      "legacy_js_jbc": 70,
-      "legacy_js_ast": 108000
+      "amlv1": 55,
+      "legacy_js_jbc": 68,
+      "legacy_js_ast": 105000
     }
   },
   "transport_wave14b_h3_us": {
@@ -87,18 +87,18 @@
       "node_v8": 71
     },
     "tab_recycle_us": {
-      "alien": 32,
+      "alien": 8,
       "bun_jsc": 124,
       "c_o3": 125,
       "rust_o3": 378,
       "node_v8": 509
     },
     "reactive_ns": {
-      "alien_amlv1": 144,
-      "alien_js_jbc": 70,
+      "alien_amlv1": 55,
+      "alien_js_jbc": 68,
       "node_v8": 297,
       "bun_jsc": 480,
-      "alien_js_ast": 108000
+      "alien_js_ast": 105000
     }
   }
 }

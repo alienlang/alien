@@ -4,7 +4,6 @@
 (module browser.js_builtins
   (import result :as res)
   (import browser.verify_sec :as vs)
-  (import unicode :as uc)
   (export JTok jtok-kind jtok-val jtok-nl
           js-small? js-num-to-str js-rem js-array-index js-prop-forbidden? check-forbidden-tokens tok-at lex-loop parse-js-num dom-attr-allowed? tok-sym tok-name
           jws? skip-jws str-to-num dom-class-has? class-tok-valid? class-update dom-node-matches-sel? listener-key total-listeners-go
@@ -12,8 +11,8 @@
           toks-src skip-expr parse-params arrow-paren? incdec-at? skip-semi match-close strip-markup elem-attr-key vm-global? body-end skip-block try-shape-err for-header-scan for-clause-ok?
           skip-optional-tail handler-call-source query-dom-keys restore-bindings bind-args join-displays list-wrap
           member-dot? member-args function-end
-          fg-dig? fg-ws? fg-skip-ws fg-trim num-prefix nat-floor nat-ceil nat-pow jp-str jp-ws quote-go
-          template-end template-piece-end substitution-end decode-template repeat-count-valid?
+          fg-dig? fg-ws? fg-skip-ws fg-trim num-prefix nat-floor nat-ceil nat-pow jp-str jp-ws jp-number jp-slots quote-go
+          template-end template-piece-end substitution-end decode-template template-check-work repeat-count-valid?
           StringResult Text Texts Count Flag Oversize string-method number-method relative-index)
 
   ;; True when x is finite with magnitude below 2^53, so `(int x)` (truncating toward zero) is exact and cannot raise:
@@ -134,11 +133,22 @@
                 (< (+ i 2) n) (or (equal (tok-sym toks (+ i 1)) ".") (equal (tok-sym toks (+ i 1)) "?."))
                 (equal (tok-name toks (+ i 2)) "write"))
            (res/Err "SecurityError: document.write is forbidden in v1"))
+          ((equal kd "tpl")
+           (match (check-template vl 1 (len vl) web)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (check-forbidden-tokens toks (fx+ i 1) n web))))
           (t (check-forbidden-tokens toks (fx+ i 1) n web))))))
 
   ;; Lexer token struct (kind: "id", "num", "str", "op", "punc", "eof"); nl is set when a line break
   ;; precedes the token (used for automatic-semicolon statement splitting in the forgiving runner).
   (struct JTok (kind str) (val str) (nl bool))
+
+  ;; Account for substitution re-lexing by raw template size, including untaken branches.
+  (def template-check-work ((toks (vec JTok)) (i i64) (work i64)) -> i64
+    (if (>= i (len toks)) work
+      (let ((tk (at toks i)))
+        (template-check-work toks (+ i 1)
+          (if (equal (jtok-kind tk) "tpl") (+ work 1 (/ (len (jtok-val tk)) 4)) work)))))
 
   ;; Test for ASCII script whitespace.
   (def jws? ((b i64)) -> bool (or (= b 32) (= b 9) (= b 10) (= b 13)))
@@ -203,7 +213,10 @@
   ;; Find a raw template segment's closing backtick or `${`, skipping escaped bytes.
   (def template-piece-end ((s str) (i i64) (n i64)) -> i64
     (cond ((>= i n) -1)
-          ((= (byte s i) 92) (template-piece-end s (+ i 2) n))
+          ((= (byte s i) 92)
+           (let ((k (template-hex-width s (+ i 1) n)))
+             (if (or (= k 0) (>= (hex4 s (+ i 2) n (- 4 k) 0) 0))
+               (template-piece-end s (+ i 2 k) n) -1)))
           ((or (= (byte s i) 96) (and (= (byte s i) 36) (< (+ i 1) n) (= (byte s (+ i 1)) 123))) i)
           (t (template-piece-end s (+ i 1) n))))
 
@@ -231,6 +244,26 @@
           ((= b 125) (if (= braces 0) i (substitution-end s (+ i 1) n (- braces 1) depth)))
           (t (substitution-end s (+ i 1) n braces depth))))))
 
+  ;; Check each substitution with the same token rules as the surrounding script, even on dead branches.
+  (def- check-template ((s str) (i i64) (n i64) (web bool)) -> (res/Result bool str)
+    (let ((e (template-piece-end s i n)))
+      (cond
+        ((< e 0) (res/Err "SyntaxError: malformed template literal"))
+        ((= (byte s e) 96) (res/Ok t))
+        (t (let ((b (substitution-end s (+ e 2) n 0 0)))
+             (if (< b 0) (res/Err "SyntaxError: malformed template substitution")
+               (match (lex-loop s (+ e 2) b 0 65536 nil nil)
+                 ((res/Err err) (res/Err err))
+                 ((res/Ok ts)
+                  (match (check-forbidden-tokens ts 0 (len ts) web)
+                    ((res/Err err) (res/Err err))
+                    ((res/Ok _) (check-template s (+ b 1) n web)))))))))))
+
+  ;; Width of a fixed-width hex escape, or zero for ordinary template escapes.
+  (def- template-hex-width ((s str) (i i64) (n i64)) -> i64
+    (let ((b (if (< i n) (byte s i) 0)))
+      (cond ((= b 117) 4) ((= b 120) 2) (t 0))))
+
   ;; Decode a cooked segment within cap, normalizing CRLF and eliding escaped line continuations.
   (def decode-template ((s str) (i i64) (end i64) (cap i64) (sb !strbuf)) -> (? str)
     (cond
@@ -242,6 +275,14 @@
              ((and (= b 92) (< j end))
               (cond ((= next 10) (decode-template s (+ j 1) end cap sb))
                     ((= next 13) (decode-template s (if (and (< (+ j 1) end) (= (byte s (+ j 1)) 10)) (+ j 2) (+ j 1)) end cap sb))
+                    ((or (= next 117) (= next 120))
+                     (let* ((k (template-hex-width s j end)) (a (+ j 1 k))
+                            (u (hex4 s (+ j 1) end (- 4 k) 0))
+                            (lo (json-low-surrogate s a end u))
+                            (paired (and (= k 4) (>= lo 56320) (<= lo 57343))))
+                       (if (< u 0) nil
+                         (decode-template s (if paired (+ a 6) a) end cap
+                           (push-cp sb (if paired (+ 65536 (* (- u 55296) 1024) (- lo 56320)) u))))))
                     (t (decode-template s (+ j 1) end cap
                          (strbuf-push-byte! sb (cond ((= next 110) 10) ((= next 116) 9) ((= next 114) 13)
                                                    ((= next 98) 8) ((= next 102) 12) ((= next 118) 11) ((= next 48) 0)
@@ -883,15 +924,6 @@
   (def repeat-count-valid? ((x (? f64))) -> bool
     (or (null x) (not (f64= x x)) (and (f64> x -1.0) (not (f64> x 1.7976931348623157e308)))))
 
-  ;; Read a UTF-16 code unit from the VM's UTF-8 storage; -1 past the end.
-  (def- char-code-at ((s str) (i i64) (k i64)) -> i64
-    (if (or (< k 0) (>= i (len s))) -1
-      (let* ((cp0 (uc/utf8-decode-at s i)) (cp (if (< cp0 0) 65533 cp0)))
-        (cond ((<= cp 65535) (if (= k 0) cp (char-code-at s (if (< cp0 0) (+ i 1) (uc/utf8-next s i)) (- k 1))))
-              ((= k 0) (+ 55296 (fxshr (- cp 65536) 10)))
-              ((= k 1) (+ 56320 (fxand (- cp 65536) 1023)))
-              (t (char-code-at s (uc/utf8-next s i) (- k 2)))))))
-
   ;; String methods return typed primitives without depending on JsVal's nominal identity.
   (data StringResult (Text (v str)) (Texts (vs (list str))) (Count (n i64)) (Flag (b bool)) (Oversize))
 
@@ -904,7 +936,8 @@
   (def relative-index ((x (? f64)) (fallback i64) (n i64)) -> i64
     (let ((i (bounded-index x fallback (- 0 n) n))) (if (< i 0) (+ n i) i)))
 
-  ;; String.prototype methods over the VM's byte strings; capped growth is reported as Oversize.
+  ;; String offsets (including charCodeAt) are UTF-8 byte offsets, like length and bracket indexing.
+  ;; Report capped growth as Oversize.
   (def string-method ((s str) (m str) (a0 str) (a1 str) (x0 (? f64)) (x1 (? f64)) (missing0 bool) (missing1 bool))
       -> (? StringResult)
     (let ((n (len s)))
@@ -927,7 +960,8 @@
          (let ((a (bounded-index x0 0 0 n)) (b (bounded-index x1 n 0 n))) (Text (if (< a b) (sub s a b) (sub s b a)))))
         ((equal m "charAt")
          (let ((i (bounded-index x0 0 -1 n))) (Text (if (and (>= i 0) (< i n)) (sub s i (+ i 1)) ""))))
-        ((equal m "charCodeAt") (Count (char-code-at s 0 (bounded-index x0 0 -1 n))))
+        ((equal m "charCodeAt")
+         (let ((i (bounded-index x0 0 -1 n))) (Count (if (and (>= i 0) (< i n)) (byte s i) -1))))
         ((equal m "split")
          (let ((limit (bounded-index x1 4096 0 4096)))
            (Texts (cond ((= limit 0) nil) (missing0 (list s)) (t (js-split s a0 0 nil limit))))))
@@ -997,6 +1031,11 @@
                          (t -1))))
            (if (< d 0) -1 (hex4 s (+ i 1) n (+ k 1) (+ (* acc 16) d)))))))
 
+  ;; Optional escaped low surrogate after a high surrogate; do not combine other escape forms.
+  (def- json-low-surrogate ((s str) (i i64) (n i64) (u i64)) -> i64
+    (if (and (>= u 55296) (<= u 56319) (< (+ i 1) n) (= (byte s i) 92) (= (byte s (+ i 1)) 117))
+      (hex4 s (+ i 2) n 0 0) -1))
+
   ;; JSON string body from i (past the opening quote): (text . index past the closing quote), index -1 when bad.
   (def jp-str ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair str i64)
     (if (>= i n)
@@ -1007,21 +1046,51 @@
           ((< b 32) (cons "" -1))
           ((and (= b 92) (< (+ i 1) n))
            (let ((c (byte s (+ i 1))))
-             (if (= c 117)
-               (let* ((u (hex4 s (+ i 2) n 0 0))
-                      (lo (if (and (>= u 55296) (<= u 56319) (< (+ i 7) n) (= (byte s (+ i 6)) 92) (= (byte s (+ i 7)) 117))
-                           (hex4 s (+ i 8) n 0 0) -1))
-                      (pr (and (>= lo 56320) (<= lo 57343))))
-                 (if (< u 0)
-                   (cons "" -1)
-                   (jp-str s (+ i (if pr 12 6)) n (push-cp sb (if pr (+ 65536 (* (- u 55296) 1024) (- lo 56320)) u)))))
-               (jp-str s (+ i 2) n
-                 (strbuf-push-byte! sb (cond ((= c 110) 10) ((= c 116) 9) ((= c 114) 13) ((= c 98) 8) ((= c 102) 12) (t c)))))))
+             (cond
+               ((= c 117)
+                (let* ((u (hex4 s (+ i 2) n 0 0))
+                       (lo (json-low-surrogate s (+ i 6) n u))
+                       (pr (and (>= lo 56320) (<= lo 57343))))
+                  (if (< u 0)
+                    (cons "" -1)
+                    (jp-str s (+ i (if pr 12 6)) n (push-cp sb (if pr (+ 65536 (* (- u 55296) 1024) (- lo 56320)) u))))))
+               ((or (= c 34) (= c 92) (= c 47) (= c 110) (= c 116) (= c 114) (= c 98) (= c 102))
+                (jp-str s (+ i 2) n
+                  (strbuf-push-byte! sb (cond ((= c 110) 10) ((= c 116) 9) ((= c 114) 13) ((= c 98) 8) ((= c 102) 12) (t c)))))
+               (t (cons "" -1)))))
           (t (jp-str s (+ i 1) n (strbuf-push-byte! sb b)))))))
 
   ;; Index after JSON whitespace.
   (def jp-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (< i n) (fg-ws? (byte s i))) (jp-ws s (+ i 1) n) i))
+    (if (and (< i n) (jws? (byte s i))) (jp-ws s (+ i 1) n) i))
+
+  ;; Scan strict JSON decimal grammar before conversion; return -1 for a missing digit.
+  (def jp-number ((s str) (i i64) (n i64)) -> i64
+    (if (or (< i 0) (>= i n) (> n (len s))) -1
+      (jp-number-at s i n)))
+
+  ;; Scan a JSON number at a valid initial byte.
+  (def- jp-number-at ((s str) (i i64) (n i64)) -> i64
+    (let* ((a (if (= (byte s i) 45) (+ i 1) i))
+           (b (if (and (< a n) (= (byte s a) 48)) (+ a 1) (dig-end s a n))))
+      (if (= a b) -1
+        (let* ((dot (and (< b n) (= (byte s b) 46))) (c (if dot (dig-end s (+ b 1) n) b)))
+          (cond
+            ((and dot (= c (+ b 1))) -1)
+            ((and (< c n) (or (= (byte s c) 101) (= (byte s c) 69)))
+             (let* ((j (+ c 1)) (p (if (and (< j n) (or (= (byte s j) 43) (= (byte s j) 45))) (+ j 1) j))
+                    (e (dig-end s p n)))
+               (if (= e p) -1 e)))
+            (t c))))))
+
+  ;; Upper bound on container/member slots, ignoring punctuation inside escaped JSON strings.
+  (def jp-slots ((s str) (i i64) (n i64) (cnt i64)) -> i64
+    (if (>= i n) cnt
+      (let ((b (byte s i)))
+        (if (= b 34)
+          (let ((e (scan-str-end s (+ i 1) n 34)))
+            (if (< e 0) cnt (jp-slots s (+ e 1) n cnt)))
+          (jp-slots s (+ i 1) n (if (or (= b 44) (= b 91) (= b 123)) (+ cnt 1) cnt))))))
 
   ;; Quoted string literal: JSON escapes (json? t) or JS escapes that js_vm's lexer reads back byte for byte.
   (def quote-go ((s str) (i i64) (n i64) (json? bool) (sb !strbuf)) -> !strbuf

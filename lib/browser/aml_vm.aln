@@ -12,6 +12,7 @@
           aml-vm-push-u16! aml-vm-push-u32! aml-vm-push-i64!)
 
   (import result :as res)
+  (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.aml_ast :as ast)
 
@@ -575,6 +576,55 @@
       ((= (ast/amlexpr-expr-id (car es)) eid) (car es))
       (t (find-expr (cdr es) eid))))
 
+  ;; Declared type tag of state field i from the schema list, or -1 when i is outside the schema.
+  (def- field-tag-at ((fs (list ast/AmlStateField)) (i i64)) -> i64
+    (cond
+      ((null fs) -1)
+      ((fx= i 0) (ast/amlstatefield-type-tag (car fs)))
+      (t (field-tag-at (cdr fs) (fx- i 1)))))
+
+  ;; Commit one scalar i64 store for the fast path, mirroring every STORE_FIELD check of vm-exec-loop.
+  ;; Returns nil (fall back to the general loop, which reports the exact error) on any irregularity.
+  (def- scalar-store ((actn ast/AmlActn) (fields (vec VmVal)) (b i64) (r i64) (fuel i64)) -> (? ExecRes)
+    (if (or (not (i59-ok? r)) (fx>= b (len fields)) (not (fx= (field-tag-at (ast/amlactn-fields actn) b) 0)))
+      nil
+      (let* ((cur-i (match (at fields b) ((VI64 x) x) (_ 0))) (rv (vs/sec-amlv1-commit-state cur-i r 0)) (nf (vec-set fields b (VI64 rv))))
+        (if (> (state-str-bytes nf 0 (len nf) 0) 524288)
+          nil
+          (make-execres nf nil nil fuel fuel)))))
+
+  ;; Scalar fast path for the two dominant straight-line handler shapes (mirrors js_compile try-scalar-dom):
+  ;; `LOAD_FIELD a; CONST_I64 k; ADD|SUB; STORE_FIELD b; HALT` and `CONST_I64 k; STORE_FIELD b; HALT`.
+  ;; Charges the exact fuel/work of the general loop and returns nil whenever any check would fail.
+  (def- try-scalar-i64 ((actn ast/AmlActn) (code u8-vec) (epc i64) (fields (vec VmVal)) (f-lim i64) (w-lim i64))
+      -> (? ExecRes)
+    (let ((n (len code)))
+      (cond
+        ((or (fx< epc 0) (fx>= epc n)) nil)
+        ((and (fx= (at code epc) 4) (fx<= (fx+ epc 17) n) (fx>= f-lim 5) (fx>= w-lim 5)
+              (fx= (at code (fx+ epc 3)) 1) (fx= (at code (fx+ epc 13)) 5) (fx= (at code (fx+ epc 16)) 25)
+              (or (fx= (at code (fx+ epc 12)) 7) (fx= (at code (fx+ epc 12)) 8)))
+         (let ((a (aml-vm-u16-le code (fx+ epc 1)))
+               (k (aml-vm-i64-le code (fx+ epc 4))))
+           (if (or (fx>= a (len fields)) (not (i59-ok? k)))
+             nil
+             (match (at fields a)
+               ((VI64 x)
+                (scalar-store actn fields (aml-vm-u16-le code (fx+ epc 14))
+                              (if (fx= (at code (fx+ epc 12)) 7) (+ x k) (- x k)) 5))
+               (_ nil)))))
+        ((and (fx= (at code epc) 1) (fx<= (fx+ epc 13) n) (fx>= f-lim 3) (fx>= w-lim 3)
+              (fx= (at code (fx+ epc 9)) 5) (fx= (at code (fx+ epc 12)) 25))
+         (scalar-store actn fields (aml-vm-u16-le code (fx+ epc 10)) (aml-vm-i64-le code (fx+ epc 1)) 3))
+        (t nil))))
+
+  ;; Clamp a raw limit into [lo, hi] exactly like browser.limits clamp-i64 (avoids a 33-field clamp copy per turn).
+  (def- clamp-lim ((x i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((< x lo) lo)
+      ((> x hi) hi)
+      (t x)))
+
   ;; Clamp integer to [1, lim].
   (def- clamp-budget ((doc-v i64) (lim-v i64)) -> i64
     (cond
@@ -586,26 +636,31 @@
   ;; On any error/trap/fuel-exhaustion, returns Err leaving prior state & effects untouched.
   (def aml-vm-run-handler ((actn ast/AmlActn) (st VmState) (action-id i64) (arg VmVal)
                            (allow-effects bool) (limits lim/BrowserLimits)) -> (res/Result VmRunOk str)
-    (let* ((l (lim/browser-clamp-limits limits))
-           (h (find-handler (ast/amlactn-handlers actn) action-id)))
+    (let ((h (find-handler (ast/amlactn-handlers actn) action-id)))
       (cond
         ((null h) (res/Err "ERR_VM_ACTION: unknown action_id"))
         ((not (val-matches-tag? arg (ast/amlhandler-arg-type h)))
          (res/Err "ERR_VM_TYPE: handler arg does not match declared arg_type"))
         (t
          (let* ((cum (vmstate-cum-fuel st))
-              (max-cum (lim/browserlimits-max-tab-cumulative-fuel l))
+              (max-cum (clamp-lim (lim/browserlimits-max-tab-cumulative-fuel limits) 1000 50000000))
               (rem-cum (- max-cum cum)))
          (if (<= rem-cum 0)
            (res/Err "ERR_VM_CUM_FUEL: cumulative tab fuel exhausted")
-           (let* ((f-lim0 (clamp-budget (ast/amlactn-max-fuel actn) (lim/browserlimits-max-vm-fuel l)))
+           (let* ((f-lim0 (clamp-budget (ast/amlactn-max-fuel actn)
+                                        (clamp-lim (lim/browserlimits-max-vm-fuel limits) 100 2000000)))
                   (f-lim (if (< f-lim0 rem-cum) f-lim0 rem-cum))
-                  (w-lim (clamp-budget (ast/amlactn-max-work actn) (lim/browserlimits-max-vm-work l)))
-                  (ftags (apply vec (field-tags-list (ast/amlactn-fields actn) nil)))
-                  (code (ast/amlactn-code actn)))
-             (match (vm-exec-loop code (len code) (ast/amlactn-str-pool actn) ftags
-                                  (ast/amlhandler-entry-pc h) nil 0 (vmstate-fields st) arg nil
-                                  allow-effects 0 0 f-lim w-lim)
+                  (w-lim (clamp-budget (ast/amlactn-max-work actn)
+                                       (clamp-lim (lim/browserlimits-max-vm-work limits) 100 4000000)))
+                  (code (ast/amlactn-code actn))
+                  (epc (ast/amlhandler-entry-pc h))
+                  (fast (try-scalar-i64 actn code epc (vmstate-fields st) f-lim w-lim)))
+             (match (if (null fast)
+                      (vm-exec-loop code (len code) (ast/amlactn-str-pool actn)
+                                    (apply vec (field-tags-list (ast/amlactn-fields actn) nil))
+                                    epc nil 0 (vmstate-fields st) arg nil
+                                    allow-effects 0 0 f-lim w-lim)
+                      (res/Ok fast))
                ((res/Err e) (res/Err e))
                ((res/Ok out)
                 (let ((nf (execres-fields out)) (ne (execres-effs out))
@@ -614,12 +669,13 @@
 
   ;; Evaluate a pure view expression (zero STORE_FIELD, zero EMIT_EFFECT, zero LOAD_ARG) against VmState.
   (def aml-vm-eval-expr ((actn ast/AmlActn) (st VmState) (expr-id i64) (limits lim/BrowserLimits)) -> (res/Result VmVal str)
-    (let* ((l (lim/browser-clamp-limits limits))
-           (ex (find-expr (ast/amlactn-exprs actn) expr-id)))
+    (let ((ex (find-expr (ast/amlactn-exprs actn) expr-id)))
       (if (null ex)
         (res/Err "ERR_VM_EXPR: unknown expr_id")
-        (let* ((f-lim (clamp-budget (ast/amlactn-max-fuel actn) (lim/browserlimits-max-vm-fuel l)))
-               (w-lim (clamp-budget (ast/amlactn-max-work actn) (lim/browserlimits-max-vm-work l)))
+        (let* ((f-lim (clamp-budget (ast/amlactn-max-fuel actn)
+                                    (clamp-lim (lim/browserlimits-max-vm-fuel limits) 100 2000000)))
+               (w-lim (clamp-budget (ast/amlactn-max-work actn)
+                                    (clamp-lim (lim/browserlimits-max-vm-work limits) 100 4000000)))
                (ftags (apply vec (field-tags-list (ast/amlactn-fields actn) nil)))
                (code (ast/amlactn-code actn)))
           (match (vm-exec-loop code (len code) (ast/amlactn-str-pool actn) ftags

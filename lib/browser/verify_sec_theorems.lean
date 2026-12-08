@@ -4382,4 +4382,309 @@ theorem origin_lock_no_arbitrary_http_downgrade (host : String) (allowlist : Lis
   | false => rfl
   | true => exact False.elim (hnot ((http_allowlist_exact_membership host allowlist).mp h))
 
+/-! ## Wave 3 Deep Formal Verification (Theorems 268..292)
+    Covers CSS `var()` shared substitution budget termination (`k^8` bomb proof),
+    `u`-aligned downward HiDPI strip-scroll bounds, JBC `try-scalar-dom` fuel equivalence,
+    CSS `calc(a + b)` and `calc(a - b)` clamped Q4 safety, and `AMLV1` transactional rollback. -/
+
+/-- Single CSS `var()` shared-budget deduction step: returns `none` when exhausted,
+    else `some (rem - 1)`. -/
+def cssVarStep (rem : Nat) : Option Nat :=
+  match rem with
+  | 0 => none
+  | r + 1 => some r
+
+/-- Arbitrary-branching CSS `var()` expansion tree (models nested & multi-branch `var()` DAGs). -/
+inductive CssVarTree where
+  | leaf : CssVarTree
+  | node : List CssVarTree → CssVarTree
+
+mutual
+  /-- Expand a CSS `var()` tree under a single shared substitution budget `rem`, returning
+      `(substitutionsUsed, remainingBudget)`. -/
+  def cssVarExpandTree (rem : Nat) : CssVarTree → Nat × Nat
+    | .leaf => (0, rem)
+    | .node children =>
+      match cssVarStep rem with
+      | none => (0, 0)
+      | some rem1 =>
+        let (usedKids, rem2) := cssVarExpandList rem1 children
+        (1 + usedKids, rem2)
+
+  /-- Thread the shared substitution budget across sibling `var()` references. -/
+  def cssVarExpandList (rem : Nat) : List CssVarTree → Nat × Nat
+    | [] => (0, rem)
+    | t :: ts =>
+      let (u1, r1) := cssVarExpandTree rem t
+      let (u2, r2) := cssVarExpandList r1 ts
+      (u1 + u2, r2)
+end
+
+/-- Theorem 268 (CSS `var()` Budget Step Strictly Decreasing): every successful `var()` substitution
+    strictly decrements the shared budget by 1 (`rem' = rem - 1` and `rem' < rem`). -/
+theorem css_var_budget_step_strict_decrease (rem rem' : Nat)
+    (h : cssVarStep rem = some rem') :
+    rem' = rem - 1 ∧ rem' < rem := by
+  cases rem with
+  | zero => simp [cssVarStep] at h
+  | succ r =>
+    simp [cssVarStep] at h
+    omega
+
+/-- Theorem 269 (CSS `var()` Zero Budget Halts Immediately): when the shared budget reaches 0,
+    no further `var()` substitution is permitted. -/
+theorem css_var_budget_zero_halts :
+    cssVarStep 0 = none := by
+  rfl
+
+mutual
+  /-- Mutual conservation invariant (tree): `used + remAfter = rem`. -/
+  private theorem cssVarExpandTree_conservation (rem : Nat) :
+      ∀ t : CssVarTree, (cssVarExpandTree rem t).1 + (cssVarExpandTree rem t).2 = rem
+    | .leaf => by simp [cssVarExpandTree]
+    | .node cs => by
+      cases rem with
+      | zero => simp [cssVarExpandTree, cssVarStep]
+      | succ r =>
+        simp only [cssVarExpandTree, cssVarStep]
+        have h := cssVarExpandList_conservation r cs
+        omega
+
+  /-- Mutual conservation invariant (sibling list): `used + remAfter = rem`. -/
+  private theorem cssVarExpandList_conservation (rem : Nat) :
+      ∀ ts : List CssVarTree, (cssVarExpandList rem ts).1 + (cssVarExpandList rem ts).2 = rem
+    | [] => by simp [cssVarExpandList]
+    | hd :: tl => by
+      simp only [cssVarExpandList]
+      have h1 := cssVarExpandTree_conservation rem hd
+      have h2 := cssVarExpandList_conservation (cssVarExpandTree rem hd).2 tl
+      omega
+end
+
+/-- Theorem 270 (CSS `var()` Shared Budget Conservation): across any arbitrarily nested and
+    arbitrarily branching `var()` expansion tree, `used + remAfter = rem`. -/
+theorem css_var_tree_budget_conservation (rem : Nat) (t : CssVarTree) :
+    (cssVarExpandTree rem t).1 + (cssVarExpandTree rem t).2 = rem :=
+  cssVarExpandTree_conservation rem t
+
+/-- Theorem 271 (CSS `var()` Total Substitutions Bounded by Initial Budget): for any `var()` tree
+    of arbitrary depth or branching factor, total substitutions never exceed `rem`. -/
+theorem css_var_tree_subs_bounded (rem : Nat) (t : CssVarTree) :
+    (cssVarExpandTree rem t).1 ≤ rem := by
+  have h := css_var_tree_budget_conservation rem t
+  omega
+
+/-- Construct a complete `k`-ary CSS `var()` bomb tree of depth `d` (`k^d` expansion nodes). -/
+def cssVarBombTree (k : Nat) : Nat → CssVarTree
+  | 0 => .leaf
+  | d + 1 => .node (List.replicate k (cssVarBombTree k d))
+
+/-- Theorem 272 (CSS `var()` Exponential `k^8` Bomb Capped at 32): even an exponential `k^8`
+    branching `var()` bomb executes at most 32 total substitutions under initial budget `<= 32`. -/
+theorem css_var_k8_bomb_capped_at_32 (k rem : Nat) (hrem : rem ≤ 32) :
+    (cssVarExpandTree rem (cssVarBombTree k 8)).1 ≤ 32 := by
+  have hb := css_var_tree_subs_bounded rem (cssVarBombTree k 8)
+  omega
+
+/-- `u`-aligned downward strip-scroll repaint start row: `r0 = ((ph - dr) / u) * u`. -/
+def hidpiStripR0 (ph dr u : Nat) : Nat :=
+  ((ph - dr) / u) * u
+
+/-- Theorem 273 (`u`-Aligned Strip-Scroll Start Row Bounded by Exposed Row): given `0 < dr < ph`
+    and `u >= 1`, the aligned repaint start row satisfies `0 <= r0 <= ph - dr`. -/
+theorem hidpi_strip_r0_le_exposed (ph dr u : Nat)
+    (_hdr : 0 < dr) (_hlt : dr < ph) (_hu : 1 ≤ u) :
+    hidpiStripR0 ph dr u ≤ ph - dr := by
+  unfold hidpiStripR0
+  exact Nat.div_mul_le_self (ph - dr) u
+
+/-- Theorem 274 (Downward Strip-Scroll Exposed Partition Identity): for `dr < ph`, `e = ph - dr`
+    satisfies `e + dr = ph`. -/
+theorem hidpi_strip_exposed_plus_dr_eq_ph (ph dr : Nat) (hlt : dr < ph) :
+    (ph - dr) + dr = ph := by
+  omega
+
+/-- Theorem 275 (`u`-Aligned Downward Strip-Scroll Repaint Range Safety): for `0 < dr < ph` and
+    `u >= 1`, the repaint range `[r0, ph)` lies strictly inside `[0, ph]` with non-empty height
+    `ph - r0 <= ph`. -/
+theorem hidpi_strip_repaint_range_in_bounds (ph dr u : Nat)
+    (hdr : 0 < dr) (hlt : dr < ph) (hu : 1 ≤ u) :
+    hidpiStripR0 ph dr u ≤ ph ∧ ph - hidpiStripR0 ph dr u ≤ ph ∧ dr ≤ ph - hidpiStripR0 ph dr u := by
+  have hle := hidpi_strip_r0_le_exposed ph dr u hdr hlt hu
+  omega
+
+/-- Theorem 276 (`u`-Aligned Strip-Scroll Start Row Divisibility): `r0 = ((ph - dr) / u) * u` is
+    always an exact multiple of the DPR alignment unit `u`. -/
+theorem hidpi_strip_r0_multiple_of_u (ph dr u : Nat) :
+    u ∣ hidpiStripR0 ph dr u := by
+  unfold hidpiStripR0
+  exact ⟨(ph - dr) / u, by rw [Nat.mul_comm]⟩
+
+/-- Theorem 277 (`u`-Aligned Strip-Scroll Alignment Slack Strictly Less Than `u`): aligning `r0`
+    downward to a multiple of `u` adds strictly fewer than `u` extra repaint rows. -/
+theorem hidpi_strip_align_slack_lt_u (ph dr u : Nat)
+    (_hdr : 0 < dr) (_hlt : dr < ph) (hu : 1 ≤ u) :
+    (ph - dr) - hidpiStripR0 ph dr u < u := by
+  unfold hidpiStripR0
+  have hmod : (ph - dr) % u < u := Nat.mod_lt (ph - dr) (by omega)
+  have hdiv : u * ((ph - dr) / u) + (ph - dr) % u = ph - dr := Nat.div_add_mod (ph - dr) u
+  have hcomm : ((ph - dr) / u) * u = u * ((ph - dr) / u) := Nat.mul_comm _ _
+  omega
+
+/-- Fuel consumed by JBC `try-scalar-dom` fast path for `k` loop iterations (`4*k + 7` ticks). -/
+def jbcScalarDomFuelUsed (k : Nat) : Nat :=
+  4 * k + 7
+
+/-- JBC `try-scalar-dom` fuel deduction matching generic VM `HALT` (`remaining > used`). -/
+def jbcScalarDomFuelRem (rem k : Nat) : Option Nat :=
+  if rem > jbcScalarDomFuelUsed k then some (rem - jbcScalarDomFuelUsed k) else none
+
+/-- Theorem 278 (JBC `try-scalar-dom` Strict Positive Remaining Fuel): whenever `rem > 4*k + 7`,
+    the remaining fuel after fast-path execution is `>= 1`, matching the generic VM `HALT` check. -/
+theorem jbc_scalar_dom_fuel_positive_rem (rem k : Nat)
+    (h : rem > jbcScalarDomFuelUsed k) :
+    rem - jbcScalarDomFuelUsed k ≥ 1 := by
+  unfold jbcScalarDomFuelUsed at *
+  omega
+
+/-- Theorem 279 (JBC `try-scalar-dom` Exact Boundary Halts): when `rem = 4*k + 7`, fast-path fuel
+    check rejects (`none`), matching generic VM exhaustion before `HALT`. -/
+theorem jbc_scalar_dom_fuel_exact_boundary_halts (k : Nat) :
+    jbcScalarDomFuelRem (jbcScalarDomFuelUsed k) k = none := by
+  simp [jbcScalarDomFuelRem]
+
+/-- Theorem 280 (JBC `try-scalar-dom` Fuel Cost Monotonicity): larger iteration counts never
+    consume less fuel than smaller iteration counts. -/
+theorem jbc_scalar_dom_fuel_monotone_k (k1 k2 : Nat) (hle : k1 ≤ k2) :
+    jbcScalarDomFuelUsed k1 ≤ jbcScalarDomFuelUsed k2 := by
+  unfold jbcScalarDomFuelUsed
+  omega
+
+/-- Theorem 281 (JBC `try-scalar-dom` Per-Iteration Fuel Step): each additional loop iteration
+    consumes exactly 4 fuel ticks. -/
+theorem jbc_scalar_dom_fuel_step_equiv (k : Nat) :
+    jbcScalarDomFuelUsed (k + 1) = jbcScalarDomFuelUsed k + 4 := by
+  unfold jbcScalarDomFuelUsed
+  omega
+
+/-- Theorem 282 (JBC `try-scalar-dom` Zero-Iteration Prologue/Epilogue Cost): zero iterations
+    consume exactly 7 ticks, and `rem >= 8` succeeds with `rem - 7 >= 1`. -/
+theorem jbc_scalar_dom_zero_iter_cost (rem : Nat) (h : rem ≥ 8) :
+    jbcScalarDomFuelUsed 0 = 7 ∧ jbcScalarDomFuelRem rem 0 = some (rem - 7) := by
+  constructor
+  · rfl
+  · unfold jbcScalarDomFuelRem jbcScalarDomFuelUsed
+    split
+    · rfl
+    · omega
+
+/-- Clamp a CSS `calc()` pixel value into `[-1048576, 1048576]` before Q4 scaling. -/
+def cssCalcClamp (v : Int) : Int :=
+  if v < -1048576 then -1048576 else if v > 1048576 then 1048576 else v
+
+/-- Clamped CSS `calc(a + b)` pixel addition. -/
+def cssCalcAdd (a b : Int) : Int :=
+  cssCalcClamp (a + b)
+
+/-- Clamped CSS `calc(a - b)` pixel subtraction. -/
+def cssCalcSub (a b : Int) : Int :=
+  cssCalcClamp (a - b)
+
+/-- Theorem 283 (CSS `calc()` Clamp Envelope): `cssCalcClamp v` always lies in
+    `[-1048576, 1048576]`. -/
+theorem css_calc_clamp_bounds (v : Int) :
+    -1048576 ≤ cssCalcClamp v ∧ cssCalcClamp v ≤ 1048576 := by
+  unfold cssCalcClamp
+  split
+  · omega
+  · split <;> omega
+
+/-- Theorem 284 (CSS `calc()` Q4 Scaling Never Overflows): scaling any clamped `calc()` pixel
+    result by `16` (Q4 fixed-point) stays in `[-16777216, 16777216]`. -/
+theorem css_calc_q4_no_overflow (v : Int) :
+    -16777216 ≤ cssCalcClamp v * 16 ∧ cssCalcClamp v * 16 ≤ 16777216 := by
+  have hb := css_calc_clamp_bounds v
+  omega
+
+/-- Theorem 285 (CSS `calc(a + b)` Q4 Envelope Safety): clamped `calc(a + b)` scaled to Q4 stays
+    strictly inside the verified Q4 coordinate envelope `[-536870912, 536870911]`. -/
+theorem css_calc_add_q4_safe (a b : Int) :
+    -536870912 ≤ cssCalcAdd a b * 16 ∧ cssCalcAdd a b * 16 ≤ 536870911 := by
+  unfold cssCalcAdd
+  have hb := css_calc_q4_no_overflow (a + b)
+  omega
+
+/-- Theorem 286 (CSS `calc(a - b)` Q4 Envelope Safety): clamped `calc(a - b)` scaled to Q4 stays
+    strictly inside the verified Q4 coordinate envelope `[-536870912, 536870911]`. -/
+theorem css_calc_sub_q4_safe (a b : Int) :
+    -536870912 ≤ cssCalcSub a b * 16 ∧ cssCalcSub a b * 16 ≤ 536870911 := by
+  unfold cssCalcSub
+  have hb := css_calc_q4_no_overflow (a - b)
+  omega
+
+/-- Theorem 287 (CSS `calc()` Clamp Idempotence): clamping an already clamped pixel value is a
+    no-op. -/
+theorem css_calc_clamp_idempotent (v : Int) :
+    cssCalcClamp (cssCalcClamp v) = cssCalcClamp v := by
+  have hb := css_calc_clamp_bounds v
+  unfold cssCalcClamp
+  split
+  · omega
+  · split
+    · omega
+    · rfl
+
+/-- `AMLV1` transactional commit/rollback combinator: commits `stateAfter` iff `status == 0`,
+    otherwise rolls back identically to `stateBefore`. -/
+def amlv1Commit {α : Type} (stateBefore stateAfter : α) (status : Int) : α :=
+  if status == 0 then stateAfter else stateBefore
+
+/-- Execute a sequence of `AMLV1` transactions, each carrying `(status, stepFn)`. -/
+def amlv1TxSeq {α : Type} (s0 : α) : List (Int × (α → α)) → α
+  | [] => s0
+  | (st, f) :: rest => amlv1TxSeq (amlv1Commit s0 (f s0) st) rest
+
+/-- Theorem 288 (`AMLV1` Transactional Rollback on Any Error): for any non-zero status code, the
+    committed state equals `stateBefore` identically. -/
+theorem amlv1_rollback_on_error {α : Type} (stateBefore stateAfter : α) (status : Int)
+    (herr : status ≠ 0) :
+    amlv1Commit stateBefore stateAfter status = stateBefore := by
+  unfold amlv1Commit
+  have hbeq : (status == 0) = false := beq_false_of_ne herr
+  simp [hbeq]
+
+/-- Theorem 289 (`AMLV1` Transactional Commit on Success): when `status = 0`, the committed state
+    equals `stateAfter` identically. -/
+theorem amlv1_commit_on_ok {α : Type} (stateBefore stateAfter : α) :
+    amlv1Commit stateBefore stateAfter 0 = stateAfter := by
+  rfl
+
+/-- Theorem 290 (`AMLV1` Rollback on Fuel Exhaustion): mid-handler fuel exhaustion (`status = -1`)
+    leaves committed state identical to `stateBefore`. -/
+theorem amlv1_rollback_on_fuel_exhaustion {α : Type} (stateBefore stateAfter : α) :
+    amlv1Commit stateBefore stateAfter (-1) = stateBefore := by
+  exact amlv1_rollback_on_error stateBefore stateAfter (-1) (by omega)
+
+/-- Theorem 291 (`AMLV1` All-Failing Transaction Sequence Invariant): any sequence of failing
+    transactions leaves the initial state completely unchanged. -/
+theorem amlv1_all_failing_txs_preserve_state {α : Type} (s0 : α)
+    (txs : List (Int × (α → α)))
+    (hfail : ∀ tx ∈ txs, tx.1 ≠ 0) :
+    amlv1TxSeq s0 txs = s0 := by
+  induction txs with
+  | nil => rfl
+  | cons hd tl ih =>
+    simp only [amlv1TxSeq]
+    have hhd : hd.1 ≠ 0 := hfail hd (List.mem_cons_self ..)
+    rw [amlv1_rollback_on_error s0 (hd.2 s0) hd.1 hhd]
+    exact ih (fun tx htx => hfail tx (List.mem_cons_of_mem hd htx))
+
+/-- Theorem 292 (`AMLV1` Prefix Commit Isolation): a succeeding transaction followed by a failing
+    transaction commits exactly the first transaction's state without leaking the second's mutations. -/
+theorem amlv1_tx_prefix_rollback_isolates_failure {α : Type} (s0 : α)
+    (f1 f2 : α → α) (errStatus : Int) (herr : errStatus ≠ 0) :
+    amlv1TxSeq s0 [(0, f1), (errStatus, f2)] = f1 s0 := by
+  simp only [amlv1TxSeq, amlv1_commit_on_ok]
+  rw [amlv1_rollback_on_error (f1 s0) (f2 (f1 s0)) errStatus herr]
+
 end AlienBrowserSec

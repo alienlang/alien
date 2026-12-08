@@ -14,6 +14,7 @@
           css-selector-matches-elem? css-resolve-style-for-elem css-resolve-style-for-html-node)
 
   (import result :as res)
+  (import browser.verify_sec :as vs)
   (import html5 :as h5)
   (import css_selector :as cs)
   (import css_selector_parse :as csp)
@@ -50,7 +51,9 @@
   (def- ws? ((b i64)) -> bool (or (= b 32) (= b 9) (= b 10) (= b 12) (= b 13)))
   (def- trim-l ((s str) (i i64) (n i64)) -> i64 (if (and (< i n) (ws? (byte s i))) (trim-l s (+ i 1) n) i))
   (def- trim-r ((s str) (i i64)) -> i64 (if (and (> i 0) (ws? (byte s (- i 1)))) (trim-r s (- i 1)) i))
-  (def- trim ((s str)) -> str (let* ((n (len s)) (a (trim-l s 0 n)) (b (trim-r s n))) (if (>= a b) "" (sub s a b))))
+  (def- trim ((s str)) -> str
+    (let* ((n (len s)) (a (trim-l s 0 n)) (b (trim-r s n)))
+      (cond ((fx>= a b) "") ((and (fx= a 0) (fx= b n)) s) (t (sub s a b)))))
 
   ;; True for a newline byte (LF, CR or FF): it ends a CSS string and cannot be escaped outside one.
   (def- nl-byte? ((b i64)) -> bool (or (= b 10) (= b 12) (= b 13)))
@@ -235,9 +238,9 @@
       (t (let ((e (atom-end s i n)))
            (strip-css-comments-go s e n nil (strbuf-push-slice! sb s i e))))))
 
-  ;; s without its CSS comments (zero allocation when no '/' is present).
+  ;; s without its CSS comments (zero allocation when no '/*' is present).
   (def- strip-css-comments ((s str)) -> str
-    (if (fx< (bytes-find-byte s 0 47) 0) s (strip-css-comments-go s 0 (len s) nil (strbuf-new (len s)))))
+    (if (fx< (string-find s "/*" 0) 0) s (strip-css-comments-go s 0 (len s) nil (strbuf-new (len s)))))
 
   ;; Find first index of byte ch in [i, n) via bytes-find-byte, or -1.
   (def- find-b ((s str) (i i64) (n i64) (ch i64)) -> i64
@@ -291,11 +294,25 @@
              (sc (spec-key a b c)))
         (spec-triple-max (cdr ts) (if (> sc best) sc best)))))
 
+  ;; True when selector s[i, n) uses only simple tag/.class/#id/whitespace/> tokens (exact for spec-scan).
+  (def- simple-spec-sel? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx= b 40) (fx= b 91) (fx= b 58) (fx= b 92) (fx= b 43) (fx= b 126) (fx= b 42) (fx= b 44)
+                (fx= b 34) (fx= b 39) (fx= b 124))
+          nil
+          (simple-spec-sel? s (fx+ i 1) n)))))
+
+  ;; Compute CSS Selectors Level 4 specificity key (`spec-key` of the (a, b, c) triple) via css_selector,
+  ;; using fast zero-alloc spec-scan on simple tag/.class/#id/descendant selectors and falling back on complex syntax.
   (def css-specificity-of ((sel str)) -> i64
-    (let ((tr (trim sel)))
-      (match (cs/css-specificity tr)
-        ((res/Ok xs) (spec-triple-max xs 0))
-        ((res/Err _) (spec-scan tr 0 (len tr) 0 0 0)))))
+    (let* ((tr (trim sel)) (n (len tr)))
+      (if (and (fx> n 0) (simple-spec-sel? tr 0 n))
+        (spec-scan tr 0 n 0 0 0)
+        (match (cs/css-specificity tr)
+          ((res/Ok xs) (spec-triple-max xs 0))
+          ((res/Err _) (spec-scan tr 0 n 0 0 0))))))
 
   ;; Pre-compile every rule's selector in a stylesheet once for O(1) reuse across DOM nodes.
   (def- compile-rules-loop ((rs (list CssRule)) (acc (list CompiledRule))) -> (list CompiledRule)
@@ -384,27 +401,49 @@
   (def- extract-all-urls ((s str)) -> (list str)
     (extract-all-urls-loop s 0 (len s) 0 nil nil))
 
-  ;; Parse semicolon-separated declarations inside `{ ... }` or inline `style="..."`.
-  (def- parse-decls-loop ((items (list str)) (decls (list CssDecl)) (urls (list str)))
+  ;; Scan end of one top-level `;`-terminated declaration inside s[i, end) (respecting parens, brackets, braces,
+  ;; quotes and escapes).
+  (def- decl-seg-end ((s str) (i i64) (end i64) (depth i64)) -> i64
+    (cond
+      ((fx>= i end) end)
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((and (fx= depth 0) (fx= b 59)) i)
+           ((or (fx= b 40) (fx= b 91) (fx= b 123)) (decl-seg-end s (fx+ i 1) end (fx+ depth 1)))
+           ((or (fx= b 41) (fx= b 93) (fx= b 125)) (decl-seg-end s (fx+ i 1) end (if (fx> depth 0) (fx- depth 1) 0)))
+           (t (decl-seg-end s (atom-end s i end) end depth)))))))
+
+  ;; Parse semicolon-separated declarations directly from s[i, end) with zero intermediate substring list.
+  (def- parse-decls-slice ((s str) (i i64) (end i64) (decls (list CssDecl)) (urls (list str)))
       -> (pair (list CssDecl) (list str))
-    (if (null items)
+    (if (fx>= i end)
       (cons (reverse decls) (reverse urls))
-      (let* ((raw (trim (car items)))
-             (col (find-b raw 0 (len raw) 58)))
-        (if (<= col 0)
-          (parse-decls-loop (cdr items) decls urls)
-          (let* ((prop (fast-lo (trim (sub raw 0 col))))
-                 (v0 (trim (sub raw (+ col 1) (len raw))))
-                 (vn (len v0))
-                 (has-bang (and (fx>= vn 10) (fx>= (bytes-find-byte v0 0 33) 0)))
-                 (imp (and has-bang (equal (bytes-ascii-downcase (sub v0 (- vn 10) vn)) "!important")))
-                 (val (if imp (trim (sub v0 0 (- vn 10))) v0))
-                 (us (if (fx< (bytes-find-byte val 0 40) 0) nil (extract-all-urls val))))
-            (parse-decls-loop (cdr items) (cons (make-cssdecl prop val imp) decls) (if (null us) urls (append (reverse us) urls))))))))
+      (let* ((seg-e (decl-seg-end s i end 0))
+             (a (trim-l s i seg-e))
+             (b (trim-r s seg-e))
+             (nxt (if (fx< seg-e end) (fx+ seg-e 1) end)))
+        (if (fx>= a b)
+          (parse-decls-slice s nxt end decls urls)
+          (let ((col (find-b s a b 58)))
+            (if (fx<= col a)
+              (parse-decls-slice s nxt end decls urls)
+              (let* ((pe (trim-r s col))
+                     (prop (fast-lo (sub s a pe)))
+                     (va (trim-l s (fx+ col 1) b))
+                     (vn (fx- b va))
+                     (has-bang (and (fx>= vn 10) (fx>= (find-b s va b 33) 0)))
+                     (imp (and has-bang (equal (bytes-ascii-downcase (sub s (fx- b 10) b)) "!important")))
+                     (ve (if imp (trim-r s (fx- b 10)) b))
+                     (val (if (fx>= va ve) "" (sub s va ve)))
+                     (us (if (fx< (bytes-find-byte val 0 40) 0) nil (extract-all-urls val))))
+                (parse-decls-slice s nxt end (cons (make-cssdecl prop val imp) decls)
+                                   (if (null us) urls (append (reverse us) urls))))))))))
 
   ;; Declarations and URLs of an inline `style="..."` attribute, comments stripped first as for a stylesheet.
   (def css-parse-inline-decls ((raw str)) -> (pair (list CssDecl) (list str))
-    (parse-decls-loop (split-top (strip-css-comments raw) 59) nil nil))
+    (let ((s (strip-css-comments raw)))
+      (parse-decls-slice s 0 (len s) nil nil)))
 
   ;; Add comma-separated selector variants for one ruleset block.
   (def- add-sel-rules ((sels (list str)) (decls (list CssDecl)) (ord i64) (acc (list CssRule)))
@@ -525,8 +564,7 @@
                  (res/Err "ERR_CSS: unclosed ruleset block")
                  (let* ((rb (if (< rb0 0) n rb0))
                         (sel-raw (trim (sub s i lb)))
-                        (body (sub s (+ lb 1) rb))
-                        (dp (parse-decls-loop (split-top body 59) nil nil))
+                        (dp (parse-decls-slice s (+ lb 1) rb nil nil))
                         (ar (add-sel-rules (split-top sel-raw 44) (car dp) ord rules)))
                    (parse-sheet-loop s (+ rb 1) n vw-px dark (cdr ar) max-rules (car ar)
                                      (if (null (cdr dp)) urls (append (reverse (cdr dp)) urls)) depth forg))))))))))
@@ -649,8 +687,7 @@
       (t (find-top-comma s (fx+ i 1) n d))))
 
   ;; Resolve nested and embedded var(--name[, fallback]) with cycle/depth cap <= 8 and output cap <= 1024 B.
-  (def- resolve-var-scan ((s str) (i i64) (n i64) (vars (map str str)) (depth i64) (rem i64) (sb !strbuf))
-      -> (pair str i64)
+  (def- resolve-var-scan ((s str) (i i64) (n i64) (vars (map str str)) (depth i64) (rem i64) (sb !strbuf)) -> (pair str i64)
     (if (or (fx>= i n) (fx>= (strbuf-len sb) 1024) (fx<= rem 0))
       (cons (strbuf-to-str sb) rem)
       (let ((lp (bytes-find-byte s i 40)))
@@ -669,9 +706,13 @@
                       (comma (find-top-comma inner 0 (len inner) 0))
                       (vname (if (fx< comma 0) inner (trim (sub inner 0 comma))))
                       (fb (if (fx< comma 0) "" (trim (sub inner (fx+ comma 1) (len inner)))))
-                      (pr (if (has vars vname)
-                            (resolve-css-var-b (get vars vname) vars (fx+ depth 1) (fx- rem 1))
-                            (resolve-css-var-b fb vars (fx+ depth 1) (fx- rem 1)))))
+                      (rem1 (vs/sec-css-var-budget-step rem))
+                      (pr
+                        (cond
+                          ((fx< rem1 0) (cons "" 0))
+                          ((has vars vname)
+                           (resolve-css-var-b (get vars vname) vars (fx+ depth 1) rem1))
+                          (t (resolve-css-var-b fb vars (fx+ depth 1) rem1)))))
                  (resolve-var-scan s (fx+ rp 1) n vars depth (cdr pr) (strbuf-push-str! sb1 (car pr)))))))
           (t
            (resolve-var-scan s (fx+ lp 1) n vars depth rem (strbuf-push-slice! sb s i (fx+ lp 1))))))))
@@ -971,8 +1012,8 @@
                (b (css-len-px-simple (at ts 2) font-px rel-px)))
            (cond
              ((or (= a (css-len-none)) (= b (css-len-none))) (css-len-none))
-             ((equal op "+") (+ a b))
-             ((equal op "-") (- a b))
+             ((equal op "+") (vs/sec-css-calc-clamp (+ a b)))
+             ((equal op "-") (vs/sec-css-calc-clamp (- a b)))
              (t (css-len-none)))))
         (t (css-len-none)))))
 
@@ -1093,16 +1134,47 @@
            (v (- l (/ (* a m1) 1000))))
       (c255 (/ (* v 255) 1000))))
 
+  ;; Fast zero-alloc hex digit value (0..15), or -1.
+  (def- hex-d ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Fast zero-alloc #rgb / #rrggbb decoder, or -1 if invalid/other length.
+  (def- fast-hex-rgba ((s str) (n i64)) -> i64
+    (cond
+      ((fx= n 7)
+       (let ((d0 (hex-d (byte s 1))) (d1 (hex-d (byte s 2))) (d2 (hex-d (byte s 3)))
+             (d3 (hex-d (byte s 4))) (d4 (hex-d (byte s 5))) (d5 (hex-d (byte s 6))))
+         (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0) (fx< d4 0) (fx< d5 0))
+           -1
+           (fxor (fxshl (fxor (fxshl d0 4) d1) 24)
+                 (fxor (fxshl (fxor (fxshl d2 4) d3) 16)
+                       (fxor (fxshl (fxor (fxshl d4 4) d5) 8) 255))))))
+      ((fx= n 4)
+       (let ((r (hex-d (byte s 1))) (g (hex-d (byte s 2))) (b (hex-d (byte s 3))))
+         (if (or (fx< r 0) (fx< g 0) (fx< b 0))
+           -1
+           (fxor (fxshl (fx* r 17) 24)
+                 (fxor (fxshl (fx* g 17) 16)
+                       (fxor (fxshl (fx* b 17) 8) 255))))))
+      (t -1)))
+
   ;; Packed 0xRRGGBBAA of any CSS color value (named, #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(), rgba(), hsl(),
   ;; hsla()), or -1 for unknown values (currentColor, gradients, system colors).
   (def css-color-rgba ((raw str)) -> i64
-    (let* ((s (bytes-ascii-downcase (trim raw))) (n (len s)))
-      (cond
-        ((= n 0) -1)
-        ((= (byte s 0) 35)
-         (if (= n 5)
-           (match (st/parse-color-rgba (sub s 0 4))
-             ((res/Ok c) (if (hex-byte? (byte s 4)) (fxor (fxand c (fx- -1 255)) (* (hex-val s 4 5 0) 17)) -1))
+    (let* ((s0 (trim raw)) (n (len s0)))
+      (if (and (fx> n 0) (fx= (byte s0 0) 35) (or (fx= n 7) (fx= n 4)))
+        (fast-hex-rgba s0 n)
+        (let ((s (fast-lo s0)))
+          (cond
+            ((= n 0) -1)
+            ((= (byte s 0) 35)
+             (if (= n 5)
+               (match (st/parse-color-rgba (sub s 0 4))
+                 ((res/Ok c) (if (hex-byte? (byte s 4)) (fxor (fxand c (fx- -1 255)) (* (hex-val s 4 5 0) 17)) -1))
              ((res/Err _) -1))
            (match (st/parse-color-rgba s) ((res/Ok c) c) ((res/Err _) -1))))
         ((and (> n 5) (= (byte s (- n 1)) 41) (or (equal (sub s 0 4) "rgb(") (equal (sub s 0 5) "rgba(")))
@@ -1121,7 +1193,7 @@
                     (li (/ (car (num-milli (at as 2) 0 (len (at as 2)))) 100))
                     (a (if (>= (len as) 4) (alpha-chan (at as 3)) 255)))
                (+ (* (hsl-chan 0 h sa li) 16777216) (* (hsl-chan 8 h sa li) 65536) (* (hsl-chan 4 h sa li) 256) a)))))
-        (t (named-color s)))))
+        (t (named-color s)))))))
 
   ;; Index of the last top-level descendant/child/sibling combinator in a selector, or -1.
   (def- last-combinator ((s str) (i i64) (n i64) (depth i64) (best i64)) -> i64
