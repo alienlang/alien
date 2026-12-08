@@ -397,11 +397,13 @@
                         ((res/Ok _) (rotate-release s rq))
                         ((res/Err e) (rotate-lost s rq e attempt)))))))))))
 
-  ;; The rotation batch inputs of rq over the observed S1 slot and the S2 rows.
+  ;; The rotation batch inputs of rq over the observed S1 slot and the S2 rows. S2's login record is the login's
+  ;; first factor, else S1's record copied; a slotless S1 copies none (nil), so a step-up or privilege change can
+  ;; never mint a record that a later step-up pairs with (row 4: a sid without a login record gets a1 only).
   (def- rot-in ((s AuthStore) (rq RotReq) (slot1 (? mf/SlotObs)) (rows (list mf/ChalObs))) -> mf/RotIn (!io !actors)
     (let* ((ks (authstore-keys s)) (old (rotreq-old rq)) (sid1 (mvc/sessiondata-sid old)) (sid2 (mvc/sessiondata-sid (rotreq-sd2 rq)))
            (first (rotreq-first rq)) (pending (rotreq-pending rq))
-           (rec (if (null first) (if (null slot1) (ac/make-factor 'password "" nil nil) (mf/slotobs-first slot1)) first)))
+           (rec (if (null first) (if (null slot1) nil (mf/slotobs-first slot1)) first)))
       (mf/make-rotin (authstore-base s) (mig/MVC-TBL-USER-EPOCHS) sid1 (ac/auth-chal-pk ks "sess" sid1) (ac/auth-chal-owner ks "sess" sid1)
         slot1 (mvc/sessiondata-uid old) (mvc/sessiondata-abs-exp old) (st-markers s sid1 (not (null pending)))
         (if (rotreq-pin rq) (rotreq-uid rq) 0) (rotreq-epoch rq) pending (ac/auth-chal-pk ks "sess" sid2) (ac/auth-chal-owner ks "sess" sid2)

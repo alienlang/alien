@@ -580,7 +580,9 @@
           (user-cas a u (u-mod h (mf/userrow-totp h) (mf/userrow-tgen h) (mf/userrow-tlast h) (mf/userrow-ton h) (mf/userrow-fail h)
                           (mf/userrow-fgen h) (mf/userrow-fcount h) (mf/userrow-rcgen h) (mf/userrow-dirty h) t))))))
 
-  ;; Row 1 (and row 3 through signup): a verified first factor f of uid at epoch (0 = read or install it).
+  ;; Row 1 (and row 3 through signup): a verified first factor f of uid at epoch (0 = read or install it). Row 3 is for
+  ;; a newly created account, so a signup of an account that already has a second factor is refused (409): it would
+  ;; otherwise authenticate at assurance 1 without that factor.
   (def- login-first ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (f ac/Factor) (epoch0 i64) (ev ac/AuthEvent)) -> (res/Result mvc/MvcResp i64)
       (!io !actors !fs-ro !try)
     (match (if (fx> epoch0 0) (res/Ok epoch0) (as/st-epoch-ensure (st a) uid))
@@ -589,16 +591,17 @@
        (match (user-of a uid)
          ((res/Err e) (res/Err e))
          ((res/Ok u)
-          (let ((fc (mf/userrow-fcount u)))
-            (match (ac/auth-transition (pol a) (ac/StAnonymous) (match ev ((ac/EvSignup) ev) (_ (ac/EvLogin f fc))))
-              ((ac/NxAuthenticated asr enroll)
-               (let ((x (enroll-only-plan a u enroll)))
-                 (if (null x) (res/Err 503)
-                   (match (rotate a ctx uid epoch nil f (grace-specs uid epoch fc) x (as/LkNone))
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok s2) (res/Ok (rotated s2 (cat ",\"assurance\":" (str asr) (if enroll ",\"enroll_only\":true" "")))))))))
-              ((ac/NxPending first) (pending-begin a ctx uid epoch first))
-              (_ (res/Err 401)))))))))
+          (let ((fc (mf/userrow-fcount u)) (signup (match ev ((ac/EvSignup) t) (_ nil))))
+            (if (and signup (fx> fc 0)) (res/Err 409)
+              (match (ac/auth-transition (pol a) (ac/StAnonymous) (if signup ev (ac/EvLogin f fc)))
+                ((ac/NxAuthenticated asr enroll)
+                 (let ((x (enroll-only-plan a u enroll)))
+                   (if (null x) (res/Err 503)
+                     (match (rotate a ctx uid epoch nil f (grace-specs uid epoch fc) x (as/LkNone))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok s2) (res/Ok (rotated s2 (cat ",\"assurance\":" (str asr) (if enroll ",\"enroll_only\":true" "")))))))))
+                ((ac/NxPending first) (pending-begin a ctx uid epoch first))
+                (_ (res/Err 401))))))))))
 
   ;; Enter Pending: the pending row for the current sid (sealed factor record) under the sid fence.
   (def- pending-begin ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (epoch i64) (first ac/Factor)) -> (res/Result mvc/MvcResp i64)
@@ -1399,7 +1402,8 @@
       (match (stepup-done a ctx (ac/make-factor 'password "" nil nil) (mf/plan-empty) (as/LkNone)) ((res/Err e) (serr e)) ((res/Ok r) r))))
 
   ;; Row 3 for an app-managed signup (never the OIDC path): one rotation with the grace row and, under require-mfa,
-  ;; enroll-only; the context carrying the new session, which the action must return.
+  ;; enroll-only; the context carrying the new session, which the action must return. An account that already has a
+  ;; second factor is refused (a signup never logs into an existing MFA account without that factor).
   (def auth-account-created! ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx) (uid i64)) -> (res/Result mvc/MvcCtx str) (!io !actors !try !fs-ro)
     (if (or (fx<= uid 0) (fx> (uid-of ctx) 0)) (res/Err "auth: signup needs an anonymous session and a positive uid")
       (match (login-first a ctx uid (ac/make-factor 'password "" nil nil) 0 (ac/EvSignup))

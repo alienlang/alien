@@ -239,13 +239,18 @@
          ",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":" (json/quote-str (b64 c)) ",\"attestationObject\":"
          (json/quote-str (b64 att)) "}}")))
 
-;; Assertion response with counter count and an optional userHandle (and extra members).
-(def- get-response ((e Env) (a Authn) (opts str) (count i64) (uh (? str)) (extra str)) -> str
-  (let* ((c (cdj e "webauthn.get" opts)) (ad (cat (crypto/sha256 "127.0.0.1") (bs (list 5)) (u32 count)))
+;; Assertion response with counter count, authenticator flags fl (5 = UP and UV, 1 = UP only), an optional userHandle
+;; and extra members.
+(def- get-response-fl ((e Env) (a Authn) (opts str) (count i64) (fl i64) (uh (? str)) (extra str)) -> str
+  (let* ((c (cdj e "webauthn.get" opts)) (ad (cat (crypto/sha256 "127.0.0.1") (bs (list fl)) (u32 count)))
          (rs (must "sign" (x509/p256-sign (authn-priv a) (cat ad (crypto/sha256 c))))) (sig (must "der" (x509/ecdsa-sig-encode-der (car rs) (cdr rs)))))
     (cat "{\"id\":" (json/quote-str (b64 (authn-raw a))) ",\"rawId\":" (json/quote-str (b64 (authn-raw a))) extra
          ",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":" (json/quote-str (b64 c)) ",\"authenticatorData\":" (json/quote-str (b64 ad))
          ",\"signature\":" (json/quote-str (b64 sig)) (if (null uh) "" (cat ",\"userHandle\":" (json/quote-str uh))) "}}")))
+
+;; User-verified assertion response with counter count and an optional userHandle (and extra members).
+(def- get-response ((e Env) (a Authn) (opts str) (count i64) (uh (? str)) (extra str)) -> str
+  (get-response-fl e a opts count 5 uh extra))
 
 ;; The user.id (base64url user handle) of creation options.
 (def- user-handle ((opts str)) -> str
@@ -407,6 +412,36 @@
     (chk "regenerations: exactly one commits" (fx= (count-of sts 200 0) 1))
     (chk (cat "exactly 10 recovery rows: " (str (len rows))) (fx= (len rows) 10))
     t))
+
+;; Row 4 across rotations (section 5.7): a sid without a login record keeps none through a step-up or privilege
+;; rotation. A master-key rotation makes every earlier sid slotless (slot pks use only the current key), so without
+;; this a first step-up minted a password record and a second assertion of one non-UV credential reached assurance 2.
+(def- test-no-record ((e Env) (rt af/AuthRt) (handle str)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((gb (post e (browser e) "/auth/passkey/login/begin" "{}"))
+         (gf (post e (car gb) "/auth/passkey/login/finish" (get-response e (authn "k1") (bd gb) 50 handle "")))
+         (k2 (must "rotated keys" (ac/auth-keys-derive "fedcba9876543210fedcba9876543210" 2 "0123456789abcdef0123456789abcdef" 1)))
+         (e2 (make-env (env-h e) (env-acfg e) k2 (env-svc e)))
+         (sb1 (post e2 (car gf) "/auth/stepup/begin" "{}"))
+         (sf1 (post e2 (car sb1) "/auth/stepup/finish" (get-response-fl e2 (authn "k1") (bd sb1) 51 1 nil ",\"kind\":\"passkey\"")))
+         (sb2 (post e2 (car sf1) "/auth/stepup/begin" "{}"))
+         (sf2 (post e2 (car sb2) "/auth/stepup/finish" (get-response-fl e2 (authn "k1") (bd sb2) 52 1 nil ",\"kind\":\"passkey\"")))
+         (s (af/authrt-store rt)) (now (now-s e))
+         (old (mvc/make-sessiondata (b64 (sub (crypto/sha256 "no-record") 0 16)) 7 0 (fx+ now 3600) (mvc/FlashNone) nil))
+         (rot (as/st-rotate s old (ent-of "no-record") now 7 0 nil nil nil nil (mf/plan-empty) (as/LkNone)))
+         (slot (match rot ((res/Ok sd2) (must "S2 slot" (as/st-slot s (mvc/sessiondata-sid sd2)))) (_ nil))))
+    (chk (cat "discoverable login before the key rotation: " (bd gf)) (and (fx= (st gf) 200) (has-p (bd gf) "\"assurance\":2")))
+    (chk (cat "non-UV step-up of a sid without a login record yields a1: " (bd sf1)) (and (fx= (st sf1) 200) (has-p (bd sf1) "\"assurance\":1")))
+    (chk (cat "the same non-UV credential again still yields 1 (no minted record): " (bd sf2))
+      (and (fx= (st sf2) 200) (has-p (bd sf2) "\"assurance\":1") (fx= (uid-of e2 (car sf2)) 7)))
+    (chk (cat "a rotation of a slotless sid commits: " (str rot)) (ok-p rot))
+    (chk "S2 of a slotless sid has its slot but no login record" (and (not (null slot)) (null (mf/slotobs-first slot))))))
+
+;; Row 3 is for a newly created account: a signup of uid 7, which has a second factor, is refused with no rotation and
+;; no session (it used to authenticate at assurance 1, skipping the enrolled factor).
+(def- test-signup-existing ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let ((su (post e (browser e) "/signup" "{\"uid\":\"7\"}")))
+    (chk (cat "signup of an account with a second factor is refused: " (bd su))
+      (and (fx= (st su) 401) (has-p (bd su) "409") (not (has-p (bd su) "rotated")) (fx= (uid-of e (car su)) 0)))))
 
 ;; Logout racing rotations: a stale session can never rotate after its revocation (401, never a session).
 (def- test-logout-races ((e Env) (rt af/AuthRt)) -> bool (!io !actors !try !fs-ro !fs)
@@ -766,6 +801,8 @@
       (test-totp-survives e (car tt) (nth 1 (cdr tt)))
       (test-unsuspend e (nth 3 (cdr tt)) (nth 4 (cdr tt)))
       (test-regen e (nth 2 (cdr tt)))
+      (test-no-record e rt (cdr pk))
+      (test-signup-existing e)
       (test-codes-commit e)
       (test-lockout-retry e rt)
       (test-shard-retry e rt)
