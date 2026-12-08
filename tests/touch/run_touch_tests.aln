@@ -1034,6 +1034,15 @@
         (if (= compile 0) (+ (primitives-compare bin) (primitives-pic bin dir))
           (+ compile (run "Pure touch primitives" (primitives-alien))))))))
 
+;; Runs a C11 unit's self-checks (randomized windows, int64 extremes, header bit flips) under trapping UBSan +
+;; Valgrind and under ASan+UBSan, like the R79/R60 suites; [SKIP] without clang.
+(def- c11-sanitize ((dir str) (label str) (name str) (defs (list str)) (srcs (list str))) -> i64 (!io !exec !fs-ro)
+  (let ((clang-opt (find-clang)))
+    (if (null clang-opt)
+      (progn (print (cat "[SKIP] " label " UBSan/ASan/Valgrind: clang not found")) 0)
+      (+ (ubsan-valgrind clang-opt label (cat dir "/" name "-ubsan") srcs defs nil)
+         (ios-asan label (cat dir "/" name "-asan") (append defs srcs) nil)))))
+
 (def- layout-v2-alien () -> (list str)
   (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_touch_layout_v2.aln"))
 
@@ -1054,9 +1063,10 @@
                  (a (sh/exec-cmd (append (layout-v2-alien) (list "--parity")) ""))
                  (b (sh/exec-cmd (list bin "--parity") ""))
                  (par (if (and (= (at a 0) 0) (= (at b 0) 0) (equal (at a 1) (at b 1)))
-                        (progn (print "[PASS] Touch layout_v2: Pure-Alien == C11 53-vector differential parity") 0)
-                        (progn (print-err "[FAIL] Touch layout_v2 parity mismatch") 1))))
-            (+ c-ok (+ a-ok par))))))))
+                        (progn (print "[PASS] Touch layout_v2: Pure-Alien == C11 60-vector differential parity") 0)
+                        (progn (print-err "[FAIL] Touch layout_v2 parity mismatch") 1)))
+                 (san (c11-sanitize dir "Touch layout_v2 C11" "lv2" nil srcs)))
+            (+ c-ok (+ a-ok (+ par san)))))))))
 
 (def- ambp-stream-alien () -> (list str)
   (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_ambp_stream.aln"))
@@ -1088,8 +1098,10 @@
                  (b (sh/exec-cmd (list bin "--parity") ""))
                  (par (if (and (= (at a 0) 0) (= (at b 0) 0) (equal (at a 1) (at b 1)))
                         (progn (print "[PASS] Touch ambp_stream: Pure-Alien == C11 parity + zero-VM AOT-only link") 0)
-                        (progn (print-err "[FAIL] Touch ambp_stream parity mismatch") 1))))
-            (+ c-ok (+ a-ok par))))))))
+                        (progn (print-err "[FAIL] Touch ambp_stream parity mismatch") 1)))
+                 (san (c11-sanitize dir "Touch ambp_stream AOT-only C11" "ambs"
+                                    (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY") srcs)))
+            (+ c-ok (+ a-ok (+ par san)))))))))
 
 ;; Run every AlienTouch gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)

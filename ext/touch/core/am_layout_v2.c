@@ -128,14 +128,32 @@ int am_varlist_window(const AmVarList *vl, int64_t scroll_y_q4, int64_t viewport
     if (vis_end <= vis_first) vis_end = vis_first + 1U;
     if (vis_end > vl->count) vis_end = vl->count;
 
-    uint32_t first = (vis_first > ov) ? (vis_first - ov) : 0U;
-    uint32_t end = (vl->count - vis_end > ov) ? (vis_end + ov) : vl->count;
-    if (end - first > AM_MAX_LAZY_ROWS) {
-        end = first + AM_MAX_LAZY_ROWS;
+    /* Visible rows always come first: like am_lazy_compute_window (TOUCH 4.2) the
+     * overscan only spends the row budget the visible rows leave, split top
+     * first, so a clamp can never drop a visible row. A viewport whose visible
+     * rows alone exceed AM_MAX_LAZY_ROWS fails closed. */
+    uint32_t vis_count = vis_end - vis_first;
+    if (vis_count > AM_MAX_LAZY_ROWS) {
+        out->first_idx = 0U;
+        out->end_idx = 0U;
+        out->window_origin_y_q4 = 0;
+        return AM_ERR_VIEWPORT_ROWS;
     }
-    out->first_idx = first;
-    out->end_idx = end;
-    out->window_origin_y_q4 = am_varlist_prefix(vl, first);
+    uint32_t rem = AM_MAX_LAZY_ROWS - vis_count;
+    /* The top overscan rarely needs the budget (only past 2 * (128 - ov) visible rows): the common
+     * origin depends on vis_first alone, so its prefix walk can overlap the bottom-edge search. */
+    uint32_t ov_top = vis_first < ov ? vis_first : ov;
+    int64_t origin = am_varlist_prefix(vl, vis_first - ov_top);
+    if (rem / 2U < ov_top) {
+        ov_top = rem / 2U;
+        origin = am_varlist_prefix(vl, vis_first - ov_top);
+    }
+    uint32_t ov_bot = ov;
+    if (vl->count - vis_end < ov_bot) ov_bot = vl->count - vis_end;
+    if (rem - ov_top < ov_bot) ov_bot = rem - ov_top;
+    out->first_idx = vis_first - ov_top;
+    out->end_idx = vis_end + ov_bot;
+    out->window_origin_y_q4 = origin;
     return AM_OK;
 }
 
@@ -144,7 +162,11 @@ int64_t am_varlist_anchor_scroll(int64_t old_scroll_q4, int64_t anchor_old_y_q4,
                                  int64_t viewport_h_q4) {
     int64_t vp = viewport_h_q4 < 0 ? 0 : viewport_h_q4;
     int64_t max_scroll = total_h_q4 > vp ? (total_h_q4 - vp) : 0;
-    int64_t shifted = old_scroll_q4 + (anchor_new_y_q4 - anchor_old_y_q4);
+    /* Two's-complement wrapping in uint64_t: exact (and equal to the Alien mirror) on every input
+     * of magnitude <= 2^61, which covers every Alien i64 and every legal lazy coordinate (<= 2^40),
+     * and free of signed-overflow UB otherwise; the clamp keeps any result in [0, max_scroll]. */
+    int64_t shifted = (int64_t)((uint64_t)old_scroll_q4 +
+                                ((uint64_t)anchor_new_y_q4 - (uint64_t)anchor_old_y_q4));
     return am_clamp_i64(shifted, 0, max_scroll);
 }
 
@@ -152,42 +174,110 @@ int64_t am_varlist_anchor_scroll(int64_t old_scroll_q4, int64_t anchor_old_y_q4,
 /* 2. Multi-Line Flexbox Wrapping                                            */
 /* ========================================================================= */
 
-static void compute_justify(uint8_t mode, int64_t free_space, uint32_t count,
-                            int64_t base_gap, int64_t *out_lead, int64_t *out_step_gap) {
-    int64_t lead = 0;
-    int64_t gap = base_gap;
-    if (free_space > 0 && count > 0U) {
-        switch (mode) {
-            case AM_JUSTIFY_CENTER:
-                lead = free_space / 2;
-                break;
-            case AM_JUSTIFY_END:
-                lead = free_space;
-                break;
-            case AM_JUSTIFY_BETWEEN:
-                if (count > 1U) {
-                    gap = base_gap + (free_space / (int64_t)(count - 1U));
-                }
-                break;
-            case AM_JUSTIFY_AROUND: {
-                int64_t slot = free_space / (int64_t)count;
-                lead = slot / 2;
-                gap = base_gap + slot;
-                break;
-            }
-            case AM_JUSTIFY_EVENLY: {
-                int64_t slot = free_space / (int64_t)(count + 1U);
-                lead = slot;
-                gap = base_gap + slot;
-                break;
-            }
-            case AM_JUSTIFY_START:
-            default:
-                break;
-        }
+/* TOUCH 4.1 envelope: flex lengths, gaps and container sizes are q4 lengths in
+ * [0, AM_Q4_COORD_MAX] and weights lie in [0, AM_FLEX_WEIGHT_MAX], exactly what
+ * the validated view props of am_layout.c guarantee. Host values outside it are
+ * clamped rather than trusted, so am_flex_resolve never sees a negative base or a
+ * wrapped int32 weight, every sum below stays under 2^39 (no signed overflow),
+ * and lib/touch/layout_v2.aln clamps identically (R15 H-2). */
+static int64_t lv2_len(int64_t v) {
+    return am_clamp_i64(v, 0, AM_Q4_COORD_MAX);
+}
+
+static int32_t lv2_weight(uint32_t w) {
+    return w > (uint32_t)AM_FLEX_WEIGHT_MAX ? (int32_t)AM_FLEX_WEIGHT_MAX : (int32_t)w;
+}
+
+/* The one-test envelope checks below rely on AM_Q4_COORD_MAX being a low-bit mask: a length lies in
+ * [0, AM_Q4_COORD_MAX] exactly when it has no bit at or above 29, and a weight shifted up 17 bits
+ * reaches bit 29 exactly when it is AM_FLEX_WEIGHT_MAX or more. */
+_Static_assert(AM_Q4_COORD_MAX == (1 << 29) - 1, "lv2 envelope test needs AM_Q4_COORD_MAX == 2^29 - 1");
+_Static_assert(AM_FLEX_WEIGHT_MAX == 1 << (29 - 17), "lv2 envelope test needs AM_FLEX_WEIGHT_MAX == 2^12");
+
+#if defined(__GNUC__)
+#define LV2_COLD __attribute__((noinline, cold))
+#else
+#define LV2_COLD
+#endif
+
+/* Cold path of lv2_item: copies *it into *fx with every field clamped to the envelope and returns the
+ * clamped cross size. Kept out of line so the per-item loops stay small. */
+static LV2_COLD int64_t lv2_item_clamp(const AmFlexWrapItem *it, AmFlexItem *fx) {
+    fx->base = lv2_len(it->main_base);
+    fx->min = lv2_len(it->main_min);
+    fx->max = lv2_len(it->main_max);
+    fx->grow = lv2_weight(it->grow);
+    fx->shrink = lv2_weight(it->shrink);
+    return lv2_len(it->cross_size);
+}
+
+/* Copies *it into the am_flex_resolve item *fx clamped to the envelope, stores its hypothetical main
+ * size in *hyp and returns its clamped cross size. A single test admits the common item (lengths below
+ * 2^29, weights below 4096) straight from registers; any other item, an exact 4096 weight included,
+ * takes lv2_item_clamp, whose clamps are idempotent in the envelope. */
+static inline int64_t lv2_item(const AmFlexWrapItem *it, AmFlexItem *fx, int64_t *hyp) {
+    int64_t b = it->main_base, mn = it->main_min, mx = it->main_max, cs = it->cross_size;
+    uint32_t g = it->grow, sh = it->shrink;
+    if (((uint64_t)b | (uint64_t)mn | (uint64_t)mx | (uint64_t)cs | ((uint64_t)(g | sh) << 17)) >
+        (uint64_t)AM_Q4_COORD_MAX) {
+        cs = lv2_item_clamp(it, fx);
+        b = fx->base;
+        mn = fx->min;
+        mx = fx->max;
+    } else {
+        fx->base = b;
+        fx->min = mn;
+        fx->max = mx;
+        fx->grow = (int32_t)g;
+        fx->shrink = (int32_t)sh;
     }
-    *out_lead = lead;
-    *out_step_gap = gap;
+    *hyp = am_clamp_i64(b, mn, mx < mn ? mn : mx);
+    return cs;
+}
+
+/* Closed form of am_flex_positions (TOUCH 4.1 justify-content) for a line of n items and leftover
+ * left: item k starts at lead plus the earlier sizes, gaps and slot + (k' < thr) shares, which hands
+ * the integer remainder of space-between/around/evenly out one unit per gap, so a space-between line
+ * ends flush. Space-around folds its two half slots into thr (Lean flex_justify_closed_form); the C11
+ * test checks every mode against am_flex_positions itself. */
+static void lv2_justify(uint8_t mode, int64_t left, uint32_t n,
+                        int64_t *lead, int64_t *slot, int64_t *thr) {
+    *lead = 0;
+    *slot = 0;
+    *thr = 0;
+    if (left < 0) left = 0;
+    switch (mode) {
+        case AM_JUSTIFY_CENTER:
+            *lead = left / 2;
+            break;
+        case AM_JUSTIFY_END:
+            *lead = left;
+            break;
+        case AM_JUSTIFY_BETWEEN:
+            if (n >= 2U && left > 0) {
+                *slot = left / (int64_t)(n - 1U);
+                *thr = left % (int64_t)(n - 1U);
+            }
+            break;
+        case AM_JUSTIFY_AROUND:
+            if (left > 0) {
+                int64_t s = left / (int64_t)n, r = left % (int64_t)n;
+                *slot = s;
+                *lead = (s + (r > 0 ? 1 : 0)) / 2;
+                *thr = (s % 2 == 0) ? r : r - 1;
+            }
+            break;
+        case AM_JUSTIFY_EVENLY:
+            if (left > 0) {
+                int64_t s = left / (int64_t)(n + 1U), r = left % (int64_t)(n + 1U);
+                *slot = s;
+                *lead = s + (r > 0 ? 1 : 0);
+                *thr = r - 1;
+            }
+            break;
+        default:
+            break;
+    }
 }
 
 int am_flex_wrap_layout(const AmFlexWrapCfg *cfg,
@@ -204,13 +294,20 @@ int am_flex_wrap_layout(const AmFlexWrapCfg *cfg,
     out_res->line_count = 0U;
     if (n == 0U) return AM_OK;
 
-    int64_t main_gap = cfg->main_gap < 0 ? 0 : cfg->main_gap;
-    int64_t cross_gap = cfg->cross_gap < 0 ? 0 : cfg->cross_gap;
+    int64_t main_gap = cfg->main_gap;
+    int64_t cross_gap = cfg->cross_gap;
     int64_t c_main = cfg->is_column ? cfg->container_h : cfg->container_w;
     int64_t c_cross = cfg->is_column ? cfg->container_w : cfg->container_h;
-    if (c_main < 0) c_main = 0;
-    if (c_cross < 0) c_cross = 0;
+    if ((((uint64_t)main_gap | (uint64_t)cross_gap | (uint64_t)c_main | (uint64_t)c_cross) >> 29) != 0U) {
+        main_gap = lv2_len(main_gap);
+        cross_gap = lv2_len(cross_gap);
+        c_main = lv2_len(c_main);
+        c_cross = lv2_len(c_cross);
+    }
 
+    /* Clamped items (lv2_item); each line hands its contiguous slice straight to am_flex_resolve. */
+    AmFlexItem fx[AM_FLEX_WRAP_MAX_ITEMS];
+    int64_t    fx_cross[AM_FLEX_WRAP_MAX_ITEMS];
     uint32_t line_start[AM_FLEX_WRAP_MAX_ITEMS];
     uint32_t line_len[AM_FLEX_WRAP_MAX_ITEMS];
     int64_t  line_cross[AM_FLEX_WRAP_MAX_ITEMS];
@@ -222,43 +319,38 @@ int am_flex_wrap_layout(const AmFlexWrapCfg *cfg,
         line_len[0] = n;
         int64_t mx_c = 0;
         for (uint32_t i = 0; i < n; ++i) {
-            int64_t cs = items[i].cross_size < 0 ? 0 : items[i].cross_size;
+            int64_t hyp;
+            int64_t cs = lv2_item(&items[i], &fx[i], &hyp);
+            fx_cross[i] = cs;
             if (cs > mx_c) mx_c = cs;
         }
         line_cross[0] = mx_c;
         n_lines = 1U;
     } else {
         uint32_t cur_start = 0U;
-        uint32_t cur_len = 0U;
         int64_t  cur_main = 0;
         int64_t  cur_cross = 0;
         for (uint32_t i = 0; i < n; ++i) {
-            int64_t mx = items[i].main_max < items[i].main_min ? items[i].main_min : items[i].main_max;
-            int64_t hyp = am_clamp_i64(items[i].main_base, items[i].main_min, mx);
-            if (hyp < 0) hyp = 0;
-            int64_t cs = items[i].cross_size < 0 ? 0 : items[i].cross_size;
-            int64_t add = (cur_len > 0U) ? (main_gap + hyp) : hyp;
-            if (cur_len > 0U && cur_main + add > c_main) {
+            int64_t hyp;
+            int64_t cs = lv2_item(&items[i], &fx[i], &hyp);
+            fx_cross[i] = cs;
+            if (i > cur_start && cur_main + main_gap + hyp > c_main) {
                 line_start[n_lines] = cur_start;
-                line_len[n_lines] = cur_len;
+                line_len[n_lines] = i - cur_start;
                 line_cross[n_lines] = cur_cross;
                 n_lines += 1U;
                 cur_start = i;
-                cur_len = 1U;
                 cur_main = hyp;
                 cur_cross = cs;
             } else {
-                cur_len += 1U;
-                cur_main += add;
+                cur_main += (i > cur_start) ? main_gap + hyp : hyp;
                 if (cs > cur_cross) cur_cross = cs;
             }
         }
-        if (cur_len > 0U) {
-            line_start[n_lines] = cur_start;
-            line_len[n_lines] = cur_len;
-            line_cross[n_lines] = cur_cross;
-            n_lines += 1U;
-        }
+        line_start[n_lines] = cur_start;
+        line_len[n_lines] = n - cur_start;
+        line_cross[n_lines] = cur_cross;
+        n_lines += 1U;
     }
 
     /* Step 2: Cross-axis line positioning & align-content */
@@ -311,8 +403,7 @@ int am_flex_wrap_layout(const AmFlexWrapCfg *cfg,
         cursor_cross += line_cross[l] + ((ord + 1U < n_lines) ? eff_cross_gap : 0);
     }
 
-    /* Step 3: Per-line am_flex_resolve + justify-content */
-    AmFlexItem fx_items[AM_FLEX_WRAP_MAX_ITEMS];
+    /* Step 3: Per-line am_flex_resolve + exact justify-content */
     int64_t    fx_sizes[AM_FLEX_WRAP_MAX_ITEMS];
     uint8_t    fx_flags[AM_FLEX_WRAP_MAX_ITEMS];
     uint32_t   fx_unfrozen[AM_FLEX_WRAP_MAX_ITEMS];
@@ -321,15 +412,8 @@ int am_flex_wrap_layout(const AmFlexWrapCfg *cfg,
     for (uint32_t l = 0; l < n_lines; ++l) {
         uint32_t st = line_start[l];
         uint32_t ln = line_len[l];
-        for (uint32_t k = 0; k < ln; ++k) {
-            fx_items[k].base = items[st + k].main_base;
-            fx_items[k].min = items[st + k].main_min;
-            fx_items[k].max = items[st + k].main_max;
-            fx_items[k].grow = items[st + k].grow;
-            fx_items[k].shrink = items[st + k].shrink;
-        }
         int64_t line_gaps = (ln > 1U) ? (int64_t)(ln - 1U) * main_gap : 0;
-        int rc = am_flex_resolve(fx_items, ln, c_main, line_gaps, fx_sizes, fx_flags, fx_unfrozen, work);
+        int rc = am_flex_resolve(&fx[st], ln, c_main, line_gaps, fx_sizes, fx_flags, fx_unfrozen, work);
         if (rc != AM_OK) return rc;
 
         int64_t sum_main = 0;
@@ -337,31 +421,35 @@ int am_flex_wrap_layout(const AmFlexWrapCfg *cfg,
         int64_t used_main = sum_main + line_gaps;
         if (used_main > max_used_main) max_used_main = used_main;
 
-        int64_t lead = 0, step_gap = main_gap;
-        compute_justify(cfg->justify_content, c_main - used_main, ln, main_gap, &lead, &step_gap);
+        int64_t m_pos = 0, slot = 0, thr = 0;
+        lv2_justify(cfg->justify_content, c_main - used_main, ln, &m_pos, &slot, &thr);
+        /* Item k advances by its size plus step_lo, plus 1 while k < thr (a branch-free compare). */
+        int64_t step_lo = main_gap + slot;
 
-        int64_t m_pos = lead;
         int64_t c_pos = line_cross_pos[l];
         int64_t c_sz = line_cross[l];
-        for (uint32_t k = 0; k < ln; ++k) {
-            uint32_t idx = st + k;
-            int64_t item_c = items[idx].cross_size > 0 ? items[idx].cross_size : c_sz;
-            if (cfg->align_content == AM_ALIGN_CONTENT_STRETCH && items[idx].cross_size <= 0) {
-                item_c = c_sz;
+        AmFlexWrapRect *r = &out_rects[st];
+        const int64_t *cr = &fx_cross[st];
+        /* Separate column and row loops keep the orientation test out of the item loop. Items with
+         * no cross size of their own take the line's cross size. */
+        if (cfg->is_column) {
+            for (uint32_t k = 0; k < ln; ++k) {
+                r[k].x = c_pos;
+                r[k].y = m_pos;
+                r[k].w = cr[k] > 0 ? cr[k] : c_sz;
+                r[k].h = fx_sizes[k];
+                r[k].line_idx = l;
+                m_pos += fx_sizes[k] + step_lo + ((int64_t)k < thr);
             }
-            if (cfg->is_column) {
-                out_rects[idx].x = c_pos;
-                out_rects[idx].y = m_pos;
-                out_rects[idx].w = item_c;
-                out_rects[idx].h = fx_sizes[k];
-            } else {
-                out_rects[idx].x = m_pos;
-                out_rects[idx].y = c_pos;
-                out_rects[idx].w = fx_sizes[k];
-                out_rects[idx].h = item_c;
+        } else {
+            for (uint32_t k = 0; k < ln; ++k) {
+                r[k].x = m_pos;
+                r[k].y = c_pos;
+                r[k].w = fx_sizes[k];
+                r[k].h = cr[k] > 0 ? cr[k] : c_sz;
+                r[k].line_idx = l;
+                m_pos += fx_sizes[k] + step_lo + ((int64_t)k < thr);
             }
-            out_rects[idx].line_idx = l;
-            m_pos += fx_sizes[k] + ((k + 1U < ln) ? step_gap : 0);
         }
     }
 
@@ -393,7 +481,9 @@ void am_insets_logical_to_physical(uint8_t dir,
 }
 
 int64_t am_layout_mirror_rtl_x(int64_t container_w, int64_t x, int64_t w) {
-    return container_w - x - w;
+    /* Two's-complement wrapping in uint64_t: exact whenever container_w - x - w is representable
+     * (every Alien i64 input), and free of signed-overflow UB otherwise at no cost on the per-rect path. */
+    return (int64_t)((uint64_t)container_w - (uint64_t)x - (uint64_t)w);
 }
 
 void am_layout_mirror_rtl(int64_t container_w, AmLayoutRect *rects, uint32_t n) {
