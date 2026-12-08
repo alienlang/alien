@@ -812,7 +812,8 @@
             (t (xa-air-m4b-gen-fpx-read-count (cdr ir) label
                  (if (and (equal op 16) (equal (nth 2 i) label)) (fx+ n 1) n)))))))
 
-;; Exercise the canonical rewrite on a shared cast, and require the FP16 cold path to be present in unpeepholed MIR.
+;; Exercise the canonical rewrite on a shared cast, and require the FP16 cold path to be present in unpeepholed MIR,
+;; with an F16C flag read at each dispatch's own guard (no call between read and test; layout may duplicate one).
 (def- xa-air-m4b-gen-check-fpx ()
   (let* ((src (cat "(air-module flags (attrs privileged) (func flag_fixture () -> (i64) (attrs (effects read))"
                    " (block entry () (= (a i64) (l.sym.addr (sym rt_has_avx2_fma))) (= (p ptr) (l.i64.to.ptr a))"
@@ -826,7 +827,7 @@
               (xa-air-ra-target-x64) nil nil nil 'local nil))
          (ir (if (xa-air-err-p r) (error (cdr r)) (car (cdr r)))))
     (if (and (fx= (xa-air-m4b-gen-fpx-read-count ir "rt_has_avx2_fma" 0) 2)
-             (fx= (xa-air-m4b-gen-fpx-read-count ir "rt_has_f16c" 0) 1)
+             (fx>= (xa-air-m4b-gen-fpx-read-count ir "rt_has_f16c" 0) 2)
              (xa-be-x64-ir-has-op-p ir 225) (xa-be-x64-ir-has-op-p ir 226)
              (member '(9 "rt_f16_to_f32") ir) (member '(9 "rt_f32_to_f16") ir)) t
       (error "x64 FP16 legalization did not emit the feature load, hot ops and real cold calls"))))

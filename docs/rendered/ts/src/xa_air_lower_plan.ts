@@ -1501,7 +1501,7 @@ function xaAirLFinishArgsCallFn(data: unknown, vnames: unknown, kstk: unknown, s
   const calleeRty = ((rcc === null) ? "val" : tail(rcc));
   const rtyOk = al_equal(calleeRty, xaAirLRccCurRty(st0));
   const tg = xaAirLTailRetguardKind(st0);
-  const bm = xaBorUtblBmask(fname, xaAirLNthOrNil(xaAirLStFbip(st0), 5n));
+  const bm = xaBorUtblBmask(xaAirLDualRoot(fname, xaAirLStFnsigs(st0)), xaAirLNthOrNil(xaAirLStFbip(st0), 5n));
   const battrs = ((bm > 0n) ? [["bmask", bm]] : null);
   if ((xaListLen(vnames) > 1030n)) {
     return xaAirLCont([sym("err"), "Too many call arguments (max 1030)"], kstk, st0);

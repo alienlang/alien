@@ -5677,7 +5677,8 @@ def xa_air_rt_w1n_fmx_ret(ty, from_bits, a, b, c, frac, neg, mode):
     bits = [sym("call"), "rt_fmx_soft_core", a, b, c, frac, neg, mode]
     return [sym("ret"), [from_bits, ([sym("trunc"), sym("i32"), bits] if al_eq(ty, sym("f32")) else bits)]]
 
-# Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place.
+# Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place and returning
+# `buf`, which the x86-64 caller reloads the result through (it keeps no frame address live across the call).
 # local
 def xa_air_rt_w1n_fmx_vector(name, helper, ty, lanes, width):
     return [
@@ -5685,7 +5686,7 @@ def xa_air_rt_w1n_fmx_vector(name, helper, ty, lanes, width):
         name,
         [[sym("buf"), sym("i64")]],
         sym("->"),
-        None,
+        [sym("i64")],
         [sym("attrs"), sym("noguard")],
         [
             sym("let"),
@@ -5713,7 +5714,7 @@ def xa_air_rt_w1n_fmx_vector(name, helper, ty, lanes, width):
                 ]
             ]
         ],
-        [sym("ret")]
+        [sym("ret"), sym("buf")]
     ]
 
 # Collect the scalar and vector ABI adapters and the shared integer FMA routines.
@@ -5882,7 +5883,7 @@ def xa_air_rt_w1n_f16_routines():
             "rt_f16_widen_v",
             [[sym("buf"), sym("i64")], [sym("half"), sym("i64")]],
             sym("->"),
-            None,
+            [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
@@ -5913,14 +5914,14 @@ def xa_air_rt_w1n_f16_routines():
                     ]
                 ]
             ],
-            [sym("ret")]
+            [sym("ret"), sym("buf")]
         ],
         [
             sym("routine"),
             "rt_f16_narrow_v",
             [[sym("buf"), sym("i64")]],
             sym("->"),
-            None,
+            [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
@@ -5953,7 +5954,7 @@ def xa_air_rt_w1n_f16_routines():
                     ]
                 ]
             ],
-            [sym("ret")]
+            [sym("ret"), sym("buf")]
         ]
     ]
 
