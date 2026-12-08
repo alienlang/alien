@@ -271,6 +271,7 @@ def xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
             bre = xa_air_l_fresh_blk("els_", tail(brt))
             els_b = head(bre)
             st1 = xa_air_opt_kb_sp_guard(tst, env, thn_b, tail(bre))
+            vg = xa_vlin_sv_if_guard(tst, env, fn_sigs, st1)
             return xa_air_l_eval_cond(
                 tst,
                 env,
@@ -278,7 +279,7 @@ def xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
                 els_b,
                 True,
                 True,
-                cons([sym("if-after-test"), thn_b, els_b, thn, els, env, in_tail, want_mv], kstk),
+                cons([sym("if-after-test"), thn_b, els_b, thn, els, env, in_tail, want_mv, vg], kstk),
                 st1
             )
     elif al_equal(hn, "cond"):
@@ -866,10 +867,11 @@ def xa_air_l_uniq_call_base(hn, st):
 # inside the closure body also updates in place (the closure's own ownership maps start empty).
 def xa_air_l_st_inherit_uret(st, st_lam):
     ut = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 5)
-    if (ut is None):
+    km = (xa_sb_put(" ?notc", True, {}) if al_truthy(xa_vlin_sv_notc_p(st)) else None)
+    if ((ut is None) and (km is None)):
         return st_lam
     else:
-        return xa_air_l_st_set_fbip(st_lam, [None, None, None, None, None, ut])
+        return xa_air_l_st_set_fbip(st_lam, [None, None, km, None, None, ut])
 
 # In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil. A uniquely owned builder's
 # `strbuf-to-str` gets the consuming `rt_fbip_strbuf_to_str`, which xa-air-sbf-fn keeps only where the builder is
@@ -1961,11 +1963,13 @@ def xa_air_l_cont_if_after_test(vres, fr, rem, st):
         fenv = nth(5, vres)
         if (al_truthy(ht) and al_truthy(hf)):
             st1 = xa_air_l_open_blk_mut(thn_b, None, None, st)
-            ar = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1)
+            ar0 = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1)
+            ar = xa_vlin_sv_apply_if_guard(xa_air_l_nth_or_nil(fr, 8), head(ar0), tail(ar0))
             return xa_air_l_eval(thn, head(ar), in_tail, want_mv, cons([sym("if-after-then"), els_b, els, fenv, rinfo, in_tail, want_mv], rem), tail(ar))
         elif al_truthy(ht):
             st1 = xa_air_l_open_blk_mut(thn_b, None, None, st)
-            ar = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1)
+            ar0 = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1)
+            ar = xa_vlin_sv_apply_if_guard(xa_air_l_nth_or_nil(fr, 8), head(ar0), tail(ar0))
             return xa_air_l_eval(thn, head(ar), in_tail, want_mv, rem, tail(ar))
         elif al_truthy(hf):
             st1 = xa_air_l_open_blk_mut(els_b, None, None, st)
@@ -3161,10 +3165,14 @@ def xa_air_l_s1_specs(names, ptys, facts, acc):
 def xa_air_l_s1_km_copy(v, nv, st):
     km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2)
     hit = (None if (km is None) else xa_sb_get_val(v, km))
-    return xa_air_l_sacc_copy(
+    return xa_vlin_sv_copy_vs(
         v,
         nv,
-        (st if (hit is None) else xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(nv, hit, km)))
+        xa_air_l_sacc_copy(
+            v,
+            nv,
+            (st if (hit is None) else xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(nv, hit, km)))
+        )
     )
 
 # Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:

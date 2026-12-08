@@ -2335,7 +2335,10 @@ def xa_air_l_cw_run(ks, vs, ctx):
             return xa_air_l_cw_run(xa_air_l_cw_push_seq(nth(2, fr), head(br), rem), tail(vs), tail(br))
         elif al_eq(tag, sym("thread")):
             return xa_air_l_cw_thread(nth(1, fr), nth(2, fr), rem, vs, ctx)
-        elif (al_eq(tag, sym("rput")) or al_eq(tag, sym("rget")) or al_eq(tag, sym("rlit"))):
+        elif (al_eq(tag, sym("rput")) or
+            al_eq(tag, sym("rget")) or
+            al_eq(tag, sym("rlit")) or
+            al_eq(tag, sym("vop"))):
             r = xa_rec_cw_step(fr, vs, ctx)
             return xa_air_l_cw_run(rem, head(r), tail(r))
         else:
@@ -2789,7 +2792,7 @@ def xa_air_l_cw_dropped_kst(rnames, cg, proofs, acc):
             if (numberp(pl) and al_eq(head(g), sym("s")) and al_eq(nth(1, g), sym("struct")))
             else None
         )
-        nacc = (cons([pn, 104, pl], xa_append_fast(sacc, acc)) if numberp(pl) else (cons([pn, sym("opt"), oknd], acc) if (not (oknd is None)) else acc))
+        nacc = (cons([pn, sym("vs"), cons(104, pl)], cons([pn, 104, pl], xa_append_fast(sacc, acc))) if numberp(pl) else (cons([pn, sym("opt"), oknd], acc) if (not (oknd is None)) else xa_vlin_sv_cw_dropped_vs(pn, g, ok, acc)))
         return xa_air_l_cw_dropped_kst(tail(rnames), tail(cg), (tail(proofs) if pairp(proofs) else None), nacc)
 
 # Rebuild a body from struct guard info `(body3r use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
@@ -3694,7 +3697,7 @@ def xa_air_l_cw_apply(sd, cmod, tfn):
     fn_sigs = nth(0, sd)
     defs = nth(1, sd)
     if ((not (xa_cmod_trace_fn(cmod) is None)) or al_truthy(xa_cmod_no_typecheck_p(cmod))):
-        return [fn_sigs, xa_air_l_cw_strip_defs(defs, None)]
+        return [fn_sigs, xa_vlin_sv_strip_defs(defs, cmod)]
     else:
         locals = xa_cmod_xcmlocals(cmod)
         exports = xa_air_l_cw_export_set(xa_cmod_xcmexports(cmod), {})
@@ -3706,7 +3709,7 @@ def xa_air_l_cw_apply(sd, cmod, tfn):
         )
         cands = xa_air_l_dual_merge(map_keys(dset), dset, cands0)
         if (al_num_eq(al_len(cands), 0) and (not al_truthy(xa_air_l_cw_any_retguard_p(defs, tfn)))):
-            return [fn_sigs, xa_air_l_cw_strip_defs(defs, None)]
+            return [fn_sigs, xa_vlin_sv_strip_defs(defs, cmod)]
         else:
             sqs = xa_air_l_cw_setq_sets(defs, None)
             sr = xa_cwh_solve(defs, sqs, cands, fn_sigs, xa_cwh_elig(defs, locals, exports, tfn, {}))
