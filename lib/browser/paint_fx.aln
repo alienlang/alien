@@ -238,12 +238,12 @@
                        (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64) (rgba i64)) -> !u8-vec
     (fill-rect-buf-span! buf w h clip "" rx0 ry0 rx1 ry1 rgba))
 
-  ;; Fast 1px opaque vertical line: single `u8-vec-copy-str-2d` call for tall borders (`rem >= 8`), inline loop for short edges.
+  ;; Fast 1px opaque vertical line: single `u8-vec-copy-str-2d` call for tall non-negative-stride borders (`rem >= 8`).
   (def fill-vline-opaque! ((buf !u8-vec) (off i64) (stride i64) (rem i64)
                            (rr i64) (gg i64) (bb i64)) -> !u8-vec
     (cond
       ((fx<= rem 0) buf)
-      ((fx>= rem 8) (u8-vec-copy-str-2d buf off stride rem (make-rgba-span 1 rr gg bb 255)))
+      ((and (fx>= rem 8) (fx>= stride 0)) (u8-vec-copy-str-2d buf off stride rem (make-rgba-span 1 rr gg bb 255)))
       (t
        (let* (((b1 !u8-vec) (u8-vec-set buf off rr))
               ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) gg))
