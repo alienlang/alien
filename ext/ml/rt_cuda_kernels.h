@@ -1092,12 +1092,12 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         k->cu_fn = fn;
         k->ptx_nparams = ptx_nparams;
         k->cpu_nargs = -1;
-        k->static_smem_bytes = 0u;
+        k->static_smem_bytes = smem_bytes;
         k->configured_max_dyn_smem = 0u;
         if (st->cu.cuFuncGetAttribute) {
             int st_smem = 0;
             if (st->cu.cuFuncGetAttribute(&st_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn) == CUDA_SUCCESS &&
-                st_smem > 0) {
+                st_smem >= 0) {
                 k->static_smem_bytes = (uint32_t)st_smem;
             }
         }
@@ -1357,10 +1357,11 @@ static bool rt_parse_smem_opt(const char *tok, uint32_t *out_smem) {
     return true;
 }
 
-/* Validates dynamic shared memory against device opt-in limits and configures cuFuncSetAttribute
- * before CUDA Graph capture when total smem exceeds the 48 KiB default limit. */
-static bool rt_cuda_kernel_prepare_smem(RtState *st, RtKernel *k, uint32_t smem_bytes,
-                                        char *errcode, char *errbuf, size_t errsz) {
+/* Pure validation of dynamic shared memory against device opt-in limits and capture state
+ * without mutating driver attributes (so failed PLAN_CREATE calls leave zero side effects). */
+static bool rt_cuda_kernel_validate_smem(const RtState *st, const RtKernel *k, uint32_t smem_bytes,
+                                         bool *out_needs_optin, char *errcode, char *errbuf, size_t errsz) {
+    if (out_needs_optin) *out_needs_optin = false;
     if (smem_bytes == 0u) return true;
     if (!k || !k->is_ptx) {
         if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
@@ -1400,6 +1401,20 @@ static bool rt_cuda_kernel_prepare_smem(RtState *st, RtKernel *k, uint32_t smem_
             }
             return false;
         }
+        if (out_needs_optin) *out_needs_optin = true;
+    }
+    return true;
+}
+
+/* Validates dynamic shared memory against device opt-in limits and configures cuFuncSetAttribute
+ * before CUDA Graph capture when total smem exceeds the 48 KiB default limit. */
+static bool rt_cuda_kernel_prepare_smem(RtState *st, RtKernel *k, uint32_t smem_bytes,
+                                        char *errcode, char *errbuf, size_t errsz) {
+    bool needs_optin = false;
+    if (!rt_cuda_kernel_validate_smem(st, k, smem_bytes, &needs_optin, errcode, errbuf, errsz)) {
+        return false;
+    }
+    if (needs_optin) {
         CUresult r = st->cu.cuFuncSetAttribute(k->cu_fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                                (int)smem_bytes);
         if (r != CUDA_SUCCESS) {

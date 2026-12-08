@@ -1599,11 +1599,11 @@ private fun xaAcrLibFreeRoutines(): Any? {
                 listOf(listOf("b", "i64", 0L)),
                 listOf(
                     "while",
-                    listOf("<", "b", 4L),
+                    listOf("<", "b", 6L),
                     listOf(
                         "let*",
                         listOf(
-                            listOf("mslot", "i64", listOf("+", "tc", listOf("+", 127536L, listOf("shl", "b", 4L)))),
+                            listOf("mslot", "i64", listOf("+", "tc", listOf("+", 127792L, listOf("shl", "b", 4L)))),
                             listOf("hd", "i64", listOf("load", "i64", listOf("i64->ptr", "mslot"), 0L)),
                             listOf("sz", "i64", listOf("shl", 65536L, "b"))
                         ),
@@ -1833,6 +1833,7 @@ private fun xaAcrLibGateRoutines(): Any? {
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_cur")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_batches")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tc_attached")), 0L, 0L),
+            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nur_grown")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cblk_ptr")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cblk_end")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_stpl_ptr")), 0L, 0L),

@@ -1355,11 +1355,11 @@ private func xaAcrLibFreeRoutines() -> Any? {
                 [["b", "i64", 0]],
                 [
                     "while",
-                    ["<", "b", 4],
+                    ["<", "b", 6],
                     [
                         "let*",
                         [
-                            ["mslot", "i64", ["+", "tc", ["+", 127536, ["shl", "b", 4]]]],
+                            ["mslot", "i64", ["+", "tc", ["+", 127792, ["shl", "b", 4]]]],
                             ["hd", "i64", ["load", "i64", ["i64->ptr", "mslot"], 0]],
                             ["sz", "i64", ["shl", 65536, "b"]]
                         ],
@@ -1526,6 +1526,7 @@ private func xaAcrLibGateRoutines() -> Any? {
             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_cur"]], 0, 0],
             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_batches"]], 0, 0],
             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tc_attached"]], 0, 0],
+            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_nur_grown"]], 0, 0],
             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cblk_ptr"]], 0, 0],
             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cblk_end"]], 0, 0],
             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_stpl_ptr"]], 0, 0],

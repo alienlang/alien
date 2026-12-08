@@ -355,13 +355,18 @@
                  (append (list (cons "ALIEN_ACR_IO_URING" "0") (cons "ALIEN_ACR_TC_CACHE" "0")) base-env))
                 ((equal tier "O2 old-pool=0")
                  (cons (cons "ALIEN_ACR_OLD_POOL_CAP" "0") base-env))
+                ((equal tier "O2 old-pool=3M")
+                 (cons (cons "ALIEN_ACR_OLD_POOL_CAP" "3145728") base-env))
+                ((equal tier "O2 tc-cache=0")
+                 (cons (cons "ALIEN_ACR_TC_CACHE" "0") base-env))
                 (t base-env)))
          (flock-mode (and (equal name "t_w12a_dio_flock_mir") (equal tier "O2")
                        (if (fx= workers 4) "cpu" "fair")))
          (args (cond
                  (flock-mode (list "--" flock-mode))
                  ((not (equal rss-mode "")) (list "--" rss-mode))
-                 ((or budget1-p t56-p t61-p r47-p t60-ring t66-tier w11c-p
+                 ((equal tier "O2 old-pool=3M") (list "--" "--idle-trim-cap3m"))
+                 ((or budget1-p t56-p t61-p r47-p t60-ring t66-tier w11c-p (equal tier "O2 GC64K")
                       (and (equal name "t_w13d_linux_scale") (equal tier "O2"))) (list "--gc-size" "65536"))
                  (t nil)))
          (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1" "")
@@ -514,7 +519,13 @@
                 (car (run-acr-matrix-cell (car empty) name "O2 malformed nursery cap" bin-o2 4 nil verbose (cdr empty)))))
              ((equal name "t65_acr_oldgen_pool_inline_poll")
               (let ((p4 (run-acr-matrix-cell (car r) name "O2 old-pool=0" bin-o2 4 nil verbose (cdr r))))
-                (car p4)))
+                (car (run-acr-matrix-cell (car p4) name "O2 old-pool=3M" bin-o2 1 nil verbose (cdr p4)))))
+             ;; t68: every recv park detaching its TC (grown nurseries must stay warm), GC64K parity, 8 workers.
+             ((equal name "t68_acr_keepalive_nursery_pid_alive")
+              (let* ((c1 (run-acr-matrix-cell (car r) name "O2 tc-cache=0" bin-o2 1 nil verbose (cdr r)))
+                     (c4 (run-acr-matrix-cell (car c1) name "O2 tc-cache=0" bin-o2 4 nil verbose (cdr c1)))
+                     (g4 (run-acr-matrix-cell (car c4) name "O2 GC64K" bin-o2 4 nil verbose (cdr c4))))
+                (car (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4)))))
              (t (car r))))
          (record-fail t1 (cat "compile " name " [" tier2 "]")
            (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
@@ -933,6 +944,7 @@
                                  "t65_acr_oldgen_pool_inline_poll"
                                  "t66_acr_uring_p2"
                                  "t67_acr_msg_mag_uring_send"
+                                 "t68_acr_keepalive_nursery_pid_alive"
                                  "t_w11c_uring_p3_udp_sendzc"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"
