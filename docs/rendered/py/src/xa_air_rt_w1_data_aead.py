@@ -3027,7 +3027,11 @@ def xa_air_rt_w1d_keccak_builtins():
                     [
                         sym("if"),
                         [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
-                        [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), 4, [sym("shr"), sym("n"), 5]]]
+                        [
+                            sym("call-void"),
+                            "rt_w1d_sb_charge",
+                            [sym("*"), 4, [sym("+"), [sym("udiv"), sym("n"), sym("r")], 2]]
+                        ]
                     ],
                     [
                         sym("let*"),
@@ -3113,7 +3117,11 @@ def xa_air_rt_w1d_keccak_builtins():
                         [
                             sym("call-void"),
                             "rt_w1d_sb_charge",
-                            [sym("+"), 4, [sym("shr"), [sym("+"), sym("n"), sym("o")], 5]]
+                            [
+                                sym("*"),
+                                4,
+                                [sym("+"), [sym("+"), [sym("udiv"), sym("n"), sym("r")], 2], [sym("udiv"), sym("o"), sym("r")]]
+                            ]
                         ]
                     ],
                     [
@@ -3718,7 +3726,15 @@ def xa_air_rt_w1d_keccak4_builtins():
                         [
                             sym("call-void"),
                             "rt_w1d_sb_charge",
-                            [sym("+"), 16, [sym("shr"), [sym("+"), sym("n4"), [sym("shl"), sym("o"), 2]], 5]]
+                            [
+                                sym("*"),
+                                16,
+                                [
+                                    sym("+"),
+                                    [sym("+"), [sym("udiv"), [sym("shr"), sym("n4"), 2], sym("r")], 2],
+                                    [sym("udiv"), sym("o"), sym("r")]
+                                ]
+                            ]
                         ]
                     ],
                     [

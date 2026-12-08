@@ -149,6 +149,8 @@ function xclJoin(a, b) {
     return xclSpv(xclMin(xclSplo(a), xclSplo(b)), xclMax(xclSphi(a), xclSphi(b)));
   } else if ((al_truthy(xclStkP(a)) || al_truthy(xclStkP(b)))) {
     return 4n;
+  } else if (((a === 0n) || (b === 0n) || (a === 3n) || (b === 3n))) {
+    return 0n;
   } else if (((xclK(a) === 1n) && (xclK(b) === 1n))) {
     if (((xclUb(a) < 0n) || (xclUb(b) < 0n))) {
       return 1n;
@@ -175,13 +177,18 @@ function xclWiden(old, new_) {
   }
 }
 
-/** Result of an arithmetic instruction over value v: stack pointers become X, contexts and bounds are dropped. */
+/**
+ * Result of an arithmetic instruction over value v: stack pointers become X, context/global provenance becomes
+ * M (0: may alias context/global -- loads as secret, forbids secret stores), and scalar bounds are dropped.
+ */
 /** @param {bigint} v @returns {bigint} */
 function xclNorm(v) {
   if ((v === 2n)) {
     return 2n;
   } else if (al_truthy(xclStkP(v))) {
     return 4n;
+  } else if (((v === 3n) || (v === 0n))) {
+    return 0n;
   } else {
     return 1n;
   }
@@ -365,7 +372,9 @@ function xclEa(st, mem) {
     }
   } else if ((bv === 4n)) {
     return [1n, 0n, 0n];
-  } else if (((bv === 3n) || (xv === 3n))) {
+  } else if (((bv === 0n) || (xv === 0n) || ((bv === 3n) && (x >= 0n)) || (xv === 3n))) {
+    return [6n, 0n, 0n];
+  } else if (((bv === 3n) && (x < 0n))) {
     return [2n, d, d];
   } else {
     return [3n, 0n, 0n];
@@ -537,6 +546,8 @@ function xclStore(st, ea, w, v, sp) {
     return cons(st, "secret stored into the public context struct");
   } else if (((v === 2n) && (k === 4n))) {
     return cons(st, "secret stored to pc-relative global memory");
+  } else if (((v === 2n) && (k === 6n))) {
+    return cons(st, "secret stored through a pointer that may alias context or global memory");
   } else if ((k === 5n)) {
     return cons(st, "secret-indexed memory access");
   } else {
@@ -642,7 +653,7 @@ function xclSaddrErr(st, ins) {
   }
 }
 
-/** Value of an add-immediate: stack offsets shift, bounds grow for non-negative immediates. */
+/** Value of an add-immediate: stack offsets shift, context/global pointers downgrade to M (0), bounds grow for imm >= 0. */
 /** @param {bigint} v @param {bigint} imm @returns {bigint} */
 function xclAddiV(v, imm) {
   if ((xclK(v) === 5n)) {
@@ -651,6 +662,8 @@ function xclAddiV(v, imm) {
     return 2n;
   } else if (al_truthy(xclStkP(v))) {
     return 4n;
+  } else if (((v === 3n) || (v === 0n))) {
+    return 0n;
   } else if (((imm >= 0n) && (xclUb(v) >= 0n))) {
     return xclPv(al_wrap((xclUb(v) + imm)));
   } else {
@@ -663,8 +676,6 @@ function xclAddiV(v, imm) {
 function xclAdd2V(a, b) {
   if (((a === 2n) || (b === 2n))) {
     return 2n;
-  } else if (((a === 3n) || (b === 3n))) {
-    return 3n;
   } else if (((xclK(a) === 5n) && (xclUb(b) >= 0n))) {
     return xclSpv(xclSplo(a), al_wrap((xclSphi(a) + xclUb(b))));
   } else if (((xclK(b) === 5n) && (xclUb(a) >= 0n))) {
@@ -676,7 +687,7 @@ function xclAdd2V(a, b) {
   }
 }
 
-/** Value of `lea` of mem (preserves context/RIP-relative global provenance 3 so secrets cannot be stored through it). */
+/** Value of `lea` of mem (materialized RIP-relative or context-derived addresses become M = 0 via xcl-norm/join). */
 /** @returns {bigint} */
 function xclLeaV(st, mem) {
   const b = al_at(mem, 0n);
@@ -686,8 +697,8 @@ function xclLeaV(st, mem) {
   const xv = ((x >= 0n) ? xclRv(st, x) : xclPv(0n));
   if (((bv === 2n) || (xv === 2n))) {
     return 2n;
-  } else if (((b === -2n) || (bv === 3n) || (xv === 3n))) {
-    return 3n;
+  } else if ((b === -2n)) {
+    return 0n;
   } else if (((xclK(bv) === 5n) && (xclUb(xv) >= 0n))) {
     return xclSpv(al_wrap((xclSplo(bv) + d)), al_wrap((al_wrap((xclSphi(bv) + d)) + al_wrap((xclUb(xv) * al_at(mem, 5n))))));
   } else {
@@ -717,7 +728,7 @@ function xclStepStack(st, ins, op, av) {
     if (((dv === 2n) || (cv === 2n))) {
       return cons(st, ["secret-indexed memory access"]);
     } else {
-      const r = xclStore(st, (al_truthy(xclStkP(dv)) ? [1n, 0n, 0n] : ((dv === 3n) ? [2n, 0n, 0n] : [3n, 0n, 0n])), 1n, xclRv(st, 0n), xclRv(st, spk));
+      const r = xclStore(st, (al_truthy(xclStkP(dv)) ? [1n, 0n, 0n] : ((dv === 0n) ? [6n, 0n, 0n] : ((dv === 3n) ? [2n, 0n, 0n] : [3n, 0n, 0n]))), 1n, xclRv(st, 0n), xclRv(st, spk));
       return cons(
         xclSet(xclSet(xclSet(head(r), 7n, xclNorm(dv)), 1n, xclPv(0n)), 81n, -1n),
         ((tail(r) === null) ? null : [tail(r)])
@@ -767,7 +778,8 @@ function xclStep(st, ins, av) {
     } else if ((op === 11n)) {
       return xclFinish(st, ins, xclAddiV(xclRv(st, head(al_at(ins, 3n))), al_at(ins, 9n)), av, e0);
     } else if ((op === 12n)) {
-      return xclFinish(st, ins, xclLeaV(st, al_at(ins, 4n)), av, e0);
+      const lv_2 = xclLeaV(st, al_at(ins, 4n));
+      return xclFinish(st, ins, ((al_at(ins, 3n) === null) ? lv_2 : xclJoin(xclJkeys(st, al_at(ins, 3n), -1n), lv_2)), av, e0);
     } else if ((op === 13n)) {
       return xclFinish(st, ins, xclNorm(gv), av, ((gv === 2n) ? cons("bit scan of a secret operand", e0) : e0));
     } else if ((op === 16n)) {
@@ -1915,10 +1927,10 @@ function xclX86Movs(code, p0, q, end, pf, rex, b) {
     } else if ((b === 141n)) {
       if ((al_at(mr, 1n) === 3n)) {
         return xclBad(n, "lea with a register operand");
+      } else if (((w === 8n) || (al_at(al_at(mr, 4n), 0n) === -2n))) {
+        return xclIns(n, 12n, [gk], ((w === 2n) ? [gk] : null), xclMemw(al_at(mr, 4n), 0n, 0n), -1n, "lea");
       } else if ((w === 2n)) {
         return xclIns(n, 0n, [gk], cons(gk, xclMregs(al_at(mr, 4n))), null, -1n, "lea");
-      } else if ((w === 8n)) {
-        return xclIns(n, 12n, [gk], null, xclMemw(al_at(mr, 4n), 0n, 0n), -1n, "lea");
       } else {
         return xclIns(n, 0n, [gk], xclMregs(al_at(mr, 4n)), null, -1n, "lea");
       }

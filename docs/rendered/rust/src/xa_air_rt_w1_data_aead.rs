@@ -3569,7 +3569,11 @@ fn xa_air_rt_w1d_keccak_builtins() -> Val {
                     vec![
                         sym("if"),
                         vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
-                        vec![sym("call-void"), "rt_w1d_sb_charge", vec![sym("+"), 4, vec![sym("shr"), sym("n"), 5]]]
+                        vec![
+                            sym("call-void"),
+                            "rt_w1d_sb_charge",
+                            vec![sym("*"), 4, vec![sym("+"), vec![sym("udiv"), sym("n"), sym("r")], 2]]
+                        ]
                     ],
                     vec![
                         sym("let*"),
@@ -3663,7 +3667,15 @@ fn xa_air_rt_w1d_keccak_builtins() -> Val {
                         vec![
                             sym("call-void"),
                             "rt_w1d_sb_charge",
-                            vec![sym("+"), 4, vec![sym("shr"), vec![sym("+"), sym("n"), sym("o")], 5]]
+                            vec![
+                                sym("*"),
+                                4,
+                                vec![
+                                    sym("+"),
+                                    vec![sym("+"), vec![sym("udiv"), sym("n"), sym("r")], 2],
+                                    vec![sym("udiv"), sym("o"), sym("r")]
+                                ]
+                            ]
                         ]
                     ],
                     vec![
@@ -4312,7 +4324,15 @@ fn xa_air_rt_w1d_keccak4_builtins() -> Val {
                         vec![
                             sym("call-void"),
                             "rt_w1d_sb_charge",
-                            vec![sym("+"), 16, vec![sym("shr"), vec![sym("+"), sym("n4"), vec![sym("shl"), sym("o"), 2]], 5]]
+                            vec![
+                                sym("*"),
+                                16,
+                                vec![
+                                    sym("+"),
+                                    vec![sym("+"), vec![sym("udiv"), vec![sym("shr"), sym("n4"), 2], sym("r")], 2],
+                                    vec![sym("udiv"), sym("o"), sym("r")]
+                                ]
+                            ]
                         ]
                     ],
                     vec![

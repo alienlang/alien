@@ -1046,14 +1046,17 @@
       (t (last-byte-index s (fx- i 1) b))))
 
   ;; Check whether an RFC 822 email matches a NameConstraints email subtree (exact mailbox or strict host/domain).
-  ;; The domain is everything after the LAST '@', so a quoted local part such as "a@b"@evil.com binds to evil.com.
+  ;; Exact mailbox constraints keep local-part case-sensitive (RFC 5280 4.2.1.10) and fold only the domain after the last '@'.
   (def- email-in-subtree? ((email str) (constraint str)) -> bool
-    (let* ((e (bytes-ascii-downcase email)) (c (bytes-ascii-downcase constraint))
-           (at-c (bytes-find-byte c 0 64)) (at-e (last-byte-index e (len e) 64)))
+    (let ((at-c (last-byte-index constraint (len constraint) 64))
+          (at-e (last-byte-index email (len email) 64)))
       (cond
         ((fx< at-e 0) nil)
-        ((fx>= at-c 0) (equal e c))
-        (t (dns-in-subtree? (sub e (fx+ at-e 1) (len e)) c nil t)))))
+        ((fx>= at-c 0)
+         (and (equal (sub email 0 at-e) (sub constraint 0 at-c))
+              (equal (bytes-ascii-downcase (sub email (fx+ at-e 1) (len email)))
+                     (bytes-ascii-downcase (sub constraint (fx+ at-c 1) (len constraint))))))
+        (t (dns-in-subtree? (sub email (fx+ at-e 1) (len email)) constraint nil t)))))
 
   ;; Test whether email matches any email constraint in cs.
   (def- any-email-sub? ((email str) (cs (list str))) -> bool
@@ -1122,7 +1125,7 @@
 
   ;; Check all URI hosts against one NameConstraints record (RFC 5280 4.2.1.10 exact-host without leading dot).
   (def- check-nc-uris ((uris (list str)) (perm (list str)) (excl (list str))) -> (r/Result bool str)
-    (if (null uris)
+    (if (or (null uris) (and (null perm) (null excl)))
       (r/Ok t)
       (let ((h (uri-host-only (car uris))))
         (cond
