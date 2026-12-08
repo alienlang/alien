@@ -3544,7 +3544,7 @@ private fun xaAirRtPalVdsoResolver(): Any? {
     )
 }
 
-// Emit stock clock dispatch and its compiler-visible builtin override. Keep all other targets on their old paths.
+// Emit stock clock dispatch and its compiler-visible builtin overrides. Keep all other targets on their old paths.
 private fun xaAirRtPalVdsoClock(): Any? {
     return listOf(
         listOf(
@@ -3576,6 +3576,95 @@ private fun xaAirRtPalVdsoClock(): Any? {
         ),
         listOf(
             "routine",
+            "rt_pal_vdso_gettime",
+            listOf(listOf("clk", "i64"), listOf("ts_i", "i64")),
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "impl",
+                listOf("static", listOf("tailcall", "rt_pal_vdso_gettime_raw", "clk", "ts_i")),
+                listOf(
+                    "linux-glibc",
+                    listOf(
+                        "if",
+                        listOf(
+                            "==",
+                            listOf(
+                                "sext",
+                                "i64",
+                                listOf("trunc", "i32", listOf("call-ext-raw", "clock_gettime", 0L, "clk", "ts_i"))
+                            ),
+                            0L
+                        ),
+                        listOf("ret", 0L)
+                    ),
+                    listOf("ret", listOf("sys", "clock_gettime", "clk", "ts_i"))
+                ),
+                listOf("linux", listOf("tailcall", "rt_pal_vdso_gettime_raw", "clk", "ts_i")),
+                listOf("portable", listOf("ret", listOf("sys", "clock_gettime", "clk", "ts_i")))
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_pal_vdso_gettime_raw",
+            listOf(listOf("clk", "i64"), listOf("ts_i", "i64")),
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "impl",
+                listOf(
+                    "linux",
+                    listOf(
+                        "let*",
+                        listOf(
+                            listOf("clo", "i64", listOf("val->i64", listOf("data", "rt_vdso_clock_clo"))),
+                            listOf("entry", "i64", listOf("+", "clo", 8L)),
+                            listOf("fn", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "entry"), 0L))
+                        ),
+                        listOf(
+                            "if",
+                            listOf("==", "fn", 0L),
+                            listOf("set!", "fn", listOf("call", "rt_pal_vdso_probe", "entry"))
+                        ),
+                        listOf(
+                            "if",
+                            listOf(
+                                "and",
+                                listOf(">", "fn", 0L),
+                                listOf(
+                                    "==",
+                                    listOf(
+                                        "sext",
+                                        "i64",
+                                        listOf(
+                                            "trunc",
+                                            "i32",
+                                            listOf(
+                                                "val->i64",
+                                                listOf(
+                                                    "call-clo",
+                                                    listOf("i64->val", listOf("or", "clo", 4L)),
+                                                    listOf("i64->val", "clk"),
+                                                    listOf("i64->val", "ts_i")
+                                                )
+                                            )
+                                        )
+                                    ),
+                                    0L
+                                )
+                            ),
+                            listOf("ret", 0L)
+                        ),
+                        listOf("ret", listOf("sys", "clock_gettime", "clk", "ts_i"))
+                    )
+                ),
+                listOf("portable", listOf("ret", listOf("sys", "clock_gettime", "clk", "ts_i")))
+            )
+        ),
+        listOf(
+            "routine",
             "rt_b_sys_time_ns",
             null,
             "->",
@@ -3590,57 +3679,18 @@ private fun xaAirRtPalVdsoClock(): Any? {
                     listOf(
                         "linux",
                         listOf(
-                            "let*",
-                            listOf(
-                                listOf("ts-i", "i64", listOf("ptr->i64", listOf("alloca", 16L))),
-                                listOf("clo", "i64", listOf("val->i64", listOf("data", "rt_vdso_clock_clo"))),
-                                listOf("entry", "i64", listOf("+", "clo", 8L)),
-                                listOf("fn", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "entry"), 0L))
-                            ),
+                            "let",
+                            listOf(listOf("ts-i", "i64", listOf("ptr->i64", listOf("alloca", 16L)))),
                             listOf(
                                 "if",
-                                listOf("==", "fn", 0L),
-                                listOf("set!", "fn", listOf("call", "rt_pal_vdso_probe", "entry"))
+                                listOf("!=", listOf("call", "rt_pal_vdso_gettime", 1L, "ts-i"), 0L),
+                                listOf("ret", listOf("fix-word", 0L))
                             ),
                             listOf(
-                                "if",
+                                "let",
                                 listOf(
-                                    "or",
-                                    listOf("<=", "fn", 0L),
-                                    listOf(
-                                        "!=",
-                                        listOf(
-                                            "sext",
-                                            "i64",
-                                            listOf(
-                                                "trunc",
-                                                "i32",
-                                                listOf(
-                                                    "val->i64",
-                                                    listOf(
-                                                        "call-clo",
-                                                        listOf("i64->val", listOf("or", "clo", 4L)),
-                                                        listOf("i64->val", 1L),
-                                                        listOf("i64->val", "ts-i")
-                                                    )
-                                                )
-                                            )
-                                        ),
-                                        0L
-                                    )
-                                ),
-                                listOf(
-                                    "if",
-                                    listOf("!=", listOf("sys", "clock_gettime", 1L, "ts-i"), 0L),
-                                    listOf("ret", listOf("fix-word", 0L))
-                                )
-                            ),
-                            listOf(
-                                "let*",
-                                listOf(
-                                    listOf("ts", "ptr", listOf("i64->ptr", "ts-i")),
-                                    listOf("sec", "i64", listOf("load", "i64", "ts", 0L)),
-                                    listOf("ns", "i64", listOf("load", "i64", "ts", 8L))
+                                    listOf("sec", "i64", listOf("load", "i64", listOf("i64->ptr", "ts-i"), 0L)),
+                                    listOf("ns", "i64", listOf("load", "i64", listOf("i64->ptr", "ts-i"), 8L))
                                 ),
                                 listOf(
                                     "if",
@@ -3686,6 +3736,39 @@ private fun xaAirRtPalVdsoClock(): Any? {
                     listOf("ret", listOf("fix-word", listOf("shl", "tot", 3L)))
                 ),
                 listOf("ret", listOf("call-rt", "rt_u64_to_val", "tot"))
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_b_sys_wall_seconds",
+            null,
+            "->",
+            listOf("val"),
+            listOf("call-void", "rt_w1s_chk_cap", 1L),
+            listOf(
+                "let",
+                listOf(listOf("ts-i", "i64", listOf("ptr->i64", listOf("alloca", 16L)))),
+                listOf("store", "i64", listOf("i64->ptr", "ts-i"), 0L, 0L),
+                listOf("store", "i64", listOf("i64->ptr", "ts-i"), 8L, 0L),
+                listOf(
+                    "if",
+                    listOf("<", listOf("call", "rt_pal_vdso_gettime", 0L, "ts-i"), 0L),
+                    listOf("ret", listOf("fix-word", -8L))
+                ),
+                listOf(
+                    "let",
+                    listOf(listOf("sec", "i64", listOf("load", "i64", listOf("i64->ptr", "ts-i"), 0L))),
+                    listOf(
+                        "if",
+                        listOf(
+                            "and",
+                            listOf(">=", "sec", 0L),
+                            listOf("==", listOf("sar", listOf("shl", "sec", 3L), 3L), "sec")
+                        ),
+                        listOf("ret", listOf("fix-word", listOf("shl", "sec", 3L)))
+                    ),
+                    listOf("ret", listOf("fix-word", -8L))
+                )
             )
         )
     )

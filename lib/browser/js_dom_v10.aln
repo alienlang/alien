@@ -1,0 +1,281 @@
+;;; lib/browser/js_dom_v10.aln -- V10 Richer Sandboxed JS-DOM Helpers for AlienBrowser
+;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
+;;; Provides:
+;;;  - `css_selector`-backed `dom-query-css` supporting `#id`, `.class`, `tag`, `tag.class`,
+;;;    descendant `a b`, child `a > b`, `[attr=val]` matching against the live mediated DOM tree
+;;;  - Origin-partitioned `localStorage` with strict quotas (<= 64 keys, <= 4096 B/value, <= 65536 B/origin)
+;;;  - Same-origin `history.pushState(state, title, url)` URL validation via `sec_url`
+;;;  - Supported event type classification (`click`, `input`, `submit`, `keydown`, `DOMContentLoaded`, `load`)
+
+(module browser.js_dom_v10
+  (export DomEntry make-domentry domentry-p domentry-id domentry-tag domentry-attrs domentry-children
+          dom-query-css dom-query-css-metered
+          LS-MAX-KEYS LS-MAX-VAL-BYTES LS-MAX-TOTAL-BYTES
+          ls-origin-from-url ls-total-bytes ls-key-count ls-get ls-set ls-remove ls-clear
+          history-validate-pushstate
+          event-type-supported?)
+
+  (import result :as res)
+  (import html5 :as h5)
+  (import css_selector :as cs)
+  (import browser.verify_sec :as vs)
+  (import browser.sec_url :as u)
+
+  ;; Lightweight projection of a mediated JS DOM node for pure CSS selector matching.
+  (struct DomEntry
+    (id str)
+    (tag str)
+    (attrs (map str str))
+    (children (list str)))
+
+  ;; Strict per-origin localStorage quota constants (V10 security bounds).
+  (def LS-MAX-KEYS () -> i64 64)
+  ;; Maximum value size in bytes for a single localStorage entry.
+  (def LS-MAX-VAL-BYTES () -> i64 4096)
+  ;; Maximum total key+value bytes per origin in localStorage.
+  (def LS-MAX-TOTAL-BYTES () -> i64 65536)
+
+  ;; --- Pure HTML serialization of live mediated DOM for lib/css_selector matching ---
+
+  ;; True for ASCII alphanumeric or '-' bytes valid inside HTML tag/attribute names.
+  (def- ident-byte? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 45) (fx= b 95)))
+
+  ;; True when s is a non-empty valid ASCII identifier of length <= 32.
+  (def- ident-ok-go ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t)
+          ((ident-byte? (byte s i)) (ident-ok-go s (fx+ i 1) n))
+          (t nil)))
+
+  ;; Sanitize an element tag name for HTML5 serialization (defaults to "div").
+  (def- safe-tag ((raw str)) -> str
+    (let* ((lo (bytes-ascii-downcase raw)) (n (len lo)))
+      (if (and (fx> n 0) (fx<= n 32) (ident-ok-go lo 0 n)
+               (not (equal lo "html")) (not (equal lo "head")) (not (equal lo "script")) (not (equal lo "style"))
+               (not (equal lo "plaintext")) (not (equal lo "xmp")) (not (equal lo "title")) (not (equal lo "textarea"))
+               (not (equal lo "noscript")) (not (equal lo "iframe")) (not (equal lo "template")))
+        lo
+        "div")))
+
+  ;; True for HTML5 void elements that must not emit a closing tag.
+  (def- void-tag? ((tg str)) -> bool
+    (or (equal tg "area") (equal tg "base") (equal tg "br") (equal tg "col")
+        (equal tg "embed") (equal tg "hr") (equal tg "img") (equal tg "input")
+        (equal tg "link") (equal tg "meta") (equal tg "param") (equal tg "source")
+        (equal tg "track") (equal tg "wbr")))
+
+  ;; Push XML/HTML-escaped attribute value bytes into sb.
+  (def- esc-attr-go ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 38) (esc-attr-go s (fx+ i 1) n (strbuf-push-str! sb "&amp;")))
+          ((fx= b 34) (esc-attr-go s (fx+ i 1) n (strbuf-push-str! sb "&quot;")))
+          ((fx= b 60) (esc-attr-go s (fx+ i 1) n (strbuf-push-str! sb "&lt;")))
+          ((fx= b 62) (esc-attr-go s (fx+ i 1) n (strbuf-push-str! sb "&gt;")))
+          (t (esc-attr-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Push a single ` k="escaped-v"` attribute onto sb.
+  (def- push-attr ((sb !strbuf) (k str) (v str)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb 32))
+           ((s2 !strbuf) (strbuf-push-str! s1 k))
+           ((s3 !strbuf) (strbuf-push-str! s2 "=\""))
+           ((s4 !strbuf) (esc-attr-go v 0 (len v) s3)))
+      (strbuf-push-byte! s4 34)))
+
+  ;; Serialize safe element attributes from attrs map into sb (skipping on* and style.* synthetic keys).
+  (def- push-attrs ((attrs (map str str)) (ks (list str)) (cap i64) (sb !strbuf)) -> !strbuf
+    (if (or (null ks) (fx>= (strbuf-len sb) cap))
+      sb
+      (let* ((k (bytes-ascii-downcase (car ks))) (kn (len k)))
+        (if (or (fx= kn 0) (fx> kn 32) (not (ident-ok-go k 0 kn))
+                (equal k "data-jsid")
+                (and (fx>= kn 2) (fx= (byte k 0) 111) (fx= (byte k 1) 110)))
+          (push-attrs attrs (cdr ks) cap sb)
+          (push-attrs attrs (cdr ks) cap (push-attr sb k (get attrs (car ks))))))))
+
+  ;; Collect all child node IDs referenced across entries so roots can be identified.
+  (def- mark-children-list ((cs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null cs) acc (mark-children-list (cdr cs) (put acc (car cs) t))))
+
+  ;; Build map of all node IDs that appear as children of some node.
+  (def- mark-all-children ((entries (map str DomEntry)) (ks (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null ks)
+      acc
+      (mark-all-children entries (cdr ks) (mark-children-list (domentry-children (get entries (car ks))) acc))))
+
+  ;; Filter keys to those not appearing in has-parent.
+  (def- root-keys ((ks (list str)) (has-parent (map str bool)) (acc (list str))) -> (list str)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (root-keys (cdr ks) has-parent (if (has has-parent k) acc (cons k acc))))))
+
+  ;; Emit open/close chunks into a single reversed list (O(1) per chunk, zero O(depth*size) nested copies).
+  (def- ser-node-acc ((entries (map str DomEntry)) (id str) (depth i64) (cap i64)
+                      (vis (map str bool)) (cur-len i64) (chunks (list str)))
+      -> (tuple (map str bool) i64 (list str))
+    (if (or (fx> depth 64) (fx>= cur-len cap) (has vis id) (not (has entries id)))
+      (vec vis cur-len chunks)
+      (let* ((nd (get entries id))
+             (vis1 (put vis id t))
+             (tg (safe-tag (domentry-tag nd)))
+             (attrs (domentry-attrs nd))
+             (need-id (and (not (has attrs "id"))
+                           (not (and (fx>= (len id) 2) (fx= (byte id 0) 95) (fx= (byte id 1) 95)))))
+             (rem (fx- cap cur-len))
+             ((s1 !strbuf) (strbuf-push-byte! (strbuf-new 64) 60))
+             ((s2 !strbuf) (strbuf-push-str! s1 tg))
+             ((s3 !strbuf) (if need-id (push-attr s2 "id" id) s2))
+             ((s4 !strbuf) (push-attrs attrs (map-keys attrs) rem s3))
+             ((s5 !strbuf) (push-attr s4 "data-jsid" id))
+             ((s6 !strbuf) (strbuf-push-byte! s5 62))
+             (open-s (strbuf-to-str s6))
+             (len1 (fx+ cur-len (len open-s)))
+             (ch1 (cons open-s chunks)))
+        (if (void-tag? tg)
+          (vec vis1 len1 ch1)
+          (let* ((cr (ser-nodes-acc entries (domentry-children nd) (fx+ depth 1) cap vis1 len1 ch1))
+                 (close-s (cat "</" tg ">")))
+            (vec (at cr 0) (fx+ (at cr 1) (len close-s)) (cons close-s (at cr 2))))))))
+
+  ;; Serialize sibling DomEntry IDs into reversed chunk list in one O(total_bytes) pass.
+  (def- ser-nodes-acc ((entries (map str DomEntry)) (ids (list str)) (depth i64) (cap i64)
+                       (vis (map str bool)) (cur-len i64) (chunks (list str)))
+      -> (tuple (map str bool) i64 (list str))
+    (if (or (null ids) (fx>= cur-len cap))
+      (vec vis cur-len chunks)
+      (let ((r1 (ser-node-acc entries (car ids) depth cap vis cur-len chunks)))
+        (ser-nodes-acc entries (cdr ids) depth cap (at r1 0) (at r1 1) (at r1 2)))))
+
+  ;; Join reversed string chunks into one pre-sized linear strbuf.
+  (def- join-rev ((chunks (list str)) (sb !strbuf)) -> str
+    (if (null chunks) (strbuf-to-str sb) (join-rev (cdr chunks) (strbuf-push-str! sb (car chunks)))))
+
+  ;; Serialize the full live mediated DOM map to a standards-mode HTML5 document string in linear O(N) time.
+  (def- serialize-dom-html ((entries (map str DomEntry))) -> str
+    (let* ((ks (map-keys entries))
+           (hp (mark-all-children entries ks (map)))
+           (roots (root-keys ks hp nil))
+           (r1 (ser-nodes-acc entries roots 0 262144 (map) 15 (list "<!DOCTYPE html>")))
+           (r2 (ser-nodes-acc entries ks 0 262144 (at r1 0) (at r1 1) (at r1 2))))
+      (join-rev (reverse (at r2 2)) (strbuf-new (fx+ 32 (at r2 1))))))
+
+  ;; Map matched html5 node handles back to deduplicated mediated DOM keys via `data-jsid`.
+  (def- collect-jsids ((doc h5/HtmlDoc) (entries (map str DomEntry)) (nids (list i64)) (all? bool)
+                       (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null nids)
+      (reverse acc)
+      (match (h5/html-attr doc (car nids) "data-jsid")
+        ((res/Some jsid)
+         (if (and (has entries jsid) (not (has seen jsid)))
+           (if (not all?)
+             (list jsid)
+             (collect-jsids doc entries (cdr nids) all? (put seen jsid t) (cons jsid acc)))
+           (collect-jsids doc entries (cdr nids) all? seen acc)))
+        (_ (collect-jsids doc entries (cdr nids) all? seen acc)))))
+
+  ;; Metered CSS selector query returning `(matched-ids . serialized-html-bytes)` so the JS VM charges fuel
+  ;; proportional to total bytes serialized and parsed (prevents large-attribute querySelector CPU DoS).
+  (def dom-query-css-metered ((entries (map str DomEntry)) (sel str) (all? bool)) -> (pair (list str) i64)
+    (if (or (null (map-keys entries)) (fx= (len sel) 0) (fx> (len sel) 2048))
+      (cons nil 0)
+      (match (cs/css-compile sel)
+        ((res/Err _) (cons nil 0))
+        ((res/Ok csel)
+         (let* ((html (serialize-dom-html entries))
+                (hlen (len html)))
+           (match (h5/html-parse-opts html (h5/html-default-limits))
+             ((res/Err _) (cons nil hlen))
+             ((res/Ok doc)
+              (match (cs/css-select doc csel)
+                ((res/Err _) (cons nil hlen))
+                ((res/Ok nids) (cons (collect-jsids doc entries nids all? (map) nil) hlen))))))))))
+
+  ;; Query live mediated DOM entries using `lib/css_selector.aln` (supports `#id`, `.class`, `tag`, `tag.class`,
+  ;; descendant `a b`, child `a > b`, `[attr=val]`, comma lists, etc.). Returns matching IDs in document order.
+  (def dom-query-css ((entries (map str DomEntry)) (sel str) (all? bool)) -> (list str)
+    (car (dom-query-css-metered entries sel all?)))
+
+  ;; --- Origin-partitioned localStorage (<= 64 keys, <= 4096 B/value, <= 65536 B/origin) ---
+
+  ;; Derive canonical origin string from a page URL via sec_url (opaque origin on invalid/empty URLs).
+  (def ls-origin-from-url ((base-url str)) -> str
+    (if (fx= (len base-url) 0)
+      "opaque://null"
+      (match (u/sec-url-parse base-url (u/make-urlpolicy t nil t 524288))
+        ((res/Ok su) (u/origin-to-str (u/safeurl-origin su)))
+        ((res/Err _) "opaque://null"))))
+
+  ;; Sum key+value byte lengths across all entries in store.
+  (def- sum-bytes-go ((store (map str str)) (ks (list str)) (acc i64)) -> i64
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (sum-bytes-go store (cdr ks) (fx+ acc (fx+ (len k) (len (get store k))))))))
+
+  ;; Total stored bytes (keys + values) in one origin's localStorage map.
+  (def ls-total-bytes ((store (map str str))) -> i64
+    (sum-bytes-go store (map-keys store) 0))
+
+  ;; Number of keys currently stored in one origin's localStorage map.
+  (def ls-key-count ((store (map str str))) -> i64
+    (len (map-keys store)))
+
+  ;; Read value for key k in origin store, returning nil if absent.
+  (def ls-get ((store (map str str)) (k str)) -> (? str)
+    (if (has store k) (get store k) nil))
+
+  ;; Set k=v in origin store, enforcing strict V10 quotas (<= 64 keys, <= 4096 B value, <= 65536 B total).
+  (def ls-set ((store (map str str)) (k str) (v str)) -> (res/Result (map str str) str)
+    (let* ((kl (len k)) (vl (len v))
+           (exists (has store k))
+           (old-bytes (if exists (fx+ kl (len (get store k))) 0))
+           (cur-total (ls-total-bytes store))
+           (new-total (fx+ (fx- cur-total old-bytes) (fx+ kl vl))))
+      (cond
+        ((fx> kl 1024) (res/Err "QuotaExceededError: localStorage key exceeds 1024 bytes"))
+        ((fx> vl (LS-MAX-VAL-BYTES)) (res/Err "QuotaExceededError: localStorage value exceeds 4096 bytes"))
+        ((and (not exists) (fx>= (ls-key-count store) (LS-MAX-KEYS)))
+         (res/Err "QuotaExceededError: localStorage key limit (64) exceeded"))
+        ((or (fx> new-total (LS-MAX-TOTAL-BYTES))
+             (not (fx= (vs/sec-storage-origin-ok 1 (if exists (let ((ck (fx- (ls-key-count store) 1))) (if (fx< ck 0) 0 ck)) (ls-key-count store))
+                                                 (fx- new-total vl) vl) 1)))
+         (res/Err "QuotaExceededError: localStorage origin quota (65536 bytes) exceeded"))
+        (t (res/Ok (put store k v))))))
+
+  ;; Remove key k from origin store.
+  (def ls-remove ((store (map str str)) (k str)) -> (map str str)
+    (del store k))
+
+  ;; Clear all keys from one origin's store.
+  (def ls-clear () -> (map str str)
+    (map))
+
+  ;; --- Same-origin history.pushState(state, title, url) validation ---
+
+  ;; Validate and resolve target-url against base-url via sec_url, strictly enforcing same-origin.
+  (def history-validate-pushstate ((base-url str) (target-url str)) -> (res/Result str str)
+    (let ((pol (u/make-urlpolicy t nil t 524288)))
+      (if (fx= (len base-url) 0)
+        (res/Err "SecurityError: history.pushState requires a valid base origin")
+        (match (u/sec-url-parse base-url pol)
+          ((res/Err e) (res/Err (cat "SecurityError: invalid base URL: " e)))
+          ((res/Ok base-su)
+           (if (fx= (len target-url) 0)
+             (res/Ok (u/safeurl-canonical base-su))
+             (match (u/sec-url-resolve base-su target-url pol)
+               ((res/Err e) (res/Err (cat "SecurityError: invalid pushState URL: " e)))
+               ((res/Ok target-su)
+                (if (u/origin-same? (u/safeurl-origin base-su) (u/safeurl-origin target-su))
+                  (res/Ok (u/safeurl-canonical target-su))
+                  (res/Err "SecurityError: history.pushState cross-origin URL blocked"))))))))))
+
+  ;; True when event type is supported by V10 addEventListener.
+  (def event-type-supported? ((ev str)) -> bool
+    (or (equal ev "click") (equal ev "input") (equal ev "submit") (equal ev "keydown")
+        (equal ev "DOMContentLoaded") (equal ev "load"))))

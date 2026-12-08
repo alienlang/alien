@@ -1,12 +1,12 @@
-# AlienBrowser on AlienTouch
+# AlienBrowser V10 on AlienTouch
 
-This native, zero-WebView example has Home, Reader, and Shield tabs. Bookmarks open four bundled fixtures, not live websites. The dashboard's counter, browser history, and stars stay in memory. Safe Reader enlarges article text and hides the star control. Find counts case-sensitive, non-overlapping matches in the active content heading and body, not in the browser chrome.
+This native, zero-WebView AlienTouch example adopts Wave 13B/13D Layout Engine v2 flex-wrap toolbars (`pack-layout-flags`) across four tabs: an offline HTML Article reader, a built-in pure-Alien PDF viewer, a pure-Alien WAV Audio player, and an AlienOS Shield inspector (`AOSN1 + AOSD1`, TLS 1.3, Zstd/Brotli). Bookmarks open four bundled fixtures, not live websites. Browser history, stars, PDF page state, and WAV playback stay in memory. Safe Reader enlarges article text and hides the star control. Find counts case-sensitive, non-overlapping matches in the active content heading and body, not in the browser chrome.
 
-The standalone app uses the checked AlienTouch DSL and requires no capabilities. Separately, [`browser-shell-to-touch-vnode`](../../../lib/browser/touch_bridge.aln) projects a live `BrowserShell` into native nodes. It preserves the active document's reactive values and uses the existing AML widget subset, not full BrowserShell layout parity. Its chrome is display-only. Callers dispatch `EvToggleReader` via `shell-step` to extract an article; the bridge's `reader-mode` flag only enables the badge for an already committed reader document.
+The standalone app uses the checked AlienTouch DSL and requires no capabilities. Separately, [`browser-shell-to-touch-vnode`](../../../lib/browser/touch_bridge.aln) and [`browser-shell-to-touch-vnode-v10`](../../../lib/browser/touch_bridge.aln) project a live `BrowserShell` into native AlienTouch nodes (`--caps none --strict-types`). The V10 bridge renders the multi-tab strip, URL/omni bar, AlienOS Shield badge (`AOSN1 + AOSD1`, TLS 1.3 + Zstd/Brotli), audio/PDF indicator pill, Find bar, and clamped scrollable page body, enforcing fail-closed tab bounds (`vs/sec-tab-slot-ok`) and `os_ui_access` sub-surface confinement (`KIND-SUB`, `LAYER-APP`, `c_in_mask = 0`) before any active-tab access.
 
-The Shield's proof count refers to the [350 public AlienBrowser Lean theorems](../../../docs/verification-and-security.md#complete-lean-4-verification-inventory), not to proofs of the native hosts or this demo.
+The Shield's verification badges refer to the V10 AlienBrowser formal verification and security target (**386** public Lean 4 theorems and **603** security assertions across the V10 suite; see [Lean 4 verification inventory](../../../docs/verification-and-security.md#complete-lean-4-verification-inventory)), not to proofs of the native hosts or this standalone demo.
 
-## Build all four targets
+## Build all targets (AMBC, AOT C11, `--aot-only`, Direct ARM64)
 
 From the repository root, with the Alien toolchain already built. For inspection, use `file`, `llvm-nm` (or macOS `nm` for Mach-O), and `readelf` (or `llvm-readelf` for ELF).
 
@@ -18,24 +18,26 @@ export ALIEN_DERIVED_CACHE="$scratch/cache"
 
 build/alien-run -O2 examples/touch/touch_cli.aln build "$app" --target ambc --out "$scratch/out-ambc"
 build/alien-run -O2 examples/touch/touch_cli.aln build "$app" --target aot-c11 --out "$scratch/out-c11"
+build/alien-run -O2 examples/touch/touch_cli.aln build "$app" --target aot-c11 --aot-only --out "$scratch/out-c11-aot-only"
+build/alien-run -O2 examples/touch/touch_cli.aln build "$app" --target android-arm64 --aot-only --out "$scratch/out-android-aot-only"
 build/alien-run --lib-dir lib examples/touch/emit_arm64.aln "$app" "$scratch/browser_ios_arm64.o" alien_browser ios
 build/alien-run --lib-dir lib examples/touch/emit_arm64.aln "$app" "$scratch/browser_android_arm64.o" alien_browser android
 
 file "$scratch/browser_ios_arm64.o" "$scratch/browser_android_arm64.o"
-llvm-nm -g "$scratch/browser_ios_arm64.o"
 readelf -h "$scratch/browser_android_arm64.o"
 readelf -Ws "$scratch/browser_android_arm64.o" | grep 'GLOBAL.*alien_browser_'
-wc -c "$scratch/out-ambc/app.ambc" "$scratch/out-c11/app.c" "$scratch"/browser_*_arm64.o
+wc -c "$scratch/out-ambc/app.ambc" "$scratch/out-c11/app.c" "$scratch/out-android-aot-only/android-arm64.o" "$scratch"/browser_*_arm64.o
 ```
 
 Observed on Linux:
 
-- AMBC bytecode: **7,585 bytes**.
-- Generated C11 source: **113,706 bytes**.
-- iOS arm64 Mach-O relocatable: **22,898 bytes**.
-- Android AArch64 ELF64 relocatable: **26,088 bytes**.
+- AMBC bytecode (`app.ambc`): **10,294 bytes**.
+- Generated C11 source (`app.c`, standard and `--aot-only`): **149,060 bytes** (passes release AOT-only symbol audit with **0 VM/reload/tape symbols**).
+- Clang AOT-only Android AArch64 ELF64 (`--target android-arm64 --aot-only`): **69,816 bytes** (**0 VM/reload/tape symbols**).
+- Direct Native iOS arm64 Mach-O relocatable (`emit_arm64.aln` / `--direct-arm64`): **28,729 bytes**.
+- Direct Native Android AArch64 ELF64 relocatable (`emit_arm64.aln` / `--direct-arm64`): **32,904 bytes**.
 
-Both objects expose the `alien_browser_vtable`, `alien_browser_get_vtable`, and `alien_browser_surface_profile` symbols (leading `_` on Mach-O). These are link inputs for the native hosts, not standalone executables or signed device apps.
+Both direct ARM64 objects expose the `alien_browser_vtable`, `alien_browser_get_vtable`, and `alien_browser_surface_profile` symbols (leading `_` on Mach-O). These are link inputs for the native hosts, not standalone executables or signed device apps.
 
 ## Android APK
 
@@ -48,11 +50,11 @@ adb install -r "$scratch/out-apk/app.apk"
 adb shell am start -n com.alien.touch.sdk/.AlienPulseFeedActivity
 ```
 
-The CLI also supports `--release` to embed C11 AOT instead of loading AMBC; see the [AlienTouch packaging guide](../../touch/README.md) for signing variables. APK packaging and device launch were not run because the SDK and NDK were not configured on the verification host.
+The CLI also supports `--release` and `--aot-only` to embed C11 AOT instead of loading AMBC; see the [AlienTouch packaging guide](../../touch/README.md) for signing variables. APK packaging and device launch were not run because the SDK and NDK were not configured on the verification host.
 
-## Headless native smoke test
+## Headless native 25-event smoke test
 
-Paste this into `"$scratch/smoke.c"`. It sends events through the repository's mock UIKit adapter and checks the mounted tree. It needs neither Xcode nor Android tools.
+Paste this into `"$scratch/smoke.c"`. It replays 25 committed events through the repository's mock UIKit adapter (covering all 4 tabs, PDF paging, WAV playback and track cycling, history Back/Forward/Reload, Dark Mode, Safe Reader stale-tap rejection, and Find-in-Page) and checks the mounted tree. It needs neither Xcode nor Android tools.
 
 ```c
 #include "AMUIKitMockRuntime.h"
@@ -95,7 +97,7 @@ static void toggle(unsigned handler, bool on) {
 
 static void reader_then_stale_star(void) {
     const AmMockView *reader = bound(AM_EV_TOGGLE, 21);
-    const AmMockView *star = bound(AM_EV_TAP, 63);
+    const AmMockView *star = bound(AM_EV_TAP, 61);
     assert(reader && star);
     AmApp *app = am_ios_host_app(host);
     uint32_t epoch = am_app_committed_view_epoch(app);
@@ -109,11 +111,11 @@ static void reader_then_stale_star(void) {
     assert(n > 0);
     pos += n;
     r = (AmEvRec){.kind = AM_EV_TAP, .target_node_id = star->node_id,
-                  .handler_id = 63, .timestamp_ms = ++tick, .arg3 = (int32_t)epoch};
+                  .handler_id = 61, .timestamp_ms = ++tick, .arg3 = (int32_t)epoch};
     n = am_amev_write_record(packet + pos, sizeof(packet) - (size_t)pos, &r);
     assert(n > 0 && am_ios_host_step_raw(host, packet, (size_t)(pos + n)) == AM_OK);
     assert(bound(AM_EV_TOGGLE, 21)->props[AM_PROP_CHECKED] == 1);
-    assert(!bound(AM_EV_TAP, 63));
+    assert(!bound(AM_EV_TAP, 61));
 }
 
 int main(int argc, char **argv) {
@@ -133,32 +135,42 @@ int main(int argc, char **argv) {
     } else {
         assert(am_ios_host_register_aot(host, &am_aot_vtable) == AM_OK);
     }
-    assert(am_ios_host_send_viewport(host, 320 * 16, 360 * 16, 0, 0, 16) == AM_OK);
-    uint32_t home = bound(AM_EV_TAP, 1)->node_id;
+    assert(am_ios_host_send_viewport(host, 390 * 16, 844 * 16, 0, 0, 16) == AM_OK);
+    uint32_t art_btn = bound(AM_EV_TAP, 1)->node_id;
     int32_t light = am_mock_uikit_find(&ui, ui.root_id)->bg_rgba;
-    text("aml://home"); text("[Home]"); text("0 WebView | 350 Lean 4 Proofs | Pure Alien");
-    tap(30); text("AML counter: 1");
-    tap(2); text("[Reader]"); text("AML Field Notes");
-    tap(3); text("[Shield]"); text("Security / DevTools");
+    text("https://alienbrowser.dev/v10/article");
+    text("[Article]");
+    text("AOSN1+AOSD1 | TLS 1.3 | Zstd/Brotli | 0 WebView | 386 Lean 4");
+    text("Media: Standby (PDF / WAV ready)");
+    tap(60); text("Unstar bookmark");
+    tap(64); text("About this snapshot: pure-Alien HTML/CSS layout with zero WebView and no remote requests.");
+    tap(2); text("[PDF]"); text("file:///builtin/alienbrowser-v10.pdf"); text("PDF Viewer: Page 1/3"); text("PDF: Page 1/3 (Pure Alien)");
+    tap(71); text("PDF Viewer: Page 2/3"); text("PDF: Page 2/3 (Pure Alien)");
+    tap(71); text("PDF Viewer: Page 3/3");
+    tap(70); text("PDF Viewer: Page 2/3");
+    tap(3); text("[Audio]"); text("file:///builtin/alien-synth-44k.wav"); text("Pure-Alien WAV Audio");
+    tap(80); text("Pause WAV"); text("Audio: Playing (Track 1: Alien Synth 440Hz (PCM 44.1 kHz))");
+    tap(81); text("Playing | Track 2: Chord Progression (PCM 44.1 kHz)");
+    tap(80); text("Play WAV"); text("Media: Standby (PDF / WAV ready)");
+    tap(4); text("[Shield]"); text("alien://shield/aosn1-aosd1"); text("AlienOS Shield Inspector");
     tap(11); text("https://example.com"); text("Example Domain");
-    tap(12); text("https://news.ycombinator.com");
-    tap(13); text("https://en.wikipedia.org");
-    tap(4); text("Hacker News Reader");
-    tap(5); text("Wikipedia Reader");
-    tap(6); text("Fixture reloads: 1");
+    tap(12); text("[PDF]");
+    tap(13); text("[Audio]");
+    tap(5); text("[PDF]");
+    tap(6); text("[Audio]");
+    tap(7); text("Fixture reloads: 1");
     toggle(20, true); assert(am_mock_uikit_find(&ui, ui.root_id)->bg_rgba != light);
-    tap(63); text("Unstar bookmark");
+    tap(11); text("Example Domain");
+    tap(61); text("Unstar bookmark");
     reader_then_stale_star();
     toggle(21, false); text("Unstar bookmark");
     tap(22); text("Matches: 0");
     const AmMockView *field = bound(AM_EV_TEXT_CHANGE, 23);
     assert(field && am_ios_host_send_text_change(host, field->node_id, 23,
-           field->handler_epoch[AM_EV_TEXT_CHANGE], 2, (const uint8_t *)"offline", 7, ++tick) == AM_OK);
-    text("Matches: 1");
-    tap(67); text("Matches: 0");
-    tap(3); tap(6); text("[Shield]"); text("Fixture reloads: 2");
-    tap(1); text("AML counter: 1");
-    assert(bound(AM_EV_TAP, 1)->node_id == home);
+           field->handler_epoch[AM_EV_TEXT_CHANGE], 2, (const uint8_t *)"Example", 7, ++tick) == AM_OK);
+    text("Matches: 2");
+    assert(tick == 25);
+    assert(bound(AM_EV_TAP, 1)->node_id == art_btn);
     am_ios_host_destroy(host);
     printf("[PASS] %s native mock: mount and %u committed inputs\n", mode, tick);
 }
@@ -167,14 +179,15 @@ int main(int argc, char **argv) {
 ```sh
 clang -std=c11 -O2 -Wall -Wextra -Werror -Iext/touch/core -Iext/touch/ios \
   "$scratch/smoke.c" "$scratch/out-c11/app.c" \
-  ext/touch/core/am_codec.c ext/touch/core/am_layout.c ext/touch/core/am_reconcile.c \
+  ext/touch/core/am_ambp_stream.c ext/touch/core/am_codec.c ext/touch/core/am_layout.c \
+  ext/touch/core/am_layout_v2.c ext/touch/core/am_reconcile.c \
   ext/touch/core/am_reload.c ext/touch/core/am_runtime.c ext/touch/core/am_vm.c \
   ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c -o "$scratch/smoke"
 "$scratch/smoke"
 "$scratch/smoke" "$scratch/out-ambc/app.ambc"
 ```
 
-C11 AOT and AMBC each passed mount and **20 replayed inputs**. The test verifies tab switches, history, reload, preferences, Find results, and stable widget identity. It also checks that enabling Safe Reader blocks a stale star tap in the same batch. It does not certify on-device layout or performance.
+C11 AOT and AMBC each passed mount and **25 replayed inputs** (`[PASS] C11 AOT native mock: mount and 25 committed inputs`, `[PASS] AMBC native mock: mount and 25 committed inputs`). The test verifies all four tabs, PDF pagination, WAV playback and track switching, history navigation, reload, Dark Mode, Find results, and stable widget identity, and checks that enabling Safe Reader blocks a stale star tap in the same batch.
 
 ## Bridge regression checks
 
@@ -186,4 +199,4 @@ build/alien --lib-dir lib -O1 --file tests/browser/test_browser_security.aln --b
 "$scratch/browser_security" --call main
 ```
 
-Expect `[PASS]` and a printed return value of `0` for each native test. The security suite passed **567/567 assertions**.
+Expect `[PASS]` and a printed return value of `0` for each native test. The full V10 security suite passes **603/603 assertions**, and `touch_browser_demo` passed all AML-to-AlienTouch lowering, grid, dispatch, and A11y checks.

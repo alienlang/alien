@@ -730,7 +730,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           );
         }
       } else if (al_equal(xar_case_k, al_sym("catch-return")) || al_equal(xar_case_k, al_sym("return-val"))) {
-        return xa_gtyp_eval_discard_args(args, env, kstk, state, dyn);
+        return xa_gtyp_eval_escape(al_str(hd), args, env, kstk, state, dyn);
       } else {
         return xa_gtyp_eval_else_arm(hd, args, expr, env, kstk, state, dyn);
       }
@@ -849,7 +849,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return xa_gtyp_eval(
         al_head(args),
         env,
-        al_cons(std::vector<AlVal>{int64_t{12}, "vec", env}, kstk),
+        al_cons(std::vector<AlVal>{int64_t{12}, "vec", env, "xa-try"}, kstk),
         state,
         dyn
       );
@@ -957,7 +957,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock.
+/// Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock. A
+/// kind-12 frame `(vec 12 type env hn)` takes a value that escapes into `any` (an `xa-try` thunk, the value a
+/// `catch-return` or `return-val` hands over), checks it as an `any` argument of `hn` and continues with `type`.
 [[nodiscard]] AlVal xa_gtyp_cont_at(auto val, auto env, auto kstk, auto state, auto dyn) {
   if (al_is_null(kstk)) {
     return al_cons(val, dyn);
@@ -1140,7 +1142,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         }
         case int64_t{12}:
         {
-          return xa_gtyp_cont(al_at_c<1>(fr), al_at_c<2>(fr), rem, state, dyn);
+          return xa_gtyp_cont(
+            al_at_c<1>(fr),
+            al_at_c<2>(fr),
+            rem,
+            state,
+            xa_gtyp_chk_any_args(al_at_c<3>(fr), al_list(val), state, dyn)
+          );
         }
         case int64_t{13}:
         {
@@ -1415,6 +1423,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return xa_gtyp_cont(declt, oenv, rem, state, dyn);
   } else {
     [[maybe_unused]] const auto _bc = xa_gtrec_chk_binder_cast(cval, declt, al_head(dyn), "let binder");
+    [[maybe_unused]] const auto _nt = xa_nt_gchk_refined(cval, declt, state, dyn);
     const auto ur0 = xa_gtyp_compat_one(cval, declt, dyn);
     const auto ur = al_if(al_truthy(al_head(ur0)), [&]() { return ur0; }, [&]() { return xa_gtyp_lit_fit(al_at_c<3>(fr), cval, declt, oenv, state, dyn); });
     if (al_truthy(al_head(ur))) {
@@ -1450,7 +1459,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto er = xa_gtyp_eval(expr, env, nullptr, state, dyn);
   const auto tr = al_head(er);
   const auto dyn1 = al_tail(er);
-  [[maybe_unused]] const auto _nt = al_if(al_is_null(exp_), [&]() { return true; }, [&]() { return xa_nt_gchk_refined(tr, exp_, state, dyn1); });
+  [[maybe_unused]] const auto _nt = xa_nt_gchk_refined(tr, exp_, state, dyn1);
   if (al_is_null(exp_) && al_is_null(xa_gtyp_eff_claim_neg_p(tr, al_head(dyn1)))) {
     return dyn1;
   } else {
@@ -1543,13 +1552,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Checks the value of a reachable test-only `cond` clause, which is its truthy test (`t` for a catch-all keyword): the
-/// test's generic type `tt` without a `(? T)` wrapper must fit `exp`; a `nil`-typed test never takes the clause.
+/// test's generic type `tt` without a `(? T)` wrapper must fit `exp` (message 18 included, so an `any` test never
+/// returns as a refined newtype); a `nil`-typed test never takes the clause.
 [[nodiscard]] AlVal xa_gtyp_chk_test_only(auto tt, auto exp_, auto state, auto dyn) {
   const auto dt = xa_gtyp_deref(xa_gtyp_primary_type(tt, al_head(dyn)), al_head(dyn));
   if (al_is_null(exp_) || al_equal(dt, "nil") || al_equal(dt, "__err__")) {
     return dyn;
   } else {
     const auto vt = al_if((al_is_pair(dt) && al_equal(al_head(dt), "?") && al_is_pair(al_tail(dt))), [&]() { return xa_gtyp_deref(al_nth(int64_t{1}, dt), al_head(dyn)); }, [&]() { return dt; });
+    [[maybe_unused]] const auto _nt = al_if(al_equal(vt, "nil"), [&]() { return true; }, [&]() { return xa_nt_gchk_refined(vt, exp_, state, dyn); });
     const auto ur = al_if(al_equal(vt, "nil"), [&]() { return al_cons(true, dyn); }, [&]() { return xa_gtyp_compat_one(vt, exp_, dyn); });
     if (al_truthy(al_head(ur))) {
       return al_tail(ur);

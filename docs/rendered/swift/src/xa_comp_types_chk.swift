@@ -113,7 +113,7 @@ func xaGtypEval(_ expr: Any?, _ env: Any?, _ kstk: Any?, _ state: Any?, _ dyn: A
                     return xaGtypEval(args.0, env, ([1, "__err__", items.1, "or"], kstk), state, dyn)
                 }
             case "catch-return", "return-val":
-                return xaGtypEvalDiscardArgs(args, env, kstk, state, dyn)
+                return xaGtypEvalEscape(String(hd), args, env, kstk, state, dyn)
             default:
                 return xaGtypEvalElseArm(hd, args, expr, env, kstk, state, dyn)
             }
@@ -205,7 +205,7 @@ private func xaGtypEvalElseArm(_ hd: Any?, _ args: Any?, _ expr: Any?, _ env: An
         if pairp(lps) {
             fatalError("Type error in " + state[0] + ": xa-try expects a 0-argument thunk, got " + String(xaListLen(lps)) + "-arg lambda")
         } else {
-            return xaGtypEval(args.0, env, ([12, "vec", env], kstk), state, dyn)
+            return xaGtypEval(args.0, env, ([12, "vec", env, "xa-try"], kstk), state, dyn)
         }
     } else if args == nil {
         return xaGtypApplyCall(hn, nil, nil, env, kstk, state, dyn)
@@ -258,7 +258,9 @@ func xaGtypCont(_ val: Any?, _ env: Any?, _ kstk: Any?, _ state: Any?, _ dyn: An
     return xaGtypContAt(val, env, kstk, state, (wlim == nil ? dyn : xaGtypCharge(val, wlim, dyn)))
 }
 
-/// Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock.
+/// Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock. A
+/// kind-12 frame `(vec 12 type env hn)` takes a value that escapes into `any` (an `xa-try` thunk, the value a
+/// `catch-return` or `return-val` hands over), checks it as an `any` argument of `hn` and continues with `type`.
 func xaGtypContAt(_ val: Any?, _ env: Any?, _ kstk: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     if kstk == nil {
         return (val, dyn)
@@ -380,7 +382,7 @@ func xaGtypContAt(_ val: Any?, _ env: Any?, _ kstk: Any?, _ state: Any?, _ dyn: 
         case 11:
             return xaGtypContAt11(val, fr, rem, state, dyn)
         case 12:
-            return xaGtypCont(fr[1], fr[2], rem, state, dyn)
+            return xaGtypCont(fr[1], fr[2], rem, state, xaGtypChkAnyArgs(fr[3], [val], state, dyn))
         case 13:
             let ndone = (xaGtypPrimaryType(val, dyn.0), fr[1])
             let todo = fr[2]
@@ -563,6 +565,7 @@ private func xaGtypContAt11(_ val: Any?, _ fr: Any?, _ rem: Any?, _ state: Any?,
         return xaGtypCont(declt, oenv, rem, state, dyn)
     } else {
         let _bc = xaGtrecChkBinderCast(cval, declt, dyn.0, "let binder")
+        let _nt = xaNtGchkRefined(cval, declt, state, dyn)
         let ur0 = xaGtypCompatOne(cval, declt, dyn)
         let ur = (ur0.0 != nil ? ur0 : xaGtypLitFit(fr[3], cval, declt, oenv, state, dyn))
         if ur.0 != nil {
@@ -598,7 +601,7 @@ func xaGtypChkRet(_ expr: Any?, _ env: Any?, _ exp: Any?, _ state: Any?, _ dyn: 
     let er = xaGtypEval(expr, env, nil, state, dyn)
     let tr = er.0
     let dyn1 = er.1
-    let _nt = (exp == nil ? true : xaNtGchkRefined(tr, exp, state, dyn1))
+    let _nt = xaNtGchkRefined(tr, exp, state, dyn1)
     if (exp == nil && (xaGtypEffClaimNegP(tr, dyn1.0)) == nil) {
         return dyn1
     } else {
@@ -679,13 +682,15 @@ func xaGtypChkLetBnds(_ bnds: Any?, _ isstar: Any?, _ oenv: Any?, _ cenv: Any?, 
 }
 
 /// Checks the value of a reachable test-only `cond` clause, which is its truthy test (`t` for a catch-all keyword): the
-/// test's generic type `tt` without a `(? T)` wrapper must fit `exp`; a `nil`-typed test never takes the clause.
+/// test's generic type `tt` without a `(? T)` wrapper must fit `exp` (message 18 included, so an `any` test never
+/// returns as a refined newtype); a `nil`-typed test never takes the clause.
 func xaGtypChkTestOnly(_ tt: Any?, _ exp: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     let dt = xaGtypDeref(xaGtypPrimaryType(tt, dyn.0), dyn.0)
     if (exp == nil || dt == "nil" || dt == "__err__") {
         return dyn
     } else {
         let vt = ((pairp(dt) && dt.0 == "?" && pairp(dt.1)) ? xaGtypDeref(nth(1, dt), dyn.0) : dt)
+        let _nt = (vt == "nil" ? true : xaNtGchkRefined(vt, exp, state, dyn))
         let ur = (vt == "nil" ? (true, dyn) : xaGtypCompatOne(vt, exp, dyn))
         if ur.0 != nil {
             return ur.1

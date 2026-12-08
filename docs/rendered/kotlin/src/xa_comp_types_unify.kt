@@ -389,7 +389,8 @@ fun xaGtypAbsorbDeepLoop(stk: Any?, subst: Any?, n: Any?): Any? {
 }
 
 // Name of the user nominal a resolved term refers to: the `"struct:<name>"` string a struct or ADT evaluates to
-// (`"data:"` / `"adt:"` too) or the head of a `("g" name args)` application; else nil.
+// (`"data:"` / `"adt:"` too), the nominal code `"nt:<name>:<rk>"` of a newtype, or the head of a `("g" name args)`
+// application; else nil.
 fun xaGtypClaimNomName(t0: Any?): Any? {
     when {
         stringp(t0) -> {
@@ -403,6 +404,9 @@ fun xaGtypClaimNomName(t0: Any?): Any? {
                 }
                 (n > 4L && stringEqAt(t0, 0L, "adt:") != null) -> {
                     return sub(t0, 4L, n)
+                }
+                xaNtCodeP(t0) != null -> {
+                    return xaNtCodeName(t0)
                 }
                 else -> {
                     return null
@@ -765,14 +769,17 @@ fun xaGtypWithClaimNoms(keys: Any?, st0: Any?): Any? {
 // (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
 // `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
 // for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
-// to a joint fixpoint over the finite set of declarations.
+// to a joint fixpoint over the finite set of declarations. A refined newtype claims positively from the start
+// (`xa-nt-refined-claims`): its predicate is erased like an effect, so no unknown value may be cast into it, and
+// every nominal, generic instantiation or function type holding one inherits the claim through the same guards.
 fun xaGtypClaimNoms(keys: Any?, st0: Any?): Any? {
     val decls = xaGtypClaimDecls(keys, st0, null)
     val tvtbl = xaSbGetVal(" ?tvar", st0)
+    val rtbl = if (xaSbHasP(" ?nt", st0) != null) xaNtRefinedClaims(keys, st0, null) else null
     if (decls == null) {
-        return Pair(null, null)
+        return Pair(rtbl, null)
     } else {
-        return xaGtypClaimFix(decls, null, null, tvtbl)
+        return xaGtypClaimFix(decls, rtbl, null, tvtbl)
     }
 }
 
@@ -3539,7 +3546,9 @@ fun xaGtypUnifyOne(t1: Any?, t2: Any?, dyn: Any?): Any? {
 // Directionally checks that actual type `ta` satisfies expected type `tk`: scalar/safe-struct refined rigid parameters
 // upcast to `rk`, polymorphic container refinements (`pair`/`vec`/`map`/`pvec`/`future`) unify through an opaque
 // rigid-element structural view (preventing `any` erasure and concrete element forging), and `"fn"` matches only bare
-// `"fn"`, never unifying in reverse or letting a concrete value forge `a`.
+// `"fn"`, never unifying in reverse or letting a concrete value forge `a`. A container or callable refinement whose
+// instance owes a negative effect obligation (a generic re-check marks it) meets neither: a bare `fn`, a bare container
+// or one of `any` elements would drop the obligation.
 fun xaGtypCompatOne(ta: Any?, tk: Any?, dyn: Any?): Any? {
     val subst = dyn.first
     val da = xaGtypDeref(ta, subst)
@@ -3560,6 +3569,9 @@ fun xaGtypCompatOne(ta: Any?, tk: Any?, dyn: Any?): Any? {
                 }
                 xaGtypTpScalarRefP(rk) != null -> {
                     return xaGtypUnifyOne(rk, dk, dyn)
+                }
+                xaGtypEffClaimNegP(da, subst) != null -> {
+                    return Pair(null, dyn)
                 }
                 rk == "fn" -> {
                     if (dk0 == "fn") {
