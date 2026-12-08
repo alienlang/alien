@@ -189,6 +189,12 @@
           "4883ec10 4885ff 740a 48c7042400000000 eb02 eb00 488b0424 4885c0 7400 4883c410 c3" "F" "conditional branch on secret data")
     (list "x64 compare join does not forge zero bound on mismatched rhs reg"
           "4883ec10 48c7042400000000 4885ff 7405 4839f2 eb03 4839ca 7309 488b0414 4885c0 7400 4883c410 c3" "F" "conditional branch on secret data")
+    (list "x64 add-imm on RIP-relative lea preserves global provenance"
+          "488b17 488d0500000000 4883c000 488910 488b0d00000000 4885c9 7400 c3" "F" "may alias context or global memory")
+    (list "x64 32-bit RIP-relative lea preserves global provenance"
+          "488b17 8d0500000000 488910 488b0d00000000 4885c9 7400 c3" "F" "may alias context or global memory")
+    (list "x64 add-imm on context pointer rejects secret store"
+          "4889fa 488b06 4883c740 488907 488b4a40 85c9 7400 31c0 31c9 c3" "F" "may alias context or global memory" "rt_aead_aes128_gcm_hw")
     (list "x64 8-bit or + jp verdict rejected" "488b7708 488b06 488b4e08 08c8 7a00 c3" "F" "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
     (list "x64 32-bit or + js verdict rejected" "488b7708 488b06 488b4e08 09c8 7800 c3" "F" "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
     (list "x64 unaligned wide store spills a bound into the next cell"
@@ -231,6 +237,8 @@
     (list "a64 falls off the end" "1f2003d5" "F" "falls off the end")
     (list "a64 xtn2 keeps the secret lower half" "0000c03d 2028a14e c0035fd6" "F" "secret left in v0")
     (list "a64 addhn2 keeps the secret lower half" "0000c03d 2040a14e c0035fd6" "F" "secret left in v0")
+    (list "a64 add-imm on context pointer rejects secret store"
+          "410040f9 03200091 610000f9 040440f9 240000b4 c0035fd6" "F" "may alias context or global memory" "rt_aead_aes128_gcm_hw")
     (list "a64 early-exit tag compare loop"
           "010440f9 020840f9 030080d2 24686338 45686338 8400054a 840007aa a40000b5 63040091 7f4000f1 23ffff54 c0035fd6 c0035fd6" "F"
           "verdict branch inside a loop" "rt_aead_aes128_gcm_hw")
