@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 90 fns, 0 structs | 26 effectful]
+% [Alien pure view (erlang) | 91 fns, 0 structs | 26 effectful]
 % effects: sys-exec=1, spawn=1
 -module(alien_mod).
 -export([xav_air_trailing_form_case/0, xav_air_mir_positive_tests/0, xav_run_air_pos_rt_loop/4, xav_air_neg_expected/0, xav_alist_str_get/2, xav_air_neg_judge/3, xav_run_air_neg_rt_loop/5, xav_air_extra_neg_results/1, xav_run_air_extra_negs/4, xav_run_air_neg_loop/3, xav_air_funcall_mv_path/0, xav_air_mulfx_path/0, xav_air_wordfx_path/0, xav_air_tri_path/0, xav_air_bits_path/0, xav_air_cr_loop_path/0, xav_air_arena_hnd_path/0, xav_air_tcclo_path/0, xav_air_slowfx_path/0, xav_air_c64_path/0, xav_air_hof_path/0, xav_air_jtcopy_path/0, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_verify_lisp_air_m4b_o2_rt/5, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/4, xav_collect_air_reg/6, xav_collect_air_reg_2mode/6, xav_air_reg3_tags/0, xav_collect_air_regs/5, xav_collect_air_regs_loop/6, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_sh_pro2/0, xav_sh_unit_cases/0, xav_sh_dump/2, xav_sh_unit_err/3, xav_run_sh_units_rt_loop/6, xav_run_self_test/4]).
@@ -1130,6 +1130,27 @@ xav_air_mir_pos_group_08() ->
             1,
             true,
             [[0, "xfn_w7p_5"], [18, 5], [1, 5, 4], [20, 1], [12, 4, 8], [3, 5, -16, 7], [2, 11, 5, -16], [31, 11, 7], [10, 11, 4], [5, "ne", ".Lw7x"], [2, 11, 5, -16], [2, 11, 11, 12], [10, 11, 1], [5, "ne", ".Lw7x"], [2, 10, 5, -16], [2, 11, 10, 4], [59, 11], [0, ".Lw7x"], [142, 5, -16, 7], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-r142-spill-and-guard",
+            "xfn_r142p_1",
+            1,
+            true,
+            [[0, "xfn_r142p_1"], [18, 5], [1, 5, 4], [20, 1], [12, 4, 8], [3, 5, -16, 7], [31, 7, 7], [10, 7, 4], [5, "ne", ".Lr142x"], [2, 10, 5, -16], [2, 11, 10, 4], [59, 11], [0, ".Lr142x"], [142, 5, -16, 7], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-r142-prespill-reg-guard",
+            "xfn_r142p_2",
+            1,
+            true,
+            [[0, "xfn_r142p_2"], [18, 5], [1, 5, 4], [20, 1], [12, 4, 8], [3, 5, -16, 7], [10, 6, 0], [5, "e", ".Lr142x"], [14, 11, 7, -4], [13, 11, 7], [5, "ne", ".Lr142x"], [1, 7, 6], [2, 10, 5, -16], [2, 11, 10, 4], [59, 11], [0, ".Lr142x"], [142, 5, -16, 7], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-r142-guard-then-spill",
+            "xfn_r142p_3",
+            1,
+            true,
+            [[0, "xfn_r142p_3"], [18, 5], [1, 5, 4], [20, 1], [12, 4, 8], [14, 11, 7, -4], [13, 11, 7], [5, "ne", ".Lr142x"], [3, 5, -16, 7], [1, 7, 6], [2, 10, 5, -16], [2, 11, 10, 4], [59, 11], [0, ".Lr142x"], [142, 5, -16, 7], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_pos(
             "air-mir-pos-w7-copy-before-guard",
@@ -2965,6 +2986,20 @@ xav_air_neg_expected_group_17() ->
         al_cons("air-mir-neg-sibvec-tc-store", "xfn_sibvec_1032@6: forbidden SIB store into the thread context")
     ].
 
+%% Expected rejection reasons of negative group 51 (closure slot-guard spill/reload soundness).
+% local
+% -spec xav_air_neg_expected_group_18() -> xai_str_pair_list().
+xav_air_neg_expected_group_18() ->
+    [
+        al_cons("air-mir-neg-r142-spill-and-guard-forged", "xfn_r142_1@12: unverified call-r target r11"),
+        al_cons("air-mir-neg-r142-spill-and-guard-overwrite", "xfn_r142_2@13: unverified call-r target r11"),
+        al_cons("air-mir-neg-r142-prespill-alias-clobber", "xfn_r142_3@15: unverified call-r target r11"),
+        al_cons("air-mir-neg-r142-prespill-one-branch", "xfn_r142_4@15: unverified call-r target r11"),
+        al_cons("air-mir-neg-r142-prespill-after-call", "xfn_r142_5@13: unverified call-r target r11"),
+        al_cons("air-mir-neg-r142-prespill-reg-modified", "xfn_r142_6@12: unverified call-r target r11"),
+        al_cons("air-mir-neg-r142-guard-spill-unscanned-gc", "xfn_r142_7@13: unverified call-r target r11")
+    ].
+
 %% Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 %% case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 % -spec xav_air_neg_expected() -> xai_str_pair_list().
@@ -2987,7 +3022,8 @@ xav_air_neg_expected() ->
             xav_air_neg_expected_group_14(),
             xav_air_neg_expected_group_15(),
             xav_air_neg_expected_group_16(),
-            xav_air_neg_expected_group_17()
+            xav_air_neg_expected_group_17(),
+            xav_air_neg_expected_group_18()
         ],
         nil
     ).
@@ -3242,7 +3278,7 @@ xav_st_v2_dump_err(RtTbls) ->
 % local
 % -spec xav_air_mir_pos_count() -> integer().
 xav_air_mir_pos_count() ->
-    122.
+    125.
 
 %% First string of `xs` already in `seen` (a repeated fixture name), or nil.
 % local

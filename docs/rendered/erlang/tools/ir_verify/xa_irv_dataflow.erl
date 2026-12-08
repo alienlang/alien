@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 93 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 100 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_fp_base_ea/4, xav_fp_mask/1, xav_fp_mask_loop/3, xav_fpm_del_reg/2, xav_fpm_del_mask_loop/3, xav_fpm_del_mask/2, xav_fpm_taint_mask/3, xav_fpm_tc_prov/2, xav_fpm_tc_kind/2, xav_tc_canon/1, xav_tc_canon_fpm/2, xav_fpm_drop_catch_facts/1, xav_tc_prov_add/2, xav_tc_join/2, xav_tc_any_p/3, xav_fpm_tc_taint_mask/3, xav_tc_clean_p/2, xav_tc_load_taint/3, xav_tc_gs_load_prov/2, xav_tc_gs_stack_load_p/2, xav_fpm_add_off/2, xav_step_fpm_core/6, xav_step_fpm/6, xav_fpm_catch_changed/1, xav_fpm_catch_changed_loop/2, xav_fpm_merge/2, xav_fpm_eq_p/2, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_store_loop/5, xav_taint_store_range/3, xav_uninit_range_loop/4, xav_frame_load_kind/4, xav_hi/1, xav_hi_set/2, xav_vsib_width/1, xav_mem_access_info/1, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/13, xav_imm_mov_p/3, xav_imul_imm_kind/1, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_eq_identity/0, xav_eq_to_vids/3, xav_eq_canon/4, xav_eq_meet_loop/5, xav_eq_meet/2, xav_impl_kill/3, xav_impl_add/4, xav_impl_get/2, xav_impl_meet/3, xav_impl_idiom_w/4, xav_eqi_sim_loop/7, xav_eqi_identity/0, xav_eqi_meet/2, xav_eqi_transfer/4, xav_impl_guard_edge/6, xav_eq_addr_blks/5, xav_eq_has_fx_test_p/3, xav_eq_prop/5, xav_eq_wl/12, xav_eq_seed_roots/2, xav_amir_copy_eq/9, xav_fx_guard_slot/3, xav_fx_guard_edge/6, xav_zero_guard_edge/6, xav_nonnil_guard_edge/5]).
+-export([xav_fp_base_ea/4, xav_fp_mask/1, xav_fp_mask_loop/3, xav_fpm_del_reg/2, xav_fpm_del_mask_loop/3, xav_fpm_del_mask/2, xav_fpm_taint_mask/3, xav_fpm_tc_prov/2, xav_fpm_tc_kind/2, xav_tc_canon/1, xav_tc_canon_fpm/2, xav_fpm_drop_catch_facts/1, xav_tc_prov_add/2, xav_tc_join/2, xav_tc_any_p/3, xav_fpm_tc_taint_mask/3, xav_tc_clean_p/2, xav_tc_load_taint/3, xav_tc_gs_load_prov/2, xav_tc_gs_stack_load_p/2, xav_fpm_add_off/2, xav_step_fpm_core/6, xav_step_fpm/6, xav_fpm_catch_changed/1, xav_fpm_catch_changed_loop/2, xav_fpm_merge/2, xav_fpm_eq_p/2, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_store_loop/5, xav_taint_store_range/3, xav_uninit_range_loop/4, xav_frame_load_kind/4, xav_hi/1, xav_hi_set/2, xav_vsib_width/1, xav_mem_access_info/1, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/13, xav_imm_mov_p/3, xav_imul_imm_kind/1, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_eq_identity/0, xav_eq_to_vids/3, xav_eq_canon/4, xav_eq_meet_loop/5, xav_eq_meet/2, xav_impl_kill/3, xav_impl_add/4, xav_impl_get/2, xav_impl_meet/3, xav_impl_idiom_w/4, xav_slot_eq_match_list/2, xav_eqi_sim_loop/8, xav_slot_eq_sim/5, xav_eqi_identity/0, xav_eqi_meet/2, xav_eqi_transfer/4, xav_impl_guard_edge/6, xav_eq_addr_blks/5, xav_eq_has_fx_test_p/3, xav_eq_prop/5, xav_eq_wl/12, xav_eq_seed_roots/2, xav_amir_copy_eq/9, xav_fx_guard_slot/3, xav_fx_guard_edge/6, xav_zero_guard_edge/6, xav_nonnil_guard_edge/5]).
 
 %% Resolve a memory-access base register to its entry_rsp-relative offset (`i64`), `'raw` (unframed rbp or
 %% unknown stack offset), or `nil` when the register is not known to be rbp/rsp-derived (R2-03).
@@ -1956,16 +1956,164 @@ xav_impl_idiom_w(Imap, Lo, Idx, F) ->
             end
     end.
 
-%% Forward-simulate copy vids and implications together over `[idx, limit)` of the block range starting at `lo`
-%% (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the implications it
-%% touches before a completed fixnum test adds one), returning `(values vids impl)`.
-% -spec xav_eqi_sim_loop(xai_inst_vec(), integer(), integer(), integer(), xai_int_int_map(), integer(), list()) -> any().
-xav_eqi_sim_loop(Imap, Lo, Idx, Limit, Vids, Nid, Impl) ->
+%% True when x86-64 MIR opcode `op` never writes to stack or heap memory (fail-closed allowlist for must frame-slot equality).
+% local
+% -spec xav_slot_eq_pure_op_p(integer()) -> boolean().
+xav_slot_eq_pure_op_p(Op) ->
+    case Op of
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 29; AlCase_1 =:= 31; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 52; AlCase_1 =:= 56; AlCase_1 =:= 60; AlCase_1 =:= 63; AlCase_1 =:= 69; AlCase_1 =:= 70; AlCase_1 =:= 75; AlCase_1 =:= 76; AlCase_1 =:= 78; AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 81; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 84; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 93; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 97; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 114; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 120; AlCase_1 =:= 135; AlCase_1 =:= 139; AlCase_1 =:= 140; AlCase_1 =:= 141; AlCase_1 =:= 143; AlCase_1 =:= 145; AlCase_1 =:= 148; AlCase_1 =:= 152; AlCase_1 =:= 153; AlCase_1 =:= 154; AlCase_1 =:= 155; AlCase_1 =:= 156; AlCase_1 =:= 157; AlCase_1 =:= 163; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 179; AlCase_1 =:= 180; AlCase_1 =:= 181; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 187; AlCase_1 =:= 192; AlCase_1 =:= 193; AlCase_1 =:= 195; AlCase_1 =:= 199; AlCase_1 =:= 200; AlCase_1 =:= 201; AlCase_1 =:= 202; AlCase_1 =:= 203; AlCase_1 =:= 204; AlCase_1 =:= 205; AlCase_1 =:= 206 -> true;
+        _ -> nil
+    end.
+
+%% Clear GPR bitmask `wm` from every tracked rbp-slot equality in `slots`, resetting to empty if rbp (bit 5) is written.
+% local
+% -spec xav_slot_eq_kill_mask(xai_int_int_map(), integer()) -> xai_int_int_map().
+xav_slot_eq_kill_mask(Slots, Wm) ->
+    case (al_len(Slots) =:= 0) of
+        true -> Slots;
+        false -> case (not ((Wm band 32) =:= 0)) of
+            true -> #{};
+            false -> Keep = ((Wm bxor 65535) band 65535),
+            al_map_fold(fun(Acc, K, Rm) -> Nrm = (Rm band Keep),
+    case (Nrm =:= Rm) of
+        true -> Acc;
+        false -> case (Nrm =:= 0) of
+            true -> maps:remove(K, Acc);
+            false -> al_put(Acc, K, Nrm)
+        end
+    end end, Slots, Slots)
+        end
+    end.
+
+%% Update tracked rbp-slot equalities across `mov d, s` (resetting if `d` is rbp).
+% local
+% -spec xav_slot_eq_copy(xai_int_int_map(), integer(), integer()) -> xai_int_int_map().
+xav_slot_eq_copy(Slots, D, S) ->
+    case (D =:= 5) of
+        true -> #{};
+        false -> case ((D =:= S) orelse (al_len(Slots) =:= 0)) of
+            true -> Slots;
+            false -> Db = xav_bitm(D),
+            Sb = xav_bitm(S),
+            Ndb = ((xav_bitm(D) bxor 65535) band 65535),
+            al_map_fold(fun(Acc, K, Rm) -> Nrm = case (not ((Rm band Sb) =:= 0)) of
+        true -> (Rm bor Db);
+        false -> (Rm band Ndb)
+    end,
+    case (Nrm =:= Rm) of
+        true -> Acc;
+        false -> case (Nrm =:= 0) of
+            true -> maps:remove(K, Acc);
+            false -> al_put(Acc, K, Nrm)
+        end
+    end end, Slots, Slots)
+        end
+    end.
+
+%% Advance tracked rbp-slot equalities across one instruction `ins` with pre-step copy `vids` (fail-closed on any store
+%% other than an exact aligned `[rbp+disp]` qword store or any non-pure opcode).
+% local
+% -spec xav_slot_eq_step(list(), xai_int_int_map(), xai_int_int_map()) -> xai_int_int_map().
+xav_slot_eq_step(Ins, Vids, Slots) ->
+    Op = al_car(Ins),
+    case (Op =:= 1) of
+        true -> xav_slot_eq_copy(Slots, xav_i1(Ins), xav_i2(Ins));
+        false -> case (Op =:= 3) of
+            true -> B = xav_i1(Ins),
+            Disp = xav_i2(Ins),
+            R = xav_i3(Ins),
+            case ((B =:= 5) andalso
+                is_number(Disp) andalso
+                (Disp =< -16) andalso
+                ((Disp band 7) =:= 0) andalso
+                al_truthy(fixnump(R)) andalso
+                (R >= 0) andalso
+                (R < 16) andalso
+                (not (R =:= 4)) andalso
+                (not (R =:= 5))) of
+                true ->
+                    Vr = al_map_get_or(Vids, R, R),
+                    Rm = (xav_vid_match_mask_loop(Vids, Vr, Vr, 0, 0) band 65487),
+                    case (Rm =:= 0) of
+                        true -> maps:remove(Disp, Slots);
+                        false -> al_put(Slots, Disp, Rm)
+                    end;
+                false -> #{}
+            end;
+            false -> case (Op =:= 2) of
+                true -> D = xav_i1(Ins),
+                B_1 = xav_i2(Ins),
+                Disp_1 = xav_i3(Ins),
+                case (D =:= 5) of
+                    true -> #{};
+                    false ->
+                        S1 = xav_slot_eq_kill_mask(Slots, xav_bitm(D)),
+                        case ((B_1 =:= 5) andalso
+                            is_number(Disp_1) andalso
+                            (Disp_1 =< -16) andalso
+                            ((Disp_1 band 7) =:= 0) andalso
+                            al_truthy(fixnump(D)) andalso
+                            (D >= 0) andalso
+                            (D < 16) andalso
+                            (not (D =:= 4))) of
+                            true -> al_put(S1, Disp_1, (al_map_get_or(S1, Disp_1, 0) bor xav_bitm(D)));
+                            false -> S1
+                        end
+                end;
+                false -> case al_truthy(xav_slot_eq_pure_op_p(Op)) of
+                    true -> Wm = xav_gpr_write_superset(Ins),
+                    case (Wm =:= 0) of
+                        true -> Slots;
+                        false -> case (Wm =:= 65535) of
+                            true -> #{};
+                            false -> xav_slot_eq_kill_mask(Slots, Wm)
+                        end
+                    end;
+                    false -> #{}
+                end
+            end
+        end
+    end.
+
+%% Meet (intersection) of two rbp-slot equality maps at a CFG join.
+% local
+% -spec xav_slot_eq_meet(xai_int_int_map(), xai_int_int_map()) -> xai_int_int_map().
+xav_slot_eq_meet(A, B) ->
+    case ((al_len(A) =:= 0) orelse (al_len(B) =:= 0)) of
+        true -> #{};
+        false -> case (A =:= B) of
+            true -> A;
+            false -> al_map_fold(fun(Acc, K, Rm) -> Nrm = (Rm band al_map_get_or(B, K, 0)),
+    case (Nrm =:= 0) of
+        true -> Acc;
+        false -> al_put(Acc, K, Nrm)
+    end end, #{}, A)
+        end
+    end.
+
+%% Collect rbp slot offsets in `slots` whose equal-GPR bitmask intersects `mask`.
+% -spec xav_slot_eq_match_list(xai_int_int_map(), integer()) -> xai_int_list().
+xav_slot_eq_match_list(Slots, Mask) ->
+    case ((Mask =:= 0) orelse (al_len(Slots) =:= 0)) of
+        true -> nil;
+        false ->
+            al_map_fold(fun(Acc, K, Rm) -> case ((Rm band Mask) =:= 0) of
+        true -> Acc;
+        false -> al_cons(K, Acc)
+    end end, nil, Slots)
+    end.
+
+%% Forward-simulate copy vids, implications, and rbp-slot equalities together over `[idx, limit)` of the block range
+%% starting at `lo` (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the
+%% implications it touches before a completed fixnum test adds one), returning `(values vids impl slots)`.
+% -spec xav_eqi_sim_loop(xai_inst_vec(), integer(), integer(), integer(), xai_int_int_map(), integer(), list(), xai_int_int_map()) -> any().
+xav_eqi_sim_loop(Imap, Lo, Idx, Limit, Vids, Nid, Impl, Slots) ->
     case (Idx >= Limit) of
-        true -> {values, Vids, Impl};
+        true -> {values, Vids, Impl, Slots};
         false ->
             Ins = al_at(Imap, Idx),
             Op = al_car(Ins),
+            Slots2 = xav_slot_eq_step(Ins, Vids, Slots),
             case (Op =:= 1) of
                 true -> D = xav_i1(Ins),
                 S = xav_i2(Ins),
@@ -1982,15 +2130,16 @@ xav_eqi_sim_loop(Imap, Lo, Idx, Limit, Vids, Nid, Impl) ->
                     case (Impl =:= nil orelse Impl =:= []) of
                         true -> Impl;
                         false -> xav_impl_kill(Impl, xav_bitm(D), nil)
-                    end
+                    end,
+                    Slots2
                 );
                 false -> case ((al_len(Vids) =:= 0) andalso (Impl =:= nil orelse Impl =:= []) andalso (not (Op =:= 141))) of
-                    true -> xav_eqi_sim_loop(Imap, Lo, al_wrap((Idx + 1)), Limit, Vids, Nid, nil);
+                    true -> xav_eqi_sim_loop(Imap, Lo, al_wrap((Idx + 1)), Limit, Vids, Nid, nil, Slots2);
                     false -> Wm = xav_gpr_write_superset(Ins),
                     case (Wm =:= 0) of
-                        true -> xav_eqi_sim_loop(Imap, Lo, al_wrap((Idx + 1)), Limit, Vids, Nid, Impl);
+                        true -> xav_eqi_sim_loop(Imap, Lo, al_wrap((Idx + 1)), Limit, Vids, Nid, Impl, Slots2);
                         false -> case (Wm =:= 65535) of
-                            true -> xav_eqi_sim_loop(Imap, Lo, al_wrap((Idx + 1)), Limit, #{}, 16, nil);
+                            true -> xav_eqi_sim_loop(Imap, Lo, al_wrap((Idx + 1)), Limit, #{}, 16, nil, Slots2);
                             false -> {values, V2, Nid2} = case (al_len(Vids) =:= 0) of
                                 true -> {values, Vids, Nid};
                                 false -> xav_vid_kill_mask(Vids, Wm, 0, Nid)
@@ -2013,7 +2162,8 @@ xav_eqi_sim_loop(Imap, Lo, Idx, Limit, Vids, Nid, Impl) ->
                                 case (W < 0) of
                                     true -> K;
                                     false -> xav_impl_add(K, xav_i1(Ins), W, nil)
-                                end
+                                end,
+                                Slots2
                             )
                         end
                     end
@@ -2021,27 +2171,51 @@ xav_eqi_sim_loop(Imap, Lo, Idx, Limit, Vids, Nid, Impl) ->
             end
     end.
 
-%% Entry facts of the must pre-pass: the identity copy partition paired with no implications.
+%% Forward-simulate `(vids, slots)` over `[s, limit)` from block-entry `(eq0, slots0)` for closure-guard matching.
+% -spec xav_slot_eq_sim(xai_inst_vec(), integer(), integer(), any(), xai_int_int_map()) -> any().
+xav_slot_eq_sim(Imap, S, Limit, Eq0, Slots0) ->
+    {values, Vids, _Impl, Slots} = xav_eqi_sim_loop(Imap, S, S, Limit, xav_eq_to_vids(Eq0, 0, #{}), 16, nil, Slots0),
+    {values, Vids, Slots}.
+
+%% Entry facts of the must pre-pass: the identity copy partition, no implications, and no rbp-slot equalities.
 % -spec xav_eqi_identity() -> list().
 xav_eqi_identity() ->
-    [xav_eq_identity()].
+    [xav_eq_identity(), nil, #{}].
 
-%% Meet of pre-pass facts `(partition . implications)` at a CFG join.
+%% Meet of pre-pass facts `(partition impl slots)` at a CFG join.
 % -spec xav_eqi_meet(list(), list()) -> list().
 xav_eqi_meet(A, B) ->
     case (A =:= B) of
         true -> A;
-        false -> al_cons(xav_eq_meet(al_car(A), al_car(B)), xav_impl_meet(al_cdr(A), al_cdr(B), nil))
+        false ->
+            [
+                xav_eq_meet(al_nth(0, A), al_nth(0, B)),
+                xav_impl_meet(al_nth(1, A), al_nth(1, B), nil),
+                xav_slot_eq_meet(al_nth(2, A), al_nth(2, B))
+            ]
     end.
 
 %% Exit facts of block `[s, e)` entered with pre-pass facts `st`.
 % -spec xav_eqi_transfer(xai_inst_vec(), integer(), integer(), list()) -> list().
 xav_eqi_transfer(Imap, S, E, St) ->
-    {values, Vids, Impl} = xav_eqi_sim_loop(Imap, S, S, E, xav_eq_to_vids(al_car(St), 0, #{}), 16, al_cdr(St)),
-    al_cons(case (al_len(Vids) =:= 0) of
-    true -> xav_eq_identity();
-    false -> xav_eq_canon(Vids, 0, #{}, nil)
-end, Impl).
+    {values, Vids, Impl, Slots} = xav_eqi_sim_loop(
+        Imap,
+        S,
+        S,
+        E,
+        xav_eq_to_vids(al_nth(0, St), 0, #{}),
+        16,
+        al_nth(1, St),
+        al_nth(2, St)
+    ),
+    [
+        case (al_len(Vids) =:= 0) of
+            true -> xav_eq_identity();
+            false -> xav_eq_canon(Vids, 0, #{}, nil)
+        end,
+        Impl,
+        Slots
+    ].
 
 %% Edge on which the flag tested by a block-ending `(28 f f) (5|6 cc tgt)` is nonzero ("e": the fall-through, "ne": a
 %% local target), as `(values blk mask)` with the bit of the witness that the implications reaching the test prove a
@@ -2081,7 +2255,7 @@ xav_impl_guard_edge(Imap, S, E, L2b, FallBlk, Impl0) ->
                     case (Blk < 0) of
                         true -> {values, -1, 0};
                         false ->
-                            {values, _Vids, Impl} = xav_eqi_sim_loop(Imap, S, S, al_wrap((I0 - 1)), #{}, 16, Impl0),
+                            {values, _Vids, Impl, _Slots} = xav_eqi_sim_loop(Imap, S, S, al_wrap((I0 - 1)), #{}, 16, Impl0, #{}),
                             W = xav_impl_get(Impl, F),
                             case (W < 0) of
                                 true -> {values, -1, 0};
@@ -2556,6 +2730,10 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

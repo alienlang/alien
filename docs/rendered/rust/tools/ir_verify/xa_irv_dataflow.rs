@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 93 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 100 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2041,27 +2041,186 @@ pub fn xav_impl_idiom_w(imap: XaiInstVec, lo: i64, idx: i64, f: i64) -> i64 {
     }
 }
 
-/// Forward-simulate copy vids and implications together over `[idx, limit)` of the block range starting at `lo`
-/// (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the implications it
-/// touches before a completed fixnum test adds one), returning `(values vids impl)`.
-pub fn xav_eqi_sim_loop(imap: XaiInstVec, lo: i64, idx: i64, limit: i64, vids: XaiIntIntMap, nid: i64, impl_: Vec<Val>) -> Val {
+/// True when x86-64 MIR opcode `op` never writes to stack or heap memory (fail-closed allowlist for must frame-slot equality).
+// local
+fn xav_slot_eq_pure_op_p(op: i64) -> bool {
+    match op {
+        0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 31 | 34 | 35 | 36 | 38 | 40 | 42 | 44 | 52 | 56 | 60 | 63 | 69 | 70 | 75 | 76 | 78 | 79 | 80 | 81 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 95 | 97 | 99 | 100 | 101 | 102 | 114 | 116 | 117 | 118 | 119 | 120 | 135 | 139 | 140 | 141 | 143 | 145 | 148 | 152 | 153 | 154 | 155 | 156 | 157 | 163 | 168 | 169 | 170 | 179 | 180 | 181 | 184 | 185 | 187 | 192 | 193 | 195 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 => {
+            true
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Clear GPR bitmask `wm` from every tracked rbp-slot equality in `slots`, resetting to empty if rbp (bit 5) is written.
+// local
+fn xav_slot_eq_kill_mask(slots: XaiIntIntMap, wm: i64) -> XaiIntIntMap {
+    if (slots.len() == 0) {
+        slots
+    } else if (!((wm & 32) == 0)) {
+        HashMap::new()
+    } else {
+        let keep = ((wm ^ 65535) & 65535);
+        al_map_fold((|acc: XaiIntIntMap, k: i64, rm: i64| -> XaiIntIntMap {
+            let nrm = (rm & keep);
+            if (nrm == rm) {
+                acc
+            } else if (nrm == 0) {
+                map_del(acc, k)
+            } else {
+                map_put(acc, k, nrm)
+            }
+        }), slots, slots)
+    }
+}
+
+/// Update tracked rbp-slot equalities across `mov d, s` (resetting if `d` is rbp).
+// local
+fn xav_slot_eq_copy(slots: XaiIntIntMap, d: i64, s: i64) -> XaiIntIntMap {
+    if (d == 5) {
+        HashMap::new()
+    } else if ((d == s) || (slots.len() == 0)) {
+        slots
+    } else {
+        let db = xav_bitm(d);
+        let sb = xav_bitm(s);
+        let ndb = ((xav_bitm(d) ^ 65535) & 65535);
+        al_map_fold((|acc: XaiIntIntMap, k: i64, rm: i64| -> XaiIntIntMap {
+            let nrm = (if (!((rm & sb) == 0)) { (rm | db) } else { (rm & ndb) });
+            if (nrm == rm) {
+                acc
+            } else if (nrm == 0) {
+                map_del(acc, k)
+            } else {
+                map_put(acc, k, nrm)
+            }
+        }), slots, slots)
+    }
+}
+
+/// Advance tracked rbp-slot equalities across one instruction `ins` with pre-step copy `vids` (fail-closed on any store
+/// other than an exact aligned `[rbp+disp]` qword store or any non-pure opcode).
+// local
+fn xav_slot_eq_step(ins: Vec<Val>, vids: XaiIntIntMap, slots: XaiIntIntMap) -> XaiIntIntMap {
+    let op = head(ins);
+    if (op == 1) {
+        xav_slot_eq_copy(slots, xav_i1(ins), xav_i2(ins))
+    } else if (op == 3) {
+        let b = xav_i1(ins);
+        let disp = xav_i2(ins);
+        let r = xav_i3(ins);
+        if ((b == 5) &&
+            numberp(disp) &&
+            (disp <= -16) &&
+            ((disp & 7) == 0) &&
+            al_truthy(&(fixnump(r))) &&
+            (r >= 0) &&
+            (r < 16) &&
+            (!(r == 4)) &&
+            (!(r == 5))) {
+            let vr = al_map_get_or(vids, r, r);
+            let rm = (xav_vid_match_mask_loop(vids, vr, vr, 0, 0) & 65487);
+            if (rm == 0) {
+                map_del(slots, disp)
+            } else {
+                map_put(slots, disp, rm)
+            }
+        } else {
+            HashMap::new()
+        }
+    } else if (op == 2) {
+        let d = xav_i1(ins);
+        let b = xav_i2(ins);
+        let disp = xav_i3(ins);
+        if (d == 5) {
+            HashMap::new()
+        } else {
+            let s1 = xav_slot_eq_kill_mask(slots, xav_bitm(d));
+            if ((b == 5) &&
+                numberp(disp) &&
+                (disp <= -16) &&
+                ((disp & 7) == 0) &&
+                al_truthy(&(fixnump(d))) &&
+                (d >= 0) &&
+                (d < 16) &&
+                (!(d == 4))) {
+                map_put(s1, disp, (al_map_get_or(s1, disp, 0) | xav_bitm(d)))
+            } else {
+                s1
+            }
+        }
+    } else if al_truthy(&(xav_slot_eq_pure_op_p(op))) {
+        let wm = xav_gpr_write_superset(ins);
+        if (wm == 0) {
+            slots
+        } else if (wm == 65535) {
+            HashMap::new()
+        } else {
+            xav_slot_eq_kill_mask(slots, wm)
+        }
+    } else {
+        HashMap::new()
+    }
+}
+
+/// Meet (intersection) of two rbp-slot equality maps at a CFG join.
+// local
+fn xav_slot_eq_meet(a: XaiIntIntMap, b: XaiIntIntMap) -> XaiIntIntMap {
+    if ((a.len() == 0) || (b.len() == 0)) {
+        HashMap::new()
+    } else if al_eq(a, b) {
+        a
+    } else {
+        al_map_fold((|acc: XaiIntIntMap, k: i64, rm: i64| -> XaiIntIntMap {
+            let nrm = (rm & al_map_get_or(b, k, 0));
+            if (nrm == 0) {
+                acc
+            } else {
+                map_put(acc, k, nrm)
+            }
+        }), HashMap::new(), a)
+    }
+}
+
+/// Collect rbp slot offsets in `slots` whose equal-GPR bitmask intersects `mask`.
+pub fn xav_slot_eq_match_list(slots: XaiIntIntMap, mask: i64) -> XaiIntList {
+    if ((mask == 0) || (slots.len() == 0)) {
+        None
+    } else {
+        al_map_fold((|acc: XaiIntList, k: i64, rm: i64| -> XaiIntList {
+            if ((rm & mask) == 0) {
+                acc
+            } else {
+                cons(k, acc)
+            }
+        }), None, slots)
+    }
+}
+
+/// Forward-simulate copy vids, implications, and rbp-slot equalities together over `[idx, limit)` of the block range
+/// starting at `lo` (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the
+/// implications it touches before a completed fixnum test adds one), returning `(values vids impl slots)`.
+pub fn xav_eqi_sim_loop(imap: XaiInstVec, lo: i64, idx: i64, limit: i64, vids: XaiIntIntMap, nid: i64, impl_: Vec<Val>, slots: XaiIntIntMap) -> Val {
     if (idx >= limit) {
-        (vids, impl_)
+        (vids, impl_, slots)
     } else {
         let ins = al_at(imap, idx);
         let op = head(ins);
+        let slots2 = xav_slot_eq_step(ins, vids, slots);
         if (op == 1) {
             let d = xav_i1(ins);
             let s = xav_i2(ins);
-            xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, (if (d == s) { vids } else { map_put(vids, d, al_map_get_or(vids, s, s)) }), nid, (if impl_.is_none() { impl_ } else { xav_impl_kill(impl_, xav_bitm(d), None) }))
+            xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, (if (d == s) { vids } else { map_put(vids, d, al_map_get_or(vids, s, s)) }), nid, (if impl_.is_none() { impl_ } else { xav_impl_kill(impl_, xav_bitm(d), None) }), slots2)
         } else if ((vids.len() == 0) && impl_.is_none() && (!(op == 141))) {
-            xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, vids, nid, None)
+            xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, vids, nid, None, slots2)
         } else {
             let wm = xav_gpr_write_superset(ins);
             if (wm == 0) {
-                xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, vids, nid, impl_)
+                xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, vids, nid, impl_, slots2)
             } else if (wm == 65535) {
-                xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, HashMap::new(), 16, None)
+                xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, HashMap::new(), 16, None, slots2)
             } else {
                 let (v2, nid2) = (if (vids.len() == 0) { (vids, nid) } else { xav_vid_kill_mask(vids, wm, 0, nid) });
                 let k = (if impl_.is_none() { impl_ } else { xav_impl_kill(impl_, wm, None) });
@@ -2070,37 +2229,48 @@ pub fn xav_eqi_sim_loop(imap: XaiInstVec, lo: i64, idx: i64, limit: i64, vids: X
                 } else {
                     -1
                 };
-                xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, v2, nid2, (if (w < 0) { k } else { xav_impl_add(k, xav_i1(ins), w, None) }))
+                xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, v2, nid2, (if (w < 0) { k } else { xav_impl_add(k, xav_i1(ins), w, None) }), slots2)
             }
         }
     }
 }
 
-/// Entry facts of the must pre-pass: the identity copy partition paired with no implications.
-pub fn xav_eqi_identity() -> Vec<Val> {
-    cons(xav_eq_identity(), None)
+/// Forward-simulate `(vids, slots)` over `[s, limit)` from block-entry `(eq0, slots0)` for closure-guard matching.
+pub fn xav_slot_eq_sim(imap: XaiInstVec, s: i64, limit: i64, eq0: Val, slots0: XaiIntIntMap) -> Val {
+    let (vids, _impl, slots) = xav_eqi_sim_loop(imap, s, s, limit, xav_eq_to_vids(eq0, 0, HashMap::new()), 16, None, slots0);
+    (vids, slots)
 }
 
-/// Meet of pre-pass facts `(partition . implications)` at a CFG join.
+/// Entry facts of the must pre-pass: the identity copy partition, no implications, and no rbp-slot equalities.
+pub fn xav_eqi_identity() -> Vec<Val> {
+    vec![xav_eq_identity(), None, HashMap::new()]
+}
+
+/// Meet of pre-pass facts `(partition impl slots)` at a CFG join.
 pub fn xav_eqi_meet(a: Vec<Val>, b: Vec<Val>) -> Vec<Val> {
     if (a == b) {
         a
     } else {
-        cons(xav_eq_meet(head(a), head(b)), xav_impl_meet(tail(a), tail(b), None))
+        vec![
+            xav_eq_meet(nth(0, a), nth(0, b)),
+            xav_impl_meet(nth(1, a), nth(1, b), None),
+            xav_slot_eq_meet(nth(2, a), nth(2, b))
+        ]
     }
 }
 
 /// Exit facts of block `[s, e)` entered with pre-pass facts `st`.
 pub fn xav_eqi_transfer(imap: XaiInstVec, s: i64, e: i64, st: Vec<Val>) -> Vec<Val> {
-    let (vids, impl_) = xav_eqi_sim_loop(imap, s, s, e, xav_eq_to_vids(head(st), 0, HashMap::new()), 16, tail(st));
-    cons(
+    let (vids, impl_, slots) = xav_eqi_sim_loop(imap, s, s, e, xav_eq_to_vids(nth(0, st), 0, HashMap::new()), 16, nth(1, st), nth(2, st));
+    vec![
         if (vids.len() == 0) {
             xav_eq_identity()
         } else {
             xav_eq_canon(vids, 0, HashMap::new(), None)
         },
-        impl_
-    )
+        impl_,
+        slots
+    ]
 }
 
 /// Edge on which the flag tested by a block-ending `(28 f f) (5|6 cc tgt)` is nonzero ("e": the fall-through, "ne": a
@@ -2131,7 +2301,7 @@ pub fn xav_impl_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, 
             if (blk < 0) {
                 (-1, 0)
             } else {
-                let (_vids, impl_) = xav_eqi_sim_loop(imap, s, s, al_wrap((i0 - 1)), HashMap::new(), 16, impl0);
+                let (_vids, impl_, _slots) = xav_eqi_sim_loop(imap, s, s, al_wrap((i0 - 1)), HashMap::new(), 16, impl0, HashMap::new());
                 let w = xav_impl_get(impl_, f);
                 if (w < 0) {
                     (-1, 0)

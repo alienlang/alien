@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 90 fns, 0 structs | 26 effectful]
+// [Alien pure view (js) | 91 fns, 0 structs | 26 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -785,6 +785,9 @@ function xavAirMirPosGroup08() {
     xavAmirPos("air-mir-pos-w7-fuel-copy-tick", "xfn_w7p_3", 0n, true, [0n, "xfn_w7p_3"], [70n, 1n, 328n], [1n, 2n, 1n], [12n, 2n, 3n], [71n, 328n, 2n], [5n, "l", "rt_sandbox_fuel_err"], [21n]),
     xavAmirPos("air-mir-pos-w7-closure-tail-call", "xfn_w7p_4", 1n, true, [0n, "xfn_w7p_4"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [20n, 7n], [14n, 11n, 7n, -4n], [13n, 11n, 7n], [5n, "ne", 2399n], [2n, 11n, 7n, 12n], [10n, 11n, 1n], [5n, "ne", 2399n], [1n, 10n, 7n], [1n, 7n, 6n], [1n, 4n, 5n], [19n, 5n], [2n, 11n, 10n, 4n], [60n, 11n], [0n, 2399n], [3n, 5n, -16n, 6n], [4n, 6n, 1n], [14n, 2n, 5n, -16n], [163n, 11n, 11n], [71n, 224n, 11n], [9n, "rt_call_clo"], [142n, 5n, -16n, 7n], [70n, 9n, 224n], [22n, 9n, 4n], [5n, "ne", 2400n], [14n, 9n, 5n, 16n], [71n, 224n, 9n], [0n, 2400n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-w7-slot-guard-call", "xfn_w7p_5", 1n, true, [0n, "xfn_w7p_5"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [3n, 5n, -16n, 7n], [2n, 11n, 5n, -16n], [31n, 11n, 7n], [10n, 11n, 4n], [5n, "ne", ".Lw7x"], [2n, 11n, 5n, -16n], [2n, 11n, 11n, 12n], [10n, 11n, 1n], [5n, "ne", ".Lw7x"], [2n, 10n, 5n, -16n], [2n, 11n, 10n, 4n], [59n, 11n], [0n, ".Lw7x"], [142n, 5n, -16n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r142-spill-and-guard", "xfn_r142p_1", 1n, true, [0n, "xfn_r142p_1"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [3n, 5n, -16n, 7n], [31n, 7n, 7n], [10n, 7n, 4n], [5n, "ne", ".Lr142x"], [2n, 10n, 5n, -16n], [2n, 11n, 10n, 4n], [59n, 11n], [0n, ".Lr142x"], [142n, 5n, -16n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r142-prespill-reg-guard", "xfn_r142p_2", 1n, true, [0n, "xfn_r142p_2"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [3n, 5n, -16n, 7n], [10n, 6n, 0n], [5n, "e", ".Lr142x"], [14n, 11n, 7n, -4n], [13n, 11n, 7n], [5n, "ne", ".Lr142x"], [1n, 7n, 6n], [2n, 10n, 5n, -16n], [2n, 11n, 10n, 4n], [59n, 11n], [0n, ".Lr142x"], [142n, 5n, -16n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r142-guard-then-spill", "xfn_r142p_3", 1n, true, [0n, "xfn_r142p_3"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [14n, 11n, 7n, -4n], [13n, 11n, 7n], [5n, "ne", ".Lr142x"], [3n, 5n, -16n, 7n], [1n, 7n, 6n], [2n, 10n, 5n, -16n], [2n, 11n, 10n, 4n], [59n, 11n], [0n, ".Lr142x"], [142n, 5n, -16n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-w7-copy-before-guard", "xfn_w7p_6", 0n, true, [0n, "xfn_w7p_6"], [1n, 1n, 7n], [14n, 11n, 7n, -4n], [13n, 11n, 7n], [5n, "ne", ".Lw7x"], [1n, 10n, 1n], [2n, 11n, 10n, 4n], [60n, 11n], [0n, ".Lw7x"], [21n]),
     xavAmirPos("air-mir-pos-w7-static-closure-call", "xfn_w7p_7", 0n, true, [0n, "xfn_w7p_7"], [15n, 7n, "xclo_w7p_7"], [11n, 7n, 4n], [14n, 11n, 7n, -4n], [13n, 11n, 7n], [5n, "ne", ".Lw7x"], [1n, 10n, 7n], [2n, 11n, 10n, 4n], [60n, 11n], [0n, ".Lw7x"], [21n]),
     xavAmirPos("air-mir-pos-w7-dead-const-fastpath", "xfn_w7p_8", 0n, true, [0n, "xfn_w7p_8"], [4n, 0n, 40n], [14n, 11n, 0n, -4n], [13n, 11n, 7n], [5n, "ne", ".Lw7x"], [4n, 10n, 40n], [2n, 11n, 10n, 4n], [60n, 11n], [0n, ".Lw7x"], [21n]),
@@ -5291,6 +5294,21 @@ function xavAirNegExpectedGroup17() {
   ];
 }
 
+/** Expected rejection reasons of negative group 51 (closure slot-guard spill/reload soundness). */
+// local
+/** @returns {XaiStrPairList} */
+function xavAirNegExpectedGroup18() {
+  return [
+    cons("air-mir-neg-r142-spill-and-guard-forged", "xfn_r142_1@12: unverified call-r target r11"),
+    cons("air-mir-neg-r142-spill-and-guard-overwrite", "xfn_r142_2@13: unverified call-r target r11"),
+    cons("air-mir-neg-r142-prespill-alias-clobber", "xfn_r142_3@15: unverified call-r target r11"),
+    cons("air-mir-neg-r142-prespill-one-branch", "xfn_r142_4@15: unverified call-r target r11"),
+    cons("air-mir-neg-r142-prespill-after-call", "xfn_r142_5@13: unverified call-r target r11"),
+    cons("air-mir-neg-r142-prespill-reg-modified", "xfn_r142_6@12: unverified call-r target r11"),
+    cons("air-mir-neg-r142-guard-spill-unscanned-gc", "xfn_r142_7@13: unverified call-r target r11")
+  ];
+}
+
 /**
  * Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
  * case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
@@ -5315,7 +5333,8 @@ function xavAirNegExpected() {
       xavAirNegExpectedGroup14(),
       xavAirNegExpectedGroup15(),
       xavAirNegExpectedGroup16(),
-      xavAirNegExpectedGroup17()
+      xavAirNegExpectedGroup17(),
+      xavAirNegExpectedGroup18()
     ],
     null
   );
@@ -5628,7 +5647,7 @@ function xavStV2DumpErr(rtTbls) {
 // local
 /** @returns {bigint} */
 function xavAirMirPosCount() {
-  return 122n;
+  return 125n;
 }
 
 /** First string of `xs` already in `seen` (a repeated fixture name), or nil. */
