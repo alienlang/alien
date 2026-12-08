@@ -1,0 +1,414 @@
+;;; tests/mvc/mvc_w8_oidc_acr_test.aln -- Wave 8 Track D OIDC PKCE login and linking against a loopback IdP
+;;; Covers: a loopback IdP served by web.server (token endpoint, JWKS, a 302 token endpoint and a slow JWKS) reached
+;;; through the dedicated web.client (ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1); PKCE S256 (the IdP checks
+;;; code_verifier); state, nonce, iss, aud and algorithm pinning; a state mismatch that consumes nothing; a replayed
+;;; callback; a token endpoint 302 never followed (502); an unverified or non-authoritative email never linking; an
+;;; anonymous email link and an anonymous account creation, each with exactly one rotation; an explicit link under a
+;;; step-up marker; JWKS single flight under concurrent lookups and recovery after the fetcher is killed; an unknown
+;;; intent (stepup) refused at start; a link at factor-count 0 keeping enroll-only.
+;;; Run with:
+;;;   ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_oidc_acr_test.aln --run main
+;;;   ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1 build/alien --acr --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_w8_oidc_acr_test.aln --run main
+;;; main returns 42 when every check passes (each failing check raises "FAIL: <label>").
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+(import crypto :as crypto)
+(import webauth :as wa)
+(import json :as json)
+(import uri :as uri)
+(import db.types :as dbt)
+(import web.types :as wt)
+(import web.server :as srv)
+(import web.client_core :as cc)
+(import web.oidc :as oidc)
+(import mvc.core :as core)
+(import mvc.types :as mvc)
+(import mvc.model :as mdl)
+(import mvc.migrate :as mig)
+(import mvc.router :as routes)
+(import mvc.controller :as ctrl)
+(import mvc.app :as app)
+(import mvc.test_acr :as http)
+(import mvc.auth_core :as ac)
+(import mvc.auth_mfa_core :as mf)
+(import mvc.auth_oidc :as ao)
+(import mvc.auth_session :as as)
+(import mvc.auth_flows :as af)
+
+;; The seven auth tables at ids 900..906.
+(af/defauth-tables AuthTables :base-table-id 900)
+
+;; The single controller dependency.
+(struct AppDeps (svc app/MvcServices) (auth af/AuthRt))
+
+;; The generated auth controller.
+(af/defauth AuthCtrl (:deps (d AppDeps)) (:services appdeps-svc) (:auth appdeps-auth))
+
+;; Integer body parameter k (0 when absent).
+(def- int-param ((ctx mvc/MvcCtx) (k str)) -> i64
+  (match (core/rawparams-get-scalar (mvc/mvcctx-body-params ctx) k)
+    ((res/Ok v) (if (or (null v) (fx= (len v) 0) (fx> (len v) 12)) 0 (int v)))
+    ((res/Err _) 0)))
+
+;; Password stand-ins for the explicit-link scenario.
+(ctrl/defcontroller AppCtrl ((d AppDeps))
+  (:action login ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (af/auth-begin-pending (appdeps-auth d) (appdeps-svc d) ctx (int-param ctx "uid")))
+  (:action password-stepup ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (af/auth-stepup-with-password (appdeps-auth d) (appdeps-svc d) ctx (or (mvc/ctx-user-id ctx) 0))))
+
+;; Routes of the OIDC fixture.
+(routes/defroutes app-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro)
+  (:get "/auth/session" (AuthCtrl session) :as auth-session :format :json)
+  (:post "/auth/oidc/:provider/start" (AuthCtrl oidc-start) :as oidc-start :format :json)
+  (:get "/auth/oidc/:provider/callback" (AuthCtrl oidc-callback) :as oidc-callback :format :json)
+  (:post "/auth/logout" (AuthCtrl logout) :as logout :format :json)
+  (:post "/login" (AppCtrl login) :as login :format :json)
+  (:post "/password-stepup" (AppCtrl password-stepup) :as password-stepup :format :json))
+
+;; Fail loudly with a descriptive message if ok is nil.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; Unwrap an Ok or fail with the label.
+(def- (must a b) ((label str) (r (res/Result a b))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
+
+;; True iff needle occurs in s.
+(def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+;; base64url without padding.
+(def- b64 ((s str)) -> str (crypto/base64url-nopad-encode s))
+
+;; ---------------------------------------------------------------------------
+;; 1. The loopback IdP (web.server)
+;; ---------------------------------------------------------------------------
+
+;; Ed25519 seed of the IdP signing key.
+(def- idp-seed () -> str (crypto/sha256 "aw8 loopback idp"))
+
+;; The IdP's JWKS document (one OKP key, kid k1).
+(def- jwks-json () -> str
+  (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"kid\":\"k1\",\"x\":"
+       (json/quote-str (b64 (must "idp pub" (crypto/ed25519-public-key (idp-seed))))) "}]}"))
+
+;; Counter protocol for JWKS fetches.
+(data IdpLog (JwksHit (path str)) (JwksCount (path str) (reply (pid Cnt))))
+
+;; Counter reply.
+(data Cnt (CntIs (n i64)))
+
+;; Count of JWKS hits per path.
+(def- counter-loop ((m (map str i64))) -> bool !actors
+  (recv-match
+    ((JwksHit p) (counter-loop (put m p (fx+ 1 (get-or m p 0)))))
+    ((JwksCount p r) (progn (send r (CntIs (get-or m p 0))) (counter-loop m)))))
+
+;; JWKS hits for path so far.
+(def- jwks-hits ((c (pid IdpLog)) (p str)) -> i64 !actors
+  (let (((me (pid Cnt)) (self))) (send c (JwksCount p me)) (recv-match ((CntIs n) n) ((:after 2000) -1))))
+
+;; Form field k of a form body.
+(def- form-get ((body str) (k str)) -> str
+  (match (uri/uri-query-parse body 'form) ((res/Ok ps) (form-loop ps k)) ((res/Err _) "")))
+
+;; Lookup in decoded pairs.
+(def- form-loop ((ps (list (pair str (? str)))) (k str)) -> str
+  (cond ((null ps) "") ((equal (car (car ps)) k) (or (cdr (car ps)) "")) (t (form-loop (cdr ps) k))))
+
+;; Split s at "~" into fields.
+(def- split-tilde ((s str) (i i64) (acc (list str))) -> (list str)
+  (let ((j (bytes-find-byte s i 126)))
+    (if (fx< j 0) (reverse (cons (sub s i (len s)) acc)) (split-tilde s (fx+ j 1) (cons (sub s i j) acc)))))
+
+;; The ID token for code "nonce~challenge~sub~email~verified~aud" (stateless IdP: the test chooses the code).
+(def- id-token ((iss str) (code str) (now i64)) -> (? str)
+  (let ((f (split-tilde code 0 nil)))
+    (if (not (fx= (len f) 6)) nil
+      (let ((claims (cat "{\"iss\":" (json/quote-str iss) ",\"sub\":" (json/quote-str (nth 2 f)) ",\"aud\":" (json/quote-str (nth 5 f))
+                         ",\"exp\":" (str (fx+ now 300)) ",\"iat\":" (str now) ",\"nonce\":" (json/quote-str (nth 0 f))
+                         ",\"email\":" (json/quote-str (nth 3 f)) ",\"email_verified\":" (if (equal (nth 4 f) "1") "true" "false") "}")))
+        (match (wa/jwt-sign-ed25519 (idp-seed) claims) ((res/Ok t0) t0) ((res/Err _) nil))))))
+
+;; Token endpoint: PKCE S256 check (the challenge travels in the code), then the token response.
+(def- token-resp ((req wt/WebReq) (now i64)) -> wt/WebResp
+  (let* ((body (match (wt/webreq-body req) ((wt/ReqBytes b) b) (_ ""))) (code (form-get body "code")) (ver (form-get body "code_verifier"))
+         (f (split-tilde code 0 nil)) (iss (cat "http://" (wt/webreq-authority req))))
+    (cond
+      ((or (not (fx= (len f) 6)) (not (equal (b64 (crypto/sha256 ver)) (nth 1 f)))) (wt/resp-json 400 "{\"error\":\"invalid_grant\"}"))
+      ((not (equal (form-get body "grant_type") "authorization_code")) (wt/resp-json 400 "{\"error\":\"unsupported_grant_type\"}"))
+      (t (let ((tok (id-token iss code now)))
+           (if (null tok) (wt/resp-json 500 "{}")
+             (wt/resp-json 200 (cat "{\"access_token\":\"at-0123456789\",\"token_type\":\"Bearer\",\"expires_in\":300,\"id_token\":"
+                                    (json/quote-str tok) "}"))))))))
+
+;; IdP request handler.
+(def- idp ((c (pid IdpLog)) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp !actors
+  (let ((p (wt/webreq-path req)) (now (wt/reqenv-now-unix env)))
+    (cond
+      ((equal p "/token") (token-resp req now))
+      ((equal p "/token302") (wt/resp-with-header (wt/resp-text 302 "") "Location" (cat "http://" (wt/webreq-authority req) "/token")))
+      ((equal p "/jwks") (progn (send c (JwksHit p)) (wt/resp-json 200 (jwks-json))))
+      ((equal p "/jwks2") (progn (send c (JwksHit p)) (recv-match ((:after 300) t)) (wt/resp-json 200 (jwks-json))))
+      ((equal p "/jwks-slow") (progn (send c (JwksHit p)) (recv-match ((:after 8000) t)) (wt/resp-json 200 (jwks-json))))
+      (t (wt/resp-text 404 "not found")))))
+
+;; Discovery document of one provider rooted at the IdP.
+(def- discovery ((base str) (token str) (jwks str)) -> str
+  (cat "{\"issuer\":" (json/quote-str base) ",\"authorization_endpoint\":" (json/quote-str (cat base "/authorize"))
+       ",\"token_endpoint\":" (json/quote-str (cat base token)) ",\"jwks_uri\":" (json/quote-str (cat base jwks))
+       ",\"response_types_supported\":[\"code\"],\"code_challenge_methods_supported\":[\"S256\"],"
+       "\"id_token_signing_alg_values_supported\":[\"EdDSA\"],\"scopes_supported\":[\"openid\",\"email\"]}"))
+
+;; Pure email-authority hook: authoritative for every address of tenant t1.
+(def- authority ((tenant str) (_iss str) (_email str)) -> bool (equal tenant "t1"))
+
+;; One provider id with its token and JWKS paths and pinned algorithms.
+(def- provider ((base str) (origin str) (id str) (token str) (jwks str) (algs (list str))) -> ao/OidcProvider
+  (let ((d (must (cat "discovery " id) (oidc/oidc-parse-discovery-cfg (discovery base token jwks) (oidc/make-oidcprovidercfg base t))))
+        (c (must "client" (oidc/oidc-client-cfg-build "aw8-client" (cat origin "/auth/oidc/" id "/callback") (list "openid" "email")))))
+    (ao/make-oidcprovider id d c (ao/ClientSecretBasic "aw8-secret") algs authority)))
+
+;; ---------------------------------------------------------------------------
+;; 2. App fixture
+;; ---------------------------------------------------------------------------
+
+;; Booted app, Track D, the IdP and its counter.
+(struct Env (h app/MvcAppHandle) (acfg af/AuthCfg) (keys af/AuthKeys) (svc af/AuthSvc) (idp srv/WebServer) (counter (pid IdpLog)) (base str))
+
+;; A browser: cookie jar and the CSRF token.
+(struct Br (c http/MvcHttpClient) (csrf str))
+
+;; App account actor: owner@example.com belongs to uid 40; create-account allocates 50, 51, ...
+(def- accounts-loop ((next i64)) -> bool (!actors !try)
+  (recv-match
+    ((as/AppEmailOwner ref _ email _ reply)
+     (progn (xa-try (lambda () (send reply (as/HookUid ref (if (equal email "owner@example.com") 40 nil))))) (accounts-loop next)))
+    ((as/AppCreateAccount ref _ _ _ _ reply)
+     (progn (xa-try (lambda () (send reply (as/HookUid ref next)))) (accounts-loop (fx+ next 1))))))
+
+;; Hook actor acknowledging every revocation.
+(def- hook-loop () -> bool (!actors !try)
+  (recv-match ((as/AuthRevoke ref _ _ _ _ reply) (progn (xa-try (lambda () (send reply (as/HookAck ref t)))) (hook-loop)))))
+
+;; Pure login-tenant hook: tenant t1.
+(def- tenant-t1 ((_c mvc/MvcCtx)) -> (? str) "t1")
+
+;; Boot the app, the IdP and Track D with four providers.
+(def- boot () -> Env (!io !actors !try !fs-ro !fs)
+  (let* ((cfg (http/test-app-cfg (list (AuthTables-migration 1)) (AuthTables-table-metas) nil))
+         (rts (must "routes" (res/result-map-err (app-routes) (lambda ((e wt/WebErr)) -> str (wt/web-err-msg e)))))
+         (h (must "boot" (app/mvc-boot-local cfg rts (lambda ((s app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (ctrl/render-status 503 "booting")))))
+         ((counter (pid IdpLog)) (spawn (lambda () (counter-loop (map))) nil))
+         (ws (must "idp" (srv/web-server-start 0 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (idp counter req env)))))
+         (port (srv/web-server-port ws)) (base (cat "http://127.0.0.1:" (str port))) (origin (app/mvc-app-origin h))
+         ((accts (pid as/AuthAppMsg)) (spawn (lambda () (accounts-loop 50)) nil))
+         ((hook (pid as/AuthRevokeMsg)) (spawn (lambda () (hook-loop)) nil))
+         (ps (list (provider base origin "idp" "/token" "/jwks" (list "EdDSA")) (provider base origin "idp302" "/token302" "/jwks" (list "EdDSA"))
+                   (provider base origin "idprs" "/token" "/jwks" (list "RS256")) (provider base origin "idp2" "/token" "/jwks2" (list "EdDSA"))
+                   (provider base origin "idpslow" "/token" "/jwks-slow" (list "EdDSA"))))
+         (http0 (cc/client-cfg-default))
+         (http1 (cc/make-clientcfg 0 0 200 1000 10000 16384 65536 1048576 (list port) t nil (cc/clientcfg-sensitive-headers http0) 5 30000 1 8 64
+                  16777216 64 16 4 30000))
+         (acfg (af/auth-cfg-add-revoke-hook
+                 (af/auth-cfg-with-hooks
+                   (af/auth-cfg-with-oidc (af/auth-cfg-with-policy (af/auth-cfg-default "fedcba9876543210fedcba9876543210" 1 "127.0.0.1" origin 900)
+                                            'preferred t nil 'step-up-required t nil 0) ps http1 "" 3000)
+                   (list (cons "127.0.0.1" "t1")) (af/make-authtenanthook tenant-t1) accts)
+                 hook))
+         (keys (must "keys" (af/auth-keys acfg)))
+         (svc (must "auth-flows-start" (af/auth-flows-start acfg keys (app/mvc-app-repo h) (self)))))
+    (make-env h acfg keys svc ws counter base)))
+
+;; One in-process request through the routes, assembling the AuthRt inside the request.
+(def- call ((e Env) (c http/MvcHttpClient) (method str) (target str) (hs (list (pair str str))) (body str)) -> http/HttpReply
+    (!io !actors !try !fs-ro !fs)
+  (let ((acfg (env-acfg e)) (keys (env-keys e)) (svc (env-svc e)))
+    (http/test-local-request (env-h e) c method target hs body
+      (lambda ((s app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+        (app-routes-dispatch (make-appdeps s (af/auth-rt acfg keys svc)) id ctx)))))
+
+;; String member of a JSON body.
+(def- jget ((body str) (k str)) -> str (let ((p (json/parse-unique body))) (if (car p) (json/get-str (cdr p) k "") "")))
+
+;; GET /auth/session, refreshing the CSRF token.
+(def- refresh ((e Env) (b Br)) -> Br (!io !actors !try !fs-ro !fs)
+  (let ((r (call e (br-c b) "GET" "/auth/session" nil ""))) (make-br (http/httpreply-client r) (jget (http/httpreply-body r) "csrf"))))
+
+;; A fresh browser.
+(def- browser ((e Env)) -> Br (!io !actors !try !fs-ro !fs) (refresh e (make-br (http/http-client 0) "")))
+
+;; uid the server sees for a browser.
+(def- uid-of ((e Env) (b Br)) -> i64 (!io !actors !try !fs-ro !fs)
+  (json/get-int (cdr (json/parse-unique (http/httpreply-body (call e (br-c b) "GET" "/auth/session" nil "")))) "uid" -1))
+
+;; JSON POST with Origin and X-CSRF-Token; the browser follows a rotation by refreshing.
+(def- post ((e Env) (b Br) (path str) (body str)) -> (pair Br http/HttpReply) (!io !actors !try !fs-ro !fs)
+  (let* ((r (call e (br-c b) "POST" path (list (cons "Content-Type" "application/json") (cons "Origin" (app/mvc-app-origin (env-h e)))
+                                               (cons "X-CSRF-Token" (br-csrf b))) body))
+         (b2 (make-br (http/httpreply-client r) (br-csrf b))))
+    (cons (if (has-p (http/httpreply-body r) "\"rotated\":true") (refresh e b2) b2) r)))
+
+;; Query parameter k of a URL (unreserved values only).
+(def- qparam ((url str) (k str)) -> str
+  (let* ((q (bytes-find-byte url 0 63)) (s (if (fx< q 0) "" (sub url (fx+ q 1) (len url)))))
+    (match (uri/uri-query-parse s 'form) ((res/Ok ps) (form-loop ps k)) ((res/Err _) ""))))
+
+;; A started flow: the browser after start, the authorization URL's state, nonce and S256 challenge.
+(struct Flow (b Br) (status i64) (state str) (nonce str) (chal str))
+
+;; POST /auth/oidc/<p>/start.
+(def- start ((e Env) (b Br) (p str) (intent str)) -> Flow (!io !actors !try !fs-ro !fs)
+  (let* ((r (post e b (cat "/auth/oidc/" p "/start") (cat "{\"intent\":\"" intent "\",\"return_to\":\"/home\"}")))
+         (loc (or (http/http-header (cdr r) "location") "")))
+    (make-flow (car r) (http/httpreply-status (cdr r)) (qparam loc "state") (qparam loc "nonce") (qparam loc "code_challenge"))))
+
+;; GET the callback with a stateless code (sub, email, verified flag, audience) and optional state / iss override.
+(def- callback ((e Env) (f Flow) (p str) (sub str) (email str) (verified bool) (aud str) (state (? str)) (iss (? str)) (nonce (? str)))
+    -> (pair Br http/HttpReply) (!io !actors !try !fs-ro !fs)
+  (let* ((code (cat (or nonce (flow-nonce f)) "~" (flow-chal f) "~" sub "~" email "~" (if verified "1" "0") "~" aud))
+         (qs (must "query" (uri/uri-query-encode (append (list (cons "code" code) (cons "state" (or state (flow-state f))))
+                                                         (if (null iss) nil (list (cons "iss" iss)))) 'form)))
+         (r (call e (br-c (flow-b f)) "GET" (cat "/auth/oidc/" p "/callback?" qs) nil ""))
+         (b2 (make-br (http/httpreply-client r) (br-csrf (flow-b f)))))
+    (cons (refresh e b2) r)))
+
+;; Status of a reply.
+(def- st ((p (pair Br http/HttpReply))) -> i64 (http/httpreply-status (cdr p)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Scenarios
+;; ---------------------------------------------------------------------------
+
+;; Anonymous login creating an account, the state and replay rules, and identity login.
+(def- test-login ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((f1 (start e (browser e) "idp" "login"))
+         (bad-state (callback e f1 "idp" "sub-1" "new@example.com" t "aw8-client" "wrong-state-0123456789abcdef" nil nil))
+         (ok1 (callback e f1 "idp" "sub-1" "new@example.com" t "aw8-client" nil nil nil))
+         (u1 (uid-of e (car ok1)))
+         (replay (callback e f1 "idp" "sub-1" "new@example.com" t "aw8-client" nil nil nil))
+         (f2 (start e (browser e) "idp" "login"))
+         (again (callback e f2 "idp" "sub-1" "new@example.com" t "aw8-client" nil nil nil))
+         (u2 (uid-of e (car again)))
+         (ids (must "identities" (mdl/repo-index-range-asc (app/mvc-app-repo (env-h e)) 904 "auth_identity_uid" (dbt/DbInt 50) (dbt/DbInt 50) 10))))
+    (chk "start answers 303 to the authorization URL" (and (fx= (flow-status f1) 303) (fx>= (len (flow-state f1)) 43) (fx= (len (flow-chal f1)) 43)))
+    (chk "state, nonce and verifier differ" (not (equal (flow-state f1) (flow-nonce f1))))
+    (chk "a state mismatch is 400 and consumes nothing" (fx= (st bad-state) 400))
+    (chk (cat "anonymous login creates an account with one rotation: " (http/httpreply-body (cdr ok1)))
+      (and (fx= (st ok1) 303) (fx= u1 50) (equal (http/http-header (cdr ok1) "location") "/home")))
+    (chk "a replayed callback is refused" (fx= (st replay) 400))
+    (chk "a linked identity logs in" (and (fx= (st again) 303) (fx= u2 50)))
+    (chk "exactly one identity row" (fx= (len ids) 1))))
+
+;; iss, aud, nonce and algorithm pinning, and the token endpoint 302.
+(def- test-pins ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((f (start e (browser e) "idp" "login"))
+         (wrong-iss (callback e f "idp" "sub-2" "x@example.com" t "aw8-client" nil "http://127.0.0.1:1" nil))
+         (f2 (start e (browser e) "idp" "login"))
+         (wrong-aud (callback e f2 "idp" "sub-2" "x@example.com" t "other-client" nil nil nil))
+         (f3 (start e (browser e) "idp" "login"))
+         (wrong-nonce (callback e f3 "idp" "sub-2" "x@example.com" t "aw8-client" nil nil "nonce-from-another-flow-0123456789"))
+         (f4 (start e (browser e) "idprs" "login"))
+         (wrong-alg (callback e f4 "idprs" "sub-2" "x@example.com" t "aw8-client" nil nil nil))
+         (f5 (start e (browser e) "idp302" "login"))
+         (redir (callback e f5 "idp302" "sub-2" "x@example.com" t "aw8-client" nil nil nil)))
+    (chk "a foreign iss parameter is 400" (fx= (st wrong-iss) 400))
+    (chk "a wrong audience is 401" (fx= (st wrong-aud) 401))
+    (chk "a wrong nonce is 401" (fx= (st wrong-nonce) 401))
+    (chk "an algorithm outside the pinned list is 401" (fx= (st wrong-alg) 401))
+    (chk (cat "a token endpoint 302 is never followed: " (str (st redir))) (fx= (st redir) 502))))
+
+;; Email linking: unverified never links; a verified address of an authoritative issuer in an allowlisted tenant
+;; links to its owner with one rotation.
+(def- test-email ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((f1 (start e (browser e) "idp" "login"))
+         (unv (callback e f1 "idp" "sub-3" "owner@example.com" nil "aw8-client" nil nil nil))
+         (u1 (uid-of e (car unv)))
+         (f2 (start e (browser e) "idp" "login"))
+         (ver (callback e f2 "idp" "sub-4" "owner@example.com" t "aw8-client" nil nil nil))
+         (u2 (uid-of e (car ver))))
+    (chk (cat "an unverified email never links (a new account): " (str u1)) (and (fx= (st unv) 303) (not (fx= u1 40)) (fx> u1 0)))
+    (chk (cat "a verified authoritative email links to its owner: " (str u2)) (and (fx= (st ver) 303) (fx= u2 40)))))
+
+;; intent = link under a step-up marker.
+(def- test-link ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((l (post e (browser e) "/login" "{\"uid\":\"60\"}"))
+         (deny (start e (car l) "idp" "link"))
+         (su (post e (flow-b deny) "/password-stepup" "{}"))
+         (bad (start e (car su) "idp" "stepup"))
+         (f (start e (flow-b bad) "idp" "link"))
+         (cb (callback e f "idp" "sub-60" "u60@example.com" t "aw8-client" nil nil nil))
+         (u (uid-of e (car cb)))
+         (ids (must "identities" (mdl/repo-index-range-asc (app/mvc-app-repo (env-h e)) 904 "auth_identity_uid" (dbt/DbInt 60) (dbt/DbInt 60) 10))))
+    (chk "link without a marker is 403" (fx= (flow-status deny) 403))
+    (chk (cat "intent stepup (or any unknown intent) is 400: " (str (flow-status bad))) (fx= (flow-status bad) 400))
+    (chk (cat "password step-up: " (http/httpreply-body (cdr su))) (fx= (st su) 200))
+    (chk "link start" (fx= (flow-status f) 303))
+    (chk (cat "link commits and rotates: " (http/httpreply-body (cdr cb))) (and (fx= (st cb) 303) (fx= u 60) (fx= (len ids) 1)))
+    (test-link-enroll-only e)))
+
+;; A link at factor-count 0 (a new login method, not a second factor) keeps enroll-only set.
+(def- test-link-enroll-only ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((repo (app/mvc-app-repo (env-h e)))
+         (_w (must "seed 61" (mdl/repo-write-batch-sync repo nil
+                               (list (mdl/OpPutRow 900 (mf/user-row->dbrow (mf/make-userrow 61 "h" "" 0 -1 nil 0 0 0 0 0 t 1) 1) 0)))))
+         (l (post e (browser e) "/login" "{\"uid\":\"61\"}"))
+         (su (post e (car l) "/password-stepup" "{}"))
+         (f (start e (car su) "idp" "link"))
+         (cb (callback e f "idp" "sub-61" "u61@example.com" t "aw8-client" nil nil nil))
+         (row (must "user 61" (mdl/repo-get repo 900 61))))
+    (chk (cat "link of an enroll-only account: " (http/httpreply-body (cdr cb))) (and (fx= (flow-status f) 303) (fx= (st cb) 303)))
+    (chk "the link keeps enroll-only at factor-count 0"
+      (and (not (null row)) (mf/dv-bool row (mf/UC-ENROLL)) (fx= (mf/dv-int row (mf/UC-FCOUNT)) 0)))))
+
+;; Parallel lookup results.
+(data JwRes (JwGot (ok bool)))
+
+;; Collect n lookup results.
+(def- collect ((n i64) (acc (list bool))) -> (list bool) !actors
+  (if (fx<= n 0) acc (recv-match ((JwGot ok) (collect (fx- n 1) (cons ok acc))) ((:after 15000) acc))))
+
+;; Spawn n concurrent JWKS lookups for provider p.
+(def- lookups ((j (pid as/JwksMsg)) (p str) (n i64) (me (pid JwRes))) -> bool (!io !actors !try)
+  (if (fx<= n 0) t
+    (progn (spawn (lambda () (send me (JwGot (not (null (as/jwks-get j p "k1" 5000)))))) nil) (lookups j p (fx- n 1) me))))
+
+;; True iff every element is t.
+(def- all-p ((xs (list bool))) -> bool (or (null xs) (and (car xs) (all-p (cdr xs)))))
+
+;; Single flight under 8 concurrent lookups; a killed fetcher frees its slot.
+(def- test-jwks ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((j (must "jwks pid" (res/Ok (authsvc-jwks-or-fail (env-svc e)))))
+         ((me (pid JwRes)) (self))
+         (_l (lookups j "idp2" 8 me))
+         (rs (collect 8 nil))
+         (hits (jwks-hits (env-counter e) "/jwks2"))
+         (_s (spawn (lambda () (as/jwks-get j "idpslow" "k1" 5000)) nil))
+         (_w (recv-match ((:after 300) t)))
+         (p1 (af/auth-jwks-probe (env-svc e) "idpslow"))
+         (_k (let ((f (cdr p1))) (if (null f) nil (sup/exit-actor f 'kill))))
+         (_w2 (recv-match ((:after 1500) t)))
+         (p2 (af/auth-jwks-probe (env-svc e) "idpslow")))
+    (chk "8 concurrent lookups all answered with the document" (and (fx= (len rs) 8) (all-p rs)))
+    (chk (cat "single flight: one JWKS fetch for 8 lookups: " (str hits)) (fx= hits 1))
+    (chk "a slow fetch is in flight with its fetcher" (and (eq (car p1) 'fetching) (not (null (cdr p1)))))
+    (chk (cat "a killed fetcher frees its slot: " (str (car p2))) (eq (car p2) 'idle))))
+
+;; The JWKS pid of a service (fails the test without providers).
+(def- authsvc-jwks-or-fail ((s af/AuthSvc)) -> (pid as/JwksMsg)
+  (let ((j (af/authsvc-jwks s))) (if (null j) (error "FAIL: no JWKS cache") j)))
+
+;; Run every section; 42 on success.
+(def main () -> i64 (!io !actors !try !fs-ro !fs)
+  (let ((e (boot)))
+    (test-login e)
+    (test-pins e)
+    (test-email e)
+    (test-link e)
+    (test-jwks e)
+    (af/auth-flows-stop (env-svc e) 2000)
+    (srv/web-server-stop (env-idp e))
+    (chk "app stops" (app/mvc-drain-stop (env-h e) 3000))
+    (print "ALL MVC W8 OIDC ACR TESTS PASSED!")
+    42))
