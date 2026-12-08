@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 246 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 247 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4360,8 +4360,32 @@ func xaBeX64CompileFnRaSvTdIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any
 		if (alHead(chk) == nil) {
 			return xaAirErr(alCat("Post-emission IR check failed in ", alCat(fname, alCat(": ", xaBeX64JoinErrs(alTail(chk))))))
 		} else {
-			return xaAirOk([]any{irList, newCmod, []any{nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)}})
+			return xaAirOk(
+				[]any{
+					irList,
+					newCmod,
+					[]any{
+						nVregs,
+						nGcSlots,
+						totBytes,
+						xaAirRaResMode(raRes),
+						func() any { if alTruthy(checkP) { return []any{xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard} }; return nil }(),
+					},
+				},
+			)
 		}
+	}
+}
+
+// Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
+// the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).
+func xaBeX64FinalIrErr(fname any, ir any, meta any) any {
+	ca := xaNthSafe(4, meta)
+	chk := func() any { if pairp(ca) { return xaBeX64CheckIrFull(ir, nth(0, ca), nth(1, ca), nth(2, ca), nth(3, ca)) }; return alCons(nil, []any{"no post-emission frame facts"}) }()
+	if alTruthy(alHead(chk)) {
+		return nil
+	} else {
+		return alCat("Post-peephole IR check failed in ", alCat(fname, alCat(": ", xaBeX64JoinErrs(alTail(chk)))))
 	}
 }
 
@@ -4433,7 +4457,8 @@ func xaBeX64DataQuote(kind any, lbl any, payload any, cm any) any {
 }
 
 // Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
-// the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
+// the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
+// caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
 // local
 func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any, nhrCtx any, ipra any, acc any) any {
 	if (funcs == nil) {
@@ -4458,20 +4483,25 @@ func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, 
 			payload := alTail(res)
 			fnIr := nth(0, payload)
 			cmod1 := nth(1, payload)
-			return xaBeX64CompileModLoopFacts(
-				alTail(funcs),
-				fnLblMap,
-				dataMap,
-				cmod1,
-				fastRaP,
-				checkP,
-				target,
-				svM,
-				nogcFns,
-				nhrCtx,
-				xaBeX64IpraRecord(ipra, alHead(funcs), fnIr),
-				alCons(xaBeX64IpraAlign(ipra, alHead(funcs), fnIr), acc),
-			)
+			e := func() any { if alTruthy(checkP) { return xaBeX64FinalIrErr(xaAirFnName(alHead(funcs)), xaPeepholeForMod(fnIr, cmod1), nth(2, payload)) }; return nil }()
+			if alTruthy(e) {
+				return xaAirErr(e)
+			} else {
+				return xaBeX64CompileModLoopFacts(
+					alTail(funcs),
+					fnLblMap,
+					dataMap,
+					cmod1,
+					fastRaP,
+					checkP,
+					target,
+					svM,
+					nogcFns,
+					nhrCtx,
+					xaBeX64IpraRecord(ipra, alHead(funcs), fnIr),
+					alCons(xaBeX64IpraAlign(ipra, alHead(funcs), fnIr), acc),
+				)
+			}
 		}
 	}
 }

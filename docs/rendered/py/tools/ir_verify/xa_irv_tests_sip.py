@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 8 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 11 fns, 0 structs | 4 effectful]
+# effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -8,6 +9,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -230,6 +232,77 @@ def xav_sip_test_mir_err(dump, diagnostic: str) -> str:
     else:
         return ("expected " + diagnostic + ": " + msg)
 
+# A checked build must compile the stock code: `-O2 --verify-ir` takes the stock `-O2` inline plan, so a module whose
+# private helpers that plan inlines yields the stock ELF byte for byte.
+# local
+# !caps: (!fs !exec)
+def xav_sip_verify_ir_parity(comp: str, td: str) -> str:
+    src = xav_path_join(td, "vir-parity.aln")
+    stock = xav_path_join(td, "vir-parity-o2")
+    checked = xav_path_join(td, "vir-parity-checked")
+    _w = write_file(
+        src,
+        ("(def- sq ((x i64)) -> i64 (* x x))\n" + "(def- add3 ((a i64) (b i64) (c i64)) -> i64 (+ a (+ b c)))\n" + "(def main () -> i64 (add3 (sq 3) (sq 4) 5))\n")
+    )
+    r1 = sys_exec(
+        [comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", src, "--out-elf", stock],
+        ""
+    )
+    r2 = sys_exec(
+        [
+            comp,
+            "--call",
+            "xa-compile-air-elf-verified",
+            "--aln-file-arg",
+            src,
+            "--args",
+            "(\"all\" t nil t t nil nil nil nil)",
+            "--out-elf",
+            checked,
+            "--",
+            "--verify-ir"
+        ],
+        ""
+    )
+    if (not al_num_eq(head(r1), 0)):
+        return ("stock -O2 build: " + nth(2, r1))
+    elif (not al_num_eq(head(r2), 0)):
+        return ("--verify-ir -O2 build: " + nth(2, r2))
+    elif (not al_equal(read_file(stock), read_file(checked))):
+        return "the --verify-ir -O2 ELF differs from the stock -O2 ELF"
+    else:
+        return ""
+
+# Each final x86-64 IR case is `(args-tail expected-output-prefix)`: a guarded function passes, while a lost entry
+# stack guard, a dangling local label and a compile result without frame facts are rejected.
+# local
+def xav_sip_final_ir_cases() -> list[Any]:
+    g = "(70 11 504) (22 4 11) (5 \"be\" \"rt_sb_stack_err\")"
+    facts = " (0 0 0 full (nil 0 nil 0))"
+    fail = "\"Post-peephole IR check failed in f: "
+    return [
+        [("((0 \"xfn_f\") " + g + " (4 0 7) (21))" + facts), "nil"],
+        [("((0 \"xfn_f\") (4 0 7) (21))" + facts), (fail + "missing entry stack guard")],
+        [("((0 \"xfn_f\") " + g + " (7 77) (21))" + facts), (fail + "undefined local numeric label: 77")],
+        [("((0 \"xfn_f\") " + g + " (4 0 7) (21)) (0 0 0 full)"), (fail + "no post-emission frame facts")]
+    ]
+
+# Run the final (post-peephole) x86-64 IR check that checked builds apply to every user function; "" when each case
+# prints its expected result.
+# local
+# !caps: !exec
+def xav_sip_final_ir_loop(comp: str, cases: list[Any]) -> str:
+    if (cases is None):
+        return ""
+    else:
+        c = head(cases)
+        r = sys_exec([comp, "--call", "xa-be-x64-final-ir-err", "--args", ("(\"f\" " + head(c) + ")")], "")
+        out = nth(1, r)
+        if (al_num_eq(head(r), 0) and al_truthy(string_eq_at(out, 0, nth(1, c)))):
+            return xav_sip_final_ir_loop(comp, tail(cases))
+        else:
+            return ("final x86-64 IR check, expected " + nth(1, c) + ": " + out + nth(2, r))
+
 # Generate the candidate with independent ordered relocations, then test strict MIR and full-image binding.
 # !caps: (!fs !exec)
 def xav_sip_selftest(comp: str, td: str) -> str:
@@ -240,10 +313,16 @@ def xav_sip_selftest(comp: str, td: str) -> str:
     out = xav_path_join(td, "elf-bind-fixture")
     err_ret = xav_sip_test_mir_err(xav_sip_test_return_dump(), "frame pointer passed in rax to <return>")
     err_count = xav_sip_test_mir_err(xav_sip_test_count_dump(None), "staged-array count in rdi")
+    err_final = xav_sip_final_ir_loop(comp, xav_sip_final_ir_cases())
+    err_parity = xav_sip_verify_ir_parity(comp, td)
     if (not al_equal(err_ret, "")):
         return err_ret
     elif (not al_equal(err_count, "")):
         return err_count
+    elif (not al_equal(err_final, "")):
+        return err_final
+    elif (not al_equal(err_parity, "")):
+        return err_parity
     else:
         ok_count, msg_count, _af, _mf, _mi = xav_verify_air_form_rt(xav_sip_test_count_dump(True), xav_make_rt_tables_opts(True))
         if (not al_truthy(ok_count)):

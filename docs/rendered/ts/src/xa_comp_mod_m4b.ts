@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 184 fns, 0 structs | 18 effectful]
+// [Alien pure view (ts) | 186 fns, 0 structs | 19 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2755,12 +2755,7 @@ export function xaCompileAirM4bElfFullProf(forms: unknown, capsStr: unknown, shk
 /** @caps (!jit !io !try) */
 export function xaAirM4bElfFromPrep(mod1c: unknown, mres0: unknown, o2: unknown, prof: unknown): unknown {
   if (al_truthy(xaCliVerifyIrP())) {
-    const cmod = xaAirPrepCmodCanonTail(mod1c, mres0, o2);
-    const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod), 0n);
-    const lr = xaAirLLowerModCmodOpts(cmod, topFn, ["module", true, null]);
-    const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-    const noInl = xaAirM4bNoInlineP(cmod, prof);
-    return xaAirM4bFinishHmodIr(cmod, topFn, prof, (al_truthy(o2) ? al_bool((noInl === null)) : null), noInl, hmod, true);
+    return xaAirM4bVerifiedCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof);
   } else {
     const r = xaTry(
       (() => {
@@ -2772,6 +2767,30 @@ export function xaAirM4bElfFromPrep(mod1c: unknown, mres0: unknown, o2: unknown,
     } else {
       return xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof);
     }
+  }
+}
+
+/**
+ * Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` inline plan and inlining decisions, then one
+ * sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
+ */
+/** @caps (!jit !try) */
+export function xaAirM4bVerifiedCmodElf(cmod: unknown, prof: unknown): unknown {
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod), 0n);
+  const noInl = xaAirM4bNoInlineP(cmod, prof);
+  const inlineP = (
+    al_truthy(xaCmodO2P(cmod))
+      ? (al_bool((!al_truthy(xaCmodSandboxP(cmod)))) && al_bool((noInl === null)))
+      : null
+  );
+  const plan = (al_truthy(inlineP) ? xaAirM4bInlinePlan(cmod) : new Map());
+  if ((al_len(plan) > 0n)) {
+    const pk = xaAirM4bO2InlinePick(cmod, plan, topFn);
+    return xaAirM4bFinishHmodIr(nth(0n, pk), topFn, null, null, true, xaAirMkMod("module", nth(2n, pk), nth(1n, pk), ["target-independent"]), true);
+  } else {
+    const lr = xaAirLLowerModCmodOpts(cmod, topFn, ["module", true, null]);
+    const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+    return xaAirM4bFinishHmodIr(cmod, topFn, prof, inlineP, noInl, hmod, true);
   }
 }
 
@@ -3710,11 +3729,27 @@ function xaAirM4bInlinePhases(cmod: unknown, fns: unknown, ct: unknown, plan: un
 
 /**
  * Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
- * (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen). The plan
- * gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+ * (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
  */
 export function xaAirM4bO2InlineSinglePass(cmod: unknown, plan0: unknown, chk: unknown): unknown {
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod), 0n);
+  const pk = xaAirM4bO2InlinePick(cmod, plan0, topFn);
+  const finalCmod = nth(0n, pk);
+  const finalFns = nth(1n, pk);
+  const data = nth(2n, pk);
+  if ((xaListLen(finalFns) >= 128n)) {
+    return xaAirM4bFinishHmodPar(finalCmod, topFn, null, finalFns, data, chk);
+  } else {
+    const _c = xaAirRunDeferredChk(chk);
+    return xaAirM4bFinishHmod(finalCmod, topFn, null, null, true, xaAirMkMod("module", data, finalFns, ["target-independent"]));
+  }
+}
+
+/**
+ * Lower once and apply the `-O2` inline plan, returning `(cmod fns data)`; shared by the stock and checked builds so
+ * both inline identically. The plan gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+ */
+export function xaAirM4bO2InlinePick(cmod: unknown, plan0: unknown, topFn: unknown): unknown {
   const sr = xaAirLScanCmod(cmod, topFn, null);
   const sigs = (al_truthy(xaAirErrP(sr)) ? (() => { throw new Error(tail(sr)); })() : nth(0n, tail(sr)));
   const plan = xaAirM4bInlinePlanDuals(mapKeys(plan0), sigs, plan0);
@@ -3730,14 +3765,7 @@ export function xaAirM4bO2InlineSinglePass(cmod: unknown, plan0: unknown, chk: u
       ? cons(cmod, xaAirOptHInlineM4bFns(fns, kinds))
       : xaAirM4bInlinePhases(cmod, fns, ct, plan, kinds)
   );
-  const finalCmod = head(picked);
-  const finalFns = tail(picked);
-  if ((xaListLen(finalFns) >= 128n)) {
-    return xaAirM4bFinishHmodPar(finalCmod, topFn, null, finalFns, data, chk);
-  } else {
-    const _c = xaAirRunDeferredChk(chk);
-    return xaAirM4bFinishHmod(finalCmod, topFn, null, null, true, xaAirMkMod("module", data, finalFns, ["target-independent"]));
-  }
+  return [head(picked), tail(picked), data];
 }
 
 /**

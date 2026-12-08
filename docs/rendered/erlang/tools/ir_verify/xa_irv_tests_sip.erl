@@ -1,4 +1,5 @@
-% [Alien pure view (erlang) | 8 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 11 fns, 0 structs | 4 effectful]
+% effects: sys-exec=3
 -module(alien_mod).
 -export([xav_sip_selftest/2]).
 
@@ -216,6 +217,89 @@ xav_sip_test_mir_err(Dump, Diagnostic) ->
         false -> ("expected " ++ Diagnostic ++ ": " ++ Msg)
     end.
 
+%% A checked build must compile the stock code: `-O2 --verify-ir` takes the stock `-O2` inline plan, so a module whose
+%% private helpers that plan inlines yields the stock ELF byte for byte.
+% local
+% !caps: (!fs !exec)
+% -spec xav_sip_verify_ir_parity(string(), string()) -> string().
+xav_sip_verify_ir_parity(Comp, Td) ->
+    Src = xav_path_join(Td, "vir-parity.aln"),
+    Stock = xav_path_join(Td, "vir-parity-o2"),
+    Checked = xav_path_join(Td, "vir-parity-checked"),
+    _W = write_file(
+        Src,
+        ("(def- sq ((x i64)) -> i64 (* x x))\n" ++ "(def- add3 ((a i64) (b i64) (c i64)) -> i64 (+ a (+ b c)))\n" ++ "(def main () -> i64 (add3 (sq 3) (sq 4) 5))\n")
+    ),
+    R1 = sys_exec(
+        [Comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", Src, "--out-elf", Stock],
+        ""
+    ),
+    R2 = sys_exec(
+        [
+            Comp,
+            "--call",
+            "xa-compile-air-elf-verified",
+            "--aln-file-arg",
+            Src,
+            "--args",
+            "(\"all\" t nil t t nil nil nil nil)",
+            "--out-elf",
+            Checked,
+            "--",
+            "--verify-ir"
+        ],
+        ""
+    ),
+    case (not (al_car(R1) =:= 0)) of
+        true -> ("stock -O2 build: " ++ al_nth(2, R1));
+        false -> case (not (al_car(R2) =:= 0)) of
+            true -> ("--verify-ir -O2 build: " ++ al_nth(2, R2));
+            false -> case (not (read_file(Stock) =:= read_file(Checked))) of
+                true -> "the --verify-ir -O2 ELF differs from the stock -O2 ELF";
+                false -> ""
+            end
+        end
+    end.
+
+%% Each final x86-64 IR case is `(args-tail expected-output-prefix)`: a guarded function passes, while a lost entry
+%% stack guard, a dangling local label and a compile result without frame facts are rejected.
+% local
+% -spec xav_sip_final_ir_cases() -> list().
+xav_sip_final_ir_cases() ->
+    G = "(70 11 504) (22 4 11) (5 \"be\" \"rt_sb_stack_err\")",
+    Facts = " (0 0 0 full (nil 0 nil 0))",
+    Fail = "\"Post-peephole IR check failed in f: ",
+    [
+        [("((0 \"xfn_f\") " ++ G ++ " (4 0 7) (21))" ++ Facts), "nil"],
+        [("((0 \"xfn_f\") (4 0 7) (21))" ++ Facts), (Fail ++ "missing entry stack guard")],
+        [
+            ("((0 \"xfn_f\") " ++ G ++ " (7 77) (21))" ++ Facts),
+            (Fail ++ "undefined local numeric label: 77")
+        ],
+        [
+            ("((0 \"xfn_f\") " ++ G ++ " (4 0 7) (21)) (0 0 0 full)"),
+            (Fail ++ "no post-emission frame facts")
+        ]
+    ].
+
+%% Run the final (post-peephole) x86-64 IR check that checked builds apply to every user function; "" when each case
+%% prints its expected result.
+% local
+% !caps: !exec
+% -spec xav_sip_final_ir_loop(string(), list()) -> string().
+xav_sip_final_ir_loop(Comp, Cases) ->
+    case (Cases =:= nil orelse Cases =:= []) of
+        true -> "";
+        false ->
+            C = al_car(Cases),
+            R = sys_exec([Comp, "--call", "xa-be-x64-final-ir-err", "--args", ("(\"f\" " ++ al_car(C) ++ ")")], ""),
+            Out = al_nth(1, R),
+            case ((al_car(R) =:= 0) andalso al_truthy(string_eq_at(Out, 0, al_nth(1, C)))) of
+                true -> xav_sip_final_ir_loop(Comp, al_cdr(Cases));
+                false -> ("final x86-64 IR check, expected " ++ al_nth(1, C) ++ ": " ++ Out ++ al_nth(2, R))
+            end
+    end.
+
 %% Generate the candidate with independent ordered relocations, then test strict MIR and full-image binding.
 % !caps: (!fs !exec)
 % -spec xav_sip_selftest(string(), string()) -> string().
@@ -227,19 +311,27 @@ xav_sip_selftest(Comp, Td) ->
     Out = xav_path_join(Td, "elf-bind-fixture"),
     ErrRet = xav_sip_test_mir_err(xav_sip_test_return_dump(), "frame pointer passed in rax to <return>"),
     ErrCount = xav_sip_test_mir_err(xav_sip_test_count_dump(nil), "staged-array count in rdi"),
+    ErrFinal = xav_sip_final_ir_loop(Comp, xav_sip_final_ir_cases()),
+    ErrParity = xav_sip_verify_ir_parity(Comp, Td),
     case (not (ErrRet =:= "")) of
         true -> ErrRet;
         false -> case (not (ErrCount =:= "")) of
             true -> ErrCount;
-            false -> {values, OkCount, MsgCount, _Af, _Mf, _Mi} = xav_verify_air_form_rt(xav_sip_test_count_dump(true), xav_make_rt_tables_opts(true)),
-            case (not al_truthy(OkCount)) of
-                true -> ("bounded dynamic staged count: " ++ MsgCount);
-                false ->
-                    {values, Ok, Msg} = xav_elf_encode(Comp, Td, Code, Data, Out),
-                    case al_truthy(Ok) of
-                        true -> xav_sip_test_binding(read_file(Out), Dump, Comp, Td);
-                        false -> Msg
+            false -> case (not (ErrFinal =:= "")) of
+                true -> ErrFinal;
+                false -> case (not (ErrParity =:= "")) of
+                    true -> ErrParity;
+                    false -> {values, OkCount, MsgCount, _Af, _Mf, _Mi} = xav_verify_air_form_rt(xav_sip_test_count_dump(true), xav_make_rt_tables_opts(true)),
+                    case (not al_truthy(OkCount)) of
+                        true -> ("bounded dynamic staged count: " ++ MsgCount);
+                        false ->
+                            {values, Ok, Msg} = xav_elf_encode(Comp, Td, Code, Data, Out),
+                            case al_truthy(Ok) of
+                                true -> xav_sip_test_binding(read_file(Out), Dump, Comp, Td);
+                                false -> Msg
+                            end
                     end
+                end
             end
         end
     end.

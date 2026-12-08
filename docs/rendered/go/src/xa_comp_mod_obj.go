@@ -528,7 +528,8 @@ func xaObjPickEntryLbl(fnLblMap any) any {
 	}
 }
 
-// Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
+// Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
+// builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 // local
 func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, checkP any, nogc any, nhrCtx any, acc any) any {
 	if (funcs == nil) {
@@ -550,18 +551,24 @@ func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, ra
 			panic(alTail(res))
 		} else {
 			pl := alTail(res)
-			return xaObjX64CompileFnsTdLoop(
-				alTail(funcs),
-				fnLblMap,
-				dataMap,
-				xaCmodUpd(nth(1, pl), _code, nil),
-				raTgt,
-				td,
-				checkP,
-				nogc,
-				nhrCtx,
-				alCons(xaPeepholeForMod(nth(0, pl), nth(1, pl)), acc),
-			)
+			ir := xaPeepholeForMod(nth(0, pl), nth(1, pl))
+			e := func() any { if alTruthy(checkP) { return xaBeX64FinalIrErr(xaAirFnName(alHead(funcs)), ir, nth(2, pl)) }; return nil }()
+			if alTruthy(e) {
+				panic(e)
+			} else {
+				return xaObjX64CompileFnsTdLoop(
+					alTail(funcs),
+					fnLblMap,
+					dataMap,
+					xaCmodUpd(nth(1, pl), _code, nil),
+					raTgt,
+					td,
+					checkP,
+					nogc,
+					nhrCtx,
+					alCons(ir, acc),
+				)
+			}
 		}
 	}
 }

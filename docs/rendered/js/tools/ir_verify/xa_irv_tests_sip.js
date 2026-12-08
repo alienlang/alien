@@ -1,4 +1,5 @@
-// [Alien pure view (js) | 8 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 11 fns, 0 structs | 4 effectful]
+// effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -266,6 +267,90 @@ function xavSipTestMirErr(dump, diagnostic) {
   }
 }
 
+/**
+ * A checked build must compile the stock code: `-O2 --verify-ir` takes the stock `-O2` inline plan, so a module whose
+ * private helpers that plan inlines yields the stock ELF byte for byte.
+ */
+// local
+/** @param {string} comp @param {string} td @caps (!fs !exec) @returns {string} */
+function xavSipVerifyIrParity(comp, td) {
+  const src = xavPathJoin(td, "vir-parity.aln");
+  const stock = xavPathJoin(td, "vir-parity-o2");
+  const checked = xavPathJoin(td, "vir-parity-checked");
+  const _w = writeFile(
+    src,
+    ("(def- sq ((x i64)) -> i64 (* x x))\n" + "(def- add3 ((a i64) (b i64) (c i64)) -> i64 (+ a (+ b c)))\n" + "(def main () -> i64 (add3 (sq 3) (sq 4) 5))\n")
+  );
+  const r1 = sysExec(
+    [comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", src, "--out-elf", stock],
+    ""
+  );
+  const r2 = sysExec(
+    [
+      comp,
+      "--call",
+      "xa-compile-air-elf-verified",
+      "--aln-file-arg",
+      src,
+      "--args",
+      "(\"all\" t nil t t nil nil nil nil)",
+      "--out-elf",
+      checked,
+      "--",
+      "--verify-ir"
+    ],
+    ""
+  );
+  if ((!(head(r1) === 0n))) {
+    return ("stock -O2 build: " + nth(2n, r1));
+  } else if ((!(head(r2) === 0n))) {
+    return ("--verify-ir -O2 build: " + nth(2n, r2));
+  } else if ((!(al_equal(readFile(stock), readFile(checked))))) {
+    return "the --verify-ir -O2 ELF differs from the stock -O2 ELF";
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Each final x86-64 IR case is `(args-tail expected-output-prefix)`: a guarded function passes, while a lost entry
+ * stack guard, a dangling local label and a compile result without frame facts are rejected.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavSipFinalIrCases() {
+  const g = "(70 11 504) (22 4 11) (5 \"be\" \"rt_sb_stack_err\")";
+  const facts = " (0 0 0 full (nil 0 nil 0))";
+  const fail = "\"Post-peephole IR check failed in f: ";
+  return [
+    [("((0 \"xfn_f\") " + g + " (4 0 7) (21))" + facts), "nil"],
+    [("((0 \"xfn_f\") (4 0 7) (21))" + facts), (fail + "missing entry stack guard")],
+    [("((0 \"xfn_f\") " + g + " (7 77) (21))" + facts), (fail + "undefined local numeric label: 77")],
+    [("((0 \"xfn_f\") " + g + " (4 0 7) (21)) (0 0 0 full)"), (fail + "no post-emission frame facts")]
+  ];
+}
+
+/**
+ * Run the final (post-peephole) x86-64 IR check that checked builds apply to every user function; "" when each case
+ * prints its expected result.
+ */
+// local
+/** @param {string} comp @param {readonly unknown[]} cases @caps !exec @returns {string} */
+function xavSipFinalIrLoop(comp, cases) {
+  if ((cases === null)) {
+    return "";
+  } else {
+    const c = head(cases);
+    const r = sysExec([comp, "--call", "xa-be-x64-final-ir-err", "--args", ("(\"f\" " + head(c) + ")")], "");
+    const out = nth(1n, r);
+    if (((head(r) === 0n) && al_truthy(stringEqAt(out, 0n, nth(1n, c))))) {
+      return xavSipFinalIrLoop(comp, tail(cases));
+    } else {
+      return ("final x86-64 IR check, expected " + nth(1n, c) + ": " + out + nth(2n, r));
+    }
+  }
+}
+
 /** Generate the candidate with independent ordered relocations, then test strict MIR and full-image binding. */
 /** @param {string} comp @param {string} td @caps (!fs !exec) @returns {string} */
 function xavSipSelftest(comp, td) {
@@ -282,10 +367,16 @@ function xavSipSelftest(comp, td) {
   const out = xavPathJoin(td, "elf-bind-fixture");
   const errRet = xavSipTestMirErr(xavSipTestReturnDump(), "frame pointer passed in rax to <return>");
   const errCount = xavSipTestMirErr(xavSipTestCountDump(null), "staged-array count in rdi");
+  const errFinal = xavSipFinalIrLoop(comp, xavSipFinalIrCases());
+  const errParity = xavSipVerifyIrParity(comp, td);
   if ((!(al_equal(errRet, "")))) {
     return errRet;
   } else if ((!(al_equal(errCount, "")))) {
     return errCount;
+  } else if ((!(al_equal(errFinal, "")))) {
+    return errFinal;
+  } else if ((!(al_equal(errParity, "")))) {
+    return errParity;
   } else {
     const [okCount, msgCount, _af, _mf, _mi] = xavVerifyAirFormRt(xavSipTestCountDump(true), xavMakeRtTablesOpts(true));
     if ((!al_truthy(okCount))) {
