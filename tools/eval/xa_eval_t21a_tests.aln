@@ -545,26 +545,58 @@
    (impl (a b) (W (P3 a b)) (def w ((x (P3 a b))) -> i64 23))
    (def via ((d (dyn W))) -> i64 (w d)) ")
 
+;; Part 8 header for constrained generics at erased types: its `(? a)` impl never reads its element, so only the static
+;; check at the call can reject a `str` element.
+(def- xae-t21a-eg-hdr () -> str
+  "(newtype (Id a) i64) (trait (W a) (w ((x a)) -> i64)) (impl (W i64) (def w ((x i64)) -> i64 7))
+   (impl ((a W)) (W (? a)) (def w ((x (? a))) -> i64 42))
+   (impl ((a W)) (W (Id a)) (def w ((x (Id a))) -> i64 (+ 300 (id-val x)))) (def via ((d (dyn W))) -> i64 (w d)) ")
+
 ;; Part 8: calls, `pack-dyn` and constrained generics at option, pvec and generic-newtype types resolve as compiled
 ;; code does (an inherited default included), a blanket `pack-dyn` at `(P3 UserId any)` specializes, and the bodies of
 ;; constrained generics and parameterized impls are checked for entailment by their bounds, all with the compiler's
-;; exact diagnostics.
+;; exact diagnostics. A constrained generic called at `(? str)` or `(Id str)` is checked at the `str` it binds, and a
+;; pvec never dispatches to a `vec` impl.
 (def- xae-test-t21a-traits-entail () (!io !fs !net !exec !actors !jit !try)
   (let ((env (xae-make-env))
         (hdr (xae-t21a-en-hdr))
+        (eg (xae-t21a-eg-hdr))
+        (ns "Type error: type str does not implement trait w")
+        (np "Type error: type pvec does not implement trait w")
+        (pv "(trait (W a) (w ((x a)) -> i64)) (impl (W i64) (def w ((x i64)) -> i64 7)) ")
         (lk "Type error: type parameter a lacks required trait constraint s"))
     (and
       (xae-assert-run "t21a-entail-hold"
         (cat hdr "(def (cg (a W)) ((x a)) -> i64 (w2 x))
                   (def (ce (a U)) ((xs (list a))) -> i64 (+ (w xs) (via (pack-dyn W xs))))
                   (def (cw a :where (W (list a))) ((xs (list a))) -> i64 (via (pack-dyn W xs)))
+                  (def (cf (b W)) ((x (? b))) -> i64 (+ (w x) (via (pack-dyn W x))))
+                  (def (cid (b W)) ((x (Id b))) -> i64 (+ (w x) (via (pack-dyn W x))))
+                  (def (ck (a W)) ((z (? (Id a)))) -> i64 (+ (w z) (via (pack-dyn W z))))
+                  (def (cq (b W)) ((x (? b)) (y b)) -> i64 (+ (w x) (w y) (via (pack-dyn W y))))
                   (let (((o (? i64)) 5) ((n (? i64)) nil) ((ou (? UserId)) (make-userid 2))
-                        ((p (pvec i64)) (pvec-push (pvec-empty) 3)) ((i (Id i64)) (make-id 4)) ((r (P3 UserId any)) (make-p3 6)))
+                        ((p (pvec i64)) (pvec-push (pvec-empty) 3)) ((i (Id i64)) (make-id 4)) ((r (P3 UserId any)) (make-p3 6))
+                        ((zi (? (Id i64))) (make-id 4)) ((zn (? (Id i64))) nil))
                     (list (w o) (w n) (w2 o) (w2 n) (via (pack-dyn W o)) (via (pack-dyn W n)) (w ou) (via (pack-dyn W ou))
                           (w p) (via (pack-dyn W p)) (w i) (w2 i) (via (pack-dyn W i)) (w r) (via (pack-dyn W r))
-                          (cg o) (cg i) (ce (list 1 2)) (cw (list 1 2 3))))")
-        (list 107 0 108 1 107 0 117 117 201 201 304 305 304 23 23 108 305 4 3)
+                          (cg o) (cg i) (ce (list 1 2)) (cw (list 1 2 3))
+                          (cf o) (cf n) (cf ou) (cid i) (ck zi) (ck zn) (cq o 1)))")
+        (list 107 0 108 1 107 0 117 117 201 201 304 305 304 23 23 108 305 4 3 214 0 234 608 808 0 121)
         env)
+      (xae-assert-err-msg "t21a-opt-gen-nil" (cat eg "(def (f (b W)) ((x (? b))) -> i64 (w x)) (let (((o (? str)) nil)) (f o))")
+        ns env)
+      (xae-assert-err-msg "t21a-opt-gen-val" (cat eg "(def (f (b W)) ((x (? b))) -> i64 (w x)) (let (((o (? str)) \"s\")) (f o))")
+        ns env)
+      (xae-assert-err-msg "t21a-opt-gen-pack"
+        (cat eg "(def (f (b W)) ((x (? b))) -> i64 (via (pack-dyn W x))) (let (((o (? str)) \"s\")) (f o))") ns env)
+      (xae-assert-err-msg "t21a-id-gen-call" (cat eg "(def (f (b W)) ((x (Id b))) -> i64 (w x)) (let (((i (Id str)) (make-id 4))) (f i))")
+        ns env)
+      (xae-assert-err-msg "t21a-id-gen-pack"
+        (cat eg "(def (f (b W)) ((x (Id b))) -> i64 (via (pack-dyn W x))) (let (((i (Id str)) (make-id 4))) (f i))") ns env)
+      (xae-assert-err-msg "t21a-pvec-vec"
+        (cat pv "(impl ((a W)) (W (vec a)) (def w ((xs (vec a))) -> i64 (+ 10 (len xs))))
+                 (let (((p (pvec i64)) (pvec-push (pvec-empty) 3))) (w p))") np env)
+      (xae-assert-err-msg "t21a-pvec-none" (cat pv "(let (((p (pvec i64)) (pvec-push (pvec-empty) 3))) (w p))") np env)
       (xae-assert-err-msg "t21a-entail-call" (cat hdr "(def (g (a W)) ((xs (list a))) -> i64 (w xs)) 1") lk env)
       (xae-assert-err-msg "t21a-entail-where" (cat hdr "(def (g a :where (W a)) ((xs (list a))) -> i64 (w xs)) 1") lk env)
       (xae-assert-err-msg "t21a-entail-let"
