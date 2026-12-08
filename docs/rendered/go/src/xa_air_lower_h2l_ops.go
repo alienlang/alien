@@ -4667,7 +4667,7 @@ func xaAirH2lFpxNarrow(op any, orig any, kmap any, dst any, st any) any {
 // local
 func xaAirH2lLowerRtNumber(ins any, dsts any, origArgs any, args any, facts any, src any, attrs any, valtbl any, blocks any, st0 any, kmap any, dst any, ak1 any, cname any, blop any, cpred any) any {
 	if (alTruthy(dst) &&
-		alTruthy(xaStrIn(cname, "rt_b_f64_fma", "rt_b_f32_fma")) &&
+		(alEqual(cname, "rt_b_f64_fma") || alEqual(cname, "rt_b_f32_fma")) &&
 		(xaListLen(args) == 4)) {
 		return xaAirH2lFpxFma(alEqual(cname, "rt_b_f32_fma"), args, origArgs, kmap, dst, facts, attrs, st0)
 	} else if (alTruthy(dst) && alEqual(cname, "rt_b_f16_bits_to_f32") && (xaListLen(args) == 2)) {

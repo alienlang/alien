@@ -1172,16 +1172,13 @@ pub fn xa_air_rt_shake_fn_refs_inst(ins: Val, acc: Val) -> Val {
         cons("rt_rem_slot", acc)
     } else if ((op == "l.sdiv") || (op == "l.udiv") || (op == "l.srem") || (op == "l.urem")) {
         cons("rt_div_zero", acc)
-    } else if al_truthy(&(xa_str_in(
-        op,
-        "l.fma",
-        "l.fmsub",
-        "v.fma",
-        "l.f16.widen",
-        "l.f16.narrow",
-        "v.f16.widen",
-        "v.f16.narrow"
-    ))) {
+    } else if ((op == "l.fma") ||
+        (op == "l.fmsub") ||
+        (op == "v.fma") ||
+        (op == "l.f16.widen") ||
+        (op == "l.f16.narrow") ||
+        (op == "v.f16.widen") ||
+        (op == "v.f16.narrow")) {
         let ty = nth(1, head(xa_air_inst_dsts(ins)));
         let lane = (if pairp(ty) { (nth(1, ty)).to_string() } else { ty });
         let lanes = (if pairp(ty) { nth(2, ty) } else { 1 });

@@ -3547,7 +3547,7 @@ def xa_air_h2l_fpx_narrow(op, orig, kmap, dst, st):
 # local
 def xa_air_h2l_lower_rt_number(ins, dsts, orig_args, args, facts, src, attrs, valtbl, blocks, st0, kmap, dst, ak1, cname, blop, cpred):
     if (al_truthy(dst) and
-        al_truthy(xa_str_in(cname, "rt_b_f64_fma", "rt_b_f32_fma")) and
+        (al_equal(cname, "rt_b_f64_fma") or al_equal(cname, "rt_b_f32_fma")) and
         al_num_eq(xa_list_len(args), 4)):
         return xa_air_h2l_fpx_fma(al_equal(cname, "rt_b_f32_fma"), args, orig_args, kmap, dst, facts, attrs, st0)
     elif (al_truthy(dst) and al_equal(cname, "rt_b_f16_bits_to_f32") and al_num_eq(xa_list_len(args), 2)):

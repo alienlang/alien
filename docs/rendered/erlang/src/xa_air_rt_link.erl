@@ -1141,16 +1141,13 @@ end, Acc);
                                             true -> al_cons("rt_rem_slot", Acc);
                                             false -> case ((Op =:= "l.sdiv") orelse (Op =:= "l.udiv") orelse (Op =:= "l.srem") orelse (Op =:= "l.urem")) of
                                                 true -> al_cons("rt_div_zero", Acc);
-                                                false -> case al_truthy(xa_str_in(
-                                                    Op,
-                                                    "l.fma",
-                                                    "l.fmsub",
-                                                    "v.fma",
-                                                    "l.f16.widen",
-                                                    "l.f16.narrow",
-                                                    "v.f16.widen",
-                                                    "v.f16.narrow"
-                                                )) of
+                                                false -> case ((Op =:= "l.fma") orelse
+                                                    (Op =:= "l.fmsub") orelse
+                                                    (Op =:= "v.fma") orelse
+                                                    (Op =:= "l.f16.widen") orelse
+                                                    (Op =:= "l.f16.narrow") orelse
+                                                    (Op =:= "v.f16.widen") orelse
+                                                    (Op =:= "v.f16.narrow")) of
                                                     true -> Ty = al_nth(1, al_car(xa_air_inst_dsts(Ins))),
                                                     Lane = case (is_list(Ty) andalso Ty =/= []) of
                                                         true -> al_str(al_nth(1, Ty));
