@@ -423,21 +423,48 @@ def xcb_store(c: XaiCfgMap, st, b: int, ix: int, disp: int, w: int, v, idx: int)
     elif (not (so is None)):
         return (xct_viol(c1, (xcb_where(c, idx) + ": indexed stack store (unmodeled, fail closed)")), st)
     else:
+        tc_p = al_or(xca_tc_p(base), lambda: (xca_tc_p(xcb_reg(st, ix)) if (ix >= 0) else None))
+        tco = (xca_tc_off(base, disp) if (al_truthy(tc_p) and (ix < 0)) else None)
+        fix_ok = (
+            (
+                al_or(
+                    xct_tc_fix_slot_p(tco, v),
+                    lambda: (al_bool((not al_truthy(xct_s(v)))) if al_truthy(xct_tc_val_slot_p(tco)) else None)
+                )
+                if al_num_eq(w, 8)
+                else None
+            )
+            if (not (tco is None))
+            else None
+        )
+        c1b = (
+            xct_viol(c1, (xcb_where(c, idx) + ": secret store into the thread control block"))
+            if (al_truthy(tc_p) and
+                (al_truthy(xct_s(v)) or al_truthy(xct_store_taint(c1, v))) and
+                (not al_truthy(fix_ok)))
+            else c1
+        )
         ids = xct_base_ids(base)
         unk = xav_list_any_p((lambda id: al_equal(id, "unk")), ids)
         c2 = xct_heap_store(
-            c1,
+            c1b,
             ids,
             xct_orel_w(xct_objrel(base, disp, al_bool((ix >= 0)), xcb_idx_nn_p(st, ix)), w),
             (w if (ix < 0) else 0),
             v,
-            xct_store_taint(c1, v),
+            xct_store_taint(c1b, v),
             (xct_fx(v) if al_num_eq(w, 8) else None)
         )
+        c3 = (
+            map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v)))
+            if (not (tco is None))
+            else c2
+        )
+        st1 = (xcb_tc_path_store(st, tco, v) if ((not (tco is None)) and al_num_eq(w, 8)) else (xcb_drop_tc(st) if al_truthy(tc_p) else st))
         if al_truthy(unk):
-            return xcb_unk_store(c2, st, v)
+            return xcb_unk_store(c3, st1, v)
         else:
-            return (c2, st)
+            return (c3, st1)
 
 # A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
 # any stack slot: join its taint into every tracked slot of this frame, and when it is secret set the sticky
@@ -1083,8 +1110,11 @@ def xcb_drop_tc(st):
 def xcb_step_global(c: XaiCfgMap, st, ins, idx: int):
     op = nth(0, ins)
     if al_num_eq(op, 70):
-        c1, v = xcb_tc_path_load(c, st, nth(2, ins), xcb_where(c, idx))
-        return (c1, xcb_set_vn(st, nth(1, ins), v, xcb_fresh(idx)), 0, None)
+        if al_num_eq(nth(2, ins), 0):
+            return (c, xcb_set_vn(st, nth(1, ins), (xca_tc_region_join(c, xca_tc_av()) if al_truthy(c.get("unkst")) else xca_tc_av()), xcb_fresh(idx)), 0, None)
+        else:
+            c1, v = xcb_tc_path_load(c, st, nth(2, ins), xcb_where(c, idx))
+            return (c1, xcb_set_vn(st, nth(1, ins), xca_tc_region_join(c1, v), xcb_fresh(idx)), 0, None)
     elif al_num_eq(op, 71):
         v = xcb_reg(st, nth(2, ins))
         c1 = (

@@ -579,12 +579,16 @@ def xct_viol(c: XaiCfgMap, msg: str) -> XaiCfgMap:
     else:
         return map_put(map_put(c, "vseen", map_put(c.get("vseen"), msg, True)), "viol", cons(msg, c.get("viol")))
 
-# Region record for id: unattributed and unknown regions are fully secret; data/global regions default public.
+# Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
+# and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
 def xct_rg_get(c: XaiCfgMap, id: str):
     r = c.get("store").get(id)
     if (not (r is None)):
         return r
-    elif (al_equal(id, "const") or al_truthy(xav_str_starts_with_p(id, "g:"))):
+    elif al_equal(id, "const"):
+        return [None, None, True, "obj"]
+    elif (al_truthy(xav_str_starts_with_p(id, "g:")) and
+        (al_truthy(xct_const_cell_p(al_sub(id, 2, al_len(id)))) or (not al_truthy(c.get("unkst"))))):
         return [None, None, True, "obj"]
     else:
         return [True, True, None, "obj"]
@@ -757,7 +761,14 @@ def xct_rg_join_loop(c: XaiCfgMap, ids: XaiStrList, objrel, s, fx) -> XaiCfgMap:
         r = xct_rg_get(c, id)
         k = xct_cls(al_at(r, 3), objrel)
         c1 = (xct_rg_put(c, "hp", s, s, fx, "obj") if al_truthy(xav_str_starts_with_p(id, "hp@")) else (xct_hp_join_all(c, s, fx) if al_equal(id, "hp") else c))
-        c2 = (xct_rg_write_all(c1, map_keys(c1.get("store")), s, fx) if al_equal(id, "unk") else (xct_rg_put(c1, id, s, None, True, al_at(r, 3)) if al_num_eq(k, 0) else (xct_rg_put(c1, id, None, s, fx, al_at(r, 3)) if al_num_eq(k, 1) else xct_rg_put(c1, id, s, s, fx, al_at(r, 3)))))
+        c2 = ((
+            lambda cu:
+                (
+                    map_put(map_put(cu, "unkst", True), "sver", al_wrap((al_map_get_or(cu, "sver", 0) + 1)))
+                    if (al_truthy(s) and (not al_truthy(cu.get("unkst"))))
+                    else cu
+                )
+        )(xct_rg_write_all(c1, map_keys(c1.get("store")), s, fx)) if al_equal(id, "unk") else (xct_rg_put(c1, id, s, None, True, al_at(r, 3)) if al_num_eq(k, 0) else (xct_rg_put(c1, id, None, s, fx, al_at(r, 3)) if al_num_eq(k, 1) else xct_rg_put(c1, id, s, s, fx, al_at(r, 3)))))
         return xct_rg_join_loop(c2, tail(ids), objrel, s, fx)
 
 # Join a store through the heap pointer into every inline bump object region, dropping their field slots.
