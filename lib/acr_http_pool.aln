@@ -929,9 +929,10 @@
       (merge-sym-map (put dst (car ks) (get src (car ks))) src (cdr ks))))
 
   ;; Merge caller TLS options with optional validated PSK ticket and ALPN override.
+  ;; Single-use 'ephemeral-seed is stripped so pooled connections and retries always use fresh OS CSPRNG entropy.
   (def- build-tls-opts ((base (map sym str)) (override (? (map sym str))) (ticket str) (alpn str))
       -> (map sym str) !io
-    (let* ((m0 (if (null override) base (merge-sym-map base override (map-keys override))))
+    (let* ((m0 (del (if (null override) base (merge-sym-map base override (map-keys override))) 'ephemeral-seed))
            (m1 (if (fx> (len alpn) 0) (put m0 'alpn alpn) m0))
            (tkt (fresh-ticket-or-empty ticket)))
       (if (fx> (len tkt) 0) (put m1 'session-ticket tkt) m1)))
@@ -1326,9 +1327,14 @@
   (def http-pool-request-opts ((pool HttpPool) (scheme str) (host str) (port i64) (method str) (path str)
                                (headers (map str str)) (body str) (timeout-ms i64) (tls-override (? (map sym str))))
       -> (? HttpPoolResp) (!io !fs-ro !actors !try)
-    (let ((topts (build-tls-opts (httppoolopts-tls-opts (httppool-opts pool)) tls-override "" "")))
-      (pool-dispatch pool scheme (origin-key-for scheme host port topts) host "" port method path headers body
-        timeout-ms topts 16777216)))
+    (let* ((base (httppoolopts-tls-opts (httppool-opts pool)))
+           (has-seed (or (has base 'ephemeral-seed)
+                         (and (not (null tls-override)) (has tls-override 'ephemeral-seed)))))
+      (if (and has-seed (or (equal scheme "https") (equal scheme "h2")))
+        nil
+        (let ((topts (build-tls-opts base tls-override "" "")))
+          (pool-dispatch pool scheme (origin-key-for scheme host port topts) host "" port method path headers body
+            timeout-ms topts 16777216)))))
 
   ;; Build a pinned dial target with no extra response cap (see HttpPoolDial for field semantics).
   (def http-pool-dial ((dial-ip str) (authority str) (partition-key str) (tls-opts (map sym str))) -> HttpPoolDial
@@ -1354,6 +1360,8 @@
         ((not (and (fx<= (len pk) 2048) (visible-p pk 0 (len pk)))) "ERR_POOL_PARTITION")
         ((fx< (httppooldial-max-response-bytes d) 0) "ERR_POOL_LIMIT")
         ((or (equal scheme "http") (equal scheme "h2c")) "")
+        ((or (has (httppoolopts-tls-opts (httppool-opts pool)) 'ephemeral-seed)
+             (has (httppooldial-tls-opts d) 'ephemeral-seed)) "ERR_POOL_TLS_SEED")
         ((or (fx= (byte (httppooldial-authority d) 0) 91) (not (equal (get-or to 'sni ah) ah))) "ERR_POOL_SNI")
         ((not (equal (get-or to 'insecure-skip-verify "false") "false")) "ERR_POOL_TLS_INSECURE")
         ((not (or (fx= (len pin) 32) (and (equal pin "") (fx> (len (get-or to 'ca-pem "")) 0)))) "ERR_POOL_TLS_TRUST")

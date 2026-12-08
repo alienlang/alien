@@ -1412,14 +1412,15 @@ def acr_http_pool__merge_sym_map(dst: dict[str, str], src: dict[str, str], ks: l
         return acr_http_pool__merge_sym_map(map_put(dst, head(ks), src.get(head(ks))), src, tail(ks))
 
 # Merge caller TLS options with optional validated PSK ticket and ALPN override.
+# Single-use 'ephemeral-seed is stripped so pooled connections and retries always use fresh OS CSPRNG entropy.
 # local
 # !caps: !io
 def acr_http_pool__build_tls_opts(base: dict[str, str], override: dict[str, str] | None, ticket: str, alpn: str) -> dict[str, str]:
-    m0 = (
+    m0 = map_del((
         base
         if (override is None)
         else acr_http_pool__merge_sym_map(base, override, map_keys(override))
-    )
+    ), sym("ephemeral-seed"))
     m1 = (map_put(m0, sym("alpn"), alpn) if (al_len(alpn) > 0) else m0)
     tkt = acr_http_pool__fresh_ticket_or_empty(ticket)
     if (al_len(tkt) > 0):
@@ -1971,8 +1972,16 @@ def acr_http_pool__pool_dispatch(pool: AcrHttpPool__HttpPool, scheme: str, origi
 # Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
 # !caps: (!io !fs-ro !actors !try)
 def acr_http_pool__http_pool_request_opts(pool: AcrHttpPool__HttpPool, scheme: str, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, timeout_ms: int, tls_override: dict[str, str] | None) -> AcrHttpPool__HttpPoolResp | None:
-    topts = acr_http_pool__build_tls_opts(acr_http_pool__httppoolopts_tls_opts(acr_http_pool__httppool_opts(pool)), tls_override, "", "")
-    return acr_http_pool__pool_dispatch(pool, scheme, acr_http_pool__origin_key_for(scheme, host, port, topts), host, "", port, method, path, headers, body, timeout_ms, topts, 16777216)
+    base = acr_http_pool__httppoolopts_tls_opts(acr_http_pool__httppool_opts(pool))
+    has_seed = (
+        al_bool((sym("ephemeral-seed") in base)) or
+        (al_bool((not (tls_override is None))) and al_bool((sym("ephemeral-seed") in tls_override)))
+    )
+    if (al_truthy(has_seed) and (al_equal(scheme, "https") or al_equal(scheme, "h2"))):
+        return None
+    else:
+        topts = acr_http_pool__build_tls_opts(base, tls_override, "", "")
+        return acr_http_pool__pool_dispatch(pool, scheme, acr_http_pool__origin_key_for(scheme, host, port, topts), host, "", port, method, path, headers, body, timeout_ms, topts, 16777216)
 
 # Build a pinned dial target with no extra response cap (see HttpPoolDial for field semantics).
 def acr_http_pool__http_pool_dial(dial_ip: str, authority: str, partition_key: str, tls_opts: dict[str, str]) -> AcrHttpPool__HttpPoolDial:
@@ -2007,6 +2016,9 @@ def acr_http_pool__http_pool_dial_error(pool: AcrHttpPool__HttpPool, scheme: str
         return "ERR_POOL_LIMIT"
     elif (al_equal(scheme, "http") or al_equal(scheme, "h2c")):
         return ""
+    elif ((sym("ephemeral-seed") in acr_http_pool__httppoolopts_tls_opts(acr_http_pool__httppool_opts(pool))) or
+        (sym("ephemeral-seed") in acr_http_pool__httppooldial_tls_opts(d))):
+        return "ERR_POOL_TLS_SEED"
     elif (al_num_eq(al_at(acr_http_pool__httppooldial_authority(d), 0), 91) or
         (not al_equal(al_map_get_or(to, sym("sni"), ah), ah))):
         return "ERR_POOL_SNI"
