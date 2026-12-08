@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 104 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4481,6 +4481,7 @@ func xaBeX64LowerInstOpLu(ins any, ipos any, airFn any, ctx any, st any, opstr a
 			d0Xloc,
 			nth(0, args),
 			nth(1, args),
+			xaAirInstAttrs(ins),
 			locMap,
 			vmap,
 			fr,
@@ -4492,6 +4493,46 @@ func xaBeX64LowerInstOpLu(ins any, ipos any, airFn any, ctx any, st any, opstr a
 	} else {
 		panic(alCat("Unsupported AIR-L instruction in xa_be_x64: ", opstr))
 	}
+}
+
+// Signed x86-64 idiv body with INT64_MIN/-1 guard (skipped only for i64 with a non-INT64_MIN normalized immediate).
+func xaBeX64EmitDivremSigned(remP any, wty any, dstXloc any, opA any, st1 any) any {
+	resR := func() any { if alTruthy(remP) { return 2 }; return 0 }()
+	noMinOvf := (alEqual(wty, "i64") &&
+		alEq(xaAirVOpTag(opA), alSym("imm-i")) &&
+		numberp(xaAirVOpArg1(opA)) &&
+		(!f64p(xaAirVOpArg1(opA))) &&
+		(!(xaAirOptKbWrap(xaAirVOpArg1(opA)) == -9223372036854775808)))
+	st2 := func() any {
+		if alTruthy(noMinOvf) {
+			__th_1 := st1
+			__th_2 := xaBeX64Emit([]any{52}, __th_1)
+			__th_3 := xaBeX64Emit([]any{66, 11}, __th_2)
+			return xaBeX64WrapRegWidth(resR, wty, true, __th_3)
+		} else {
+			l1 := xaBeX64NewLbl(".Ldivok_", st1)
+			lok := alHead(l1)
+			l2 := xaBeX64NewLbl(".Ldivdn_", alTail(l1))
+			ldn := alHead(l2)
+			__th_1 := alTail(l2)
+			__th_2 := xaBeX64Emit([]any{10, 11, -1}, __th_1)
+			__th_3 := xaBeX64Emit([]any{5, "ne", lok}, __th_2)
+			__th_4 := xaBeX64Emit([]any{4, 2, -9223372036854775808}, __th_3)
+			__th_5 := xaBeX64Emit([]any{22, 0, 2}, __th_4)
+			__th_6 := xaBeX64Emit([]any{5, "ne", lok}, __th_5)
+			__th_7 := xaBeX64Emit(
+				[]any{4, resR, func() any { if alTruthy(remP) { return 0 }; return -9223372036854775808 }()},
+				__th_6,
+			)
+			__th_8 := xaBeX64Emit([]any{7, ldn}, __th_7)
+			__th_9 := xaBeX64Emit([]any{0, lok}, __th_8)
+			__th_10 := xaBeX64Emit([]any{52}, __th_9)
+			__th_11 := xaBeX64Emit([]any{66, 11}, __th_10)
+			__th_12 := xaBeX64Emit([]any{0, ldn}, __th_11)
+			return xaBeX64WrapRegWidth(resR, wty, true, __th_12)
+		}
+	}()
+	return xaBeX64StoreGpr(dstXloc, resR, st2)
 }
 
 // `l.p*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
@@ -4749,6 +4790,7 @@ func xaBeX64LowerInstOpLs(ins any, ipos any, airFn any, ctx any, st any, opstr a
 			d0Xloc,
 			nth(0, args),
 			nth(1, args),
+			xaAirInstAttrs(ins),
 			locMap,
 			vmap,
 			fr,

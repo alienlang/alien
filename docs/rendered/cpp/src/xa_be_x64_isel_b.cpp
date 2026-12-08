@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 104 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -358,6 +358,13 @@ template <typename T> inline bool al_is_int(const T& x) {
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
   else if constexpr (requires { x.is_int(); }) return x.is_int();
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }
+  else if constexpr (requires { x.is_f64(); }) return x.is_f64();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline int64_t al_int(const T& x) {
@@ -5549,7 +5556,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// `l.u*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-[[nodiscard]] AlVal xa_be_x64_lower_inst_op_lu([[maybe_unused]] auto ins, [[maybe_unused]] auto ipos, [[maybe_unused]] auto air_fn, [[maybe_unused]] auto ctx, auto st, auto opstr, [[maybe_unused]] auto c0, [[maybe_unused]] auto c2, auto args, [[maybe_unused]] auto dsts, auto data_map, auto loc_map, auto vmap, auto fr, [[maybe_unused]] auto valtbl, [[maybe_unused]] auto has_d0, [[maybe_unused]] auto d0, auto d0_ty, auto d0_xloc) {
+[[nodiscard]] AlVal xa_be_x64_lower_inst_op_lu(auto ins, [[maybe_unused]] auto ipos, [[maybe_unused]] auto air_fn, [[maybe_unused]] auto ctx, auto st, auto opstr, [[maybe_unused]] auto c0, [[maybe_unused]] auto c2, auto args, [[maybe_unused]] auto dsts, auto data_map, auto loc_map, auto vmap, auto fr, [[maybe_unused]] auto valtbl, [[maybe_unused]] auto has_d0, [[maybe_unused]] auto d0, auto d0_ty, auto d0_xloc) {
   if (al_equal(opstr, "l.ult")) {
     return xa_be_x64_emit_cmp_b1(
       "b",
@@ -5605,6 +5612,7 @@ inline std::string al_string_downcase(std::string s) {
       d0_xloc,
       al_nth(int64_t{0}, args),
       al_nth(int64_t{1}, args),
+      xa_air_inst_attrs(ins),
       loc_map,
       vmap,
       fr,
@@ -5627,6 +5635,53 @@ inline std::string al_string_downcase(std::string s) {
   } else {
     throw std::runtime_error(al_str(al_cat("Unsupported AIR-L instruction in xa_be_x64: ", opstr)));
   }
+}
+
+/// Signed x86-64 idiv body with INT64_MIN/-1 guard (skipped only for i64 with a non-INT64_MIN normalized immediate).
+[[nodiscard]] AlVal xa_be_x64_emit_divrem_signed(auto rem_p, auto wty, auto dst_xloc, auto op_a, auto st1) {
+  const auto res_r = (al_truthy(rem_p) ? int64_t{2} : int64_t{0});
+  const auto no_min_ovf = (al_equal(wty, "i64") &&
+    al_eq(xa_air_v_op_tag(op_a), al_sym("imm-i")) &&
+    al_is_int(xa_air_v_op_arg1(op_a)) &&
+    (!al_is_f64(xa_air_v_op_arg1(op_a))) &&
+    (!(xa_air_opt_kb_wrap(xa_air_v_op_arg1(op_a)) == int64_t{-9223372036854775807LL-1})));
+  const auto st2 = [&]() -> AlVal {
+    if (al_truthy(no_min_ovf)) {
+      [[maybe_unused]] const auto _x_th_1 = st1;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{52}), _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{66}, int64_t{11}), _x_th_2);
+      return xa_be_x64_wrap_reg_width(res_r, wty, true, _x_th_3);
+    } else {
+      const auto l1 = xa_be_x64_new_lbl(".Ldivok_", st1);
+      const auto lok = al_head(l1);
+      const auto l2 = xa_be_x64_new_lbl(".Ldivdn_", al_tail(l1));
+      const auto ldn = al_head(l2);
+      [[maybe_unused]] const auto _x_th_1 = al_tail(l2);
+      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{10}, int64_t{11}, int64_t{-1}), _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{5}, "ne", lok), _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = xa_be_x64_emit(
+        al_list(int64_t{4}, int64_t{2}, int64_t{-9223372036854775807LL-1}),
+        _x_th_3
+      );
+      [[maybe_unused]] const auto _x_th_5 = xa_be_x64_emit(al_list(int64_t{22}, int64_t{0}, int64_t{2}), _x_th_4);
+      [[maybe_unused]] const auto _x_th_6 = xa_be_x64_emit(al_list(int64_t{5}, "ne", lok), _x_th_5);
+      [[maybe_unused]] const auto _x_th_7 = xa_be_x64_emit(
+        al_list(
+          int64_t{4},
+          res_r,
+          (al_truthy(rem_p) ? int64_t{0} : int64_t{-9223372036854775807LL-1})
+        ),
+        _x_th_6
+      );
+      [[maybe_unused]] const auto _x_th_8 = xa_be_x64_emit(al_list(int64_t{7}, ldn), _x_th_7);
+      [[maybe_unused]] const auto _x_th_9 = xa_be_x64_emit(al_list(int64_t{0}, lok), _x_th_8);
+      [[maybe_unused]] const auto _x_th_10 = xa_be_x64_emit(al_list(int64_t{52}), _x_th_9);
+      [[maybe_unused]] const auto _x_th_11 = xa_be_x64_emit(al_list(int64_t{66}, int64_t{11}), _x_th_10);
+      [[maybe_unused]] const auto _x_th_12 = xa_be_x64_emit(al_list(int64_t{0}, ldn), _x_th_11);
+      return xa_be_x64_wrap_reg_width(res_r, wty, true, _x_th_12);
+    }
+  }();
+  return xa_be_x64_store_gpr(dst_xloc, res_r, st2);
 }
 
 /// `l.p*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
@@ -5771,7 +5826,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// `l.s*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
-[[nodiscard]] AlVal xa_be_x64_lower_inst_op_ls([[maybe_unused]] auto ins, [[maybe_unused]] auto ipos, [[maybe_unused]] auto air_fn, [[maybe_unused]] auto ctx, auto st, auto opstr, [[maybe_unused]] auto c0, [[maybe_unused]] auto c2, auto args, auto dsts, auto data_map, auto loc_map, auto vmap, auto fr, auto valtbl, [[maybe_unused]] auto has_d0, [[maybe_unused]] auto d0, auto d0_ty, auto d0_xloc) {
+[[nodiscard]] AlVal xa_be_x64_lower_inst_op_ls(auto ins, [[maybe_unused]] auto ipos, [[maybe_unused]] auto air_fn, [[maybe_unused]] auto ctx, auto st, auto opstr, [[maybe_unused]] auto c0, [[maybe_unused]] auto c2, auto args, auto dsts, auto data_map, auto loc_map, auto vmap, auto fr, auto valtbl, [[maybe_unused]] auto has_d0, [[maybe_unused]] auto d0, auto d0_ty, auto d0_xloc) {
   if (al_equal(opstr, "l.store") || al_equal(opstr, "l.store.vol")) {
     return xa_be_x64_emit_store(args, nullptr, loc_map, vmap, fr, data_map, st);
   } else if (al_equal(opstr, "l.sub")) {
@@ -5910,6 +5965,7 @@ inline std::string al_string_downcase(std::string s) {
       d0_xloc,
       al_nth(int64_t{0}, args),
       al_nth(int64_t{1}, args),
+      xa_air_inst_attrs(ins),
       loc_map,
       vmap,
       fr,
