@@ -369,18 +369,18 @@ export function xaTrxuPpRecs(tlow: unknown, recs: unknown, acc: unknown): unknow
   }
 }
 
-/** Adds one Wave-T11 `p:<trait>|<ctor>` record (a Wave-T15 trait's `p:` twin of a `pp:` record is skipped). */
+/** Adds one Wave-T11 `p:<xa-tr-k2 trait ctor>` record (a Wave-T15 trait's `p:` twin of a `pp:` record is skipped). */
 export function xaTrxuPRec(k: unknown, rec: unknown, ctx: unknown, acc: unknown): unknown {
-  const bar = stringFind(k, "|", 0n);
-  const tlow = ((bar > 2n) ? al_sub(k, 2n, bar) : "");
+  const parts = xaTrK2Split(k, 2n);
+  const tlow = ((parts === null) ? "" : head(parts));
   const trec = xaTrmpTrec(tlow, ctx);
-  if (((bar < 0n) ||
+  if (((parts === null) ||
     (trec === null) ||
     al_truthy(xaTrmpMpTrecP(trec)) ||
     (pairp(nth(2n, rec)) === null))) {
     return acc;
   } else {
-    return cons([tlow, xaTrZenc(al_sub(k, (bar + 1n), al_len(k))), [nth(2n, rec)], nth(0n, rec)], acc);
+    return cons([tlow, xaTrZenc(tail(parts)), [nth(2n, rec)], nth(0n, rec)], acc);
   }
 }
 
@@ -550,7 +550,7 @@ export function xaTrxuPlanXu(forms: unknown, dtab: unknown, privmap: unknown, ct
  * or for a refusal `tdn:<trait>|<method>` -> reason, read by `xa-trxu-inherit-x`.
  */
 export function xaTrxuSeedTdef(f: unknown, ctx: unknown): unknown {
-  const k = (nth(1n, f) + ("|" + nth(2n, f)));
+  const k = xaTrK2(nth(1n, f), nth(2n, f));
   if (al_equal(xaTrxuHead(f), "__xa_tdef_meta")) {
     return xaAvlPut(("td:" + k), [xaTrxuTdefName(nth(1n, f), nth(2n, f)), nth(3n, f)], ctx);
   } else {
@@ -565,7 +565,7 @@ export function xaTrxuSeedTdef(f: unknown, ctx: unknown): unknown {
  * code. A refused default and a defaulted method no record covers are errors.
  */
 export function xaTrxuInheritX(mrec: unknown, tlow: unknown, tp: unknown, tdisp: unknown, tycomp: unknown, tydisp: unknown, tysym: unknown, hps: unknown, ctx: unknown): unknown {
-  const k = (tlow + ("|" + xaTrBaseName(nth(0n, mrec))));
+  const k = xaTrK2(tlow, xaTrBaseName(nth(0n, mrec)));
   const hit = xaAvlGet(("td:" + k), ctx);
   const nh = ((hit === null) ? xaAvlGet(("tdn:" + k), ctx) : null);
   if (al_truthy(hit)) {
@@ -602,7 +602,7 @@ export function xaTrxuParamSyms(ps: unknown, acc: unknown): unknown {
 
 /** Tests whether a defaulted method of a seeded trait is covered by a sibling default-method record. */
 export function xaTrxuTdefKnownP(tlow: unknown, m: unknown, ctx: unknown): unknown {
-  return xaSbHasP(("td:" + (tlow + ("|" + xaTrBaseName(m)))), ctx);
+  return xaSbHasP(("td:" + xaTrK2(tlow, xaTrBaseName(m))), ctx);
 }
 
 /**
@@ -644,7 +644,7 @@ export function xaTrxuSeedB(recs: unknown, ctx: unknown): unknown {
   } else {
     const r = head(recs);
     const h = xaTrxuHead(r);
-    return xaTrxuSeedB(tail(recs), (al_equal(h, "__xa_pimpl_meta") ? xaTrxuOwners(nth(6n, r), nth(5n, r), xaTrxuSeedPimpl(r, ctx)) : (al_equal(h, "__xa_pimpl_none") ? xaAvlPut(("pn:" + (nth(1n, r) + ("|" + nth(2n, r)))), nth(3n, r), ctx) : ((al_equal(h, "__xa_tdef_meta") && (al_len(nth(3n, r)) > 0n)) ? xaAvlPut(("io:" + xaTgxDefName(nth(4n, r))), nth(3n, r), ctx) : ctx))));
+    return xaTrxuSeedB(tail(recs), (al_equal(h, "__xa_pimpl_meta") ? xaTrxuOwners(nth(6n, r), nth(5n, r), xaTrxuSeedPimpl(r, ctx)) : (al_equal(h, "__xa_pimpl_none") ? xaAvlPut(("pn:" + xaTrK2(nth(1n, r), nth(2n, r))), nth(3n, r), ctx) : ((al_equal(h, "__xa_tdef_meta") && (al_len(nth(3n, r)) > 0n)) ? xaAvlPut(("io:" + xaTgxDefName(nth(4n, r))), nth(3n, r), ctx) : ctx))));
   }
 }
 
@@ -674,7 +674,7 @@ export function xaTrxuSeedPimpl(r: unknown, ctx: unknown): unknown {
 export function xaTrxuSeedP1(tlow: unknown, targets: unknown, ivars: unknown, ctx: unknown): unknown {
   const tysym = head(targets);
   const chead = xaTrTyHead(tysym);
-  const pkey = ("p:" + (tlow + ("|" + ((chead === null) ? "" : chead))));
+  const pkey = ("p:" + xaTrK2(tlow, ((chead === null) ? "" : chead)));
   if (((chead === null) ||
     (pairp(tysym) === null) ||
     (xaTrxuSymListP(tail(tysym)) === null) ||
@@ -789,7 +789,7 @@ export function xaTrxuSplitPp(recs: unknown, comp: unknown, hit: unknown, acc: u
 
 /** The refusal reason a sibling recorded for its parameterized impl of a trait at a component, or nil. */
 export function xaTrxuPimplRefusal(tlow: unknown, comp: unknown, ctx: unknown): unknown {
-  const h = xaAvlGet(("pn:" + (tlow + ("|" + comp))), ctx);
+  const h = xaAvlGet(("pn:" + xaTrK2(tlow, comp)), ctx);
   if ((h === null)) {
     return null;
   } else {

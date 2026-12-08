@@ -859,7 +859,7 @@ xa_tr_has_impl_p(Tlow, Ty, Ctx, D) ->
     Ident = xa_tr_ty_ident(Ty),
     case (D > xa_tr_depth_cap()) of
         true -> nil;
-        false -> case (al_truthy(Ident) andalso al_truthy(xa_sb_has_p(("i:" ++ (Tlow ++ ("|" ++ Ident))), Ctx))) of
+        false -> case (al_truthy(Ident) andalso al_truthy(xa_sb_has_p(("i:" ++ xa_tr_k2(Tlow, Ident)), Ctx))) of
             true -> true;
             false -> xa_tr_has_pimpl_p(Tlow, Ty, Ctx, D)
         end
@@ -873,7 +873,7 @@ xa_tr_has_pimpl_p(Tlow, Ty, Ctx, D) ->
     end,
     Pr = case (Head =:= nil orelse Head =:= []) of
         true -> nil;
-        false -> xa_avl_get(("p:" ++ (Tlow ++ ("|" ++ Head))), Ctx)
+        false -> xa_avl_get(("p:" ++ xa_tr_k2(Tlow, Head)), Ctx)
     end,
     case (Pr =:= nil orelse Pr =:= []) of
         true -> nil;
@@ -1002,12 +1002,12 @@ xa_tr_subst_params(Ps, Tyenv, Acc) ->
             )
     end.
 
-%% Builds the canonical owner key `<fn>|<t1>|<t2>...` of a monomorphized instance so two distinct concrete
-%% type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected as defense in depth.
+%% Builds the canonical owner key `<fn>|<t1>|<t2>...` (each part `xa-tr-klen`, so injective) of a monomorphized instance
+%% so two distinct concrete type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected.
 xa_tr_spec_owner_loop(Names, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
-        false -> xa_tr_spec_owner_loop(al_cdr(Names), (Acc ++ ("|" ++ al_car(Names))))
+        false -> xa_tr_spec_owner_loop(al_cdr(Names), (Acc ++ ("|" ++ xa_tr_klen(al_car(Names)))))
     end.
 
 %% Queues one monomorphized instance, rejecting z-encoded specialization name collisions and depth cap
@@ -1015,7 +1015,7 @@ xa_tr_spec_owner_loop(Names, Acc) ->
 %% every type parameter of its template rather than only the constrained ones; `owner` names the module that
 %% wrote such an impl, so the generated helper keeps that module's privacy.
 xa_tr_enqueue(Fnlow, Spec, Names, Tyargs, Benv, Owner, St) ->
-    Okey = xa_tr_spec_owner_loop(Names, Fnlow),
+    Okey = xa_tr_spec_owner_loop(Names, xa_tr_klen(Fnlow)),
     Prev = xa_avl_get(("s:" ++ Spec), al_nth(0, St)),
     case ((not (Prev =:= nil orelse Prev =:= [])) andalso (al_cdr(Prev) =:= Okey)) of
         true -> St;
@@ -1401,7 +1401,7 @@ xa_tr_impl_hit(Tlow, Dty, Hn, Ctx) ->
     Ident = xa_tr_ty_ident(Dty),
     case (Ident =:= nil orelse Ident =:= []) of
         true -> nil;
-        false -> xa_avl_get(("im:" ++ (Tlow ++ ("|" ++ (Ident ++ ("|" ++ Hn))))), Ctx)
+        false -> xa_avl_get(("im:" ++ xa_tr_k3(Tlow, Ident, Hn)), Ctx)
     end.
 
 %% Resolves a concrete trait-method call directly to its impl helper, with zero runtime dispatch. A receiver
@@ -1481,7 +1481,7 @@ xa_tr_rw_bmethod(Hn, Args, Tps, Ctx, St, Tlow, Tdisp, Tp, Mrec, Dty, Rty) ->
     end,
     Pr = case (Head =:= nil orelse Head =:= []) of
         true -> nil;
-        false -> xa_avl_get(("p:" ++ (Tlow ++ ("|" ++ Head))), Ctx)
+        false -> xa_avl_get(("p:" ++ xa_tr_k2(Tlow, Head)), Ctx)
     end,
     _Im = case al_truthy(Pr) of
         true -> true;
@@ -1570,7 +1570,7 @@ xa_tr_chk_abs_traits(Traits, Ty, Ctx) ->
 xa_tr_chk_abs_loop(Traits, Ty, H, Ctx) ->
     case (Traits =:= nil orelse Traits =:= []) of
         true -> true;
-        false -> case al_truthy(xa_sb_has_p(("p:" ++ (string:lowercase(al_car(Traits)) ++ ("|" ++ H))), Ctx)) of
+        false -> case al_truthy(xa_sb_has_p(("p:" ++ xa_tr_k2(string:lowercase(al_car(Traits)), H)), Ctx)) of
             true -> xa_tr_chk_abs_loop(al_cdr(Traits), Ty, H, Ctx);
             false -> error(("Type error: type " ++ (xa_tr_ty_show(Ty) ++ (" does not implement trait " ++ al_car(Traits)))))
         end

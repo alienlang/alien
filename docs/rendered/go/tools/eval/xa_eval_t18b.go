@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 221 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 226 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2567,11 +2567,34 @@ func xaeT18bNormDyn(typ any, smap any) string {
 	}
 }
 
-// Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag `|__struct_ dyn:<tname>|`.
+// Tag text after `__struct_ dyn:` of a dyn over trait `tname`, the compiler's nominal (`xa-trdyn-nom-name`): a plain
+// name (non-empty, not `|`-led, no `|(`) as is, any other length-prefixed as `|<len>:<tname>`, so a printed dyn value
+// is identical in both engines.
+func xaeT18bDynNom(tname string) string {
+	if ((alLen(tname) > 0) && (!(alAt(tname, 0) == 124)) && (stringFind(tname, "|(", 0) < 0)) {
+		return tname
+	} else {
+		return alCat("|", alStr(alLen(tname)), ":", tname)
+	}
+}
+
+// Trait name of the tag text after `__struct_ dyn:` (`xae-t18b-dyn-nom` inverted).
+func xaeT18bDynUnnom(s string) string {
+	c := func() any { if ((alLen(s) > 2) && (alAt(s, 0) == 124)) { return stringFind(s, ":", 1) }; return -1 }()
+	n := func() any { if (c > 1) { return xaeParseUintLoop(s, 1, c, 0) }; return -1 }()
+	if ((n >= 0) && (alWrap((c + alWrap((1 + n)))) <= alLen(s))) {
+		return alSub(s, alWrap((c + 1)), alWrap((c + alWrap((1 + n)))))
+	} else {
+		return s
+	}
+}
+
+// Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag
+// `|__struct_ dyn:<nom>|`, `<nom>` the `xae-t18b-dyn-nom` spelling of `tname`.
 func xaeT18bDynOkP(pt string, v any, smap any) bool {
 	tname := alSub(pt, 4, alLen(pt))
 	slots := xaeT18bDynSlots(tname, smap)
-	tag := alSym(alCat("__struct_ dyn:", tname))
+	tag := alSym(alCat("__struct_ dyn:", xaeT18bDynNom(tname)))
 	return (alTruthy(xaePlainVecP(v)) &&
 		(alLen(v) == alWrap((xaeProperListLenLoop(slots, 0) + 2))) &&
 		alEq(alAt(v, 0), tag))
@@ -2589,7 +2612,7 @@ func xaeT18bDynValP(v any) bool {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeT18bDispDyn(dval any, tr string, m string, argVals any, smap any, genv any, d int64) any {
 	tags := stringDowncase(alStr(alAt(dval, 0)))
-	dynTr := alSub(tags, 14, alLen(tags))
+	dynTr := xaeT18bDynUnnom(alSub(tags, 14, alLen(tags)))
 	sidx := xaeT18bDynMethodSlot(dynTr, tr, m, smap)
 	if (sidx < 0) {
 		return xaeRaise(alCat("Type error: type (dyn ", dynTr, ") does not implement trait ", tr, " (calling trait method ", m, ")"))
@@ -2731,7 +2754,7 @@ func xaeT18bEvalPackDynD(args any, lenv any, genv any, d int64) (any, any) {
 			slots := xaeT18bDynSlots(tname, smap1)
 			thunks := xaeT18bBuildThunks(slots, tname, selfVal, smap1, ng1, nil)
 			_rc := xaeT18bRtChkPack(tname, spec, eargs, abinds, selfVal, smap1)
-			tag := alSym(alCat("__struct_ dyn:", tname))
+			tag := alSym(alCat("__struct_ dyn:", xaeT18bDynNom(tname)))
 			return alApply(vec, alCons(tag, alCons(selfVal, thunks))), ng1
 		}
 	}
@@ -3313,8 +3336,18 @@ func xaeT18bInferTy(e any, env any, tpset any, ctx any) any {
 func xaeT18bInferCall(h string, args any, env any, tpset any, ctx any) any {
 	smap := alAt(ctx, 0)
 	if alEqual(h, "quote") {
-		if (pairp(args) && symbolp(alHead(args)) && (!(alHead(args) == nil))) {
+		if (!pairp(args)) {
+			return nil
+		} else if alEq(alHead(args), true) {
+			return alSym("bool")
+		} else if (symbolp(alHead(args)) && (!(alHead(args) == nil))) {
 			return alSym("sym")
+		} else if f64p(alHead(args)) {
+			return alSym("f64")
+		} else if stringp(alHead(args)) {
+			return alSym("str")
+		} else if (numberp(alHead(args)) && alTruthy(xaeFix61p(alHead(args)))) {
+			return alSym("i64")
 		} else {
 			return nil
 		}
@@ -3384,12 +3417,100 @@ func xaeT18bInferCall(h string, args any, env any, tpset any, ctx any) any {
 		return xaeT18bInferAcc(alGet(alAt(ctx, 3), h), args, env, tpset, ctx)
 	} else if alHas(alAt(ctx, 1), h) {
 		return xaeT18bInferFnCall(alGet(alAt(ctx, 1), h), args, env, tpset, ctx)
-	} else if (alEqual(h, "cat") || alEqual(h, "str") || alEqual(h, "sub") || alEqual(h, "format-sexp")) {
-		return alSym("str")
-	} else if (alEqual(h, "len") || alEqual(h, "fx+") || alEqual(h, "fx-") || alEqual(h, "fx*")) {
+	} else {
+		return xaeT18bInferBi(h, args, env, tpset, ctx)
+	}
+}
+
+// Result type of an unshadowed builtin call, the table of the compiler's `xa-tr-builtin-ty` (trait Pass B), so a
+// `pack-dyn` operand such as `(+ n 1)` or `(< a b)` (one a macro template often splices in) resolves the same
+// receiver in both engines; nil for any other builtin.
+// local
+func xaeT18bInferBi(h string, args any, env any, tpset any, ctx any) any {
+	if (xaeStrIndex(h, []any{"len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte"}, 0) >= 0) {
 		return alSym("i64")
-	} else if (alEqual(h, "f64+") || alEqual(h, "f64-") || alEqual(h, "f64*")) {
+	} else if (xaeStrIndex(h, []any{"cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp"}, 0) >= 0) {
+		return alSym("str")
+	} else if alEqual(h, "sym") {
+		return alSym("sym")
+	} else if (xaeStrIndex(
+		h,
+		[]any{
+			"null",
+			"pairp",
+			"vecp",
+			"mapp",
+			"numberp",
+			"stringp",
+			"symbolp",
+			"f64p",
+			"not",
+			"equal",
+			"eq",
+			"<",
+			">",
+			"<=",
+			">=",
+			"=",
+			"fx<",
+			"fx>",
+			"fx<=",
+			"fx>=",
+			"fx=",
+			"f64<",
+			"f64>",
+			"f64=",
+		},
+		0,
+	) >= 0) {
+		return alSym("bool")
+	} else if (xaeStrIndex(h, []any{"f64+", "f64-", "f64*", "f64/", "float"}, 0) >= 0) {
 		return alSym("f64")
+	} else if alEqual(h, "list") {
+		return xaeT18bUniformListTy(xaeT18bInferList(args, env, tpset, ctx, nil), nil)
+	} else if (xaeStrIndex(h, []any{"+", "-", "*"}, 0) >= 0) {
+		tys := xaeT18bInferList(args, env, tpset, ctx, nil)
+		if alTruthy(xaeT18bAllNamedP(tys, "i64")) {
+			return alSym("i64")
+		} else if alTruthy(xaeT18bAllNamedP(tys, "f64")) {
+			return alSym("f64")
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// True when every inferred type of `tys` is the named type `want` (case-insensitive), as `xa-tr-all-ty-p`.
+// local
+func xaeT18bAllNamedP(tys any, want string) bool {
+	if (tys == nil) {
+		return true
+	} else if (symbolp(alHead(tys)) &&
+		(!(alHead(tys) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(tys))), want)) {
+		return xaeT18bAllNamedP(alTail(tys), want)
+	} else {
+		return nil
+	}
+}
+
+// `(list T)` when every element type of `tys` is known and they all agree, else nil, as `xa-tr-uniform-ty`.
+// local
+func xaeT18bUniformListTy(tys any, first any) any {
+	if (tys == nil) {
+		if (first == nil) {
+			return nil
+		} else {
+			return []any{alSym("list"), first}
+		}
+	} else if (alHead(tys) == nil) {
+		return nil
+	} else if (first == nil) {
+		return xaeT18bUniformListTy(alTail(tys), alHead(tys))
+	} else if alEqual(stringDowncase(xaeFormatSexp(alHead(tys))), stringDowncase(xaeFormatSexp(first))) {
+		return xaeT18bUniformListTy(alTail(tys), first)
 	} else {
 		return nil
 	}

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 138 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -62,13 +62,26 @@ pub fn xa_trdyn_unref(ty: Val) -> Val {
     }
 }
 
-/// Trait of a dyn nominal name: the text after `" dyn:"` up to an optional `|` binding suffix.
+/// Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
+/// byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
+/// and a binding list always starts with `(`).
 pub fn xa_trdyn_name_trait(nm: Val) -> Val {
-    let bar = string_find(nm, "|", 5);
-    if (bar < 0) {
-        (&nm[5..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    if ((nm.len() > 6) && (al_at(nm, 5) == 124)) {
+        let c = string_find(nm, ":", 6);
+        let n = (if (c > 6) { xa_tr_k_num(nm, 6, c, 0) } else { -1 });
+        let e = (c + (1 + n));
+        if ((n < 0) || (e > nm.len())) {
+            (&nm[5..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            (&nm[(c + 1)..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
     } else {
-        (&nm[5..bar] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        let bar = string_find(nm, "|(", 5);
+        if (bar < 0) {
+            (&nm[5..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            (&nm[5..bar] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
     }
 }
 
@@ -183,9 +196,22 @@ pub fn xa_trdyn_ins_bind(b: Val, xs: Val, acc: Val) -> Val {
     }
 }
 
-/// Nominal struct name of a parsed spec.
+/// Nominal struct name of a parsed spec, injective in (trait, bindings): `" dyn:<trait><bindings-key>"` for a plain
+/// trait name, else `" dyn:|<len>:<trait><bindings-key>"`. A trait name may hold any bytes, so without the length
+/// prefix trait `|tt\|(("a" . i64))|` spelled the nominal of `(dyn (TT (= (A) i64)))` and one dyn type packed or
+/// dispatched as the other. The two forms never overlap: only the prefixed one has a `|` right after `" dyn:"`.
 pub fn xa_trdyn_nom_name(tlow: Val, binds: Val) -> Val {
-    concat(" dyn:", concat(tlow, xa_trdyn_binds_key(binds)))
+    if al_truthy(&(xa_trdyn_plain_trait_p(tlow))) {
+        concat(" dyn:", concat(tlow, xa_trdyn_binds_key(binds)))
+    } else {
+        concat(" dyn:|", concat(xa_tr_klen(tlow), xa_trdyn_binds_key(binds)))
+    }
+}
+
+/// Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
+/// `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
+pub fn xa_trdyn_plain_trait_p(tlow: Val) -> Val {
+    ((tlow.len() > 0) && ((!(al_at(tlow, 0) == 124)) && (string_find(tlow, "|(", 0) < 0)))
 }
 
 /// The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
@@ -1041,11 +1067,7 @@ pub fn xa_trdyn_chk_pack_binds(binds: Val, tlow: Val, c: Val, tdisp: Val, cshow:
         true
     } else {
         let ident = xa_tr_ty_ident(c);
-        let ab = if ident.is_none() {
-            None
-        } else {
-            xa_avl_get(concat("ab:", concat(tlow, concat("|", ident))), ctx)
-        };
+        let ab = (if ident.is_none() { None } else { xa_avl_get(concat("ab:", xa_tr_k2(tlow, ident)), ctx) });
         let hit0 = (if ab.is_none() { None } else { xa_trdyn_bind_of(head(head(binds)), tail(ab)) });
         let hit = (if al_truthy(&(hit0)) { hit0 } else { xa_trdyn_proj_bind(head(head(binds)), c, ctx) });
         let want = tail(head(binds));
@@ -1243,7 +1265,7 @@ pub fn xa_trdyn_free_impls_p(tls: Val, head_2: Val, ctx: Val) -> Val {
     if tls.is_none() {
         true
     } else {
-        let pr = xa_avl_get(concat("p:", concat(head(tls), concat("|", head_2))), ctx);
+        let pr = xa_avl_get(concat("p:", xa_tr_k2(head(tls), head_2)), ctx);
         if al_truthy(&(pr)) {
             if al_truthy(&(xa_trdyn_cps_free_p(nth(0, tail(pr))))) {
                 xa_trdyn_free_impls_p(tail(tls), head_2, ctx)
@@ -1326,7 +1348,7 @@ pub fn xa_trdyn_disp_ty(dty: Val, tlow: Val, tps: Val, ctx: Val) -> Val {
             xa_tr_abs_p(tps).is_none() &&
             al_truthy(&(xa_tr_ty_open_p(dty, tps))) &&
             (!xa_tr_ty_head(dty).is_none())) {
-        xa_avl_get(concat("p:", concat(tlow, concat("|", xa_tr_ty_head(dty)))), ctx)
+        xa_avl_get(concat("p:", xa_tr_k2(tlow, xa_tr_ty_head(dty))), ctx)
     } else {
         None
     };

@@ -733,7 +733,7 @@ def xa_tr_has_impl_p(tlow, ty, ctx, d):
     ident = xa_tr_ty_ident(ty)
     if (d > xa_tr_depth_cap()):
         return None
-    elif (al_truthy(ident) and al_truthy(xa_sb_has_p(("i:" + (tlow + ("|" + ident))), ctx))):
+    elif (al_truthy(ident) and al_truthy(xa_sb_has_p(("i:" + xa_tr_k2(tlow, ident)), ctx))):
         return True
     else:
         return xa_tr_has_pimpl_p(tlow, ty, ctx, d)
@@ -741,7 +741,7 @@ def xa_tr_has_impl_p(tlow, ty, ctx, d):
 # Resolution of one trait obligation through the parameterized impl of the type's own constructor.
 def xa_tr_has_pimpl_p(tlow, ty, ctx, d):
     head_2 = (xa_tr_ty_head(ty) if (pairp(ty) and al_truthy(xa_proper_list_p(ty))) else None)
-    pr = (None if (head_2 is None) else xa_avl_get(("p:" + (tlow + ("|" + head_2))), ctx))
+    pr = (None if (head_2 is None) else xa_avl_get(("p:" + xa_tr_k2(tlow, head_2)), ctx))
     if (pr is None):
         return None
     else:
@@ -854,20 +854,20 @@ def xa_tr_subst_params(ps, tyenv, acc):
             acc
         ))
 
-# Builds the canonical owner key `<fn>|<t1>|<t2>...` of a monomorphized instance so two distinct concrete
-# type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected as defense in depth.
+# Builds the canonical owner key `<fn>|<t1>|<t2>...` (each part `xa-tr-klen`, so injective) of a monomorphized instance
+# so two distinct concrete type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected.
 def xa_tr_spec_owner_loop(names, acc):
     if (names is None):
         return acc
     else:
-        return xa_tr_spec_owner_loop(tail(names), (acc + ("|" + head(names))))
+        return xa_tr_spec_owner_loop(tail(names), (acc + ("|" + xa_tr_klen(head(names)))))
 
 # Queues one monomorphized instance, rejecting z-encoded specialization name collisions and depth cap
 # overflow. `benv` carries the complete type substitution of a parameterized impl's instance, which binds
 # every type parameter of its template rather than only the constrained ones; `owner` names the module that
 # wrote such an impl, so the generated helper keeps that module's privacy.
 def xa_tr_enqueue(fnlow, spec, names, tyargs, benv, owner, st):
-    okey = xa_tr_spec_owner_loop(names, fnlow)
+    okey = xa_tr_spec_owner_loop(names, xa_tr_klen(fnlow))
     prev = xa_avl_get(("s:" + spec), nth(0, st))
     if ((not (prev is None)) and al_equal(tail(prev), okey)):
         return st
@@ -1079,7 +1079,7 @@ def xa_tr_impl_hit(tlow, dty, hn, ctx):
     if (ident is None):
         return None
     else:
-        return xa_avl_get(("im:" + (tlow + ("|" + (ident + ("|" + hn))))), ctx)
+        return xa_avl_get(("im:" + xa_tr_k3(tlow, ident, hn)), ctx)
 
 # Resolves a concrete trait-method call directly to its impl helper, with zero runtime dispatch. A receiver
 # typed by a type parameter is only legal inside a template's abstract check copy, and only when the trait is
@@ -1139,7 +1139,7 @@ def xa_tr_rw_method_1(hn, args, tys, tps, ctx, st):
 # template's own type variables are shown to cover the impl's element constraints.
 def xa_tr_rw_bmethod(hn, args, tps, ctx, st, tlow, tdisp, tp, mrec, dty, rty):
     head_2 = (xa_tr_ty_head(dty) if (pairp(dty) and al_truthy(xa_proper_list_p(dty))) else None)
-    pr = (None if (head_2 is None) else xa_avl_get(("p:" + (tlow + ("|" + head_2))), ctx))
+    pr = (None if (head_2 is None) else xa_avl_get(("p:" + xa_tr_k2(tlow, head_2)), ctx))
     _im = (True if al_truthy(pr) else (xa_trxu_refused(tdisp, xa_tr_ty_show(dty), xa_trxu_pimpl_refusal(tlow, xa_tr_zenc(head_2), ctx)) if (al_truthy(head_2) and al_truthy(xa_trxu_pimpl_refusal(tlow, xa_tr_zenc(head_2), ctx))) else raise_err(("Type error: type " + (xa_tr_ty_disp_of(dty, ctx) + (" does not implement trait " + tdisp))))))
     rec = tail(pr)
     targs = nth(1, rec)
@@ -1205,7 +1205,7 @@ def xa_tr_chk_abs_traits(traits, ty, ctx):
 def xa_tr_chk_abs_loop(traits, ty, h, ctx):
     if (traits is None):
         return True
-    elif al_truthy(xa_sb_has_p(("p:" + (string_downcase(head(traits)) + ("|" + h))), ctx)):
+    elif al_truthy(xa_sb_has_p(("p:" + xa_tr_k2(string_downcase(head(traits)), h)), ctx)):
         return xa_tr_chk_abs_loop(tail(traits), ty, h, ctx)
     else:
         raise RuntimeError(("Type error: type " + (xa_tr_ty_show(ty) + (" does not implement trait " + head(traits)))))
