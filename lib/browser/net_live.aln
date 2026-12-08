@@ -183,6 +183,10 @@
   (def- tls-opts-for-redirect ((opts (map sym str))) -> (map sym str)
     (del (del opts 'ephemeral-seed) 'session-ticket))
 
+  ;; Strip mTLS client identity and session ticket when CORS credential mode omits credentials.
+  (def- tls-opts-without-creds ((opts (map sym str))) -> (map sym str)
+    (del (del (del (del (del opts 'client-cert-pem) 'client-key-pem) 'client-cert-der) 'client-key) 'session-ticket))
+
   ;; Scope HTTPS HTTP-cache entries by the active TLS trust policy so cache hits/304 cannot cross pins or CA bundles.
   (def- tls-cache-accept ((sid i64) (acc str) (opts (map sym str))) -> str
     (if (not (= sid (vs/SCHEME-HTTPS)))
@@ -765,13 +769,15 @@
            ((cors/CorsDeny why) (res/Err why))
            ((cors/CorsNeedPreflight _ _) (res/Err "ERR_CORS_PREFLIGHT_REQUIRED: preflight required before fetch"))
            ((cors/CorsAllow)
-            (let* ((acc (live-accept-header))
-                   (cache-acc (tls-cache-accept (u/safeurl-scheme-id su) acc tls-opts))
+            (let* ((send-creds? (cors/cors-send-credentials? req-origin targ creds-mode))
+                   (eff-tls-opts (if send-creds? tls-opts (tls-opts-without-creds tls-opts)))
+                   (acc (live-accept-header))
+                   (cache-acc (tls-cache-accept (u/safeurl-scheme-id su) acc eff-tls-opts))
                    (canon (u/safeurl-canonical su))
                    (cond-ps (nc/http-cache-conditional-headers cache req-origin canon cache-acc))
                    (eh0 (pairs-to-hdr-map cond-ps (map)))
                    (eh1 (if (u/origin-same? req-origin targ) eh0 (put eh0 "origin" (u/origin-to-str req-origin)))))
-              (match (net-live-fetch-pooled-tls sp req-origin raw-url proto eh1 tls-opts upol limits timeout-ms)
+              (match (net-live-fetch-pooled-tls sp req-origin raw-url proto eh1 eff-tls-opts upol limits timeout-ms)
                 ((res/Err e) (res/Err e))
                 ((res/Ok pout)
                  (let* ((sp1 (pooledfetchoutcome-pool pout))

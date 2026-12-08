@@ -891,24 +891,26 @@ func pssDbPrefixOk(db string, i int64, one int64) bool {
 	}
 }
 
-// Recover a fixed-width RSA encoded message after checking signature range.
+// Recover a fixed-width RSA encoded message after checking modulus and signature lengths up front.
 // local
 func rsaRecover(modulus string, exponent int64, signature string) *string {
-	n := alInt(beToDecimalLoop(modulus, 0, "0"))
-	s := alInt(beToDecimalLoop(signature, 0, "0"))
 	k := alLen(modulus)
 	if ((k < 256) ||
 		(k > 512) ||
 		(!(alLen(signature) == k)) ||
 		(exponent <= 1) ||
 		((exponent & 1) == 0) ||
-		(s >= n) ||
-		(n == 0) ||
-		(alMod(n, 2) == 0) ||
-		(!((alAt(modulus, 0) & 128) == 128))) {
+		(!((alAt(modulus, 0) & 128) == 128)) ||
+		((alAt(modulus, alWrap((k - 1))) & 1) == 0)) {
 		return nil
 	} else {
-		return intStringToBeLoop(modPowLoop(alStr(alMod(s, n)), alStr(exponent), alStr(n), "1"), k, nil)
+		n := alInt(beToDecimalLoop(modulus, 0, "0"))
+		s := alInt(beToDecimalLoop(signature, 0, "0"))
+		if ((s >= n) || (n == 0)) {
+			return nil
+		} else {
+			return intStringToBeLoop(modPowLoop(alStr(s), alStr(exponent), alStr(n), "1"), k, nil)
+		}
 	}
 }
 

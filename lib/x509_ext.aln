@@ -568,13 +568,13 @@
            (r/Err "x509_ext: invalid field in AuthorityKeyIdentifier")
            (let ((tag (tlv-tag item)) (vs (tlv-val-start item)) (ve (tlv-val-end item)) (nxt (tlv-next item)))
              (case tag
-               (0 (if (tlv-constructed item)
-                    (r/Err "x509_ext: AKI keyIdentifier must be primitive")
+               (0 (if (or (tlv-constructed item) (not (null kid)))
+                    (r/Err "x509_ext: AKI keyIdentifier invalid or duplicated")
                     (parse-aki-loop raw nxt end (sub raw vs ve) has-iss ser)))
-               (1 (if (not (tlv-constructed item))
-                    (r/Err "x509_ext: AKI authorityCertIssuer must be constructed")
+               (1 (if (or (not (tlv-constructed item)) has-iss)
+                    (r/Err "x509_ext: AKI authorityCertIssuer invalid or duplicated")
                     (parse-aki-loop raw nxt end kid t ser)))
-               (2 (if (or (tlv-constructed item) (fx<= (fx- ve vs) 0))
+               (2 (if (or (tlv-constructed item) (not (null ser)) (fx<= (fx- ve vs) 0) (fx> (fx- ve vs) 20))
                     (r/Err "x509_ext: AKI authorityCertSerialNumber invalid")
                     (parse-aki-loop raw nxt end kid has-iss (xcrypto/bytes->uint (sub raw vs ve)))))
                (else (r/Err "x509_ext: unknown tag in AuthorityKeyIdentifier")))))))))
@@ -1062,13 +1062,22 @@
       ((email-in-subtree? email (car cs)) t)
       (t (any-email-sub? email (cdr cs)))))
 
-  ;; Extract host from a URI string for RFC 5280 NameConstraints URI checking.
+  ;; Extract DNS hostname from an absolute URI for RFC 5280 4.2.1.10 NameConstraints URI checking.
+  ;; Rejects relative URIs, percent-encoded host spellings, and IP literals.
   (def- uri-host-only ((u str)) -> (? str)
     (match (uri/uri-parse u)
       ((r/Err _) nil)
       ((r/Ok parsed)
-       (let ((h (uri/uri-host parsed)))
-         (if (or (null h) (fx= (len h) 0)) nil h)))))
+       (let ((sc (uri/uri-scheme parsed))
+             (h (uri/uri-host parsed)))
+         (if (or (null sc) (fx= (len sc) 0) (null h) (fx= (len h) 0)
+                 (fx>= (bytes-find-byte h 0 37) 0)
+                 (fx>= (bytes-find-byte h 0 91) 0)
+                 (fx>= (bytes-find-byte h 0 58) 0))
+           nil
+           (match (x509-parse-ip-bytes h)
+             ((r/Ok _) nil)
+             ((r/Err _) h)))))))
 
   ;; Check all DNS names against one NameConstraints record.
   (def- check-nc-dns ((names (list str)) (perm (list str)) (excl (list str))) -> (r/Result bool str)

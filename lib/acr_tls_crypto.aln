@@ -469,15 +469,19 @@
           ((not (fx= (byte db i) 0)) nil)
           (t (pss-db-prefix-ok db (fx+ i 1) one))))
 
-  ;; Recover a fixed-width RSA encoded message after checking signature range.
+  ;; Recover a fixed-width RSA encoded message after checking modulus and signature lengths up front.
   (def- rsa-recover ((modulus str) (exponent i64) (signature str)) -> (? str)
-    (let* ((n (int (be-to-decimal-loop modulus 0 "0")))
-           (s (int (be-to-decimal-loop signature 0 "0")))
-           (k (len modulus)))
+    (let ((k (len modulus)))
       (if (or (fx< k 256) (fx> k 512) (not (fx= (len signature) k))
-              (<= exponent 1) (fx= (fxand exponent 1) 0) (>= s n) (= n 0)
-              (= (mod n 2) 0) (not (fx= (fxand (byte modulus 0) 128) 128))) nil
-        (int-string-to-be-loop (mod-pow-loop (str (mod s n)) (str exponent) (str n) "1") k nil))))
+              (<= exponent 1) (fx= (fxand exponent 1) 0)
+              (not (fx= (fxand (byte modulus 0) 128) 128))
+              (fx= (fxand (byte modulus (fx- k 1)) 1) 0))
+        nil
+        (let ((n (int (be-to-decimal-loop modulus 0 "0")))
+              (s (int (be-to-decimal-loop signature 0 "0"))))
+          (if (or (>= s n) (= n 0))
+            nil
+            (int-string-to-be-loop (mod-pow-loop (str s) (str exponent) (str n) "1") k nil))))))
 
   ;; Verify RSA-PSS-SHA256 with MGF1-SHA256 and the TLS-required 32-byte salt.
   (def rsa-pss-sha256-verify-impl ((modulus str) (exponent i64) (msg str) (signature str)) -> bool
