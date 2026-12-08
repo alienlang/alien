@@ -976,19 +976,16 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
 It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, and zero-server `wasm32-web` embedding with zero `!dyn` closures and zero ambient authority.
 
 - **End-to-end rendering, cold load & tab isolation ([full benchmarks](bench/browser/README.md)):**
-  - **153 us** full-fidelity 720p page render (**6,536 FPS**: **1.73x** C11 `-O3`, **1.93x** Rust `-O3`, **8.69x** Bun JSC, **10.7x** Node V8)
-  - **349 us** cold page load (**3.38x** faster than HTML5+CSS4, **12.4x** faster parse)
-  - Incremental dirty-tile repaints and binary live DOM/state patches over WebSockets, HTTP/3, and SSE
-  - Hardware-isolated 20-domain multi-tab recycling in **35 us** (**3.5x-14.6x** faster than Bun, C `fork`, Rust, and Node) and compiled Legacy JS beating Node V8 & Bun JSC.
-- **Multi-tab shell, web security & partitioned storage:**
-  - Pure 8-slot AlienOS multi-tab shell with monotonic generation counters and full slot drain on close, crash, or cross-origin navigation.
-  - Hard-clipped anti-spoofing omnibox, Fetch CORS/preflight, CORP, W3C SRI `sha256`, CSP3, A11y focus, Find-in-Page, Safe Reader Mode, and partitioned `(top-site, frame-origin)` storage.
-- **AML-native, Typography/Unicode & bounded Legacy Web:**
-  - Dual document tiers: S-expression `.aml`, compact binary `.amlb` v2, and fail-closed HTML5 + CSS4 (`flex-wrap`, `sticky`, `@media`, safe forms), dual-servable from AlienWeb and AlienMVC.
-  - UTF-8 TrueType anti-aliased text with Unicode 16.0.0 BiDi, PNG/JPEG/GIF/WebP/SVG/PDF codecs, decompression-bomb-safe `zstd`/`gzip`/`deflate`, fuel-metered Legacy JS, and DNS-rebind IP-pinned TLS 1.3 / HTTP/2 / HTTP/3 networking.
-- **Formally verified, fuzz-hardened & portable Wasm32:**
-  - **203 public Lean 4.36.0 `0 sorry` theorems** ([`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean)), **290** security assertions, **2.5M** fuzz trials, **20-page** offline corpus, and **15** E2E gates.
-  - Ships 3 stripped zero-import `wasm32-web` profiles down to a **`555 KiB`** (`218 KiB` gz) Ultra-Slim Core ([`examples/alien_browser/`](examples/alien_browser/README.md)).
+  - **147 us** full-fidelity 720p page render (**6,803 FPS**: **1.51x** C11 `-O3`, **1.90x** Rust `-O3`, **8.99x** Bun JSC, **11.0x** Node V8) and **12 us** dirty-tile repaint (**2.50x-17.8x** faster)
+  - **278 us** cold `.amlb` v2 first frame (**5.92x** faster than HTML5+CSS4, **28.0x** faster `51 us` parse+audit, **46 us** 2D Grid layout) and **3.36 ms** live QUIC HTTP/3 fetch-to-pixel
+  - Hardware-isolated 20-domain multi-tab recycling in **32 us** (**3.88x-15.9x** faster than Bun, C `fork`, Rust, and Node) and **155 ns** `AMLV1` / **250 ns** compiled Legacy JS `JBC` (both beating Node V8 & Bun JSC)
+- **Real-world web engine, HiDPI TrueType typography & multi-tab shell:**
+  - Forgiving HTML5 + CSS4 (`display: grid`, flexbox, `margin: 0 auto`, shadows, gradients, `opacity`) + fuel-metered JS DOM engine (`JSON`, `Array`/`String` methods, event handlers) that gracefully ignores unknown tags, CSS, and unsupported syntax while enforcing strict security boundaries.
+  - Native Retina HiDPI anti-aliased TrueType rendering (`sans`, `bold`, `mono`), Unicode 16.0.0 BiDi, PNG/JPEG/GIF/WebP/SVG/PDF codecs, decompression-bomb-safe `zstd`/`gzip`/`deflate`, read-only DevTools, Fetch CORS/CORP, W3C SRI `sha256`, CSP3, partitioned storage, and DNS-rebind IP-pinned TLS 1.3 / HTTP/2 / HTTP/3 networking.
+  - Zero-import in-tab Wasm32 byte-slice sandbox (`CAP_WASM`) and bidirectional `AML <-> AlienTouch` UI bridge.
+- **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
+  - **261 public Lean 4.36.0 `0 sorry` theorems** (`18` extracted from `verify_sec.aln` + `243` in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean)), **366** security assertions, **3.0M** fuzz trials, **30-page** offline corpus, and **16** E2E gates.
+  - Ships 3 stripped zero-import `wasm32-web` profiles including the [live URL-loading Retina Wasm32 browser](https://yariv.github.io/alien/browser/) and a **`566 KiB`** (`228 KiB` gz) Ultra-Slim Core ([`examples/alien_browser/`](examples/alien_browser/README.md)).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-1-light.svg"><img src="docs/assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
