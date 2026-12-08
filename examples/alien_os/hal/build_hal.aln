@@ -148,9 +148,10 @@
       (sizes-loop b strtab (fx+ i 1) n
                   (if (fx< k 0) acc (vec-set acc k (fx+ (at acc k) sz)))))))
 
-;; Names (module/name) of every symbol in the symbol tables of ELF64 b.
+;; Names (module/name) of every symbol in the symbol tables of ELF64 b, or nil when malformed.
 (def- elf-syms ((b str)) -> (list any)
-  (syms-sections b 0 (rd-le b 60 2) nil))
+  (if (not (and (fx>= (len b) 64) (equal (sub b 0 4) (cat (bytes-byte 127) "ELF")))) nil
+    (syms-sections b 0 (rd-le b 60 2) nil)))
 
 ;; Walk section headers for symbol tables.
 (def- syms-sections ((b str) (i i64) (n i64) (acc (list any))) -> (list any)
@@ -275,8 +276,9 @@
 ;; system probe imports exactly those non-HAL modules (so the HAL delta covers every os_hal_* and os_dev*
 ;; module); prints the probe sizes and deltas and audits the profile probe. Returns (vec failures memo'
 ;; linked-system-modules).
-(def- native-leg ((root str) (name str) (dir str) (have (list any)) (sys (list any)) (allow (list any)) (deny (list any))
-                  (syms (list any)) (memo (map str any))) -> (vec any) (!io !fs-ro !fs !exec)
+(def- native-leg ((root str) (name str) (dir str) (have (list any)) (have-all (list any)) (sys (list any))
+                  (allow (list any)) (deny (list any)) (syms (list any)) (memo (map str any)))
+    -> (vec any) (!io !fs-ro !fs !exec)
   (let* ((r2 (build root dir (probe-src have) "native" memo)) (b2 (at r2 0))
          (names (if (at b2 0) (elf-syms (at b2 1)) nil)) (reached (non-hal (keep-in (modules-of names (map) nil) sys nil) nil))
          (r1 (build root dir (probe-src reached) "native" (at r2 1))) (b1 (at r1 0))
@@ -286,7 +288,7 @@
       (let ((z0 (elf-sizes (at b0 1))) (z1 (elf-sizes (at b1 1))) (z2 (elf-sizes (at b2 1))))
         (if (not (and (sizes-ok z0) (sizes-ok z1) (sizes-ok z2)))
           (progn (print (cat "[FAIL] " name " native probe: malformed ELF64 artifact")) (vec 1 m3 reached))
-          (let ((clean (audit name "native probe" names allow deny syms have)))
+          (let ((clean (audit name "native probe" names allow deny syms have-all)))
             (print (cat "[SIZE] " name " native probe hal: .text=" (delta (at z2 0) (at z1 0)) " .rodata=" (delta (at z2 1) (at z1 1))
                         " .data=" (delta (at z2 2) (at z1 2)) " .bss=" (delta (at z2 3) (at z1 3))
                         " | whole-system probe: .text=" (delta (at z2 0) (at z0 0)) " .rodata=" (delta (at z2 1) (at z0 1))
@@ -317,8 +319,9 @@
 ;; Wasm leg of a wasm32-web profile over the same probes: [SKIP] when the toolchain cannot build even the empty
 ;; probe, [FAIL] when it can but a profile probe fails, otherwise the probe sizes and the audit of the names in
 ;; the artifact. Returns (vec failures memo').
-(def- wasm-leg ((root str) (name str) (dir str) (have (list any)) (reached (list any)) (allow (list any)) (deny (list any))
-                (syms (list any)) (memo (map str any))) -> (vec any) (!io !fs-ro !fs !exec)
+(def- wasm-leg ((root str) (name str) (dir str) (have (list any)) (have-all (list any)) (reached (list any))
+                (allow (list any)) (deny (list any)) (syms (list any)) (memo (map str any)))
+    -> (vec any) (!io !fs-ro !fs !exec)
   (let* ((r0 (build root dir (probe-src nil) "wasm32-web" memo)) (b0 (at r0 0))
          (r1 (build root dir (probe-src reached) "wasm32-web" (at r0 1))) (b1 (at r1 0))
          (r2 (build root dir (probe-src have) "wasm32-web" (at r1 1))) (b2 (at r2 0)) (m3 (at r2 1)))
@@ -329,7 +332,7 @@
           (t (let ((z0 (wasm-sizes (at b0 1))) (z1 (wasm-sizes (at b1 1))) (z2 (wasm-sizes (at b2 1))))
                (if (not (and (sizes-ok z0) (sizes-ok z1) (sizes-ok z2)))
                  (progn (print (cat "[FAIL] " name " wasm32-web probe: malformed Wasm artifact")) (vec 1 m3))
-                 (let ((clean (audit name "wasm32-web probe" (wasm-names (at b2 1)) allow deny syms have)))
+                 (let ((clean (audit name "wasm32-web probe" (wasm-names (at b2 1)) allow deny syms have-all)))
                    (print (cat "[SIZE] " name " wasm32-web probe hal: code=" (delta (at z2 0) (at z1 0)) " data=" (delta (at z2 1) (at z1 1))
                                " | whole-system probe: code=" (delta (at z2 0) (at z0 0)) " data=" (delta (at z2 1) (at z0 1))
                                " total=" (str (at z2 2)) " B (.rodata and .bss have no wasm32 counterpart)"))
@@ -347,18 +350,19 @@
     (!io !fs-ro !fs !exec)
   (let* ((r (profile-row name ps)) (roots (eff name ps 4 0)) (sys (eff name ps 5 0)) (deny (eff name ps 6 0))
          (syms (eff name ps 8 0)) (targets (at-l r 9))
-         (have (on-disk root roots t nil)) (pend (on-disk root roots nil nil)) (allow (union roots sys)))
+         (have (on-disk root roots t nil)) (pend (on-disk root roots nil nil))
+         (allow (union roots sys)) (have-all (on-disk root allow t nil)))
     (print (cat "PROFILE " name " (" (at-l r 1) ", " (at-l r 3) "): roots=" (str (length roots)) " on-disk=" (str (length have))
                 " pending=" (str (length pend))))
     (report-artifacts root name (eff name ps 7 0))
     (if (not (null pend)) (print (cat "[SKIP] " name " pending roots: " (s/join-nonempty pend " "))))
     (if (null have)
       (progn (print (cat "[SKIP] " name " build: no root of this profile is on disk yet")) (vec 0 memo))
-      (let ((nv (native-leg root name dir have sys allow deny syms memo)))
+      (let ((nv (native-leg root name dir have have-all sys allow deny syms memo)))
         (cond ((not (mem "wasm32-web" targets))
                (progn (print (cat "[SKIP] " name " wasm32-web: not a wasm32-web profile")) (vec (at nv 0) (at nv 1))))
               ((not wasm) (progn (print (cat "[SKIP] " name " wasm32-web: --no-wasm")) (vec (at nv 0) (at nv 1))))
-              (t (let ((wv (wasm-leg root name dir have (at nv 2) allow deny syms (at nv 1))))
+              (t (let ((wv (wasm-leg root name dir have have-all (at nv 2) allow deny syms (at nv 1))))
                    (vec (fx+ (at nv 0) (at wv 0)) (at wv 1)))))))))
 
 ;; Run every selected profile, sharing the probe memo.
