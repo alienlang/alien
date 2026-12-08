@@ -65,12 +65,30 @@ uint32_t am_varlist_find_offset(const AmVarList *vl, int64_t y_q4);
 int am_varlist_window(const AmVarList *vl, int64_t scroll_y_q4, int64_t viewport_h_q4,
                       uint32_t overscan, AmVarListWindow *out);
 
+#define AM_VARLIST_MAX_ITEMS       65536U
+#define AM_VARLIST_COORD_MAX       (INT64_C(1) << 46)
+#define AM_PRIM_MAX_EXTENT_Q4      INT64_C(1000000000)
+
 /* Scroll-anchor preservation: keeps anchor item at identical screen offset
  * (anchor_new_y - new_scroll == anchor_old_y - old_scroll) clamped to [0, max_scroll]. Exact for
  * inputs of magnitude <= 2^61; any int64 input is well defined and lands in [0, max_scroll]. */
 int64_t am_varlist_anchor_scroll(int64_t old_scroll_q4, int64_t anchor_old_y_q4,
                                  int64_t anchor_new_y_q4, int64_t total_h_q4,
                                  int64_t viewport_h_q4);
+
+/* Validate-before-mutate anchored height update (docs/TOUCH-VARLIST-PRIM-DESIGN.md §2.1).
+ * anchor_idx == vl->count is explicitly permitted as the bottom-of-list / append anchor.
+ * Either out_delta or out_new_scroll may be NULL; if both are non-NULL they must not alias.
+ * On error, neither vl nor any non-NULL output pointer is modified. */
+int am_varlist_set_height_anchored(AmVarList *vl, uint32_t idx, int32_t new_h_q4,
+                                   uint32_t anchor_idx, int64_t old_scroll_q4,
+                                   int64_t viewport_h_q4,
+                                   int64_t *out_delta, int64_t *out_new_scroll);
+
+/* Envelope-checked window query: validates viewport_h_q4 in (0, AM_VARLIST_COORD_MAX] and
+ * scroll_y_q4 in [-AM_VARLIST_COORD_MAX, AM_VARLIST_COORD_MAX]; zeroes *out on any error. */
+int am_varlist_window_checked(const AmVarList *vl, int64_t scroll_y_q4, int64_t viewport_h_q4,
+                              uint32_t overscan, AmVarListWindow *out);
 
 /* ========================================================================= */
 /* 2. Multi-Line Flexbox Wrapping                                            */

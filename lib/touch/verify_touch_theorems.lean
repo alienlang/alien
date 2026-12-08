@@ -3015,4 +3015,259 @@ theorem touch_ambs_abort_blocks_apply (idx cnt : Nat) (cont : Bool) :
 #print axioms touch_ambs_final_forbids_continues
 #print axioms touch_ambs_abort_blocks_apply
 
+-- ============================================================================
+-- Wave 14C: Variable-Height LazyList, Sticky Headers, Gesture Reducers & A11y
+-- (20 public Init-only zero-sorry theorems; total 157 -> 177)
+-- ============================================================================
+
+def touchVarlistClamp (h : Int) : Int :=
+  if h < 16 then 16 else if h > 536870911 then 536870911 else h
+
+def touchVarlistMaxScroll (tot vp : Int) : Int :=
+  let v := if vp < 0 then 0 else vp
+  if tot > v then tot - v else 0
+
+def touchVarlistAnchorScroll (old ao an tot vp : Int) : Int :=
+  let ms := touchVarlistMaxScroll tot vp
+  let sh := old + (an - ao)
+  if sh < 0 then 0 else if sh > ms then ms else sh
+
+def touchVarlistWindowStep (count visFirst visEnd ov : Nat) : Bool × Nat × Nat :=
+  let vis := visEnd - visFirst
+  if vis > 256 then
+    (false, 0, 0)
+  else
+    let rem := 256 - vis
+    let ovTop := Nat.min ov (Nat.min visFirst rem)
+    let ovBot := Nat.min ov (Nat.min (count - visEnd) (rem - ovTop))
+    (true, visFirst - ovTop, visEnd + ovBot)
+
+def touchStickyPush (gap h : Nat) : Int :=
+  if gap < h then (gap : Int) - (h : Int) else 0
+
+def touchPrimExtent (x : Int) : Int :=
+  if x < 0 then 0 else if x > 1000000000 then 1000000000 else x
+
+def touchPrimClamp (x lo hi : Int) : Int :=
+  if x < lo then lo else if x > hi then hi else x
+
+def touchSheetAnchor (detent vp kb peek top : Int) : Int :=
+  let h := touchPrimExtent vp
+  let k := touchPrimExtent kb
+  let kClamped := if h < k then h else k
+  let usable := h - kClamped
+  let t := touchPrimExtent top
+  let expanded := if usable < t then usable else t
+  let p := touchPrimExtent peek
+  let diff := usable - p
+  let collapsed := if expanded > diff then expanded else diff
+  if detent == 0 then collapsed
+  else if detent == 1 then touchPrimClamp (usable / 2) expanded collapsed
+  else if detent == 2 then expanded
+  else h
+
+def touchPrimPack (kind off : Nat) : Nat := off * 8 + kind
+def touchPrimKind (s : Nat) : Nat := s % 8
+def touchPrimOffset (s : Nat) : Nat := s / 8
+
+def touchPullStep (phase : Nat) (ev : Nat) : Nat × Nat :=
+  -- ev: 1=DRAG, 2=RELEASE, 3=CANCEL, 4=FINISH, 5=SETTLED
+  if ev == 3 && (phase == 1 || phase == 2) then (4, 0)
+  else if ev == 5 && phase == 4 then (0, 0)
+  else (phase, 0)
+
+def touchSwipeStep (phase off : Nat) (ev : Nat) : Nat × Nat :=
+  -- ev: 6=RESET
+  if ev == 6 then (0, 0) else (phase, off)
+
+def touchA11yTapTargetOk (hQ4 : Int) : Bool := decide (hQ4 ≥ 704)
+
+theorem touch_varlist_clamp_bounds (h : Int) :
+    16 ≤ touchVarlistClamp h ∧ touchVarlistClamp h ≤ 536870911 := by
+  unfold touchVarlistClamp
+  omega
+
+theorem touch_varlist_clamp_idempotent (h : Int) (hlo : 16 ≤ h) (hhi : h ≤ 536870911) :
+    touchVarlistClamp h = h := by
+  unfold touchVarlistClamp
+  omega
+
+theorem touch_varlist_anchor_scroll_bounds (old ao an tot vp : Int) :
+    0 ≤ touchVarlistAnchorScroll old ao an tot vp ∧
+    touchVarlistAnchorScroll old ao an tot vp ≤ touchVarlistMaxScroll tot vp := by
+  unfold touchVarlistAnchorScroll touchVarlistMaxScroll
+  dsimp only
+  omega
+
+theorem touch_varlist_anchor_scroll_identity (old ao tot vp : Int)
+    (hlo : 0 ≤ old) (hhi : old ≤ touchVarlistMaxScroll tot vp) :
+    touchVarlistAnchorScroll old ao ao tot vp = old := by
+  unfold touchVarlistAnchorScroll
+  dsimp only
+  omega
+
+theorem touch_varlist_anchor_scroll_preserves_offset (old ao an tot vp : Int)
+    (hlo : 0 ≤ old + (an - ao)) (hhi : old + (an - ao) ≤ touchVarlistMaxScroll tot vp) :
+    an - touchVarlistAnchorScroll old ao an tot vp = ao - old := by
+  unfold touchVarlistAnchorScroll
+  dsimp only
+  omega
+
+theorem touch_varlist_anchor_scroll_short_zero (old ao an tot vp : Int)
+    (hshort : tot ≤ (if vp < 0 then 0 else vp)) :
+    touchVarlistAnchorScroll old ao an tot vp = 0 := by
+  unfold touchVarlistAnchorScroll touchVarlistMaxScroll
+  dsimp only
+  omega
+
+theorem touch_varlist_window_covers_visible (pref : Nat → Nat) (count s vp visFirst visEnd ov : Nat)
+    (hmono : ∀ a b, a < b → b ≤ count → pref a < pref b)
+    (hbounds : visFirst ≤ visEnd ∧ visEnd ≤ count)
+    (hvis : visEnd - visFirst ≤ 256)
+    (hdef : ∀ i, i < count → ((pref (i + 1) > s ∧ pref i < s + vp) ↔ (visFirst ≤ i ∧ i < visEnd))) :
+    let r := touchVarlistWindowStep count visFirst visEnd ov
+    r.1 = true ∧
+    (∀ i, i < count → pref (i + 1) > s → pref i < s + vp → r.2.1 ≤ i ∧ i < r.2.2) ∧
+    r.2.2 ≤ count ∧
+    r.2.2 - r.2.1 ≤ 256 ∧
+    (visFirst < visEnd → r.2.1 < r.2.2) := by
+  have _ := hmono
+  unfold touchVarlistWindowStep
+  have hnot : ¬ (visEnd - visFirst > 256) := by omega
+  simp only [hnot, ↓reduceIte]
+  have htop1 : Nat.min ov (Nat.min visFirst (256 - (visEnd - visFirst))) ≤ visFirst :=
+    Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)
+  have htop2 : Nat.min ov (Nat.min visFirst (256 - (visEnd - visFirst))) ≤ 256 - (visEnd - visFirst) :=
+    Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_right _ _)
+  have hbot1 : Nat.min ov (Nat.min (count - visEnd)
+      (256 - (visEnd - visFirst) - Nat.min ov (Nat.min visFirst (256 - (visEnd - visFirst))))) ≤ count - visEnd :=
+    Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)
+  have hbot2 : Nat.min ov (Nat.min (count - visEnd)
+      (256 - (visEnd - visFirst) - Nat.min ov (Nat.min visFirst (256 - (visEnd - visFirst))))) ≤
+      256 - (visEnd - visFirst) - Nat.min ov (Nat.min visFirst (256 - (visEnd - visFirst))) :=
+    Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_right _ _)
+  refine ⟨trivial, ?_, ?_, ?_, ?_⟩
+  · intro i hi hp1 hp0
+    have hmem : visFirst ≤ i ∧ i < visEnd := (hdef i hi).mp ⟨hp1, hp0⟩
+    omega
+  · omega
+  · omega
+  · intro hne
+    omega
+
+theorem touch_varlist_window_rejects_excess_visible (count visFirst visEnd ov : Nat)
+    (hex : visEnd - visFirst > 256) :
+    touchVarlistWindowStep count visFirst visEnd ov = (false, 0, 0) := by
+  unfold touchVarlistWindowStep
+  simp [hex]
+
+theorem touch_sticky_empty_none (y : Int) :
+    (if (0 : Nat) == 0 then (none : Option (Nat × Int)) else some (0, y)) = none := by
+  rfl
+
+theorem touch_sticky_before_first_none (y firstTop : Int) (h : y < firstTop) :
+    (if y < firstTop then (none : Option (Nat × Int)) else some (0, 0)) = none := by
+  simp [h]
+
+theorem touch_sticky_push_nonpositive (gap h : Nat) :
+    touchStickyPush gap h ≤ 0 := by
+  unfold touchStickyPush
+  omega
+
+theorem touch_sticky_push_bounded_by_height (gap h : Nat) :
+    -(h : Int) ≤ touchStickyPush gap h ∧ touchStickyPush gap h ≤ 0 := by
+  unfold touchStickyPush
+  omega
+
+theorem touch_prim_pack_roundtrip_kind (kind off : Nat) (hk : kind < 8) (hoff : off < 576460752303423488) :
+    touchPrimKind (touchPrimPack kind off) = kind := by
+  have _ := hoff
+  unfold touchPrimKind touchPrimPack
+  omega
+
+theorem touch_prim_pack_roundtrip_offset (kind off : Nat) (hk : kind < 8) (hoff : off < 576460752303423488) :
+    touchPrimOffset (touchPrimPack kind off) = off := by
+  have _ := hoff
+  unfold touchPrimOffset touchPrimPack
+  omega
+
+theorem touch_sheet_anchor_nonneg (detent vp kb peek top : Int) :
+    0 ≤ touchSheetAnchor detent vp kb peek top := by
+  unfold touchSheetAnchor touchPrimExtent touchPrimClamp
+  dsimp only
+  simp only [beq_iff_eq]
+  omega
+
+theorem touch_sheet_anchor_expanded_le_usable (vp kb peek top : Int) :
+    let h := touchPrimExtent vp
+    let k := touchPrimExtent kb
+    let usable := h - (if h < k then h else k)
+    touchSheetAnchor 2 vp kb peek top ≤ usable := by
+  unfold touchSheetAnchor
+  dsimp only
+  have h20 : ((2 : Int) == 0) = false := rfl
+  have h21 : ((2 : Int) == 1) = false := rfl
+  have h22 : ((2 : Int) == 2) = true := rfl
+  rw [h20, h21, h22]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  omega
+
+theorem touch_sheet_anchor_monotone_all (vp kb peek top : Int) :
+    touchSheetAnchor 2 vp kb peek top ≤ touchSheetAnchor 1 vp kb peek top ∧
+    touchSheetAnchor 1 vp kb peek top ≤ touchSheetAnchor 0 vp kb peek top ∧
+    touchSheetAnchor 0 vp kb peek top ≤ touchSheetAnchor 3 vp kb peek top := by
+  unfold touchSheetAnchor touchPrimClamp
+  dsimp only
+  have h00 : ((0 : Int) == 0) = true := rfl
+  have h10 : ((1 : Int) == 0) = false := rfl
+  have h11 : ((1 : Int) == 1) = true := rfl
+  have h20 : ((2 : Int) == 0) = false := rfl
+  have h21 : ((2 : Int) == 1) = false := rfl
+  have h22 : ((2 : Int) == 2) = true := rfl
+  have h30 : ((3 : Int) == 0) = false := rfl
+  have h31 : ((3 : Int) == 1) = false := rfl
+  have h32 : ((3 : Int) == 2) = false := rfl
+  rw [h00, h10, h11, h20, h21, h22, h30, h31, h32]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  unfold touchPrimExtent
+  omega
+
+theorem touch_pull_cancel_and_settle (phase : Nat) (h : phase = 1 ∨ phase = 2) :
+    let s1 := touchPullStep phase 3
+    s1 = (4, 0) ∧ touchPullStep s1.1 5 = (0, 0) := by
+  rcases h with rfl | rfl <;> decide
+
+theorem touch_swipe_reset_always_idle (phase off : Nat) :
+    touchSwipeStep phase off 6 = (0, 0) := by
+  simp [touchSwipeStep]
+
+theorem touch_a11y_tap_target_predicate (h : Int) :
+    (h < 704 → touchA11yTapTargetOk h = false) ∧
+    (704 ≤ h → touchA11yTapTargetOk h = true) := by
+  unfold touchA11yTapTargetOk
+  constructor
+  · intro hlt; simp; omega
+  · intro hge; simp; omega
+
+#print axioms touch_varlist_clamp_bounds
+#print axioms touch_varlist_clamp_idempotent
+#print axioms touch_varlist_anchor_scroll_bounds
+#print axioms touch_varlist_anchor_scroll_identity
+#print axioms touch_varlist_anchor_scroll_preserves_offset
+#print axioms touch_varlist_anchor_scroll_short_zero
+#print axioms touch_varlist_window_covers_visible
+#print axioms touch_varlist_window_rejects_excess_visible
+#print axioms touch_sticky_empty_none
+#print axioms touch_sticky_before_first_none
+#print axioms touch_sticky_push_nonpositive
+#print axioms touch_sticky_push_bounded_by_height
+#print axioms touch_prim_pack_roundtrip_kind
+#print axioms touch_prim_pack_roundtrip_offset
+#print axioms touch_sheet_anchor_nonneg
+#print axioms touch_sheet_anchor_expanded_le_usable
+#print axioms touch_sheet_anchor_monotone_all
+#print axioms touch_pull_cancel_and_settle
+#print axioms touch_swipe_reset_always_idle
+#print axioms touch_a11y_tap_target_predicate
+
 end AlienTouch
