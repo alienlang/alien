@@ -1495,8 +1495,9 @@
 
 ;; Advance tracked small GPR constants `consts` (used for large `sub-ext sp` and `add-r x27` checks), plus the code
 ;; address markers of `adr-lbl` (local labels, and verified function entries / closure dispatchers for the A7 sinks; an
-;; x9 reader's own entry gets the self marker). `movk` only updates a non-negative constant: on a far-negative marker
-;; its 48-bit field mask would drop the high bits and turn a code address into a small exact constant (W9-3).
+;; x9 reader's own entry gets the self marker). `movz`/`movn`/`movk` keep an exact 48-bit sign-extended word exact
+;; (xav-a64-put-k48); a `movk` on a far-negative marker would drop its high bits and turn a code address into a small
+;; exact constant (W9-3), so it untracks the register.
 (def- xav-a64-step-consts ((ins list) (consts xai-int-int-map) (wmask i64) (fn-entries xai-str-set)
                            (strict-p bool) (fn-name str)) -> xai-int-int-map
   (let ((op (car ins)))
@@ -1508,15 +1509,16 @@
        (let ((mk (xav-a64-code-addr-mark (xav-i2 ins) fn-entries strict-p)))
          (put consts (xav-i1 ins)
            (if (and (fx= mk (xav-a64-env-entry-mark)) (equal (xav-i2 ins) fn-name)) (xav-a64-self-entry-mark) mk))))
-      ((and (eq op 'movz) (fx< (xav-i1 ins) 31))
-       (let* ((rd (xav-i1 ins)) (imm (xav-i2 ins)) (hw (xav-i3 ins)))
-         (if (fx<= hw 2) (put consts rd (fxshl imm (fx* hw 16))) (del consts rd))))
-      ((and (eq op 'movk) (fx< (xav-i1 ins) 31) (has consts (xav-i1 ins)) (fx<= (xav-i3 ins) 2)
-            (fx>= (get consts (xav-i1 ins)) 0))
-       (let* ((rd (xav-i1 ins)) (imm (xav-i2 ins)) (sh (fx* (xav-i3 ins) 16))
-              (old (get consts rd))
-              (cleared (fxand old (fxxor (fxshl 65535 sh) 281474976710655))))
-         (put consts rd (fxor cleared (fxshl imm sh)))))
+      ((and (or (eq op 'movz) (eq op 'movn)) (fx< (xav-i1 ins) 31))
+       (xav-a64-put-k48 consts (xav-i1 ins) (xav-a64-movw-lo op (xav-i2 ins) (xav-i3 ins))
+         (xav-a64-movw-hi op (xav-i2 ins) (xav-i3 ins))))
+      ((and (eq op 'movk) (fx< (xav-i1 ins) 31) (has consts (xav-i1 ins)) (xav-a64-k48-p (get consts (xav-i1 ins))))
+       (let* ((rd (xav-i1 ins)) (old (get consts rd)) (hw (xav-i3 ins)) (lo (fxand old 281474976710655)))
+         (if (fx<= hw 2)
+           (xav-a64-put-k48 consts rd (fxor (fxand lo (fxxor (fxshl 65535 (fx* hw 16)) 281474976710655))
+                                        (fxshl (xav-i2 ins) (fx* hw 16)))
+             (if (fx< old 0) 65535 0))
+           (xav-a64-put-k48 consts rd lo (xav-i2 ins)))))
       ((and (eq op 'mov-rr) (fx< (xav-i1 ins) 31) (fx< (xav-i2 ins) 31) (has consts (xav-i2 ins)))
        (put consts (xav-i1 ins) (get consts (xav-i2 ins))))
       (t (xav-a64-del-mask-loop consts wmask 0)))))
@@ -1799,9 +1801,13 @@
                 (if (and (fx< k hi) (fx> (fx+ k 8) lo)) (del acc k) acc))
       m m)))
 
-;; `m` without every key below `lim` (stack words under sp, which a callee or signal frame may overwrite).
+;; `m` with every key below `lim` released (stack words under sp, which a callee, the unwinder or a signal frame may
+;; overwrite): such a word loses its eligibility (bit 1) but keeps its static-address (bit 2) and dead scratch (bit 4)
+;; taint, since lowering sp again exposes the same bytes; a key left with no bit is dropped.
 (def- xav-a64-del-below ((m xai-int-int-map) (lim i64)) -> xai-int-int-map
-  (map-fold (lambda ((acc xai-int-int-map) (k i64) _v) -> xai-int-int-map (if (fx< k lim) (del acc k) acc)) m m))
+  (map-fold (lambda ((acc xai-int-int-map) (k i64) (v i64)) -> xai-int-int-map
+              (cond ((fx>= k lim) acc) ((fx= (fxand v 6) 0) (del acc k)) ((fx= (fxand v 1) 0) acc) (t (put acc k (fxand v 6)))))
+    m m))
 
 ;; True when GPR `r` (0..30) is closure-eligible in mask `em`.
 (def- xav-a64-elig-reg-p (r (em i64)) -> bool
@@ -2026,8 +2032,8 @@
     (else nil)))
 
 ;; Advance the eligible stack-slot set `eslots` and the forged TC-word set `tcf` across one store, call or sp change:
-;; stores re-mark every word they overlap (xav-a64-word-mark-loop), calls drop the stack words below sp (the callee's
-;; frame) and raising sp drops the words it releases.
+;; stores re-mark every word they overlap (xav-a64-word-mark-loop), while a call (the callee's frame) and raising sp
+;; release the stack words below sp (xav-a64-del-below: no longer eligible, still tainted).
 (def- xav-a64-step-words ((ins list) (st vec) (nsp i64)) -> (values xai-int-int-map xai-int-int-map)
   (let ((op (car ins))
         (em (at st 22))
@@ -2479,8 +2485,8 @@
 ;; (on a trap edge this function's own x0), every x1..x25 is an unknown-offset pointer (the lanes x1..x7 dead until a
 ;; verified multi-value receive revives them, x9/x10 the popped record and its prev link, x19..x25 and the caller-saved
 ;; scratch what the thrower or the unwinder left; xav-a64-hdl-unk-m, xav-a64-hdl-hdlv), and pre-throw pointers and
-;; static addresses (FP/SIMD ones too) stay tainted (xav-a64-hdl-sa-m). Fails on an unknown stack, a dead frame or an sp
-;; above the record's.
+;; static addresses (FP/SIMD ones too) stay tainted (xav-a64-hdl-sa-m), like the stack words below the record's sp
+;; (released by xav-a64-del-below). Fails on an unknown stack, a dead frame or an sp above the record's.
 (def- xav-a64-unwind-edges ((st vec) h (fn-name str) (idx i64) (trap-p bool)) -> (values bool list str)
   (cond
     ((eq h 'unk) (values nil nil (cat fn-name "@" (str idx) ": potential throw with an unknown catch handler stack")))
