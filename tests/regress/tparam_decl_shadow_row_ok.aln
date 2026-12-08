@@ -1,0 +1,33 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; A generic struct header parameter used as an implicit record row variable stays the row every call instantiates
+;; next to a declared nullary newtype R or struct S of the same name, which keep their declared meaning in type-name
+;; positions: declared and inferred results alike.
+(newtype R i64)
+(struct S ((k i64)))
+(struct (Bx r) ((v r)))
+(struct (By s) ((v s)))
+
+;; Returns its argument with the same row r.
+(def id-rec ((x (record (:a i64) &open r))) -> (record (:a i64) &open r) x)
+
+;; The same, with the result type inferred from the body.
+(def id-rec2 ((x (record (:a i64) &open r))) x)
+
+;; Returns its argument with the same row s.
+(def id-rec-s ((x (record (:b i64) &open s))) -> (record (:b i64) &open s) x)
+
+;; Takes the newtype R and a record with row r in one signature.
+(def mixed ((x R) (m (record (:a i64) &open r))) -> i64 (+ (R-val x) (get m ':a)))
+
+;; Takes the struct S and a record with row s in one signature.
+(def mixed-s ((x S) (m (record (:b i64) &open s))) -> i64 (+ (S-k x) (get m ':b)))
+
+;; Calls each signature.
+(def main () -> (list i64)
+  (list (get (id-rec (map ':a 10 ':b 20)) ':a)
+        (get (id-rec2 (map ':a 1 ':b 2)) ':b)
+        (get (id-rec-s (map ':b 3 ':c 4)) ':c)
+        (mixed (make-R 30) (map ':a 10 ':b 20))
+        (mixed-s (make-S 5) (map ':b 6 ':z 0))
+        (len (Bx-v (make-Bx "abc")))
+        (By-v (make-By 9))))
