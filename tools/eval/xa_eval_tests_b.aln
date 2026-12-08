@@ -869,7 +869,9 @@
 ;; Check top-level type scope, return predicates, and bounded alias expansion.
 (def- xae-parity-wave2-typing-type-scope-and-expansion () (!io !fs !net !exec !actors !jit !try)
   (and
-    ;; M2: non-top-level (type ...) is an ordinary call (unbound when unshadowed, callable when defined/bound); top-level (progn ...) prescans collisions and aliases
+    ;; M2: non-top-level (type ...) is an ordinary call (unbound when unshadowed, callable when defined/bound); a user
+    ;; top-level (progn ...) that mentions no macro is one expression as in the compiler, so a declaration inside it is
+    ;; a call of an unbound name
     (xae-check-error-msg "w2-m2-nontop-type-in-def"
       "(def f () (type Bad i64) 1) (f)"
       "Unbound symbol: type")
@@ -898,10 +900,29 @@
       32)
     (xae-check-error-msg "w2-m2-progn-struct-type-collision"
       "(progn (struct Foo (x i64)) (type Foo str)) 1"
-      "Type error:")
-    (xae-check-eval "w2-m2-progn-top-type-ok"
+      "Unbound variable: struct")
+    (xae-check-error-msg "w2-m2-progn-top-type-rej"
       "(progn (type Score i64) (let (((x Score) 42)) x))"
+      "Unbound variable: type")
+    (xae-check-error-msg "w2-m2-progn-def-rej"
+      "(progn 1 (progn (def f () 41))) (f)"
+      "Unbound variable: def")
+    (xae-check-eval "w2-m2-progn-macro-spliced-ok"
+      "(defmacro one () '(def f () 40)) (progn (one) (def g () 2) (progn (def h () 0))) (+ (f) (g) (h))"
       42)
+    (xae-check-error-msg "w2-m2-progn-no-macro-in-macro-program-rej"
+      "(defmacro one () '(def f () 40)) (one) (progn (def g () 2)) (+ (f) (g))"
+      "Unbound variable: def")
+    (xae-check-eval "w2-m2-progn-macro-nested-output-ok"
+      "(defmacro two () '(progn (def f () 40) (progn (def g () 2)))) (two) (+ (f) (g))"
+      42)
+    (xae-check-error-msg "w2-m2-progn-macro-spliced-priv"
+      "(module mb (export s b-get) (def s () 0) (def make-s (x) 1) (def b-get () (make-s 0))) (import mb)
+       (defmacro one () 1) (progn (one) (struct mb/s (x i64))) (b-get)"
+      "Module error: identifier cannot contain '/': mb/s")
+    (xae-check-error-msg "w2-m2-progn-import-msg"
+      "(progn (import macros)) 1"
+      "Module error: (import ...) is only allowed at top level or inside (module ...)")
     ;; M3: cond clauses starting with special-form var name + quasiquoted vectors validated
     (xae-check-error-msg "w2-m3-cond-def-clause-type"
       "(let ((def t)) (cond (def (let (((y UnknownType) 1)) y))))"
