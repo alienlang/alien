@@ -823,9 +823,10 @@ func xavAmirIsrSlotOkP(imap XaiInstVec, i int64, n int64, saveIdx int64, slot in
 
 // Summarize block `[idx, end)` for conservative live-on-entry GPR reads (mask 53199: every GPR but rsp/rbp/r12/r13):
 // `(values use-mask def-mask user-callees)` where each user callee is `(tgt . avail)`, `avail` the registers the
-// block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, partial and implicit
-// writes never do); a frame spill feeding a trap-only leaf successor (`trap-succ`) or a pure ISR prologue callee-save
-// restored only in epilogue tails is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
+// block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, bsf/bsr, partial and
+// implicit writes never do), and so do the two pairs that never read their destination: setcc + movzx and bsf/bsr +
+// cmove (xav-amir-bsx-cmove-p); a frame spill feeding a trap-only leaf successor (`trap-succ`) or a pure ISR prologue
+// callee-save restored only in epilogue tails is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
 // rdx/rcx/r8 registers its count returns (all three when the count is not an adjacent constant), since a caller reads
 // them as values after the call.
 // local
@@ -1026,6 +1027,38 @@ func xavAmirBlkArgSum(imap XaiInstVec, idx int64, end int64, l2b XaiStrIntMap, i
 					entryP,
 					used,
 					(defd | (xavBitm(xavI2(ins)) & 53199)),
+					callees,
+				)
+			} else {
+				return xavAmirBlkArgPlain(
+					imap,
+					ins,
+					op,
+					idx,
+					end,
+					l2b,
+					isJtbl,
+					trapSucc,
+					entryP,
+					used,
+					defd,
+					callees,
+					avail,
+				)
+			}
+		case 78, 139:
+			if ((alWrap((idx + 1)) < end) && alTruthy(xavAmirBsxCmoveP(alAt(imap, alWrap((idx + 1))), ins))) {
+				rm := (xavBitm(xavI2(ins)) | xavBitm(nth(3, alAt(imap, alWrap((idx + 1))))))
+				return xavAmirBlkArgSum(
+					imap,
+					alWrap((idx + 2)),
+					end,
+					l2b,
+					isJtbl,
+					trapSucc,
+					entryP,
+					(used | (rm & avail)),
+					(defd | (xavBitm(xavI1(ins)) & 53199)),
 					callees,
 				)
 			} else {
