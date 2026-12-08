@@ -791,6 +791,7 @@ All major subsystem and formal-verification runners support parallel execution a
 | `make test-lib` / `make test-lib-fast` | `tests/run_pkg_test.aln` (194 library suites; `--fast` runs `-O2` + `-O2 GC64K` and omits `-O1` & QEMU `aarch64`) | `PKG_TEST_JOBS=16`, `PKG_TEST_FAST=1`, `PKG_TEST_ARGS='--fast\|--full --jobs N'` |
 | `make test-mvc` / `make test-mvc-fast` | `tests/mvc/run_mvc_tests.aln` (parallel pure/negative/wasm32/ACR/AlienPic suites; `--fast` omits `-O1` duplicates, QEMU, and slow CLI scaffold) | `MVC_TEST_JOBS=16`, `MVC_TEST_ARGS='--fast\|--full --jobs N'` |
 | `make test-db` | `tests/db/run_all_db_tests.aln` (parallel fail-closed runner over all `tests/db/*.aln` suites) | `DB_TEST_JOBS=16` (`--jobs N`, `--filter SUBSTR`) |
+| `make test-db-mobile` | `tests/db_mobile/run_db_mobile_tests.aln` (parallel fail-closed runner over the AlienDB Mobile `tests/db_mobile/*_test.aln` suites: pure suites run with `--caps none --strict-types -O2`, script suites with `build/alien-run`) | `DB_MOBILE_TEST_JOBS=8` (`--jobs N` in 1..16, `--filter SUBSTR`) |
 | `make test-dw` | `tests/run_pkg_test.aln dw` (AlienDW warehouse + loopback `dw.dist_net` suite) | `PKG_TEST_FAST=1` |
 | `make test-dw-stream` | [Native ALDW streaming C ABI](ALIEN-DW-GUIDE.md#live-aldw-batch-streaming): CPU validation and live CUDA parity and throughput on supported devices | `CC` |
 | `make test-touch` | `tests/touch/run_touch_tests.aln` (consolidated mobile VM/AOT/Wasm32/MVC suite) | none |
