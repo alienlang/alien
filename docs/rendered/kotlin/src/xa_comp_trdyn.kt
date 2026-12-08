@@ -1233,41 +1233,55 @@ fun xaTrdynThunkPs(tys: Any?, i: Any?, acc: Any?): Any? {
 
 // Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
 // the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
-// receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
+// receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
+// nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. `dth:<name>` records the
+// canonical key (`xa-tr-ty-key`) of the receiver the thunk was built for: two receivers whose components meet (a `_`
+// join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
+// receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
+// `(name . state)`.
 fun xaTrdynThunk(ent: Any?, c: Any?, dt: Any?, nm: Any?, binds: Any?, ctx: Any?, st: Any?): Any? {
     val comp = xaTrmpTupleComp(listOf(c), null)
+    val _c = if (comp == null) error("Type error: type " + xaTrTyShow(xaTrdynUnmark(c)) + " cannot instantiate trait " + xaTrTraitDisp(ent.first, ctx)) else true
     val name = xaTrdynThunkName(nm, ent.first, comp, nth(0L, ent.second))
     val key = "dth:" + name
-    if (xaSbHasP(key, nth(0L, st)) != null) {
-        return Pair(name, st)
-    } else {
-        val trec = xaTrmpTrec(ent.first, ctx)
-        val sigma = xaTrefMkSigma(xaTrefTrecEps(trec), xaTrefInstEffs(ent.first, listOf(c), ctx, 0L), null)
-        val fty = xaTrdynMethodFty(ent, dt, binds, ctx, sigma)
-        val ps = xaTrdynThunkPs((nth(1L, fty)).second, 1L, null)
-        val recv = listOf(
-            "__xa_uniq",
-            null,
-            listOf("__xa_b_vec-ref", "__xa_dyn_d", 1L),
-            null,
-            listOf("quote", listOf("__xa_dynself", xaTrdynUnmark(c), dt, c))
-        )
-        val body = Pair(sym(nth(1L, ent.second)), Pair(recv, xaTrBinderSyms(ps, null)))
-        val eff = nth(3L, fty)
-        val tail = if (xaTrefPureSymP(eff) != null) listOf(body) else listOf(eff, body)
-        val f = Pair("defun-local", Pair(sym(name), Pair(Pair(listOf("__xa_dyn_d", dt), ps), Pair("->", Pair(nth(2L, fty), tail)))))
-        val r = xaTrRwDef(f, xaParseFnHdr(sym(name), "Function error"), ctx, st)
-        val s0 = nth(0L, nth(1L, r))
-        val old = xaAvlGet(" ?dynths", s0)
-        return Pair(name, listOf(
-            xaAvlPut(
-                " ?dynths",
-                Pair(nth(0L, r), if (old == null) null else old.second),
-                xaAvlPut(key, true, s0)
-            ),
-            nth(1L, nth(1L, r)),
-            nth(2L, nth(1L, r))
-        ))
+    val okey = xaTrTyKey(c)
+    val prev = xaAvlGet(key, nth(0L, st))
+    when {
+        (prev != null && prev.second == okey) -> {
+            return Pair(name, st)
+        }
+        prev != null -> {
+            error("Impl error: pack-dyn receivers " + prev.second + " and " + okey + " both generate " + name + "; rename one so the generated names stay distinct")
+        }
+        else -> {
+            val trec = xaTrmpTrec(ent.first, ctx)
+            val sigma = xaTrefMkSigma(xaTrefTrecEps(trec), xaTrefInstEffs(ent.first, listOf(c), ctx, 0L), null)
+            val fty = xaTrdynMethodFty(ent, dt, binds, ctx, sigma)
+            val ps = xaTrdynThunkPs((nth(1L, fty)).second, 1L, null)
+            val recv = listOf(
+                "__xa_uniq",
+                null,
+                listOf("__xa_b_vec-ref", "__xa_dyn_d", 1L),
+                null,
+                listOf("quote", listOf("__xa_dynself", xaTrdynUnmark(c), dt, c))
+            )
+            val body = Pair(sym(nth(1L, ent.second)), Pair(recv, xaTrBinderSyms(ps, null)))
+            val eff = nth(3L, fty)
+            val tail = if (xaTrefPureSymP(eff) != null) listOf(body) else listOf(eff, body)
+            val f = Pair("defun-local", Pair(sym(name), Pair(Pair(listOf("__xa_dyn_d", dt), ps), Pair("->", Pair(nth(2L, fty), tail)))))
+            val r = xaTrRwDef(f, xaParseFnHdr(sym(name), "Function error"), ctx, st)
+            val s0 = nth(0L, nth(1L, r))
+            val old = xaAvlGet(" ?dynths", s0)
+            return Pair(name, listOf(
+                xaAvlPut(
+                    " ?dynths",
+                    Pair(nth(0L, r), if (old == null) null else old.second),
+                    xaAvlPut(key, okey, s0)
+                ),
+                nth(1L, nth(1L, r)),
+                nth(2L, nth(1L, r))
+            ))
+        }
     }
 }
 

@@ -2664,10 +2664,11 @@ func xaeT18bZeroList(k int64, acc any) any {
 // Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`;
 // a non-empty `okey` (the static impl key of a newtype operand, T21A.6) replaces run-time impl resolution, and a slot
 // whose parameterized-impl method has a specialization in `ospecs` (xae-t21n-pack-slot-fn) calls it instead of the
-// generic impl method. Such a slot runs no run-time element check: the static pass emits the specialization list only
-// after checking every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed
-// binding (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's base type
-// (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
+// generic impl method. Such a slot runs only the run-time element check of its check marker (xae-t21n-pack-slot-chk,
+// the positions bound to bare template variables): the static pass emits the specialization list only after checking
+// every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed binding or over
+// an erased element (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's
+// base type (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
 // local
 func xaeT18bBuildThunks(slots any, tname string, selfVal any, smap any, genv any, okey string, ospecs any, acc any) any {
 	if (!pairp(slots)) {
@@ -2682,7 +2683,7 @@ func xaeT18bBuildThunks(slots any, tname string, selfVal any, smap any, genv any
 		if (rkey == nil) {
 			return xaeRaise(alCat("Type error: type ", xaeTraitValTyname(selfVal, smap), " does not implement trait ", otr))
 		} else {
-			_pc := func() any { if (sfn == nil) { return xaeTraitParChk(otr, rkey, selfVal, smap) }; return true }()
+			_pc := func() any { if (sfn == nil) { return xaeTraitParChk(otr, rkey, selfVal, smap) }; return xaeT21nPackSlotChk(ospecs, otr, rkey, selfVal, smap) }()
 			callee := func() any { if (sfn == nil) { return xaeImplFnSym(otr, rkey, mnm) }; return sfn }()
 			fn := alGet(xaeGenvBindings(genv), callee)
 			if (!alTruthy(functionp(fn))) {

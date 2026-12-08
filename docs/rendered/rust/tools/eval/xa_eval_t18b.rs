@@ -2410,10 +2410,11 @@ fn xae_t18b_zero_list(k: i64, acc: Val) -> Val {
 /// Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`;
 /// a non-empty `okey` (the static impl key of a newtype operand, T21A.6) replaces run-time impl resolution, and a slot
 /// whose parameterized-impl method has a specialization in `ospecs` (xae-t21n-pack-slot-fn) calls it instead of the
-/// generic impl method. Such a slot runs no run-time element check: the static pass emits the specialization list only
-/// after checking every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed
-/// binding (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's base type
-/// (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
+/// generic impl method. Such a slot runs only the run-time element check of its check marker (xae-t21n-pack-slot-chk,
+/// the positions bound to bare template variables): the static pass emits the specialization list only after checking
+/// every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed binding or over
+/// an erased element (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's
+/// base type (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
 // local
 fn xae_t18b_build_thunks(slots: Val, tname: String, self_val: Val, smap: Val, genv: Val, okey: String, ospecs: Val, acc: Val) -> Val {
     if (!pairp(slots)) {
@@ -2432,7 +2433,11 @@ fn xae_t18b_build_thunks(slots: Val, tname: String, self_val: Val, smap: Val, ge
         if rkey.is_none() {
             xae_raise(concat("Type error: type ", xae_trait_val_tyname(self_val, smap), " does not implement trait ", otr))
         } else {
-            let _pc = (if sfn.is_none() { xae_trait_par_chk(otr, rkey, self_val, smap) } else { true });
+            let _pc = if sfn.is_none() {
+                xae_trait_par_chk(otr, rkey, self_val, smap)
+            } else {
+                xae_t21n_pack_slot_chk(ospecs, otr, rkey, self_val, smap)
+            };
             let callee = (if sfn.is_none() { xae_impl_fn_sym(otr, rkey, mnm) } else { sfn });
             let fn_ = xae_genv_bindings(genv).get(callee);
             if (!al_truthy(&(functionp(fn_)))) {

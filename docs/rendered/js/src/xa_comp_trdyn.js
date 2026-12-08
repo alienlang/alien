@@ -1209,14 +1209,28 @@ function xaTrdynThunkPs(tys, i, acc) {
 /**
  * Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
  * the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
- * receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
+ * receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
+ * nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. `dth:<name>` records the
+ * canonical key (`xa-tr-ty-key`) of the receiver the thunk was built for: two receivers whose components meet (a `_`
+ * join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
+ * receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
+ * `(name . state)`.
  */
 function xaTrdynThunk(ent, c, dt, nm, binds, ctx, st) {
   const comp = xaTrmpTupleComp([c], null);
+  const _c = (
+    (comp === null)
+      ? (() => { throw new Error(("Type error: type " + (xaTrTyShow(xaTrdynUnmark(c)) + (" cannot instantiate trait " + xaTrTraitDisp(head(ent), ctx))))); })()
+      : true
+  );
   const name = xaTrdynThunkName(nm, head(ent), comp, nth(0n, tail(ent)));
   const key = ("dth:" + name);
-  if (al_truthy(xaSbHasP(key, nth(0n, st)))) {
+  const okey = xaTrTyKey(c);
+  const prev = xaAvlGet(key, nth(0n, st));
+  if (((!(prev === null)) && al_equal(tail(prev), okey))) {
     return cons(name, st);
+  } else if ((!(prev === null))) {
+    throw new Error(("Impl error: pack-dyn receivers " + (tail(prev) + (" and " + (okey + (" both generate " + (name + "; rename one so the generated names stay distinct")))))));
   } else {
     const trec = xaTrmpTrec(head(ent), ctx);
     const sigma = xaTrefMkSigma(xaTrefTrecEps(trec), xaTrefInstEffs(head(ent), [c], ctx, 0n), null);
@@ -1245,7 +1259,7 @@ function xaTrdynThunk(ent, c, dt, nm, binds, ctx, st) {
     return cons(
       name,
       [
-        xaAvlPut(" ?dynths", cons(nth(0n, r), ((old === null) ? null : tail(old))), xaAvlPut(key, true, s0)),
+        xaAvlPut(" ?dynths", cons(nth(0n, r), ((old === null) ? null : tail(old))), xaAvlPut(key, okey, s0)),
         nth(1n, nth(1n, r)),
         nth(2n, nth(1n, r))
       ]

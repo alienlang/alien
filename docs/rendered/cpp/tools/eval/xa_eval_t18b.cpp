@@ -3209,10 +3209,11 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`;
 /// a non-empty `okey` (the static impl key of a newtype operand, T21A.6) replaces run-time impl resolution, and a slot
 /// whose parameterized-impl method has a specialization in `ospecs` (xae-t21n-pack-slot-fn) calls it instead of the
-/// generic impl method. Such a slot runs no run-time element check: the static pass emits the specialization list only
-/// after checking every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed
-/// binding (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's base type
-/// (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
+/// generic impl method. Such a slot runs only the run-time element check of its check marker (xae-t21n-pack-slot-chk,
+/// the positions bound to bare template variables): the static pass emits the specialization list only after checking
+/// every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed binding or over
+/// an erased element (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's
+/// base type (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
 // local
 [[nodiscard]] AlVal xae_t18b_build_thunks(auto slots, std::string tname, auto self_val, auto smap, auto genv, std::string okey, auto ospecs, auto acc) {
   if (!al_is_pair(slots)) {
@@ -3227,7 +3228,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     if (al_is_null(rkey)) {
       return xae_raise(al_cat("Type error: type ", xae_trait_val_tyname(self_val, smap), " does not implement trait ", otr));
     } else {
-      [[maybe_unused]] const auto _pc = al_if(al_is_null(sfn), [&]() { return xae_trait_par_chk(otr, rkey, self_val, smap); }, [&]() { return true; });
+      [[maybe_unused]] const auto _pc = al_if(al_is_null(sfn), [&]() { return xae_trait_par_chk(otr, rkey, self_val, smap); }, [&]() { return xae_t21n_pack_slot_chk(ospecs, otr, rkey, self_val, smap); });
       const auto callee = al_if(al_is_null(sfn), [&]() { return xae_impl_fn_sym(otr, rkey, mnm); }, [&]() { return sfn; });
       const auto fn = al_get(xae_genv_bindings(genv), callee);
       if (!al_truthy(functionp(fn))) {

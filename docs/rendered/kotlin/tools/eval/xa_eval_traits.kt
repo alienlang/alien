@@ -99,7 +99,7 @@ fun xaeTraitTagTyname(tg: Any?, smap: Any?): String {
 
 // Concrete type name a value dispatches on: the five primitives plus the declared struct/data type of a tagged
 // instance (a BigInt names int). t and nil dispatch as bool (never as sym), matching the typechecker's view of
-// boolean literals.
+// boolean literals. A persistent vector names pvec, never vec, since the compiler types it `(pvec T)`.
 fun xaeTraitValTyname(v: Any?, smap: Any?): String {
     when {
         v == null -> {
@@ -132,6 +132,9 @@ fun xaeTraitValTyname(v: Any?, smap: Any?): String {
                 return xaeTypeName(v)
             }
         }
+        (xaePlainVecP(v) != null && pvecp(v) != null) -> {
+            return "pvec"
+        }
         xaePlainVecP(v) != null -> {
             if (v.size >= 1L) {
                 return xaeTraitTagTyname(v[0], smap)
@@ -149,7 +152,8 @@ fun xaeTraitValTyname(v: Any?, smap: Any?): String {
 // specific first and the first registered impl wins: an exact i64 or f64 impl beats int, int beats num (a BigInt
 // starts at int and falls back to an i64 impl last, whose parameter guard then reports the i64 overflow as before),
 // nil is a bool before it is the empty list, and a cons is a list (only when it is a proper list, see
-// xae-trait-cand-ok-p) before it is a pair.
+// xae-trait-cand-ok-p) before it is a pair. A persistent vector is only a pvec: as in compiled code, an impl over
+// `(vec a)` never answers it.
 fun xaeTraitValCands(v: Any?, smap: Any?): Any? {
     when {
         v == null -> {
@@ -499,8 +503,11 @@ fun xaeTraitParChk(tr: String, key: String, v: Any?, smap: Any?): Boolean {
             kind == "list" -> {
                 xaeTraitDescChk(v, Pair("list", 0L), names, trss, tr, key, smap)
             }
-            kind == "vec" -> {
+            (kind == "vec" || kind == "pvec") -> {
                 xaeTraitDescChk(v, Pair("vec", 0L), names, trss, tr, key, smap)
+            }
+            kind == "?" -> {
+                xaeTraitDescChk(v, Pair("opt", 0L), names, trss, tr, key, smap)
             }
             kind == "pair" -> {
                 xaeTraitDescChk(v, Pair("pair", Pair(0L, 1L)), names, trss, tr, key, smap)
@@ -2744,11 +2751,12 @@ fun xaeImplPlainHdrP(h: Any?, smap: Any?): Boolean {
         (xaeLookupTrait(stringDowncase(h.first.toString()), smap)) != null)
 }
 
-// Kind and type-argument count of a parameterized impl's type constructor: list, vec and pair are built in, any
-// other name must be a declared generic struct or data type; (values "" 0) when it is none of them.
+// Kind and type-argument count of a parameterized impl's type constructor: list, vec, pvec, the option `?` and pair
+// are built in (the compiler's `xa-tr-ctor-arity`), any other name must be a declared generic struct or data type;
+// (values "" 0) when it is none of them.
 fun xaeImplParCtor(ctor: String, smap: Any?): Any? {
     when {
-        (ctor == "list" || ctor == "vec") -> {
+        (ctor == "list" || ctor == "vec" || ctor == "pvec" || ctor == "?") -> {
             return Pair(ctor, 1L)
         }
         ctor == "pair" -> {

@@ -1803,13 +1803,29 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
 /// the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
-/// receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
+/// receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
+/// nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. `dth:<name>` records the
+/// canonical key (`xa-tr-ty-key`) of the receiver the thunk was built for: two receivers whose components meet (a `_`
+/// join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
+/// receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
+/// `(name . state)`.
 [[nodiscard]] AlVal xa_trdyn_thunk(auto ent, auto c, auto dt, auto nm, auto binds, auto ctx, auto st) {
   const auto comp = xa_trmp_tuple_comp(al_list(c), nullptr);
+  [[maybe_unused]] const auto _c = [&]() -> AlVal {
+    if (al_is_null(comp)) {
+      throw std::runtime_error(al_str(al_cat("Type error: type ", al_cat(xa_tr_ty_show(xa_trdyn_unmark(c)), al_cat(" cannot instantiate trait ", xa_tr_trait_disp(al_head(ent), ctx))))));
+    } else {
+      return true;
+    }
+  }();
   const auto name = xa_trdyn_thunk_name(nm, al_head(ent), comp, al_nth(int64_t{0}, al_tail(ent)));
   const auto key = al_cat("dth:", name);
-  if (al_truthy(xa_sb_has_p(key, al_nth(int64_t{0}, st)))) {
+  const auto okey = xa_tr_ty_key(c);
+  const auto prev = xa_avl_get(key, al_nth(int64_t{0}, st));
+  if ((!al_is_null(prev)) && al_equal(al_tail(prev), okey)) {
     return al_cons(name, st);
+  } else if (!al_is_null(prev)) {
+    throw std::runtime_error(al_str(al_cat("Impl error: pack-dyn receivers ", al_cat(al_tail(prev), al_cat(" and ", al_cat(okey, al_cat(" both generate ", al_cat(name, "; rename one so the generated names stay distinct"))))))));
   } else {
     const auto trec = xa_trmp_trec(al_head(ent), ctx);
     const auto sigma = xa_tref_mk_sigma(
@@ -1837,7 +1853,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       xa_avl_put(
         " ?dynths",
         al_cons(al_nth(int64_t{0}, r), al_if(al_is_null(old), [&]() { return nullptr; }, [&]() { return al_tail(old); })),
-        xa_avl_put(key, true, s0)
+        xa_avl_put(key, okey, s0)
       ),
       al_nth(int64_t{1}, al_nth(int64_t{1}, r)),
       al_nth(int64_t{2}, al_nth(int64_t{1}, r))
