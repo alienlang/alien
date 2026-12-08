@@ -9,6 +9,11 @@
   (import touch.fe :as fe)
   (import result :as res)
   (export BcResult BcOk BcErr bc-ok? bc-err? bc-ok-bytes bc-err-code bc-err-msg
+          BcPools bcpools-const-count bcpools-str-count bc-empty-pools bc-pool-checkpoint
+          BcPoolBytes bcpoolbytes-consts bcpoolbytes-str-offs bcpoolbytes-str-raw
+          bc-empty-pool-bytes bc-pack-pools
+          CompiledFn compiledfn-arity compiledfn-locals compiledfn-code compiledfn-words
+          bc-compile-one-fn-fast bc-compile-functions bc-assemble
           bc-sha256 bc-emit bc-compile-src)
 
   ;; ---------------------------------------------------------------------------
@@ -55,25 +60,6 @@
     (sha256 data))
 
   ;; ---------------------------------------------------------------------------
-  ;; Little-endian wire encoding helpers
-  ;; ---------------------------------------------------------------------------
-
-  ;; Encode unsigned 16-bit integer as 2-byte little-endian string.
-  (def- wr-u16 ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255))
-         (bytes-byte (fxand (fxshr v 8) 255))))
-
-  ;; Encode unsigned 32-bit integer as 4-byte little-endian string.
-  (def- wr-u32 ((v i64)) -> str
-    (bytes-u32 (fxand v 4294967295)))
-
-  ;; Encode signed 64-bit integer (full I_MOB domain) as 8-byte LE two's-complement string.
-  (def- wr-i64 ((v i64)) -> str
-    (let* ((lo (fxand v 4294967295))
-           (hi (fxand (fxshr v 32) 4294967295)))
-      (cat (bytes-u32 lo) (bytes-u32 hi))))
-
-  ;; ---------------------------------------------------------------------------
   ;; AMBC v1 32-bit instruction encoders (exact match with am_bc_spec.h)
   ;; ---------------------------------------------------------------------------
 
@@ -106,66 +92,75 @@
   ;; Constant pool and deduplicated length-delimited UTF-8 string table
   ;; ---------------------------------------------------------------------------
 
+  ;; An unencoded constant appended since the last pool checkpoint.
   (struct BcConst
     (kind i64)
     (payload i64))
 
+  ;; Persistent indices retain first-use ordering; only pending entries need encoding.
   (struct BcPools
-    (consts (list BcConst))
+    (const-map (map i64 i64))
+    (str-map (map str i64))
     (const-count i64)
-    (strs (list str))
-    (str-count i64))
+    (str-count i64)
+    (new-consts (list BcConst))
+    (new-strs (list str))
+    (new-raw-len i64))
 
-  ;; Find existing string index in reversed list (stored newest-first).
-  (def- find-str-rev ((xs (list str)) (s str) (idx i64)) -> i64
-    (cond
-      ((null xs) -1)
-      ((equal (car xs) s) idx)
-      (t (find-str-rev (cdr xs) s (- idx 1)))))
+  ;; Start fresh indices for cold compilation or pool compaction.
+  (def bc-empty-pools () -> BcPools
+    (make-bcpools (map) (map) 0 0 nil nil 0))
 
-  ;; Intern UTF-8 string s into pools, returning (pools' . str-idx).
+  ;; Forget pending entries after their bytes have been saved, without rebuilding indices.
+  (def bc-pool-checkpoint ((pools BcPools)) -> BcPools
+    (make-bcpools (bcpools-const-map pools) (bcpools-str-map pools)
+                  (bcpools-const-count pools) (bcpools-str-count pools) nil nil 0))
+
+  ;; Intern UTF-8 bytes without walking the existing pool; assign dense string indices.
   (def- intern-str ((pools BcPools) (s str)) -> (pair BcPools i64)
-    (let* ((sc (bcpools-str-count pools))
-           (hit (find-str-rev (bcpools-strs pools) s (- sc 1))))
+    (let* ((sm (bcpools-str-map pools))
+           (hit (get-or sm s -1)))
       (if (>= hit 0)
         (cons pools hit)
-        (cons (make-bcpools (bcpools-consts pools) (bcpools-const-count pools)
-                            (cons s (bcpools-strs pools)) (+ sc 1))
-              sc))))
+        (let ((sc (bcpools-str-count pools)))
+          (cons (make-bcpools (bcpools-const-map pools) (put sm s sc)
+                              (bcpools-const-count pools) (+ sc 1)
+                              (bcpools-new-consts pools) (cons s (bcpools-new-strs pools))
+                              (+ (bcpools-new-raw-len pools) (len s)))
+                sc)))))
 
-  ;; Find existing constant pool entry index in reversed list.
-  (def- find-const-rev ((xs (list BcConst)) (k i64) (pl i64) (idx i64)) -> i64
-    (if (null xs)
-      -1
-      (let ((c (car xs)))
-        (if (and (= (bcconst-kind c) k) (= (bcconst-payload c) pl))
-          idx
-          (find-const-rev (cdr xs) k pl (- idx 1))))))
-
-  ;; Intern a (kind, payload) constant into pools, returning (pools' . const-idx).
+  ;; Keep kind in the low two bits and the signed I59 payload in the remaining bits.
   (def- intern-const ((pools BcPools) (kind i64) (payload i64)) -> (pair BcPools i64)
-    (let* ((cc (bcpools-const-count pools))
-           (hit (find-const-rev (bcpools-consts pools) kind payload (- cc 1))))
+    (let* ((cm (bcpools-const-map pools))
+           (key (fx+ (fxshl payload 2) kind))
+           (hit (get-or cm key -1)))
       (if (>= hit 0)
         (cons pools hit)
-        (cons (make-bcpools (cons (make-bcconst kind payload) (bcpools-consts pools))
-                            (+ cc 1) (bcpools-strs pools) (bcpools-str-count pools))
-              cc))))
+        (let ((cc (bcpools-const-count pools)))
+          (cons (make-bcpools (put cm key cc) (bcpools-str-map pools)
+                              (+ cc 1) (bcpools-str-count pools)
+                              (cons (make-bcconst kind payload) (bcpools-new-consts pools))
+                              (bcpools-new-strs pools) (bcpools-new-raw-len pools))
+                cc)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Per-function bytecode emitter state and register/scope tracking
   ;; ---------------------------------------------------------------------------
 
+  ;; Bind one lexical variable to its VM register.
   (struct VarSlot
     (name str)
     (reg i64))
 
+  ;; Stage branch fixups separately so forward jumps never copy an emitted code prefix.
   (struct FnEmit
     (pools BcPools)
     (words-rev (list i64))
+    (fixups (map i64 i64))
     (pc i64)
     (max-reg i64))
 
+  ;; Propagate an emitter failure without publishing partial pools or code.
   (data EmitRes
     (EmOk (st FnEmit))
     (EmErr (code i64) (msg str)))
@@ -176,28 +171,22 @@
 
   ;; Update max-reg watermark in FnEmit to cover register r.
   (def- touch-reg ((st FnEmit) (r i64)) -> FnEmit
-    (make-fnemit (fnemit-pools st) (fnemit-words-rev st) (fnemit-pc st)
-                 (max2 (fnemit-max-reg st) r)))
+    (make-fnemit (fnemit-pools st) (fnemit-words-rev st) (fnemit-fixups st)
+                 (fnemit-pc st) (max2 (fnemit-max-reg st) r)))
 
   ;; Append one 32-bit instruction word to FnEmit.
   (def- push-word ((st FnEmit) (w i64)) -> FnEmit
-    (make-fnemit (fnemit-pools st) (cons w (fnemit-words-rev st))
+    (make-fnemit (fnemit-pools st) (cons w (fnemit-words-rev st)) (fnemit-fixups st)
                  (+ (fnemit-pc st) 1) (fnemit-max-reg st)))
 
-  ;; Replace element at 0-based index idx in list xs.
-  (def- list-replace-at ((xs (list i64)) (idx i64) (val i64) (acc (list i64))) -> (list i64)
-    (cond
-      ((null xs) (reverse acc))
-      ((= idx 0) (append (reverse (cons val acc)) (cdr xs)))
-      (t (list-replace-at (cdr xs) (- idx 1) val (cons (car xs) acc)))))
+  ;; Carry new pool indices forward without touching the function's code state.
+  (def- with-pools ((st FnEmit) (pools BcPools)) -> FnEmit
+    (make-fnemit pools (fnemit-words-rev st) (fnemit-fixups st) (fnemit-pc st) (fnemit-max-reg st)))
 
-  ;; Patch previously emitted instruction at function-relative forward pc jpc.
+  ;; Remember a replacement word at its function-relative PC until serialization.
   (def- patch-word ((st FnEmit) (jpc i64) (w i64)) -> FnEmit
-    (let ((rev-idx (- (- (fnemit-pc st) 1) jpc)))
-      (make-fnemit (fnemit-pools st)
-                   (list-replace-at (fnemit-words-rev st) rev-idx w nil)
-                   (fnemit-pc st)
-                   (fnemit-max-reg st))))
+    (make-fnemit (fnemit-pools st) (fnemit-words-rev st) (put (fnemit-fixups st) jpc w)
+                 (fnemit-pc st) (fnemit-max-reg st)))
 
   ;; Patch branch instruction at jpc to jump to target-pc using target = jpc + 1 + s16.
   (def- patch-branch ((st FnEmit) (jpc i64) (op i64) (reg i64) (target-pc i64)) -> EmitRes
@@ -233,7 +222,7 @@
                  (cidx (cdr pr)))
             (if (>= cidx 65536)
               (EmErr (p/AM-ERR-VERIFY) "constant pool exceeds 65536 entries")
-              (EmOk (push-word (make-fnemit p1 (fnemit-words-rev st1) (fnemit-pc st1) (fnemit-max-reg st1))
+              (EmOk (push-word (with-pools st1 p1)
                                (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst cidx)))))))))
 
   ;; Emit code loading UTF-8 string s into register dst via string table + const pool.
@@ -249,7 +238,7 @@
         ((>= sidx 65536) (EmErr (p/AM-ERR-VERIFY) "string table exceeds 65536 entries"))
         ((>= cidx 65536) (EmErr (p/AM-ERR-VERIFY) "constant pool exceeds 65536 entries"))
         (t
-         (EmOk (push-word (make-fnemit p2 (fnemit-words-rev st1) (fnemit-pc st1) (fnemit-max-reg st1))
+         (EmOk (push-word (with-pools st1 p2)
                           (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst cidx)))))))
 
   ;; Emit a sequence of expressions into contiguous registers base, base+1, ...
@@ -751,12 +740,12 @@
   ;; Function-level compilation and module assembly
   ;; ---------------------------------------------------------------------------
 
+  ;; A self-contained code chunk; shifting its module offset does not change its words.
   (struct CompiledFn
-    (pc-start i64)
-    (pc-end i64)
     (arity i64)
     (locals i64)
-    (words (list i64)))
+    (code str)
+    (words i64))
 
   ;; Build initial lexical scope mapping parameter i -> register i.
   (def- init-param-env ((ps (list fe/MirParam)) (idx i64) (acc (list VarSlot))) -> (list VarSlot)
@@ -765,166 +754,158 @@
       (init-param-env (cdr ps) (+ idx 1)
                       (cons (make-varslot (fe/mirparam-name (car ps)) idx) acc))))
 
-  ;; Compile one MirFn starting at global code offset pc-base.
-  (def- compile-fn ((f fe/MirFn) (pools BcPools) (pc-base i64)) -> (res/Result (pair CompiledFn BcPools) (pair i64 str))
+  ;; Encode resolved words once so both AMBC and AMDP can reuse the same chunk.
+  (def- enc-words ((ws (list i64)) (fixups (map i64 i64)) (pc i64) (sb !strbuf)) -> str
+    (if (null ws)
+      (strbuf-to-str sb)
+      (enc-words (cdr ws) fixups (+ pc 1) (strbuf-push-u32! sb (get-or fixups pc (car ws))))))
+
+  ;; Compile one function without visiting the existing pools or any other functions.
+  (def bc-compile-one-fn-fast ((f fe/MirFn) (pools BcPools)) -> (res/Result (pair CompiledFn BcPools) (pair i64 str))
     (let* ((ps (fe/mirfn-params f))
            (arity (len ps))
            (env (init-param-env ps 0 nil))
-           (res-reg arity)
-           (st0 (make-fnemit pools nil 0 (max2 arity 0))))
-      (match (emit-expr (fe/mirfn-body f) st0 env res-reg (+ res-reg 1) t)
+           (st0 (make-fnemit pools nil (map) 0 arity)))
+      (match (emit-expr (fe/mirfn-body f) st0 env arity (+ arity 1) t)
         ((EmErr c m) (res/Err (cons c (cat (fe/mirfn-name f) ": " m))))
         ((EmOk st1)
-         (let* ((st2 (push-word (touch-reg st1 res-reg) (enc-abc (p/AM-OP-RET) res-reg 0 0)))
-                (locals (max2 arity (+ (fnemit-max-reg st2) 1))))
+         (let* ((st2 (push-word (touch-reg st1 arity) (enc-abc (p/AM-OP-RET) arity 0 0)))
+                (locals (+ (fnemit-max-reg st2) 1))
+                (n (fnemit-pc st2)))
            (if (> locals 64)
              (res/Err (cons (p/AM-ERR-VERIFY) (cat (fe/mirfn-name f) ": local count exceeds 64")))
-             (let ((cf (make-compiledfn pc-base (+ pc-base (fnemit-pc st2))
-                                        arity locals (reverse (fnemit-words-rev st2)))))
-               (res/Ok (cons cf (fnemit-pools st2))))))))))
+             (let ((code (enc-words (reverse (fnemit-words-rev st2)) (fnemit-fixups st2) 0 (strbuf-new (* n 4)))))
+               (res/Ok (cons (make-compiledfn arity locals code n) (fnemit-pools st2))))))))))
 
-  ;; Compile all MirFns sequentially, partitioning [0, code_words) with zero gaps.
-  (def- compile-all-fns ((fns (list fe/MirFn)) (pools BcPools) (pc-base i64)
-                         (acc (list CompiledFn))) -> (res/Result (pair (list CompiledFn) BcPools) (pair i64 str))
+  ;; Compile in source order to maintain the established first-use pool order.
+  (def- compile-all-fns ((fns (list fe/MirFn)) (pools BcPools) (acc (pvec CompiledFn))) -> (res/Result (pair (pvec CompiledFn) BcPools) (pair i64 str))
     (if (null fns)
-      (res/Ok (cons (reverse acc) pools))
-      (match (compile-fn (car fns) pools pc-base)
+      (res/Ok (cons acc pools))
+      (match (bc-compile-one-fn-fast (car fns) pools)
         ((res/Err ep) (res/Err ep))
-        ((res/Ok pr)
-         (let ((cf (car pr))
-               (p1 (cdr pr)))
-           (compile-all-fns (cdr fns) p1 (compiledfn-pc-end cf) (cons cf acc)))))))
+        ((res/Ok pr) (compile-all-fns (cdr fns) (cdr pr) (pvec-push acc (car pr)))))))
 
-  ;; Push one little-endian u32 word directly into a zero-copy !strbuf.
-  (def- sb-u32! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte!
-          (strbuf-push-byte! sb (fxand v 255))
-          (fxand (fxshr v 8) 255))
-        (fxand (fxshr v 16) 255))
-      (fxand (fxshr v 24) 255)))
+  ;; Build a complete function cache and fresh pools from checked MIR.
+  (def bc-compile-functions ((m fe/MirMod)) -> (res/Result (pair (pvec CompiledFn) BcPools) (pair i64 str))
+    (let ((fns (fe/mirmod-fns m)))
+      (if (or (null fns) (> (len fns) 4096))
+        (res/Err (cons (p/AM-ERR-VERIFY) "function count must be in 1..4096"))
+        (compile-all-fns fns (bc-empty-pools) (pvec-empty)))))
 
-  ;; Push one little-endian u16 field directly into !strbuf.
-  (def- sb-u16! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+  ;; Cache encoded pool sections without the string length prefix or alignment padding.
+  (struct BcPoolBytes
+    (consts str)
+    (str-offs str)
+    (str-raw str))
 
-  ;; Push one little-endian i64 field directly into !strbuf.
-  (def- sb-i64! ((sb !strbuf) (v i64)) -> !strbuf
-    (sb-u32! (sb-u32! sb v) (fxshr v 32)))
+  ;; Empty encoded pool prefix used by a fresh compile.
+  (def bc-empty-pool-bytes () -> BcPoolBytes
+    (make-bcpoolbytes "" "" ""))
 
-  ;; Serialize constant pool entries (12 bytes each) into zero-copy !strbuf.
-  (def- enc-consts-sb ((cs (list BcConst)) (sb !strbuf)) -> str
+  ;; Append fixed-width constant entries in pool index order.
+  (def- enc-consts ((cs (list BcConst)) (sb !strbuf)) -> str
     (if (null cs)
       (strbuf-to-str sb)
       (let ((c (car cs)))
-        (enc-consts-sb (cdr cs)
-          (sb-i64! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
-            (strbuf-push-byte! sb (bcconst-kind c)) 0) 0) 0)
-            (bcconst-payload c))))))
+        (enc-consts (cdr cs)
+          (strbuf-push-u64! (strbuf-push-u32! sb (bcconst-kind c)) (bcconst-payload c))))))
 
-  (def- enc-consts-loop ((cs (list BcConst)) (_acc (list str))) -> str
-    (enc-consts-sb cs (strbuf-new (* (len cs) 12))))
-
-  ;; Serialize length-delimited string section with 4-byte zero padding.
-  (def- enc-str-section-loop ((ss (list str)) (off i64) (ents (list str))
-                              (raws (list str))) -> str
+  ;; Append offsets and payloads separately so existing string indices remain valid.
+  (def- enc-strs ((ss (list str)) (off i64) (tbl !strbuf) (raw !strbuf) (consts str)) -> BcPoolBytes
     (if (null ss)
-      (let* ((pad-n (mod (- 4 (mod off 4)) 4))
-             (pad (cond
-                    ((= pad-n 1) (bytes-byte 0))
-                    ((= pad-n 2) (cat (bytes-byte 0) (bytes-byte 0)))
-                    ((= pad-n 3) (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
-                    (t ""))))
-        (bytes-concat (cons (wr-u32 off)
-                            (append (reverse ents)
-                                    (append (reverse raws) (list pad))))))
+      (make-bcpoolbytes consts (strbuf-to-str tbl) (strbuf-to-str raw))
       (let* ((s (car ss))
-             (bl (len s))
-             (ent (cat (wr-u32 off) (wr-u32 bl))))
-        (enc-str-section-loop (cdr ss) (+ off bl) (cons ent ents) (cons s raws)))))
+             (n (len s)))
+        (enc-strs (cdr ss) (+ off n)
+          (strbuf-push-u32! (strbuf-push-u32! tbl off) n)
+          (strbuf-push-str! raw s) consts))))
 
-  ;; Serialize function table entries (12 bytes each) into zero-copy !strbuf.
-  (def- enc-fn-table-sb ((cfs (list CompiledFn)) (sb !strbuf)) -> str
-    (if (null cfs)
-      (strbuf-to-str sb)
-      (let ((cf (car cfs)))
-        (enc-fn-table-sb (cdr cfs)
-          (sb-u16! (sb-u16! (sb-u32! (sb-u32! sb (compiledfn-pc-start cf))
-                                     (compiledfn-pc-end cf))
-                            (compiledfn-arity cf))
-                   (compiledfn-locals cf))))))
+  ;; Encode only pending entries; reuse unchanged sections by reference.
+  (def bc-pack-pools ((prefix BcPoolBytes) (pools BcPools)) -> BcPoolBytes
+    (let* ((cs (bcpools-new-consts pools))
+           (ss (bcpools-new-strs pools))
+           (old-cs (bcpoolbytes-consts prefix))
+           (old-tbl (bcpoolbytes-str-offs prefix))
+           (old-raw (bcpoolbytes-str-raw prefix))
+           (consts (if (null cs) old-cs
+                     (enc-consts (reverse cs)
+                       (strbuf-push-str! (strbuf-new (* 12 (bcpools-const-count pools))) old-cs)))))
+      (if (null ss)
+        (make-bcpoolbytes consts old-tbl old-raw)
+        (enc-strs (reverse ss) (len old-raw)
+          (strbuf-push-str! (strbuf-new (* 8 (bcpools-str-count pools))) old-tbl)
+          (strbuf-push-str! (strbuf-new (+ (len old-raw) (bcpools-new-raw-len pools))) old-raw)
+          consts))))
 
-  (def- enc-fn-table-loop ((cfs (list CompiledFn)) (_acc (list str))) -> str
-    (enc-fn-table-sb cfs (strbuf-new (* (len cfs) 12))))
+  ;; Sum cached code sizes without visiting any instruction body.
+  (def- sum-code-words ((cfs (pvec CompiledFn)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx= i n) acc
+      (sum-code-words cfs (fx+ i 1) n (fx+ acc (compiledfn-words (pvec-ref cfs i))))))
 
-  ;; Serialize one function's 32-bit instruction words directly into !strbuf.
-  (def- enc-words-sb ((ws (list i64)) (sb !strbuf)) -> !strbuf
-    (if (null ws)
-      sb
-      (enc-words-sb (cdr ws) (sb-u32! sb (car ws)))))
+  ;; Compute absolute function offsets from cached lengths, partitioning the code exactly.
+  (def- enc-fn-table! ((cfs (pvec CompiledFn)) (i i64) (n i64) (pc i64) (sb !strbuf)) -> !strbuf
+    (if (fx= i n) sb
+      (let* ((cf (pvec-ref cfs i))
+             (end (fx+ pc (compiledfn-words cf)))
+             ((s1 !strbuf) (strbuf-push-u32! sb pc))
+             ((s2 !strbuf) (strbuf-push-u32! s1 end))
+             ((s3 !strbuf) (strbuf-push-u16! s2 (compiledfn-arity cf))))
+        (enc-fn-table! cfs (fx+ i 1) n end (strbuf-push-u16! s3 (compiledfn-locals cf))))))
 
-  ;; Serialize code sections of all compiled functions in order via one !strbuf.
-  (def- enc-all-code-sb ((cfs (list CompiledFn)) (sb !strbuf)) -> str
-    (if (null cfs)
-      (strbuf-to-str sb)
-      (enc-all-code-sb (cdr cfs) (enc-words-sb (compiledfn-words (car cfs)) sb))))
+  ;; Copy pre-encoded code chunks into the code section in dense function order.
+  (def- enc-code! ((cfs (pvec CompiledFn)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx= i n) sb
+      (enc-code! cfs (fx+ i 1) n (strbuf-push-str! sb (compiledfn-code (pvec-ref cfs i))))))
 
-  (def- enc-all-code-loop ((cfs (list CompiledFn)) (_acc (list str))) -> str
-    (enc-all-code-sb cfs (strbuf-new (* (sum-code-words cfs 0) 4))))
+  ;; Write the shared 48-byte AMBC header with counts derived from the encoded sections.
+  (def- enc-header! ((m fe/MirMod) (bs BcPoolBytes) (nf i64) (nw i64) (total i64) (sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-u32! sb (p/AM-MAGIC-AMBC)))
+           ((s2 !strbuf) (strbuf-push-u32! s1 (p/AM-PROTO-VERSION)))
+           ((s3 !strbuf) (strbuf-push-u32! s2 total))
+           ((s4 !strbuf) (strbuf-push-u32! s3 (fe/mirmod-cap-mask m)))
+           ((s5 !strbuf) (strbuf-push-str! s4 (fe/mirmod-schema-hash-bytes m)))
+           ((s6 !strbuf) (strbuf-push-u32! s5 (/ (len (bcpoolbytes-consts bs)) 12)))
+           ((s7 !strbuf) (strbuf-push-u32! s6 (fxshr (len (bcpoolbytes-str-offs bs)) 3)))
+           ((s8 !strbuf) (strbuf-push-u16! s7 nf))
+           ((s9 !strbuf) (strbuf-push-u16! s8 (fe/mirmod-entry-init m)))
+           ((s10 !strbuf) (strbuf-push-u16! s9 (fe/mirmod-entry-update m)))
+           ((s11 !strbuf) (strbuf-push-u16! s10 (fe/mirmod-entry-view m)))
+           ((s12 !strbuf) (strbuf-push-u16! s11 (fe/mirmod-entry-migrate m)))
+           ((s13 !strbuf) (strbuf-push-u16! s12 (fe/mirmod-entry-render-row m))))
+      (strbuf-push-u32! s13 nw)))
 
-  ;; Sum total code words across all compiled functions.
-  (def- sum-code-words ((cfs (list CompiledFn)) (acc i64)) -> i64
-    (if (null cfs)
-      acc
-      (sum-code-words (cdr cfs) (+ acc (- (compiledfn-pc-end (car cfs))
-                                          (compiledfn-pc-start (car cfs)))))))
+  ;; Write up to three BLOB alignment bytes after the raw string data.
+  (def- pad-strs! ((n i64) (sb !strbuf)) -> !strbuf
+    (if (fx= n 0) sb (pad-strs! (fx- n 1) (strbuf-push-byte! sb 0))))
 
-  ;; Compile a checked MirMod into byte-exact AMBC v1 bytes accepted by am_bc_verify.
+  ;; Assemble AMBC from pre-encoded pools and code, then seal the exact bytes with SHA-256.
+  (def bc-assemble ((m fe/MirMod) (bs BcPoolBytes) (cfs (pvec CompiledFn))) -> BcResult
+    (let* ((nf (pvec-len cfs))
+           (nw (sum-code-words cfs 0 nf 0))
+           (raw (bcpoolbytes-str-raw bs))
+           (raw-len (len raw))
+           (pad (fxand (fx- 0 raw-len) 3))
+           (desc (fe/mirmod-schema-desc m))
+           (consts (bcpoolbytes-consts bs))
+           (offs (bcpoolbytes-str-offs bs))
+           (total (+ 88 (len consts) (len offs) raw-len pad (* nf 12) (* nw 4) (len desc))))
+      (cond
+        ((or (< nw 1) (> nw 524288)) (BcErr (p/AM-ERR-VERIFY) "code_words out of range 1..524288"))
+        ((> total 4194304) (BcErr (p/AM-ERR-VERIFY) "AMBC module exceeds 4 MiB"))
+        ((> raw-len 2097152) (BcErr (p/AM-ERR-VERIFY) "AMBC string pool exceeds 2 MiB"))
+        (t
+         (let* (((s1 !strbuf) (strbuf-push-str! (enc-header! m bs nf nw total (strbuf-new (- total 32))) consts))
+                ((s2 !strbuf) (strbuf-push-u32! s1 raw-len))
+                ((s3 !strbuf) (strbuf-push-str! (strbuf-push-str! s2 offs) raw))
+                ((s4 !strbuf) (enc-code! cfs 0 nf (enc-fn-table! cfs 0 nf 0 (pad-strs! pad s3))))
+                (pre-hash (strbuf-to-str (strbuf-push-str! (strbuf-push-u32! s4 (len desc)) desc))))
+           (BcOk (cat pre-hash (bc-sha256 pre-hash))))))))
+
+  ;; Compile checked MIR using fresh pools, preserving first-use bytecode layout.
   (def bc-emit ((m fe/MirMod)) -> BcResult
-    (let ((fns (fe/mirmod-fns m)))
-      (if (or (= (len fns) 0) (> (len fns) 4096))
-        (BcErr (p/AM-ERR-VERIFY) "function count must be in 1..4096")
-        (match (compile-all-fns fns (make-bcpools nil 0 nil 0) 0 nil)
-          ((res/Err ep) (BcErr (car ep) (cdr ep)))
-          ((res/Ok pr)
-           (let* ((cfs (car pr))
-                  (pools (cdr pr))
-                  (code-words (sum-code-words cfs 0))
-                  (consts-bytes (enc-consts-loop (reverse (bcpools-consts pools)) nil))
-                  (str-sec-bytes (enc-str-section-loop (reverse (bcpools-strs pools)) 0 nil nil))
-                  (fn-tbl-bytes (enc-fn-table-loop cfs nil))
-                  (code-bytes (enc-all-code-loop cfs nil))
-                  (desc (fe/mirmod-schema-desc m))
-                  (desc-sec (cat (wr-u32 (len desc)) desc))
-                  (body (bytes-concat (list consts-bytes str-sec-bytes fn-tbl-bytes
-                                            code-bytes desc-sec)))
-                  (total-bytes (+ 48 (len body) 32)))
-             (cond
-               ((or (< code-words 1) (> code-words 524288))
-                (BcErr (p/AM-ERR-VERIFY) "code_words out of range 1..524288"))
-               ((> total-bytes 4194304)
-                (BcErr (p/AM-ERR-VERIFY) "AMBC module exceeds 4 MiB"))
-               (t
-                (let* ((hdr (bytes-concat
-                              (list (wr-u32 (p/AM-MAGIC-AMBC))
-                                    (wr-u16 (p/AM-PROTO-VERSION))
-                                    (wr-u16 0)
-                                    (wr-u32 total-bytes)
-                                    (wr-u32 (fe/mirmod-cap-mask m))
-                                    (fe/mirmod-schema-hash-bytes m)
-                                    (wr-u32 (bcpools-const-count pools))
-                                    (wr-u32 (bcpools-str-count pools))
-                                    (wr-u16 (len cfs))
-                                    (wr-u16 (fe/mirmod-entry-init m))
-                                    (wr-u16 (fe/mirmod-entry-update m))
-                                    (wr-u16 (fe/mirmod-entry-view m))
-                                    (wr-u16 (fe/mirmod-entry-migrate m))
-                                    (wr-u16 (fe/mirmod-entry-render-row m))
-                                    (wr-u32 code-words))))
-                       (pre-hash (cat hdr body))
-                       (digest (bc-sha256 pre-hash)))
-                  (BcOk (cat pre-hash digest)))))))))))
+    (match (bc-compile-functions m)
+      ((res/Err ep) (BcErr (car ep) (cdr ep)))
+      ((res/Ok pr) (bc-assemble m (bc-pack-pools (bc-empty-pool-bytes) (cdr pr)) (car pr)))))
 
   ;; Convenience entrypoint compiling Touch Pure Profile source directly to AMBC v1 bytes.
   (def bc-compile-src ((src str)) -> BcResult
