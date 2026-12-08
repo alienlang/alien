@@ -1138,9 +1138,10 @@
         (+ e1 (+ e2 (+ e3 (+ e4 (+ cmp r)))))))))
 
 (def- studio-bridge-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
-  (let* ((a-ok (run "AlienPic Studio opt-in companion pillar bridges"
+  (let* ((ampk (cat dir "/studio_tagger.ampk"))
+         (a-ok (run "AlienPic Studio v2 bridges + AMPK v1 PLAN + ADML v1 WAL"
                  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
-                       "examples/alienpic/studio/studio_bridges.aln")))
+                       "examples/alienpic/studio/studio_bridges.aln" "--emit-ampk" ampk)))
          (cc (or (find-clang) (sh/sys-which "cc"))))
     (if (null cc)
       (progn (print "[SKIP] AlienPic Studio ml_mobile E2E host: clang/cc not found") a-ok)
@@ -1152,15 +1153,16 @@
                            "examples/alienpic/studio/studio_app.aln" bc)))
              (srcs (append (core-srcs)
                            (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
+                                 "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
                                  "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tiers.c"
                                  "ext/ml_mobile/ampk_cpu.c"
                                  "examples/alienpic/studio/studio_ml_host.c")))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile"))
-             (cmp (run "Compile AlienPic Studio + ext/ml_mobile host"
+             (cmp (run "Compile AlienPic Studio v2 + ext/ml_mobile PLAN/kernel host"
                     (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin)))))
-             (r (if (= (+ emit cmp) 0)
-                  (run "AlienPic Studio + ext/ml_mobile E2E" (list bin bc))
+             (r (if (= (+ a-ok (+ emit cmp)) 0)
+                  (run "AlienPic Studio v2 + ext/ml_mobile PLAN & kernel E2E" (list bin bc ampk))
                   1)))
         (+ a-ok (+ emit (+ cmp r)))))))
 
