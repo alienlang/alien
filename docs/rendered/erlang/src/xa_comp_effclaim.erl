@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_eff_claim_neg_p/2, xa_gtyp_any_claim_push/3, xa_gtyp_any_claim_pair_bad_p/3, xa_gtyp_eff_cast_bad_at_p/3, xa_gtyp_claim_any_args_bad_p/6, xa_gtyp_inv_args_claim_ok_p/5, xa_gtyp_tvar_push_map/3, xa_gtyp_eff_claim_either_p/2, xa_gtyp_arg_skip_p/3, xa_gtyp_erase_neg_p/2, xa_gtyp_erase_neg_args_p/5, xa_gtyp_any_neg_p/2, xa_gtyp_join_keep_neg/4, xa_gtyp_join_top_keep_neg/3, xa_gtyp_vecref_neg_chk/5, xa_gtyp_nom_at_type/5, xa_gtyp_adt_held_slots/4, xa_gtyp_chk_apply_unk_callee/6, xa_gtyp_any_params/2, xa_gtyp_join_any_claim/3, xa_gtyp_or_refine_mem/3, xa_gtyp_gen_pred_call_p/3, xa_gtyp_chk_any_args/4, xa_gtyp_chk_any_args_loop/4]).
+-export([xa_gtyp_eff_claim_neg_p/2, xa_gtyp_any_claim_push/3, xa_gtyp_any_claim_pair_bad_p/3, xa_gtyp_eff_cast_bad_at_p/3, xa_gtyp_claim_any_args_bad_p/6, xa_gtyp_inv_args_claim_ok_p/5, xa_gtyp_tvar_push_map/3, xa_gtyp_eff_claim_either_p/2, xa_gtyp_arg_skip_p/3, xa_gtyp_erase_neg_p/2, xa_gtyp_erase_neg_args_p/5, xa_gtyp_any_neg_p/2, xa_gtyp_join_keep_neg/4, xa_gtyp_join_top_keep_neg/3, xa_gtyp_vecref_neg_chk/5, xa_gtyp_nom_at_type/5, xa_gtyp_adt_held_slots/5, xa_gtyp_chk_apply_unk_callee/6, xa_gtyp_any_params/2, xa_gtyp_join_any_claim/3, xa_gtyp_or_refine_mem/3, xa_gtyp_gen_pred_call_p/3, xa_gtyp_chk_any_args/4, xa_gtyp_chk_any_args_loop/4]).
 
 %% True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks. A bare
 %% nominal name claims through the negative table (`xa-gtyp-nom-negclaim-p`).
@@ -245,7 +245,7 @@ xa_gtyp_nom_at_type(T0, Idx, Tm, St0, Dyn1) ->
     Nt = case ((not (Tm =:= nil orelse Tm =:= [])) andalso
         al_truthy(al_nth(3, Tm)) andalso
         al_truthy(xa_gtyp_nom_negclaim_p(T0, al_car(Dyn1)))) of
-        true -> xa_gtyp_adt_held_slots(al_nth(2, Tm), Idx, St0, nil);
+        true -> xa_gtyp_adt_held_slots(al_nth(2, Tm), Idx, xa_gtyp_tm_own_tmap(Tm), St0, nil);
         false -> nil
     end,
     al_cons(case (Nt =:= nil orelse Nt =:= []) of
@@ -253,17 +253,19 @@ xa_gtyp_nom_at_type(T0, Idx, Tm, St0, Dyn1) ->
     false -> xa_gtyp_mk_or(Nt)
 end, Dyn1).
 
-%% Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does).
-xa_gtyp_adt_held_slots(Vars, Idx, St0, Acc) ->
+%% Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does), its own
+%% parameters read through `tmap`.
+xa_gtyp_adt_held_slots(Vars, Idx, Tmap, St0, Acc) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> lists:reverse(Acc);
         false -> case (al_null(al_pairp(al_car(Vars))) orelse (xa_list_len(al_cdr(al_car(Vars))) < Idx)) of
-            true -> xa_gtyp_adt_held_slots(al_cdr(Vars), Idx, St0, Acc);
+            true -> xa_gtyp_adt_held_slots(al_cdr(Vars), Idx, Tmap, St0, Acc);
             false -> xa_gtyp_adt_held_slots(
                 al_cdr(Vars),
                 Idx,
+                Tmap,
                 St0,
-                al_cons(xa_gtyp_raw_eval(al_nth((Idx - 1), al_cdr(al_car(Vars))), nil, St0, nil), Acc)
+                al_cons(xa_gtyp_raw_eval(al_nth((Idx - 1), al_cdr(al_car(Vars))), Tmap, St0, nil), Acc)
             )
         end
     end.

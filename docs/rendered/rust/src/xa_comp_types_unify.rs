@@ -1076,12 +1076,14 @@ pub fn xa_gtyp_eff_tp_chk_call(hn: Val, tps: Val, tmap: Val, state: Val, dyn_: V
 }
 
 /// Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
-/// as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+/// as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading; a length
+/// or row variable instantiated under `xa-gtyp-lr-key` is marked by its own name, the one its body reads. Returns
 /// `dyn`, its work clock advanced in a sandbox.
-pub fn xa_gtyp_eff_tp_recheck_if(hn: Val, frec: Val, ghit: Val, bound: Val, neg: Val, state: Val, dyn_: Val) -> Val {
-    if bound.is_none() {
+pub fn xa_gtyp_eff_tp_recheck_if(hn: Val, frec: Val, ghit: Val, bound0: Val, neg: Val, state: Val, dyn_: Val) -> Val {
+    if bound0.is_none() {
         dyn_
     } else {
+        let bound = xa_gtyp_lr_plain_list(bound0, None);
         let prev = xa_sb_get_val(
             concat((if al_truthy(&(neg)) { " ?effntp-active:" } else { " ?efftp-active:" }), hn),
             state[3]

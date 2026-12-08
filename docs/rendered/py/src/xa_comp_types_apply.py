@@ -453,10 +453,19 @@ def xa_gtyp_tmap_names(tmap):
     else:
         return map_keys(tmap)
 
-# The type-parameter names a polymorphic function's signature may use: module-wide data/struct parameters plus its
-# own explicit `(def (name tp ...) ...)` parameters.
-def xa_gtyp_fn_tparam_set(fn, st0):
-    return xa_str_list_to_avl(xa_sb_get_val((" ?gfntp:" + fn), st0), xa_sb_get_val(" ?all_tparams", st0))
+# Fresh variables for the type parameters a polymorphic function's signature `(rawps rawret)` mentions: its own
+# explicit `(def (name tp ...) ...)` parameters, then the module-wide data/struct parameters no declared nullary type
+# shadows (or that it uses as a length or row variable).
+def xa_gtyp_fn_tparam_tmap(fn, rawps, rawret, st0):
+    sig = [rawps, rawret]
+    fr = xa_gtyp_fresh_tmap_loop(
+        sig,
+        xa_str_list_to_avl(xa_sb_get_val((" ?gfntp:" + fn), st0), None),
+        None,
+        0,
+        None
+    )
+    return head(xa_gtyp_fresh_tmap_loop(sig, xa_sb_get_val(" ?all_tparams", st0), head(fr), tail(fr), st0))
 
 # Probes a polymorphic body's result with selected parameters overridden to bottom, reusing its mutability facts. The
 # probe's substitution carries `" ?probe"`: it only computes bottom flags, so bottom sink checks stay off there.
@@ -577,8 +586,7 @@ def xa_gtyp_flag_cands_idx(names, funs, st0, gidx, grtbl, decl, acc):
         if ((ghit is None) or (raw is None) or (nth(3, funs.get(fn)) is None)):
             return xa_gtyp_flag_cands_idx(tail(names), funs, st0, gidx, grtbl, decl, acc)
         else:
-            alltp = xa_gtyp_fn_tparam_set(fn, st0)
-            qs = xa_gtyp_tmap_names(head(xa_gtyp_fresh_tmap_loop([raw], alltp, None, 0)))
+            qs = xa_gtyp_tmap_names(xa_gtyp_fn_tparam_tmap(fn, (None if al_truthy(decl) else raw), (raw if al_truthy(decl) else None), st0))
             c = (
                 None
                 if (qs is None)
@@ -725,7 +733,7 @@ def xa_gtyp_gen_union_fits_p(ms, spec, dyn):
             alltp = spec[6]
             st0 = spec[11]
             fr0 = xa_gtyp_fresh_from_list(fntps, None, tail(dyn))
-            fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0))
+            fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0), st0)
             tmap1 = head(fr)
             dyn1 = cons(head(dyn), tail(fr))
             iptypes0 = xa_gtyp_raw_list(rawps, tmap1, st0, None)
@@ -767,7 +775,7 @@ def xa_gtyp_gen_union_eval(ms, spec, state, dyn, acc):
         dm = xa_gtyp_deref(head(ms), head(dyn))
         av = [dm]
         fr0 = xa_gtyp_fresh_from_list(fntps, None, tail(dyn))
-        fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0))
+        fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0), st0)
         tmap1 = head(fr)
         dyn1 = cons(head(dyn), tail(fr))
         iptypes0 = xa_gtyp_raw_list(rawps, tmap1, st0, None)
@@ -1123,7 +1131,7 @@ def xa_gtyp_apcv_gen(hn, args_orig, arg_vals, env, state, dyn, argc, ghit, grhit
         fneff = xa_sb_get_val((" ?gfneff:" + hn), st0)
         fr0 = xa_gtyp_fresh_from_list(fntps, None, tail(dyn))
         alltp = xa_sb_get_val(" ?all_tparams", st0)
-        fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0))
+        fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0), st0)
         tmap1 = head(fr)
         dyn1 = cons(head(dyn), tail(fr))
         iptypes0 = xa_gtyp_raw_list(rawps, tmap1, st0, None)

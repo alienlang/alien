@@ -1638,7 +1638,7 @@ func xaMacMatResolve(rt any, stbl any) any {
 		return nil
 	} else if symbolp(rt) {
 		s := stringDowncase(alStr(rt))
-		if (alTruthy(xaAllTparamsHasP(s, stbl, nil)) || alTruthy(xaMacFnTparamP(s, stbl))) {
+		if (alTruthy(xaAllTparamsTypeP(s, stbl, nil)) || alTruthy(xaMacFnTparamP(s, stbl))) {
 			return nil
 		} else {
 			d := xaSbGetVal(alCat("__data_type:", s), stbl)

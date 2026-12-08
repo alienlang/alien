@@ -297,20 +297,23 @@ export function xaGtypVecrefNegChk(hn: unknown, t0: unknown, idx: unknown, state
 export function xaGtypNomAtType(t0: unknown, idx: unknown, tm: unknown, st0: unknown, dyn1: unknown): unknown {
   const nt = (
     ((!(tm === null)) && al_truthy(nth(3n, tm)) && al_truthy(xaGtypNomNegclaimP(t0, head(dyn1))))
-      ? xaGtypAdtHeldSlots(nth(2n, tm), idx, st0, null)
+      ? xaGtypAdtHeldSlots(nth(2n, tm), idx, xaGtypTmOwnTmap(tm), st0, null)
       : null
   );
   return cons(((nt === null) ? xaGtypNormBase(xaTypStField(t0, idx, st0)) : xaGtypMkOr(nt)), dyn1);
 }
 
-/** Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does). */
-export function xaGtypAdtHeldSlots(vars: unknown, idx: unknown, st0: unknown, acc: unknown): unknown {
+/**
+ * Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does), its own
+ * parameters read through `tmap`.
+ */
+export function xaGtypAdtHeldSlots(vars: unknown, idx: unknown, tmap: unknown, st0: unknown, acc: unknown): unknown {
   if ((vars === null)) {
     return reverse(acc);
   } else if (((pairp(head(vars)) === null) || (xaListLen(tail(head(vars))) < idx))) {
-    return xaGtypAdtHeldSlots(tail(vars), idx, st0, acc);
+    return xaGtypAdtHeldSlots(tail(vars), idx, tmap, st0, acc);
   } else {
-    return xaGtypAdtHeldSlots(tail(vars), idx, st0, cons(xaGtypRawEval(nth((idx - 1n), tail(head(vars))), null, st0, null), acc));
+    return xaGtypAdtHeldSlots(tail(vars), idx, tmap, st0, cons(xaGtypRawEval(nth((idx - 1n), tail(head(vars))), tmap, st0, null), acc));
   }
 }
 

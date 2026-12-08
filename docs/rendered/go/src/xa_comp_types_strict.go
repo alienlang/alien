@@ -1448,7 +1448,7 @@ func xaGtypEvalVecrefSlot(hn any, arg0 any, idx any, t0 any, arg_vals any, env a
 	} else if (stringp(t0) && alTruthy(xaTypIsStructP(t0))) {
 		tm := xaSbGetVal(alCat(" ?typmeta:", alSub(t0, 7, alLen(t0))), st0)
 		if ((!(tm == nil)) && (nth(3, tm) == nil) && (idx <= xaListLen(nth(2, tm)))) {
-			return alCons(xaGtypRawEval(nth((idx - 1), nth(2, tm)), nil, st0, nil), dyn1)
+			return alCons(xaGtypRawEval(nth((idx - 1), nth(2, tm)), xaGtypTmOwnTmap(tm), st0, nil), dyn1)
 		} else {
 			return xaGtypNomAtType(t0, idx, tm, st0, dyn1)
 		}

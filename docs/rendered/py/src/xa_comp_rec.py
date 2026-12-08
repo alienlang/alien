@@ -263,7 +263,7 @@ def xa_rec_tparam_p(low, tpctx):
         (
             True
             if ((not (nth(2, tpctx) is None)) and (not (xa_sb_has_p(low, nth(2, tpctx)) is None)))
-            else (xa_all_tparams_has_p(low, nth(0, tpctx), nth(1, tpctx)) if al_truthy(nth(3, tpctx)) else None)
+            else (xa_all_tparams_type_p(low, nth(0, tpctx), nth(1, tpctx)) if al_truthy(nth(3, tpctx)) else None)
         )
         if (not (tpctx is None))
         else None

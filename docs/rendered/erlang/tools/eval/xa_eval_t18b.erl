@@ -3120,7 +3120,7 @@ xae_t18b_audit_impl_defs(Dfs, Effset, Smap) ->
                 true ->
                     Dargs = al_cdr(D),
                     Params = al_car(al_cdr(Dargs)),
-                    Tpset = al_map_get_or(Smap, '__all_tparams', #{}),
+                    Tpset = xae_implicit_tpset(Smap),
                     After = al_cdr(al_cdr(Dargs)),
                     HasRet = xae_return_arrow_p(After),
                     Rpair = case al_truthy(HasRet) of
