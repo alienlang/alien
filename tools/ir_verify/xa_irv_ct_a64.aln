@@ -374,7 +374,7 @@
     (cond
       ((fx= d 31) (values c (xcb-set st 31 (xcb-reg st s)) 0 nil))
       ((and (fx= s 27) (xct-hp-reg-p (xcb-reg st 27)))
-       (bind (c2 av) (xct-hp-copy c idx) (values c2 (xcb-set-vn st d av (xcb-fresh idx)) 0 nil)))
+       (bind (c2 st2) (xcb-hp-copy c st d 27 idx) (values c2 st2 0 nil)))
       (t (values c (xcb-set-vn st d (xcb-reg st s) (xcb-vn st s)) 0 nil)))))
 
 ;;; ---------------------------------------------------------------------------
@@ -874,7 +874,7 @@
 (def xca-entry-state ((avs list))
   (let* ((regs (xca-entry-pub-loop 0 (map)))
          (regs2 (xcb-bind-arg-regs regs (list 0 1 2 3 4 5 6 7) avs)))
-    (vec (put (put (put regs2 27 (xct-hp-av)) 28 (xca-tc-av)) 31 (xct-mk nil 0 0 nil nil nil 0)) (vec nil nil nil) (map) (map))))
+    (vec (put (put (put regs2 27 (xct-hp-entry-av)) 28 (xca-tc-av)) 31 (xct-mk nil 0 0 nil nil nil 0)) (vec nil nil nil) (map) (map))))
 
 ;; Public values for register keys k..63.
 (def xca-entry-pub-loop ((k i64) (m xct-amap)) -> xct-amap
