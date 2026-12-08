@@ -229414,6 +229414,18 @@ NG U2 ^ !NG0 xA8w
      (let ((hit (xa-avl-get "__all_tparams" stbl)))
        (if (null hit) nil (not (null (xa-sb-has-p low (cdr hit)))))))))
 
+;; Tests whether a lowercase name is a struct, ADT or newtype the unit declares with no type parameters, so a bare
+;; mention of it in a type position is that declared type.
+(def xa-tparam-shadowed-p (low stbl isstypes)
+  (let ((td (xa-lookup-tdecl-info low stbl isstypes)))
+    (and (not (null td)) (equal (nth 1 td) 0))))
+
+;; `xa-all-tparams-has-p` for a type-name position: a generic declaration's header parameter is implicitly in scope
+;; outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
+;; `(struct (Box foo) ...)` keeps `Foo` meaning the struct); callers consult the enclosing header's own scope first.
+(def xa-all-tparams-type-p (low stbl isstypes)
+  (and (xa-all-tparams-has-p low stbl isstypes) (null (xa-tparam-shadowed-p low stbl isstypes))))
+
 ;; Pushes type arguments onto an explicit validation worklist tagged with `intarg` context.
 (def xa-push-targs-tag (xs tag stk)
   (if (null xs)
@@ -229487,7 +229499,7 @@ NG U2 ^ !NG0 xA8w
                 (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict)))
              ((and (not (null tpset)) (not (null (xa-sb-has-p s tpset))))
               (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict))
-             ((and allow_alltp (xa-all-tparams-has-p s stbl isstypes))
+             ((and allow_alltp (xa-all-tparams-type-p s stbl isstypes))
               (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict))
              (t
               (let ((td (xa-lookup-tdecl-info s stbl isstypes)))
@@ -229624,7 +229636,7 @@ NG U2 ^ !NG0 xA8w
                  (error (cat "Type error: invalid type argument " s)))
                 (t (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))))
              ((or (and (not (null tpset)) (not (null (xa-sb-has-p s tpset))))
-                (and allow_alltp (xa-all-tparams-has-p s stbl isstypes)))
+                (and allow_alltp (xa-all-tparams-type-p s stbl isstypes)))
               (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))
              (t
               (let ((td (xa-lookup-tdecl-info s stbl isstypes)))
@@ -229848,6 +229860,11 @@ NG U2 ^ !NG0 xA8w
   (let ((_d (xa-sym-chk-union-dups ms)))
     (xa-norm-or-members ms stbl isstypes tpset allow_alltp (cons nil nil))))
 
+;; Tests whether a raw type is a bare symbol naming one of the enclosing header's own type parameters, which a
+;; same-named newtype must not capture inside that header's scope.
+(def xa-norm-own-tparam-p (typ tpset)
+  (and (symbolp typ) (not (null typ)) (not (null tpset)) (not (null (xa-sb-has-p (string-downcase (str typ)) tpset)))))
+
 ;; Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 (def xa-norm-type-in (typ stbl isstypes tpset allow_alltp)
   (let ((resolved (or (null stbl) (xa-norm-type-validate-loop (list (cons typ nil)) stbl isstypes tpset allow_alltp))))
@@ -229856,7 +229873,7 @@ NG U2 ^ !NG0 xA8w
       ((or (equal typ 0) (equal typ 1)) typ)
       ((xa-nt-marker-p typ) (xa-norm-type-in (nth 1 typ) stbl isstypes tpset allow_alltp))
       ((or (xa-nt-ntu-p typ) (xa-nt-ntb-p typ)) (xa-norm-type-in (nth 1 typ) stbl isstypes tpset allow_alltp))
-      ((not (null (xa-nt-code-of-raw typ stbl))) (xa-nt-norm-code typ stbl))
+      ((and (not (null (xa-nt-code-of-raw typ stbl))) (null (xa-norm-own-tparam-p typ tpset))) (xa-nt-norm-code typ stbl))
       ((xa-bor-type-p typ) (xa-norm-type-in (xa-bor-erase typ) stbl isstypes tpset allow_alltp))
       ((not (null (xa-vecn-parse typ)))
        (let ((pr (xa-vecn-parse typ)))
@@ -229876,7 +229893,7 @@ NG U2 ^ !NG0 xA8w
        (let ((s (string-downcase (str typ))))
          (cond
            ((or (and (not (null tpset)) (not (null (xa-sb-has-p s tpset))))
-              (and allow_alltp (xa-all-tparams-has-p s stbl isstypes)))
+              (and allow_alltp (xa-all-tparams-type-p s stbl isstypes)))
             0)
            ;; A declared `Num` struct, ADT or alias shadows the `num` primitive, exactly as it shadows it
            ;; everywhere else a signature names it, so the declaration is consulted before the spelling.
@@ -233905,7 +233922,7 @@ NG U2 ^ !NG0 xA8w
     ((null rt) nil)
     ((symbolp rt)
      (let ((s (string-downcase (str rt))))
-       (if (or (xa-all-tparams-has-p s stbl nil) (xa-mac-fn-tparam-p s stbl))
+       (if (or (xa-all-tparams-type-p s stbl nil) (xa-mac-fn-tparam-p s stbl))
          nil
          (let ((d (xa-sb-get-val (cat "__data_type:" s) stbl)))
            (if (null d) nil (cons d nil))))))
@@ -260930,7 +260947,8 @@ NG U2 ^ !NG0 xA8w
     (t (xa-norm-sym-type low))))
 
 ;; Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
-;; `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string).
+;; `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string). A bare name resolves to its `tmap` binding, else
+;; to a declared nullary type, else to an implicit module-wide type parameter, else to a builtin or struct name.
 (def xa-gtyp-raw-eval (rawt tmap st0 kstk)
   (cond
     ((or (null rawt) (equal rawt 0)) (xa-gtyp-raw-cont nil tmap st0 kstk))
@@ -260963,7 +260981,7 @@ NG U2 ^ !NG0 xA8w
        (if (not (null thit))
          (xa-gtyp-raw-cont (cdr thit) tmap st0 kstk)
          (let ((alltp (xa-sb-get-val " ?all_tparams" st0)))
-           (if (xa-sb-has-p low alltp)
+           (if (and (xa-sb-has-p low alltp) (null (xa-tparam-shadowed-p low st0 t)))
              (xa-gtyp-raw-cont (list "tp" low) tmap st0 kstk)
              (xa-gtyp-raw-cont (xa-gtyp-norm-base (xa-gtyp-sym-type low st0)) tmap st0 kstk))))))
     ((and (pairp rawt) (symbolp (car rawt)))
@@ -261086,7 +261104,9 @@ NG U2 ^ !NG0 xA8w
     (xa-gtyp-bind-tmap (cdr tps) (cdr targs) (xa-avl-put (car tps) (car targs) tmap))))
 
 ;; Allocates fresh unification variables `("uv" id)` for every generic type parameter referenced in a signature.
-(def xa-gtyp-fresh-tmap-loop (stk alltp tmap gid)
+;; With the module's `st0` (an implicit module-wide parameter set), a name a declared nullary type shadows stays
+;; that type (`xa-tparam-shadowed-p`); a nil `st0` marks `alltp` as the signature's own header scope.
+(def xa-gtyp-fresh-tmap-loop (stk alltp tmap gid st0)
   (if (or (null alltp) (null stk))
     (cons tmap gid)
     (let* ((x (car stk))
@@ -261094,12 +261114,13 @@ NG U2 ^ !NG0 xA8w
       (cond
         ((symbolp x)
          (let ((low (string-downcase (str x))))
-           (if (and (not (null (xa-sb-has-p low alltp))) (null (xa-sb-has-p low tmap)))
-             (xa-gtyp-fresh-tmap-loop rem alltp (xa-avl-put low (list "uv" gid) tmap) (+ gid 1))
-             (xa-gtyp-fresh-tmap-loop rem alltp tmap gid))))
+           (if (and (not (null (xa-sb-has-p low alltp))) (null (xa-sb-has-p low tmap))
+                 (or (null st0) (null (xa-tparam-shadowed-p low st0 t))))
+             (xa-gtyp-fresh-tmap-loop rem alltp (xa-avl-put low (list "uv" gid) tmap) (+ gid 1) st0)
+             (xa-gtyp-fresh-tmap-loop rem alltp tmap gid st0))))
         ((pairp x)
-         (xa-gtyp-fresh-tmap-loop (cons (car x) (cons (cdr x) rem)) alltp tmap gid))
-        (t (xa-gtyp-fresh-tmap-loop rem alltp tmap gid))))))
+         (xa-gtyp-fresh-tmap-loop (cons (car x) (cons (cdr x) rem)) alltp tmap gid st0))
+        (t (xa-gtyp-fresh-tmap-loop rem alltp tmap gid st0))))))
 
 ;; Marks type parameters absent from a variant's fields as bottom, so joins can use the other variant's payload type.
 (def xa-gtyp-variant-bottom (params used tmap)
@@ -261111,7 +261132,7 @@ NG U2 ^ !NG0 xA8w
 ;; Refines a variant's return type without constraining any type parameter that its fields actually use.
 (def xa-gtyp-variant-tmap (params fields tmap)
   (xa-gtyp-variant-bottom params
-    (car (xa-gtyp-fresh-tmap-loop (list fields) (xa-str-list-to-avl params nil) nil 0)) tmap))
+    (car (xa-gtyp-fresh-tmap-loop (list fields) (xa-str-list-to-avl params nil) nil 0 nil)) tmap))
 
 ;; Allocates fresh unification variables for an explicit list of generic type-parameter names.
 (def xa-gtyp-fresh-from-list (tps tmap gid)
@@ -269150,7 +269171,7 @@ NG U2 ^ !NG0 xA8w
               (fneff (xa-sb-get-val (cat " ?gfneff:" nm) st0))
               (fr0 (xa-gtyp-fresh-from-list fntps nil (cdr dyn)))
               (alltp (xa-sb-get-val " ?all_tparams" st0))
-              (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0)))
+              (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0) st0))
               (tmap1 (car fr))
               (gid1 (cdr fr))
               (subst1 (xa-vlu-note-tmap-names tmap1
@@ -270067,10 +270088,11 @@ NG U2 ^ !NG0 xA8w
 (def xa-gtyp-tmap-names (tmap)
   (if (null tmap) nil (map-keys tmap)))
 
-;; The type-parameter names a polymorphic function's signature may use: module-wide data/struct parameters plus its
-;; own explicit `(def (name tp ...) ...)` parameters.
-(def xa-gtyp-fn-tparam-set (fn st0)
-  (xa-str-list-to-avl (xa-sb-get-val (cat " ?gfntp:" fn) st0) (xa-sb-get-val " ?all_tparams" st0)))
+;; Fresh variables for the type parameters a polymorphic function's signature `raw` mentions: its own explicit
+;; `(def (name tp ...) ...)` parameters, then the module-wide data/struct parameters no declared nullary type shadows.
+(def xa-gtyp-fn-tparam-tmap (fn raw st0)
+  (let ((fr (xa-gtyp-fresh-tmap-loop (list raw) (xa-str-list-to-avl (xa-sb-get-val (cat " ?gfntp:" fn) st0) nil) nil 0 nil)))
+    (car (xa-gtyp-fresh-tmap-loop (list raw) (xa-sb-get-val " ?all_tparams" st0) (car fr) (cdr fr) st0))))
 
 ;; Probes a polymorphic body's result with selected parameters overridden to bottom, reusing its mutability facts. The
 ;; probe's substitution carries `" ?probe"`: it only computes bottom flags, so bottom sink checks stay off there.
@@ -270171,8 +270193,7 @@ NG U2 ^ !NG0 xA8w
                (t nil))))
       (if (or (null ghit) (null raw) (null (nth 3 (get funs fn))))
         (xa-gtyp-flag-cands-idx (cdr names) funs st0 gidx grtbl decl acc)
-        (let* ((alltp (xa-gtyp-fn-tparam-set fn st0))
-               (qs (xa-gtyp-tmap-names (car (xa-gtyp-fresh-tmap-loop (list raw) alltp nil 0))))
+        (let* ((qs (xa-gtyp-tmap-names (xa-gtyp-fn-tparam-tmap fn raw st0)))
                (c (if (null qs)
                     nil
                     (let* ((tm (xa-gtyp-marker-tmap qs nil))
@@ -270278,7 +270299,7 @@ NG U2 ^ !NG0 xA8w
                (alltp (vec-ref spec 6))
                (st0 (vec-ref spec 11))
                (fr0 (xa-gtyp-fresh-from-list fntps nil (cdr dyn)))
-               (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0)))
+               (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0) st0))
                (tmap1 (car fr))
                (dyn1 (cons (car dyn) (cdr fr)))
                (iptypes0 (xa-gtyp-raw-list rawps tmap1 st0 nil))
@@ -270315,7 +270336,7 @@ NG U2 ^ !NG0 xA8w
            (dm (xa-gtyp-deref (car ms) (car dyn)))
            (av (list dm))
            (fr0 (xa-gtyp-fresh-from-list fntps nil (cdr dyn)))
-           (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0)))
+           (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0) st0))
            (tmap1 (car fr))
            (dyn1 (cons (car dyn) (cdr fr)))
            (iptypes0 (xa-gtyp-raw-list rawps tmap1 st0 nil))
@@ -270576,7 +270597,7 @@ NG U2 ^ !NG0 xA8w
              (fneff (xa-sb-get-val (cat " ?gfneff:" hn) st0))
              (fr0 (xa-gtyp-fresh-from-list fntps nil (cdr dyn)))
              (alltp (xa-sb-get-val " ?all_tparams" st0))
-             (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0)))
+             (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0) st0))
              (tmap1 (car fr))
              (dyn1 (cons (car dyn) (cdr fr)))
              (iptypes0 (xa-gtyp-raw-list rawps tmap1 st0 nil))
@@ -272239,7 +272260,7 @@ NG U2 ^ !NG0 xA8w
          (xa-gtyp-build-mono (cdr ks) gidx tpidx efidx alltp st0
            (put acc fn (vec (xa-list-len rawps) rawps nil nil nil t))))
         ((and (not (null alltp))
-              (not (null (car (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp nil 0)))))
+              (not (null (car (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp nil 0 st0)))))
          (xa-gtyp-build-mono (cdr ks) gidx tpidx efidx alltp st0 acc))
         (t
          (let* ((iptypes (xa-gtyp-raw-list rawps nil st0 nil))
@@ -297292,7 +297313,7 @@ NG U2 ^ !NG0 xA8w
 (def xa-rec-tparam-p (low tpctx)
   (and (not (null tpctx))
     (or (and (not (null (nth 2 tpctx))) (not (null (xa-sb-has-p low (nth 2 tpctx)))))
-      (and (nth 3 tpctx) (xa-all-tparams-has-p low (nth 0 tpctx) (nth 1 tpctx))))))
+      (and (nth 3 tpctx) (xa-all-tparams-type-p low (nth 0 tpctx) (nth 1 tpctx))))))
 
 ;; Canonical form of a type symbol: lowercased, a type parameter erased to `any`.
 (def xa-rec-canon-sym (x tpctx)

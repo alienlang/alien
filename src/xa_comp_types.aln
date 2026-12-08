@@ -1982,7 +1982,8 @@
     (t (xa-norm-sym-type low))))
 
 ;; Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
-;; `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string).
+;; `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string). A bare name resolves to its `tmap` binding, else
+;; to a declared nullary type, else to an implicit module-wide type parameter, else to a builtin or struct name.
 (def xa-gtyp-raw-eval (rawt tmap st0 kstk)
   (cond
     ((or (null rawt) (equal rawt 0)) (xa-gtyp-raw-cont nil tmap st0 kstk))
@@ -2015,7 +2016,7 @@
        (if (not (null thit))
          (xa-gtyp-raw-cont (cdr thit) tmap st0 kstk)
          (let ((alltp (xa-sb-get-val " ?all_tparams" st0)))
-           (if (xa-sb-has-p low alltp)
+           (if (and (xa-sb-has-p low alltp) (null (xa-tparam-shadowed-p low st0 t)))
              (xa-gtyp-raw-cont (list "tp" low) tmap st0 kstk)
              (xa-gtyp-raw-cont (xa-gtyp-norm-base (xa-gtyp-sym-type low st0)) tmap st0 kstk))))))
     ((and (pairp rawt) (symbolp (car rawt)))
@@ -2138,7 +2139,9 @@
     (xa-gtyp-bind-tmap (cdr tps) (cdr targs) (xa-avl-put (car tps) (car targs) tmap))))
 
 ;; Allocates fresh unification variables `("uv" id)` for every generic type parameter referenced in a signature.
-(def xa-gtyp-fresh-tmap-loop (stk alltp tmap gid)
+;; With the module's `st0` (an implicit module-wide parameter set), a name a declared nullary type shadows stays
+;; that type (`xa-tparam-shadowed-p`); a nil `st0` marks `alltp` as the signature's own header scope.
+(def xa-gtyp-fresh-tmap-loop (stk alltp tmap gid st0)
   (if (or (null alltp) (null stk))
     (cons tmap gid)
     (let* ((x (car stk))
@@ -2146,12 +2149,13 @@
       (cond
         ((symbolp x)
          (let ((low (string-downcase (str x))))
-           (if (and (not (null (xa-sb-has-p low alltp))) (null (xa-sb-has-p low tmap)))
-             (xa-gtyp-fresh-tmap-loop rem alltp (xa-avl-put low (list "uv" gid) tmap) (+ gid 1))
-             (xa-gtyp-fresh-tmap-loop rem alltp tmap gid))))
+           (if (and (not (null (xa-sb-has-p low alltp))) (null (xa-sb-has-p low tmap))
+                 (or (null st0) (null (xa-tparam-shadowed-p low st0 t))))
+             (xa-gtyp-fresh-tmap-loop rem alltp (xa-avl-put low (list "uv" gid) tmap) (+ gid 1) st0)
+             (xa-gtyp-fresh-tmap-loop rem alltp tmap gid st0))))
         ((pairp x)
-         (xa-gtyp-fresh-tmap-loop (cons (car x) (cons (cdr x) rem)) alltp tmap gid))
-        (t (xa-gtyp-fresh-tmap-loop rem alltp tmap gid))))))
+         (xa-gtyp-fresh-tmap-loop (cons (car x) (cons (cdr x) rem)) alltp tmap gid st0))
+        (t (xa-gtyp-fresh-tmap-loop rem alltp tmap gid st0))))))
 
 ;; Marks type parameters absent from a variant's fields as bottom, so joins can use the other variant's payload type.
 (def xa-gtyp-variant-bottom (params used tmap)
@@ -2163,7 +2167,7 @@
 ;; Refines a variant's return type without constraining any type parameter that its fields actually use.
 (def xa-gtyp-variant-tmap (params fields tmap)
   (xa-gtyp-variant-bottom params
-    (car (xa-gtyp-fresh-tmap-loop (list fields) (xa-str-list-to-avl params nil) nil 0)) tmap))
+    (car (xa-gtyp-fresh-tmap-loop (list fields) (xa-str-list-to-avl params nil) nil 0 nil)) tmap))
 
 ;; Allocates fresh unification variables for an explicit list of generic type-parameter names.
 (def xa-gtyp-fresh-from-list (tps tmap gid)

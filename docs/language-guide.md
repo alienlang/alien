@@ -724,6 +724,7 @@ function constFn<A, B>(x: A, y: B): A {
 - **Strict function scoping**: Inside the function body, each declared type parameter behaves as a **rigid skolem** (for example, `(def (bad a b) ((x a)) -> b x)` is a compile error: `return expected b, got a`), and declared type parameters never leak into sibling definitions.
 - **Call-site instantiation**: Every call site instantiates each type parameter with fresh unification variables, so `(id 41)` and `(id "ok")` unify independently to `i64` and `str`.
 - **Full toolchain parity**: Supported across modules, exports, `XIF1` cross-unit interfaces, the Stage-0 VM, and every standalone tool (`alien-eval`, `alien-opt`, `alien-verify`, `alien-lean`, `alien-render`, `alien-fmt`).
+- **Implicit `struct`/`data` parameters**: a generic `struct` or `data` header parameter (`a` of `(struct (Box a) ((v a)))`) is also a type variable in a signature that has no header of its own, so `(def unbox ((b (Box a))) -> a (Box-v b))` is generic. A struct, ADT or newtype declared with no type parameters keeps its name, though: next to `(struct (Bx foo) ...)`, the constructor, accessors, `Foo` annotations and `match` domain of `(struct Foo ...)` stay the struct outside `Bx`'s own header, in the compiler and in `alien-eval` alike. An explicit header such as `(def (ident foo) ((x foo)) -> foo x)` still makes `foo` a type parameter inside that definition.
 
 ### Statically Checked, Effect-Annotated & Effect-Polymorphic Function Types
 
