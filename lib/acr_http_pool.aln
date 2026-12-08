@@ -31,7 +31,14 @@
     httppooldial-tls-opts httppooldial-max-response-bytes
     http-pool-default-opts http-pool-new http-pool-request http-pool-request-opts
     http-pool-dial http-pool-dial-error http-pool-request-pinned
-    http-pool-stats http-pool-close)
+    http-pool-stats http-pool-close
+    HttpPoolReqOpts make-httppoolreqopts httppoolreqopts-p httppoolreqopts-deadline-ns httppoolreqopts-max-header-bytes
+    httppoolreqopts-max-response-bytes httppoolreqopts-no-reuse http-pool-req-opts-default
+    HttpPoolRespEx make-httppoolrespex httppoolrespex-p httppoolrespex-status httppoolrespex-header-list
+    httppoolrespex-head-bytes httppoolrespex-body
+    HttpPoolErr PoolErrInvalid PoolErrTrust PoolErrConnect PoolErrTlsOrConnect PoolErrReset PoolErrTimeout
+    PoolErrHeadTooLarge PoolErrBodyTooLarge PoolErrProtocol PoolErrClosed http-pool-request-pinned-ex)
+  (import result :as res)
   (import acr_net :as net)
   (import acr_tls :as tls)
   (import acr_tls_asn1 :as asn1)
@@ -137,6 +144,12 @@
       (recv-match
         ((TokVal t0) t0)
         ((:after 2000) -1))))
+
+  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to the runtime's registration-free liveness probe
+  ;; (no monitor): whether a local pid names a live actor.
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self)))
+      (if (eq p _s) t (pidp p))))
 
   ;; Compare two ASCII/UTF-8 strings lexicographically by byte value.
   (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
@@ -1427,4 +1440,162 @@
                       ((list 'down p _) :when (equal p coord) t)
                       ((:after 10000) nil))))
             (send (httppool-tok-gen pool) (TokStop))
-            ok))))))
+            ok)))))
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Typed Pinned Requests Under One Absolute Deadline (http-pool-request-pinned-ex)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Options of http-pool-request-pinned-ex: absolute monotonic deadline (net/acr-monotonic-ns), wire head cap
+  ;; (1..1 MiB, cumulative over interim heads), body cap (0 keeps 16 MiB) and no-reuse (fresh, closed after use).
+  (struct HttpPoolReqOpts (deadline-ns i64) (max-header-bytes i64) (max-response-bytes i64) (no-reuse bool))
+
+  ;; Typed pinned response: status, raw header lines in wire order, the final head's raw byte count and the body.
+  (struct HttpPoolRespEx (status i64) (header-list (list (pair str str))) (head-bytes i64) (body str))
+
+  ;; Typed pinned failure. PoolErrTrust is a pre-I/O TLS policy refusal; PoolErrTlsOrConnect is every nil of the
+  ;; crypto-owned TLS connector (never retried); only plaintext dials report the retryable PoolErrConnect.
+  (data HttpPoolErr
+    (PoolErrInvalid (why str)) (PoolErrTrust) (PoolErrConnect) (PoolErrTlsOrConnect) (PoolErrReset) (PoolErrTimeout)
+    (PoolErrHeadTooLarge) (PoolErrBodyTooLarge) (PoolErrProtocol (why str)) (PoolErrClosed))
+
+  ;; Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed.
+  (def http-pool-req-opts-default ((timeout-ms i64)) -> HttpPoolReqOpts !io
+    (make-httppoolreqopts (fx+ (net/acr-monotonic-ns) (fx* (if (fx> timeout-ms 0) timeout-ms 10000) 1000000)) 65536 16777216 nil))
+
+  ;; HttpPoolErr of a failed -ex read outcome.
+  (def- read-err ((r hc/HttpReadEx)) -> HttpPoolErr
+    (let ((tg (hc/httpreadex-tag r)))
+      (cond ((eq tg 'timeout) (PoolErrTimeout)) ((eq tg 'head-too-large) (PoolErrHeadTooLarge))
+            ((eq tg 'body-too-large) (PoolErrBodyTooLarge)) ((eq tg 'closed) (PoolErrClosed))
+            ((or (eq tg 'reset) (eq tg 'reset0)) (PoolErrReset)) (t (PoolErrProtocol (hc/httpreadex-why r))))))
+
+  ;; Write wire[i..] to fd in slices of at most 16 KiB, the deadline checked before each slice: t iff all were sent.
+  (def- write-slices-dl ((fd i64) (wire str) (i i64) (dl i64)) -> bool !io
+    (if (fx>= i (len wire)) t
+      (let* ((left (ms-left dl)) (j (if (fx< (fx+ i 16384) (len wire)) (fx+ i 16384) (len wire)))
+             (nw (if (fx<= left 0) nil (net/acr-tcp-write-opt fd (sub wire i j) left))))
+        (if (and (not (null nw)) (fx= nw (fx- j i))) (write-slices-dl fd wire j dl) nil))))
+
+  ;; Outcome of a failed request write on src: 'reset0 (no response byte arrived) or 'timeout.
+  (def- write-fail ((src hp/DlSrc) (dl i64)) -> hc/HttpReadEx !io
+    (hc/make-httpreadex (if (fx<= (ms-left dl) 0) 'timeout 'reset0) "write failed" nil "" src))
+
+  ;; One request and response on src before dl.
+  (def- exchange-ex ((src hp/DlSrc) (wire str) (method str) (dl i64) (mh i64) (mb i64)) -> hc/HttpReadEx !io
+    (match src
+      ((hp/DlFd fd) (if (write-slices-dl fd wire 0 dl) (hc/read-http-response-ex src "" method dl mh mb) (write-fail src dl)))
+      ((hp/DlTls c)
+       (let ((c2 (if (fx<= (ms-left dl) 0) nil (tls/acr-tls-write c wire))))
+         (if (null c2) (write-fail src dl) (hc/tls-read-http-response-ex c2 "" method dl mh mb))))))
+
+  ;; Close the connection of src (TLS close_notify best effort).
+  (def- close-src ((src hp/DlSrc)) -> bool (!io !try)
+    (match src
+      ((hp/DlFd fd) (net/acr-tcp-close fd))
+      ((hp/DlTls c) (let ((_ (xa-try (lambda () -> bool (tls/acr-tls-close c))))) t))))
+
+  ;; Return src to the idle set when keep, else close it, then release the checkout slot (with any TLS ticket).
+  (def- release-ex ((coord (pid PoolCmd)) (origin str) (src hp/DlSrc) (keep bool) (connected bool) (resumed bool)
+                    (tkt str) (idle-ns i64) (me (pid PoolReply)) (tok i64)) -> bool (!io !actors !try)
+    (let* ((exp (fx+ (net/acr-monotonic-ns) idle-ns))
+           ((ic (? IdleConn)) (if keep (match src ((hp/DlFd fd) (IdleTcp fd exp)) ((hp/DlTls c) (IdleTls c exp))) nil)))
+      (if (null ic) (close-src src) nil)
+      (send-release-h1 coord origin ic connected resumed nil tkt me tok)))
+
+  ;; Typed result of a finished exchange, releasing its connection (pooled only when ok, keep-alive and reusable); a
+  ;; no-reuse exchange stores no TLS session ticket, so no-reuse callers never share resumption state.
+  (def- finish-ex ((coord (pid PoolCmd)) (origin str) (r hc/HttpReadEx) (reuse bool) (connected bool) (resumed bool)
+                   (tkt0 str) (idle-ns i64) (me (pid PoolReply)) (tok i64)) -> (res/Result HttpPoolRespEx HttpPoolErr)
+      (!io !actors !try)
+    (let* ((src (hc/httpreadex-src r)) (rp (hc/httpreadex-resp r))
+           (tkt (if (not reuse) ""
+                  (match src ((hp/DlTls c) (let ((t1 (tls/acr-tls-take-ticket c))) (if (fx> (len t1) 0) t1 tkt0))) (_ tkt0)))))
+      (release-ex coord origin src (and reuse (not (null rp)) (hc/httprespex-keep-alive rp)) connected resumed tkt idle-ns me tok)
+      (if (null rp) (res/Err (read-err r))
+        (res/Ok (make-httppoolrespex (hc/httprespex-status rp) (hc/httprespex-header-list rp) (hc/httprespex-head-bytes rp)
+                  (hc/httprespex-body rp))))))
+
+  ;; Fresh connection and exchange: http dials under the deadline (nil is PoolErrConnect); https gives the TLS
+  ;; connector min(remaining, 15 s) as 'timeout-ms, and every nil it returns is PoolErrTlsOrConnect. A no-reuse
+  ;; request never offers a cached PSK ticket.
+  (def- fresh-ex ((coord (pid PoolCmd)) (origin str) (https-p bool) (ip str) (port i64) (topts (map sym str)) (tkt str)
+                  (wire str) (method str) (o HttpPoolReqOpts) (mb i64) (idle-ns i64) (me (pid PoolReply)) (tok i64))
+      -> (res/Result HttpPoolRespEx HttpPoolErr) (!io !fs-ro !actors !try)
+    (let* ((dl (httppoolreqopts-deadline-ns o)) (ms (ms-left dl)) (mh (httppoolreqopts-max-header-bytes o))
+           ((src (? hp/DlSrc))
+            (cond ((fx<= ms 0) nil)
+                  ((not https-p) (let ((fd (net/acr-tcp-connect-opt ip port ms))) (if (null fd) nil (hp/DlFd fd))))
+                  (t (let ((conn (hc/tls-connect-safe ip port (get-or topts 'sni ip)
+                                   (put (build-tls-opts topts nil (if (httppoolreqopts-no-reuse o) "" tkt) "http/1.1") 'timeout-ms (str (if (fx< ms 15000) ms 15000))))))
+                       (if (null conn) nil (hp/DlTls conn)))))))
+      (if (null src)
+        (progn (send-release-h1 coord origin nil nil nil nil "" me tok)
+               (res/Err (cond ((fx<= ms 0) (PoolErrTimeout)) (https-p (PoolErrTlsOrConnect))
+                              ((fx<= (ms-left dl) 0) (PoolErrTimeout)) (t (PoolErrConnect)))))
+        (finish-ex coord origin (exchange-ex src wire method dl mh mb) (not (httppoolreqopts-no-reuse o)) t
+          (match src ((hp/DlTls c) (tls/acr-tls-resumed c)) (_ nil)) "" idle-ns me tok))))
+
+  ;; Exchange on a pooled connection; a 0-byte stale keep-alive EOF or reset of an idempotent request is retried once
+  ;; on a fresh connection under the same deadline and checkout slot.
+  (def- reused-ex ((coord (pid PoolCmd)) (origin str) (https-p bool) (ip str) (port i64) (topts (map sym str)) (tkt str)
+                   (src hp/DlSrc) (wire str) (method str) (o HttpPoolReqOpts) (mb i64) (idle-ns i64) (me (pid PoolReply)) (tok i64))
+      -> (res/Result HttpPoolRespEx HttpPoolErr) (!io !fs-ro !actors !try)
+    (let* ((dl (httppoolreqopts-deadline-ns o)) (r (exchange-ex src wire method dl (httppoolreqopts-max-header-bytes o) mb))
+           (tg (hc/httpreadex-tag r)))
+      (if (and (or (eq tg 'closed) (eq tg 'reset0)) (idempotent-method-p method) (fx> (ms-left dl) 0))
+        (progn (close-src (hc/httpreadex-src r)) (fresh-ex coord origin https-p ip port topts tkt wire method o mb idle-ns me tok))
+        (finish-ex coord origin r t nil nil tkt idle-ns me tok))))
+
+  ;; Checkout under the absolute deadline (a timed-out wait is withdrawn by token and a late grant fenced) and dispatch.
+  ;; A closed pool (token allocator or coordinator gone) answers PoolErrClosed at once, before the deadline check.
+  (def- pinned-ex-run ((pool HttpPool) (origin str) (https-p bool) (ip str) (port i64) (topts (map sym str)) (wire str)
+                       (method str) (o HttpPoolReqOpts) (mb i64)) -> (res/Result HttpPoolRespEx HttpPoolErr) (!io !fs-ro !actors !try)
+    (let* ((coord (httppool-coord pool)) (idle-ns (fx* (httppoolopts-max-idle-ms (httppool-opts pool)) 1000000))
+           (live (and (__acr_rt_pid_alive (httppool-tok-gen pool)) (__acr_rt_pid_alive coord)))
+           (tok (if live (next-tok pool) -1)) (w-ms (ms-left (httppoolreqopts-deadline-ns o))) ((me (pid PoolReply)) (self)))
+      (if (or (fx< tok 0) (fx<= w-ms 0) (not (safe-send coord (PoolCheckout origin nil me tok))))
+        (res/Err (if (or (fx< tok 0) (fx> w-ms 0)) (PoolErrClosed) (PoolErrTimeout)))
+        (match (recv-match
+                 ((CheckoutTcp t0 fd) :when (fx= t0 tok) (CheckoutTcp t0 fd))
+                 ((CheckoutTls t0 c tkt) :when (fx= t0 tok) (CheckoutTls t0 c tkt))
+                 ((CheckoutFresh t0 tkt) :when (fx= t0 tok) (CheckoutFresh t0 tkt))
+                 ((CheckoutDenied t0 r) :when (fx= t0 tok) (CheckoutDenied t0 r))
+                 ((:after w-ms)
+                  (safe-send coord (PoolWaitCancel origin nil me tok))
+                  (drain-cancel-h1 coord origin idle-ns me tok)
+                  (CheckoutDenied tok "checkout timeout")))
+          ((CheckoutFresh _ tkt) (fresh-ex coord origin https-p ip port topts tkt wire method o mb idle-ns me tok))
+          ((CheckoutTcp _ fd) (reused-ex coord origin https-p ip port topts "" (hp/DlFd fd) wire method o mb idle-ns me tok))
+          ((CheckoutTls _ c tkt) (reused-ex coord origin https-p ip port topts tkt (hp/DlTls c) wire method o mb idle-ns me tok))
+          ((CheckoutDenied _ r) (res/Err (if (equal r "checkout timeout") (PoolErrTimeout) (PoolErrClosed))))
+          (_ (res/Err (PoolErrClosed)))))))
+
+  ;; http-pool-request-pinned with one absolute deadline, a wire head cap and typed errors (HTTP/1.1 schemes "http" and
+  ;; "https"): every dial, checkout, read and plaintext write slice stops at o's deadline-ns (the TLS connector and TLS
+  ;; writes are bounded by the caller's wedged-worker rule), 101 is refused, and the raw header list is returned.
+  ;; With no-reuse the connection is fresh and closed after the response. Validation happens before any I/O.
+  (def http-pool-request-pinned-ex ((pool HttpPool) (scheme str) (d HttpPoolDial) (port i64) (method str) (path str)
+                                    (headers (map str str)) (body str) (o HttpPoolReqOpts))
+      -> (res/Result HttpPoolRespEx HttpPoolErr) (!io !fs-ro !actors !try)
+    (let* ((code (http-pool-dial-error pool scheme d port)) (req-path (if (fx> (len path) 0) path "/"))
+           (mh (httppoolreqopts-max-header-bytes o)) (mb0 (httppoolreqopts-max-response-bytes o))
+           (cap0 (httppooldial-max-response-bytes d))
+           (mb (let ((a (if (fx> mb0 0) mb0 16777216))) (if (and (fx> cap0 0) (fx< cap0 a)) cap0 a))))
+      (cond
+        ((or (equal code "ERR_POOL_SNI") (equal code "ERR_POOL_TLS_INSECURE") (equal code "ERR_POOL_TLS_TRUST")) (res/Err (PoolErrTrust)))
+        ((not (equal code "")) (res/Err (PoolErrInvalid code)))
+        ((not (or (equal scheme "http") (equal scheme "https"))) (res/Err (PoolErrInvalid "ERR_POOL_SCHEME")))
+        ((not (and (hp/http-token-range-p method 0 (len method)) (not (equal method "CONNECT")) (hp/wire-atom-p req-path)))
+         (res/Err (PoolErrInvalid "ERR_POOL_REQUEST")))
+        ((or (fx< mh 64) (fx> mh 1048576) (fx< mb0 0) (fx> mb0 1073741824) (fx> mb 1073741824)) (res/Err (PoolErrInvalid "ERR_POOL_LIMIT")))
+        ((fx<= (ms-left (httppoolreqopts-deadline-ns o)) 0) (res/Err (PoolErrTimeout)))
+        (t
+         (let* ((auth (httppooldial-authority d)) (ip (httppooldial-dial-ip d))
+                (to (del (build-tls-opts (httppoolopts-tls-opts (httppool-opts pool)) (httppooldial-tls-opts d) "" "")
+                      'session-ticket))
+                (topts (put to 'sni (car (hc/http-authority-split auth))))
+                (nr (httppoolreqopts-no-reuse o))
+                (origin (cat (dial-origin-key scheme ip port auth (httppooldial-partition-key d) topts mb) (if nr "#no-reuse" "#ex")))
+                (wire (hc/format-http-request-wire ip port method req-path
+                        (put (strip-host-headers headers (map-keys headers) (map)) "Host" auth) body (not nr))))
+           (pinned-ex-run pool origin (equal scheme "https") ip port topts wire method o mb)))))))
