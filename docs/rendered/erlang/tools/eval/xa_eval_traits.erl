@@ -2255,7 +2255,7 @@ xae_impl_fill_defaults(Ms, Tname, Ty, Tysym, Tp, Btp, Genv, Tbl) ->
                 true -> xae_impl_fill_defaults(al_cdr(Ms), Tname, Ty, Tysym, Tp, Btp, Genv, Tbl);
                 false ->
                     Clo = xae_impl_build_method(
-                        xae_trait_default_form(Rec, Tp, Tysym),
+                        xae_t21n_default_form(Rec, Tp, Tysym, Tname, Ty, xae_genv_structs(Genv)),
                         Rec,
                         Tname,
                         Ty,

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2143,11 +2143,70 @@ fn xav_amir_nhr_skip_sb_fuel(insts: Vec<Val>) -> Vec<Val> {
     }
 }
 
-/// Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, optional
-/// canonical entry stack/fuel guard, then `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
+/// Skip at most `fuel` frameless prefix instructions (xav-amir-nhr-pre-ok-p) and labels before the entry guard or
+/// frame push: the argument checks and early-exit branches that -O2 shrink-wrapping places before the frame.
+// local
+fn xav_amir_nhr_skip_prefix(insts: Vec<Val>, fuel: i64) -> Vec<Val> {
+    if (!pairp(insts)) {
+        insts
+    } else if (pairp(head(insts)) && (head(head(insts)) == 0)) {
+        xav_amir_nhr_skip_prefix(tail(insts), fuel)
+    } else if ((fuel > 0) && al_truthy(&(xav_amir_nhr_pre_ok_p(head(insts))))) {
+        xav_amir_nhr_skip_prefix(tail(insts), al_wrap((fuel - 1)))
+    } else {
+        insts
+    }
+}
+
+/// True when `ins` may precede a no-heap-regs frame setup: a conditional jump, or a non-stack instruction (no call,
+/// jump, return, push, pop, jump table, string, system or `gs:` op) that touches none of rsp, rbp, r12 and r13. It
+/// runs before the header and the borrow, so a trap there unwinds with the caller's heap registers, and the
+/// path-sensitive step checks still reject any heap-register use outside the frame.
+// local
+fn xav_amir_nhr_pre_ok_p(ins: Val) -> bool {
+    if pairp(ins) {
+        if al_truthy(&(fixnump(head(ins)))) {
+            {
+                let op = head(ins);
+                if (op == 5) {
+                    true
+                } else if ((op == 6) ||
+                    (op == 7) ||
+                    (op == 8) ||
+                    (op == 9) ||
+                    (op == 18) ||
+                    (op == 19) ||
+                    (op == 20) ||
+                    (op == 21) ||
+                    (op == 53) ||
+                    (op == 54) ||
+                    (op == 55) ||
+                    (op == 59) ||
+                    (op == 60) ||
+                    (op == 70) ||
+                    (op == 71) ||
+                    (op == 75) ||
+                    (op == 150)) {
+                    None
+                } else {
+                    let (rm, wm, _xr, _xw) = xav_amir_rw_masks(ins);
+                    ((((rm | wm) & 12336) == 0) && (!((rm | wm) == 0)))
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, an optional
+/// shrink-wrapped frameless prefix (xav-amir-nhr-skip-prefix), optional canonical entry stack/fuel guard, then
+/// `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
 // local
 fn xav_amir_nhr_pro_hdr(insts: Vec<Val>) -> i64 {
-    let body = xav_amir_nhr_skip_sb_fuel(xav_amir_nhr_skip_stack_guard(xav_amir_nhr_skip_lbls(insts)));
+    let body = xav_amir_nhr_skip_sb_fuel(xav_amir_nhr_skip_stack_guard(xav_amir_nhr_skip_prefix(xav_amir_nhr_skip_lbls(insts), 24)));
     if (pairp(body) && pairp(tail(body)) && pairp(tail(tail(body)))) {
         let i0 = head(body);
         let i1 = head(tail(body));

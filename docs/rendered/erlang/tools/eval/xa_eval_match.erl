@@ -2834,6 +2834,7 @@ xae_eval_program(Forms0, Genv) ->
         true -> xae_mod_chk_gen_collisions(Stripped, #{});
         false -> true
     end,
+    _Tpd = xae_chk_top_progn_decls(Stripped, xae_top_def_names(Stripped, #{})),
     ExpandedPre = case (al_truthy(Hasm) orelse (al_len(Privmap) > 0)) of
         true -> xae_mod_enforce_privs_loop(Stripped, Privmap, true, Authcounts2, nil);
         false -> Expanded1
@@ -2853,10 +2854,17 @@ xae_eval_program(Forms0, Genv) ->
     _T12 = xae_t12_static_program(Expanded, Smap1, Privmap),
     ExpandedT15 = xae_t15_static_and_rewrite(Expanded, Smap1),
     Smap1d = xae_xat_prescan_defs(ExpandedT15, Smap1),
-    G1 = xae_genv_with_structs(Genv, Smap1d),
+    Ntr = xae_t21n_rewrite(ExpandedT15, Smap1),
+    G1 = xae_genv_with_structs(
+        Genv,
+        case al_null(al_at(Ntr, 1)) of
+            true -> Smap1d;
+            false -> al_put(Smap1d, '__t21n_dflt', al_at(Ntr, 1))
+        end
+    ),
     EvalForms = case al_truthy(xae_genv_ctr(Genv)) of
-        true -> xae_t12e_wr_program(ExpandedT15, Smap1);
-        false -> ExpandedT15
+        true -> xae_t12e_wr_program(al_at(Ntr, 0), Smap1);
+        false -> al_at(Ntr, 0)
     end,
     G2 = case (al_at(Genv, 17) =:= 'check-maps') of
         true ->

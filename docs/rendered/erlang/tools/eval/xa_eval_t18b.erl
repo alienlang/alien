@@ -2568,12 +2568,12 @@ xae_t18b_validate_abind_tys(Abinds, Smap, Tpset, Effset) ->
             xae_t18b_validate_abind_tys(al_cdr(Abinds), Smap, Tpset, Effset)
     end.
 
-%% Validates a `(pack-dyn spec expr)` expression during `xae-validate-expr-types`.
+%% Validates a `(pack-dyn spec expr)` expression during `xae-validate-expr-types` (a T21A.6 impl-key marker may follow).
 % -spec xae_t18b_validate_pack_dyn_expr(any(), any(), any(), any()) -> boolean().
 xae_t18b_validate_pack_dyn_expr(Args, Smap, Tpset, Effset) ->
     case (not ((is_list(Args) andalso Args =/= []) andalso
         al_pairp(al_cdr(Args)) andalso
-        al_null(al_cdr(al_cdr(Args))))) of
+        (al_null(al_cdr(al_cdr(Args))) orelse (not (xae_t21n_pack_okey(Args) =:= ""))))) of
         true -> xae_raise("Type error: pack-dyn expects (pack-dyn dyn-spec expr)");
         false ->
             xae_t18b_validate_dyn_type([al_car(Args)], Smap, Tpset, Effset),
@@ -2685,10 +2685,16 @@ xae_t18b_zero_list(K, Acc) ->
         false -> xae_t18b_zero_list(al_wrap((K - 1)), al_cons(0, Acc))
     end.
 
-%% Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`.
+%% Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`;
+%% a non-empty `okey` (the static impl key of a newtype operand, T21A.6) replaces run-time impl resolution, and a slot
+%% whose parameterized-impl method has a specialization in `ospecs` (xae-t21n-pack-slot-fn) calls it instead of the
+%% generic impl method. Such a slot runs no run-time element check: the static pass emits the specialization list only
+%% after checking every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed
+%% binding (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's base type
+%% (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
 % local
-% -spec xae_t18b_build_thunks(any(), string(), any(), any(), any(), any()) -> any().
-xae_t18b_build_thunks(Slots, Tname, SelfVal, Smap, Genv, Acc) ->
+% -spec xae_t18b_build_thunks(any(), string(), any(), any(), any(), string(), any(), any()) -> any().
+xae_t18b_build_thunks(Slots, Tname, SelfVal, Smap, Genv, Okey, Ospecs, Acc) ->
     case (not (is_list(Slots) andalso Slots =/= [])) of
         true -> lists:reverse(Acc);
         false ->
@@ -2696,18 +2702,32 @@ xae_t18b_build_thunks(Slots, Tname, SelfVal, Smap, Genv, Acc) ->
             Otr = al_at(Sl, 0),
             Mnm = al_at(Sl, 1),
             Ar = al_at(Sl, 2),
-            Rkey = xae_trait_resolve_val(Otr, SelfVal, Smap),
+            Rkey = case (Okey =:= "") of
+                true -> xae_trait_resolve_val(Otr, SelfVal, Smap);
+                false -> Okey
+            end,
+            Sfn = case ((Rkey =:= nil orelse Rkey =:= []) orelse (not (is_list(Ospecs) andalso Ospecs =/= []))) of
+                true -> nil;
+                false -> xae_t21n_pack_slot_fn(Ospecs, Otr, Rkey, Mnm)
+            end,
             case (Rkey =:= nil orelse Rkey =:= []) of
                 true -> xae_raise(("Type error: type " ++ xae_trait_val_tyname(SelfVal, Smap) ++ " does not implement trait " ++ Otr));
                 false ->
-                    _Pc = xae_trait_par_chk(Otr, Rkey, SelfVal, Smap),
-                    Fn = maps:get(xae_impl_fn_sym(Otr, Rkey, Mnm), xae_genv_bindings(Genv), nil),
+                    _Pc = case (Sfn =:= nil orelse Sfn =:= []) of
+                        true -> xae_trait_par_chk(Otr, Rkey, SelfVal, Smap);
+                        false -> true
+                    end,
+                    Callee = case (Sfn =:= nil orelse Sfn =:= []) of
+                        true -> xae_impl_fn_sym(Otr, Rkey, Mnm);
+                        false -> Sfn
+                    end,
+                    Fn = maps:get(Callee, xae_genv_bindings(Genv), nil),
                     case (not al_truthy(functionp(Fn))) of
                         true -> xae_raise(("Type error: impl of trait " ++ Otr ++ " for type " ++ Rkey ++ " defines no method " ++ Mnm));
                         false ->
                             Extras = xae_t18b_thunk_arg_syms(al_wrap((Ar - 1)), 1, nil),
                             Params = al_cons('_d', Extras),
-                            Body = [[xae_impl_fn_sym(Otr, Rkey, Mnm) | al_cons(['__xae_b_vec-ref', '_d', 1], Extras)]],
+                            Body = [[Callee | al_cons(['__xae_b_vec-ref', '_d', 1], Extras)]],
                             Ptypes = al_cons(("dyn:" ++ Tname), xae_t18b_zero_list(al_wrap((Ar - 1)), nil)),
                             Clo = xae_make_clo_t(
                                 Params,
@@ -2721,16 +2741,19 @@ xae_t18b_build_thunks(Slots, Tname, SelfVal, Smap, Genv, Acc) ->
                                 Ptypes,
                                 nil
                             ),
-                            xae_t18b_build_thunks(al_cdr(Slots), Tname, SelfVal, Smap, Genv, al_cons(Clo, Acc))
+                            xae_t18b_build_thunks(al_cdr(Slots), Tname, SelfVal, Smap, Genv, Okey, Ospecs, al_cons(Clo, Acc))
                     end
             end
     end.
 
 %% Runtime check on concrete impl effects and associated types at `pack-dyn` (catches top-level mismatches pre-call).
 % local
-% -spec xae_t18b_rt_chk_pack(string(), any(), any(), any(), any(), any()) -> boolean().
-xae_t18b_rt_chk_pack(Tname, Spec, Eargs, Abinds, SelfVal, Smap) ->
-    Rkey = xae_trait_resolve_val(Tname, SelfVal, Smap),
+% -spec xae_t18b_rt_chk_pack(string(), any(), any(), any(), any(), any(), string()) -> boolean().
+xae_t18b_rt_chk_pack(Tname, Spec, Eargs, Abinds, SelfVal, Smap, Okey) ->
+    Rkey = case (Okey =:= "") of
+        true -> xae_trait_resolve_val(Tname, SelfVal, Smap);
+        false -> Okey
+    end,
     Eps = xae_t18b_trait_eps(Tname, Smap),
     Vars = xae_t18b_trait_vars(Tname, Smap),
     Padded = xae_t18b_pad_effs(Eargs, xae_proper_list_len_loop(Eps, 0)),
@@ -2781,13 +2804,14 @@ xae_t18b_rt_chk_pack_assocs(Abinds, Amap, Tname, Rkey, SpecStr, Smap) ->
             end
     end.
 
-%% Evaluates `(pack-dyn dyn-spec expr)` into `#(|__struct_ dyn:<trait>| self th1 ... thN)`.
+%% Evaluates `(pack-dyn dyn-spec expr)` into `#(|__struct_ dyn:<trait>| self th1 ... thN)`; the T21A.6 pass may
+%% append an unforgeable impl-key marker for a newtype operand (`xae-t21n-pack-okey`).
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_t18b_eval_pack_dyn_d(any(), any(), any(), integer()) -> any().
 xae_t18b_eval_pack_dyn_d(Args, Lenv, Genv, D) ->
     case (not ((is_list(Args) andalso Args =/= []) andalso
         al_pairp(al_cdr(Args)) andalso
-        al_null(al_cdr(al_cdr(Args))))) of
+        (al_null(al_cdr(al_cdr(Args))) orelse (not (xae_t21n_pack_okey(Args) =:= ""))))) of
         true -> xae_raise("Type error: pack-dyn expects (pack-dyn dyn-spec expr)");
         false ->
             Smap = xae_genv_structs(Genv),
@@ -2805,8 +2829,9 @@ xae_t18b_eval_pack_dyn_d(Args, Lenv, Genv, D) ->
                     {values, SelfVal, Ng1} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Genv, D),
                     Smap1 = xae_genv_structs(Ng1),
                     Slots = xae_t18b_dyn_slots(Tname, Smap1),
-                    Thunks = xae_t18b_build_thunks(Slots, Tname, SelfVal, Smap1, Ng1, nil),
-                    _Rc = xae_t18b_rt_chk_pack(Tname, Spec, Eargs, Abinds, SelfVal, Smap1),
+                    Okey = xae_t21n_pack_okey(Args),
+                    Thunks = xae_t18b_build_thunks(Slots, Tname, SelfVal, Smap1, Ng1, Okey, xae_t21n_pack_ospecs(Args), nil),
+                    _Rc = xae_t18b_rt_chk_pack(Tname, Spec, Eargs, Abinds, SelfVal, Smap1, Okey),
                     Tag = al_sym(("__struct_ dyn:" ++ xae_t18b_dyn_nom(Tname))),
                     {values, al_apply(vec, [Tag | al_cons(SelfVal, Thunks)]), Ng1}
             end
