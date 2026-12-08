@@ -1425,7 +1425,14 @@
     (case op
       (18 (xav-cfm-store m (fx- (at st 0) 8) 8 (xav-cfi-src-bits a (xav-i1 ins))))
       (20 (xav-cfm-store m (fx- (at st 0) 8) 8 (xav-cfi-imm-bits (xav-i1 ins))))
-      (3 (xav-cfm-store m (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)) 8 (xav-cfi-src-bits a (xav-i3 ins))))
+      (3
+       (let* ((k (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)))
+              (r (xav-i3 ins))
+              (sb (xav-cfi-src-bits a r))
+              (gbit (if (and (numberp k) (fx< k 0) (fx<= (fx+ k 8) -16) (xav-flag-pm (at st 2) 1)
+                             (fx= (fxand sb 1) 0) (xav-cfi-has-p (at st 15) 0 r))
+                      4 0)))
+         (xav-cfm-store m k 8 (fxor sb gbit))))
       (142 (xav-cfm-store m (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)) 8 (xav-cfi-imm-bits (xav-i3 ins))))
       (73 (xav-cfm-store m (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)) 8 (xav-cfi-src-bits a (xav-i3 ins))))
       ((71 150)
@@ -1551,16 +1558,37 @@
     (values (fxor (fxand a (fxxor c3 -1)) (fxand c (fxxor res -1)))
             (fxand (fxand (at st 15) 4294967295) (fxxor (fxor c (fxshl c 16)) -1)))))
 
+;; Drop bit 4 (`G`) from every `cfm` word outside the live GC-scanned root window `[ea = -8*(nslots+2), -24]` across a
+;; call: unscanned frame slots are not updated by a moving GC, so a closure pointer in them may be stale after a call.
+(def- xav-cfm-call-drop-g (m (framed bool) (nslots i64))
+  (cond
+    ((or (null m) (eq m 'all)) m)
+    ((or (not framed) (fx<= nslots 0)) (xav-cfm-drop-g m (map-keys m) m))
+    (t
+     (let* ((lo (fx* -8 (fx+ nslots 2)))
+            (res
+              (map-fold
+                (lambda (acc (k i64) (v i64))
+                  (cond
+                    ((or (fx= (fxand v 4) 0) (and (fx>= k lo) (fx<= k -24)))
+                     acc)
+                    ((fx= v 4) (del acc k))
+                    (t (put acc k (fxand v 3)))))
+                m
+                m)))
+       (if (fx= (map-len res) 0) nil res)))))
+
 ;; `(values cfa cfb cfm cfe)` (slots 14..17) after `ins` stepped from `st`, folded into the step's single post-state
 ;; allocation (xav-amir-mk-stf): `sw` packs the GPR read (bits 0..15) and write (bits 16..31) masks of `ins`, and
 ;; `fxp` / `nvk` are the post-step fixnum mask and value kinds (xav-amir-cfi-regs, xav-amir-cfi-call,
-;; xav-amir-cfi-store-map, xav-amir-cfi-env-step). A call clobbers r10, so no Q copy or WR code word survives it.
+;; xav-amir-cfi-store-map, xav-amir-cfi-env-step). A call clobbers r10, so no Q copy or WR code word survives it, and
+;; any guarded-closure bit on an unscanned frame slot is cleared.
 (def xav-amir-cfi-words ((ins list) prev-ins (st xai-amir-st) (sw i64) (fxp i64) (nvk i64) (l2b xai-str-int-map)
                          (code-lbls xai-str-set))
   (let ((op (car ins)))
     (if (or (fx= op 9) (fx= op 59))
       (bind (a b) (xav-amir-cfi-call ins st)
-        (values a b (at st 16) 0))
+        (values a b (xav-cfm-call-drop-g (at st 16) (xav-flag-pm (at st 2) 1) (at st 1)) 0))
       (let ((wmask (fxand (fxshr sw 16) 65535)))
         (bind (a b) (if (and (fx= wmask 0) (not (xav-amir-cfi-regs-op-p op)))
                       (values (at st 14) (at st 15))
@@ -1735,12 +1763,13 @@
          (not (equal (mod (xav-i2 ins) 8) 4)))
         (t nil)))))
 
-;; Closure tag guard ending block `[s, e)` (`eq0` the copy partition at its entry, xav-amir-copy-eq): nil, or
-;; `(blk reg mask base disp drop)` for the successor `blk` entered when the low 3 bits matched the tag 4. Register forms
-;; `(14 t c -4) (13 t 7) (5|6 cc L)` and `(1 t c) (31 t 7) (10 t 4) (5|6 cc L)` test c (`reg`; `mask` the GPRs then
-;; bit-identical to it); `(2 t base disp) (31 t 7) (10 t 4) (5|6 cc L)` tests a frame word (`reg` -1); `drop` is t when
+;; Closure tag guard ending block `[s, e)` (`eq0` / `slots0` the copy partition and rbp-slot equalities at its entry,
+;; xav-amir-copy-eq): nil, or `(blk reg mask base disp drop eq-slots)` for the successor `blk` entered when the low 3 bits
+;; matched the tag 4. Register forms `(14 t c -4) (13 t 7) (5|6 cc L)` and `(1 t c) (31 t 7) (10 t 4) (5|6 cc L)` test c
+;; (`reg`; `mask` the GPRs and `eq-slots` the rbp frame slots then bit-identical to it); `(2 t base disp) (31 t 7)
+;; (10 t 4) (5|6 cc L)` and `(3 base disp t) (31 t 7) (10 t 4) (5|6 cc L)` test a frame word (`reg` -1); `drop` is t when
 ;; c is a block-local constant whose low bits are not 4, so the matching edge is never taken.
-(def xav-amir-clo-guard-info ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) eq0)
+(def xav-amir-clo-guard-info ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) eq0 (slots0 xai-int-int-map))
   (if (fx< (fx- e s) 3)
     nil
     (let* ((i0 (at imap (fx- e 1)))
@@ -1752,17 +1781,37 @@
            (and-p (and (not lea-p) (fx= (car i1) 10) (equal (xav-i2 i1) 4) (fx= (car i2) 31) (equal (xav-i2 i2) 7)
                        (equal (xav-i1 i1) (xav-i1 i2)) (or (fx= (car i3) 1) (fx= (car i3) 2))
                        (equal (xav-i1 i3) (xav-i1 i2)) (fixnump (xav-i2 i3)) (not (equal (xav-i1 i3) (xav-i2 i3)))))
-           (blk (if (or lea-p and-p) (xav-amir-clo-match-blk i0 l2b fall-blk) -1)))
+           (st-p (and (not lea-p) (not and-p) (fx= (car i1) 10) (equal (xav-i2 i1) 4) (fx= (car i2) 31)
+                      (equal (xav-i2 i2) 7) (equal (xav-i1 i1) (xav-i1 i2)) (fx= (car i3) 3)
+                      (equal (xav-i3 i3) (xav-i1 i2)) (fixnump (xav-i1 i3)) (not (equal (xav-i1 i3) (xav-i3 i3)))
+                      (let ((tr (xav-i3 i3)))
+                        (and (fixnump tr) (fx>= tr 0) (fx< tr 16)
+                             (not (fx= tr 4)) (not (fx= tr 5)) (not (fx= tr 12)) (not (fx= tr 13))))))
+           (blk (if (or lea-p and-p st-p) (xav-amir-clo-match-blk i0 l2b fall-blk) -1)))
       (cond
         ((fx< blk 0) nil)
-        ((and and-p (fx= (car i3) 2)) (list blk -1 0 (xav-i2 i3) (xav-i3 i3) nil))
+        ((and and-p (fx= (car i3) 2)) (list blk -1 0 (xav-i2 i3) (xav-i3 i3) nil nil))
+        (st-p (list blk -1 0 (xav-i1 i3) (xav-i2 i3) (xav-amir-clo-const-p imap s (fx- e 5) (xav-i3 i3)) nil))
         (t
          (let* ((c (xav-i2 (if lea-p i2 i3)))
-                (lim (fx- e (if lea-p 3 4)))
-                (vids (xav-vid-sim-loop imap s (fx- e 1) (xav-eq-to-vids eq0 0 (map)) 16))
-                (v (get-or vids c c)))
-           (list blk c (fxand (xav-vid-match-mask-loop vids v v 0 0) 53199) 0 0
-                 (xav-amir-clo-const-p imap s (fx- lim 1) c))))))))
+                (lim (fx- e (if lea-p 3 4))))
+           (bind (vids slots1) (xav-slot-eq-sim imap s (fx- e 1) eq0 slots0)
+             (let* ((v (get-or vids c c))
+                    (gm (fxand (xav-vid-match-mask-loop vids v v 0 0) 53199)))
+               (list blk c gm 0 0
+                     (xav-amir-clo-const-p imap s (fx- lim 1) c)
+                     (xav-slot-eq-match-list slots1 (fxor gm (xav-bit c))))))))))))
+
+;; Mark every eligible rbp frame slot in `disps` (proven bit-identical to the guarded register) with bit 4 (`G`) in `m`.
+(def- xav-amir-mark-eq-slots ((st xai-amir-st) (disps xai-int-list) m)
+  (if (null disps)
+    m
+    (let ((disp (car disps)))
+      (if (xav-amir-cfi-slot-elig-p st 5 disp)
+        (let ((k (xav-amir-cfi-mem-key st 5 disp)))
+          (xav-amir-mark-eq-slots st (cdr disps)
+            (if (numberp k) (xav-cfm-put m k (fxor (xav-cfm-get m k) 4)) m)))
+        (xav-amir-mark-eq-slots st (cdr disps) m)))))
 
 ;; True when the aligned frame word at `[base+disp]` of state `st` may hold a real closure: an unforged memory-map
 ;; word holding a tagged value (no raw, uninitialized, allocation or call-clobbered slot tag) in a framed function.
@@ -1776,8 +1825,8 @@
                 (or (null tag) (eq tag 'nfx)))))))
 
 ;; Apply closure guard `gi` (xav-amir-clo-guard-info) to `edges`: the matching edge into `(car gi)` is dropped when it is
-;; never taken, otherwise a closure-eligible guarded register and its copies become guarded closures (G) and a guarded
-;; eligible frame word is marked guarded (memory-map bit 4) for its reloads.
+;; never taken, otherwise a closure-eligible guarded register, its register copies, and its bit-identical eligible rbp
+;; frame slots become guarded closures (G), and a guarded eligible frame word is marked guarded (memory-map bit 4).
 (def xav-amir-mark-clo-edges ((edges xai-edge-list) gi (acc xai-edge-list)) -> xai-edge-list
   (if (null edges)
     (reverse acc)
@@ -1789,9 +1838,10 @@
         ((nth 5 gi) (xav-amir-mark-clo-edges (cdr edges) gi acc))
         ((and (fx>= c 0) (xav-amir-cfi-elig-p st c))
          (let* ((gm (fxor (nth 2 gi) (xav-bit c)))
-                (q (if (fx= (fxand gm 1024) 0) 0 (fxand gm (fxxor 1024 65535)))))
+                (q (if (fx= (fxand gm 1024) 0) 0 (fxand gm (fxxor 1024 65535))))
+                (m2 (xav-amir-mark-eq-slots st (nth 6 gi) (at st 16))))
            (xav-amir-mark-clo-edges (cdr edges) gi
-             (cons (cons (car ed) (xav-amir-st-cfie st (at st 14) (fxor (at st 15) gm) (at st 16) (fxor (at st 17) q)))
+             (cons (cons (car ed) (xav-amir-st-cfie st (at st 14) (fxor (at st 15) gm) m2 (fxor (at st 17) q)))
                    acc))))
         ((and (fx< c 0) (xav-amir-cfi-slot-elig-p st (nth 3 gi) (nth 4 gi)))
          (let ((k (xav-amir-cfi-mem-key st (nth 3 gi) (nth 4 gi))))
