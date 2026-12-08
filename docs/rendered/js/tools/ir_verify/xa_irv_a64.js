@@ -3483,7 +3483,6 @@ function xavA64Vbit(r) {
  * Return the bitmask of FP/SIMD destination registers v0..v31 written by `ins` (scalar FP ops, FP loads, NEON lane and
  * vector ops, `fmov-dx`/`scvtf-dx`/`v-dup-gpr` from a GPR); `bl`/`blr` count none here.
  */
-// local
 /** @param {readonly unknown[]} ins @returns {bigint} */
 function xavA64FpDestMask(ins) {
   switch (head(ins)) {
@@ -4293,8 +4292,8 @@ function xavA64CheckExit(st, fnName, idx, what) {
  * taints its written GPRs into `unk-m`, and non-plain TC loads taint their destination into `unk-m`.
  */
 // local
-/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {bigint} wmask @param {boolean} framed @param {bigint} spOff @param {bigint} fpOff @returns {[XaiIntIntMap, XaiIntIntMap, bigint, bigint, bigint, bigint]} */
-function xavA64StepPtrs(ins, st, wmask, framed, spOff, fpOff) {
+/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {bigint} wmask @param {boolean} framed @param {bigint} spOff @param {bigint} fpOff @param {bigint} t2InB @returns {[XaiIntIntMap, XaiIntIntMap, bigint, bigint, bigint, bigint]} */
+function xavA64StepPtrs(ins, st, wmask, framed, spOff, fpOff, t2InB) {
   const op = head(ins);
   const keep = (wmask ^ 2147483647n);
   const tcIn = al_at(st, 14n);
@@ -4341,7 +4340,7 @@ function xavA64StepPtrs(ins, st, wmask, framed, spOff, fpOff) {
       (!(((ctopIn | crecIn) & xavBit(xavI2(ins))) === 0n)))) {
       return [tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0];
     } else if ((!al_truthy(isTc))) {
-      return [tc0, stk0, (unk0 | xavA64LinkTaintMask(ins, st, wmask)), ctop0, ccand0, crec0];
+      return [tc0, stk0, (unk0 | xavA64LinkTaintMask(ins, st, wmask, t2InB)), ctop0, ccand0, crec0];
     } else if ((al_eq(op, sym("ldr-x")) && (al_wrap((toff + xavI3(ins))) === 208n))) {
       return [tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0];
     } else if (al_truthy(xavA64TcPlainLoadP(ins, toff))) {
@@ -4447,7 +4446,7 @@ function xavA64StepPtrs(ins, st, wmask, framed, spOff, fpOff) {
   } else {
     const pm = (xavA64AllPtrMask(st) | xavBit(31n));
     const readsPtr = al_bool((!((xavA64GprValReadMask(ins) & pm) === 0n)));
-    return [tc0, stk0, (unk0 | (al_truthy(readsPtr) ? (wmask & 2147483647n) : xavA64LinkTaintMask(ins, st, wmask))), ctop0, ccand0, crec0];
+    return [tc0, stk0, (unk0 | (al_truthy(readsPtr) ? (wmask & 2147483647n) : xavA64LinkTaintMask(ins, st, wmask, t2InB))), ctop0, ccand0, crec0];
   }
 }
 
@@ -5585,8 +5584,8 @@ function xavA64EnvWrP(st, r) {
 
 /** Step one non-branch AArch64 instruction (including `bl`/`blr`), returning `(values ok next-st err)`. */
 // local
-/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {XaiStrSet} fnEntries @param {XaiStrSet} localLbls @param {boolean} strictP @param {string} fnName @param {bigint} idx @param {boolean} nextBrk @param {boolean} inPat @returns {[boolean, readonly unknown[], string]} */
-function xavA64StepInst(ins, st, fnEntries, localLbls, strictP, fnName, idx, nextBrk, inPat) {
+/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {XaiStrSet} fnEntries @param {XaiStrSet} localLbls @param {boolean} strictP @param {string} fnName @param {bigint} idx @param {boolean} nextBrk @param {boolean} inPat @param {bigint} t2InB @returns {[boolean, readonly unknown[], string]} */
+function xavA64StepInst(ins, st, fnEntries, localLbls, strictP, fnName, idx, nextBrk, inPat, t2InB) {
   const op = head(ins);
   const wmask = xavA64GprWriteMask(ins);
   const eSa = xavA64SaStoreErr(ins, st, fnName, idx);
@@ -5597,7 +5596,7 @@ function xavA64StepInst(ins, st, fnEntries, localLbls, strictP, fnName, idx, nex
     const [eRes, nhpRem] = xavA64CheckReservedWrites(ins, st, wmask, strictP, fnName, idx);
     const ePol = (
       al_equal(eRes, "")
-        ? xavA64InstPolicyErr(ins, st, fnEntries, localLbls, strictP, fnName, idx)
+        ? xavA64InstPolicyErr(ins, st, fnEntries, localLbls, strictP, fnName, idx, t2InB)
         : eRes
     );
     if ((!(al_equal(ePol, "")))) {
@@ -5611,7 +5610,7 @@ function xavA64StepInst(ins, st, fnEntries, localLbls, strictP, fnName, idx, nex
         const [ndirty, nsaves1] = xavA64StepCsFp(ins, st, ndirty0, nsaves0);
         const nsaves = ((al_truthy(al_at(st, 2n)) && (!al_truthy(nfps))) ? new Map() : nsaves1);
         const [nub, num] = xavA64StepUbnds(ins, al_at(st, 6n), al_at(st, 7n), wmask);
-        const [ntc, nstk, nunk, nctop, nccand, ncrec] = xavA64StepPtrs(ins, st, wmask, nfr, nsp, nfpo);
+        const [ntc, nstk, nunk, nctop, nccand, ncrec] = xavA64StepPtrs(ins, st, wmask, nfr, nsp, nfpo, t2InB);
         const nconsts = xavA64StepConsts(ins, al_at(st, 13n), wmask, fnEntries, strictP, fnName);
         const nhpPre = xavA64StepHpPre(ins, al_at(st, 8n), al_at(st, 13n), wmask);
         const keep = (wmask ^ 2147483647n);
@@ -6224,8 +6223,8 @@ function xavA64TermThrowEdges(ins0, st, fnName, idx) {
  * by a call to a noreturn trap / unwind label (xav-a64-trap-lbl-p), whose fallthrough never executes.
  */
 // local
-/** @param {readonly unknown[]} imap @param {bigint} s @param {bigint} i @param {bigint} lim @param {readonly unknown[]} st @param {XaiStrSet} fnEntries @param {XaiStrSet} localLbls @param {XaiStrIntMap} l2b @param {boolean} strictP @param {string} fnName @param {readonly unknown[]} acc @returns {[boolean, readonly unknown[], string, readonly unknown[], boolean]} */
-function xavA64StepBlkBody(imap, s, i, lim, st, fnEntries, localLbls, l2b, strictP, fnName, acc) {
+/** @param {readonly unknown[]} imap @param {bigint} s @param {bigint} i @param {bigint} lim @param {readonly unknown[]} st @param {XaiStrSet} fnEntries @param {XaiStrSet} localLbls @param {XaiStrIntMap} l2b @param {boolean} strictP @param {string} fnName @param {readonly unknown[]} acc @param {bigint} t2InB @returns {[boolean, readonly unknown[], string, readonly unknown[], boolean]} */
+function xavA64StepBlkBody(imap, s, i, lim, st, fnEntries, localLbls, l2b, strictP, fnName, acc, t2InB) {
   if ((i >= lim)) {
     return [true, st, "", acc, null];
   } else {
@@ -6235,7 +6234,7 @@ function xavA64StepBlkBody(imap, s, i, lim, st, fnEntries, localLbls, l2b, stric
       al_equal(al_at(imap, al_wrap((i + 1n))), [sym("brk"), 0n])
     );
     const k = xavA64CatchEnterK(imap, s, lim, i);
-    const [ok, nst, err] = xavA64StepInst(ins, st, fnEntries, localLbls, strictP, fnName, i, nextBrk, al_bool((k >= 0n)));
+    const [ok, nst, err] = xavA64StepInst(ins, st, fnEntries, localLbls, strictP, fnName, i, nextBrk, al_bool((k >= 0n)), t2InB);
     if (((!al_truthy(ok)) || (!(al_equal(xavA64FuelTickErr(imap, s, i, st, fnName), ""))))) {
       return [null, st, ((!al_truthy(ok)) ? err : xavA64FuelTickErr(imap, s, i, st, fnName)), acc, null];
     } else {
@@ -6246,7 +6245,7 @@ function xavA64StepBlkBody(imap, s, i, lim, st, fnEntries, localLbls, l2b, stric
       } else if ((al_eq(head(ins), sym("bl")) && al_truthy(xavA64TrapLblP(xavI1(ins))))) {
         return [true, nst2, "", acc1, true];
       } else {
-        return xavA64StepBlkBody(imap, s, al_wrap((i + 1n)), lim, nst2, fnEntries, localLbls, l2b, strictP, fnName, acc1);
+        return xavA64StepBlkBody(imap, s, al_wrap((i + 1n)), lim, nst2, fnEntries, localLbls, l2b, strictP, fnName, acc1, t2InB);
       }
     }
   }
@@ -6446,8 +6445,8 @@ function xavA64PushEdgesEnv(edges, inMap, wl, fnName, fnEntries, i) {
 
 /** Run worklist fixpoint dataflow verification over all reachable AArch64 basic blocks. */
 // local
-/** @param {readonly unknown[]} wl @param {ReadonlyMap<bigint, readonly unknown[]>} inMap @param {readonly unknown[]} bmap @param {readonly unknown[]} imap @param {XaiStrIntMap} l2b @param {XaiStrSet} llbls @param {ReadonlyMap<string, readonly unknown[]>} jtblM @param {XaiStrSet} fnEntries @param {boolean} strictP @param {string} fnName @param {bigint} steps @param {bigint} maxSteps @returns {[boolean, string]} */
-function xavA64WlLoop(wl, inMap, bmap, imap, l2b, llbls, jtblM, fnEntries, strictP, fnName, steps, maxSteps) {
+/** @param {readonly unknown[]} wl @param {ReadonlyMap<bigint, readonly unknown[]>} inMap @param {readonly unknown[]} bmap @param {readonly unknown[]} imap @param {XaiStrIntMap} l2b @param {XaiStrSet} llbls @param {ReadonlyMap<string, readonly unknown[]>} jtblM @param {XaiStrSet} fnEntries @param {boolean} strictP @param {string} fnName @param {bigint} steps @param {bigint} maxSteps @param {bigint} t2InB @returns {[boolean, string]} */
+function xavA64WlLoop(wl, inMap, bmap, imap, l2b, llbls, jtblM, fnEntries, strictP, fnName, steps, maxSteps, t2InB) {
   if ((wl === null)) {
     return [true, "OK"];
   } else if ((steps > maxSteps)) {
@@ -6463,7 +6462,7 @@ function xavA64WlLoop(wl, inMap, bmap, imap, l2b, llbls, jtblM, fnEntries, stric
     const isCatchTail = al_bool((tailN > 0n));
     const lastOp = head(al_at(imap, al_wrap((e - 1n))));
     const bodyEnd = (al_truthy(isCatchTail) ? al_wrap((e - tailN)) : (al_truthy(xavA64TermOpP(lastOp)) ? al_wrap((e - 1n)) : e));
-    const [okb, st1, eb, xedges, dead] = xavA64StepBlkBody(imap, s, s, bodyEnd, st0, fnEntries, llbls, l2b, strictP, fnName, null);
+    const [okb, st1, eb, xedges, dead] = xavA64StepBlkBody(imap, s, s, bodyEnd, st0, fnEntries, llbls, l2b, strictP, fnName, null, t2InB);
     if ((!al_truthy(okb))) {
       return [null, eb];
     } else if (al_truthy(dead)) {
@@ -6471,7 +6470,7 @@ function xavA64WlLoop(wl, inMap, bmap, imap, l2b, llbls, jtblM, fnEntries, stric
       if ((!al_truthy(okp))) {
         return [null, ep];
       } else {
-        return xavA64WlLoop(nwl, nim, bmap, imap, l2b, llbls, jtblM, fnEntries, strictP, fnName, al_wrap((steps + 1n)), maxSteps);
+        return xavA64WlLoop(nwl, nim, bmap, imap, l2b, llbls, jtblM, fnEntries, strictP, fnName, al_wrap((steps + 1n)), maxSteps, t2InB);
       }
     } else if (al_truthy(isCatchTail)) {
       if ((!((!((al_at(st1, 20n) & 2n) === 0n)) && (!((al_at(st1, 17n) & xavBit(9n)) === 0n))))) {
@@ -6483,7 +6482,7 @@ function xavA64WlLoop(wl, inMap, bmap, imap, l2b, llbls, jtblM, fnEntries, stric
         if ((!al_truthy(okp))) {
           return [null, ep];
         } else {
-          return xavA64WlLoop(nwl, nim, bmap, imap, l2b, llbls, jtblM, fnEntries, strictP, fnName, al_wrap((steps + 1n)), maxSteps);
+          return xavA64WlLoop(nwl, nim, bmap, imap, l2b, llbls, jtblM, fnEntries, strictP, fnName, al_wrap((steps + 1n)), maxSteps, t2InB);
         }
       }
     } else {
@@ -6502,7 +6501,7 @@ function xavA64WlLoop(wl, inMap, bmap, imap, l2b, llbls, jtblM, fnEntries, stric
         if ((!al_truthy(okp))) {
           return [null, ep];
         } else {
-          return xavA64WlLoop(nwl, nim, bmap, imap, l2b, llbls, jtblM, fnEntries, strictP, fnName, al_wrap((steps + 1n)), maxSteps);
+          return xavA64WlLoop(nwl, nim, bmap, imap, l2b, llbls, jtblM, fnEntries, strictP, fnName, al_wrap((steps + 1n)), maxSteps, t2InB);
         }
       }
     }
@@ -6612,10 +6611,9 @@ function xavA64VerifyFnCfg(fent, fnEntries, strictP, cfg, lmod) {
               ? xavA64StSetBit(xavA64StSetBit(xavA64EntrySt(), 11n, xavBit(9n)), 30n, 288230376151711744n)
               : xavA64EntrySt()
           ));
-          const [ok, msg] = xavA64WlLoop([0n], inMap, bmap, imap, l2b, llbls, jtblM, fnEntries, strictP, fnName, 0n, al_wrap((256n + al_wrap((nb * 32n)))));
+          const [ok, msg] = xavA64WlLoop([0n], inMap, bmap, imap, l2b, llbls, jtblM, fnEntries, strictP, fnName, 0n, al_wrap((256n + al_wrap((nb * 32n)))), xavT2FnInBytes(fent, lmod));
           const [ok1, msg1] = (al_truthy(ok) ? xavA64CspCheck(fent, imap, cfg, lmod) : [ok, msg]);
-          const [ok2, msg2] = (al_truthy(ok1) ? xavA64Tier2Check(fent, imap, cfg, lmod) : [ok1, msg1]);
-          return [ok2, msg2, n];
+          return [ok1, msg1, n];
         }
       }
     }
@@ -6709,7 +6707,13 @@ function xavA64VerifyFormRt(form, rtTbls) {
           if ((!al_truthy(okM))) {
             return [null, ("[" + mode + " A64-MIR] " + msgM), al_wrap((nfH + nfL)), mf, mi];
           } else {
-            return [true, "OK", al_wrap((nfH + nfL)), mf, mi];
+            const v2P = al_equal(nth(1n, xavMirDumpRootOf(form, "a64")), 2n);
+            const [okT2, msgT2] = xavA64Tier2VerifyMod(mirFns, lmod, v2P);
+            if ((!al_truthy(okT2))) {
+              return [null, ("[" + mode + " A64-MIR-T2] " + msgT2), al_wrap((nfH + nfL)), mf, mi];
+            } else {
+              return [true, "OK", al_wrap((nfH + nfL)), mf, mi];
+            }
           }
         }
       }

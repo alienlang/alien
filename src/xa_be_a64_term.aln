@@ -189,7 +189,11 @@
                     (xa-be-a64-load-imm-typed-args (cdr fp-sp) loc-map vmap fr data-map))))
          (ng (xa-list-len gpr-items))
          (no-tc-p (and (fx> (vec-len ctx) 14) (at ctx 14)))
-         (epi-info (if (and (null fp-items) (fx<= ng 1) (fx> (vec-len ctx) 12)) (at ctx 12) nil)))
+         (raw-mv-p (xa-air-int-fn-raw-mv-p air-fn))
+         (_rmv-chk (if (and raw-mv-p (or (fx> ng 8) (fx> (fx+ ng (xa-list-len fp-items)) 8)))
+                     (error (cat "A64 raw-mv ret overflow: ng=" (str ng)))
+                     nil))
+         (epi-info (if (and (not raw-mv-p) (null fp-items) (fx<= ng 1) (fx> (vec-len ctx) 12)) (at ctx 12) nil)))
     (cond
       ((fx= ng 0)
        (let ((s0 (xa-be-a64-emit (list 'movz 0 7 0) st-fp)))
@@ -198,7 +202,7 @@
            (let* ((s1 (if (and (not (null epi-info)) (fx= bid (nth 0 epi-info)))
                         (xa-be-a64-emit (list 'lbl (nth 1 epi-info)) s0)
                         s0))
-                  (s2 (if no-tc-p s1 (xa-be-a64-emit (list 'str-x 31 28 224) s1))))
+                  (s2 (if (or no-tc-p raw-mv-p) s1 (xa-be-a64-emit (list 'str-x 31 28 224) s1))))
              (->> s2
                (xa-be-a64-emit-prof-exit fr)
                (xa-be-a64-emit-epilogue fr)
@@ -213,13 +217,13 @@
            (let* ((s1 (if (and (not (null epi-info)) (fx= bid (nth 0 epi-info)))
                         (xa-be-a64-emit (list 'lbl (nth 1 epi-info)) s0)
                         s0))
-                  (s2 (if no-tc-p s1 (xa-be-a64-emit (list 'str-x 31 28 224) s1))))
+                  (s2 (if (or no-tc-p raw-mv-p) s1 (xa-be-a64-emit (list 'str-x 31 28 224) s1))))
              (->> s2
                (xa-be-a64-emit-prof-exit fr)
                (xa-be-a64-emit-epilogue fr)
                (xa-be-a64-emit (list 'ret)))))))
       (t
-       (let* ((st1 (xa-be-a64-store-mv-extra-typed gpr-items 0 loc-map vmap fr data-map st-fp))
+       (let* ((st1 (if raw-mv-p st-fp (xa-be-a64-store-mv-extra-typed gpr-items 0 loc-map vmap fr data-map st-fp)))
               (tret '("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7"))
               (mv-pairs (xa-be-a64-typed-reg-pairs gpr-items tret nil vmap loc-map nil nil))
               (reg-pairs (car mv-pairs))
@@ -230,13 +234,15 @@
                      (xa-be-a64-emit-parcopy-movs movs fr st1)))
               (st3 (xa-be-a64-load-imm-typed-args imm-items loc-map vmap fr data-map st2))
               (frameless-p (xa-be-a64-fr-frameless-p fr))
-              (st4 (->> st3
-                     (xa-be-a64-emit-imm64 16 ng)
-                     (xa-be-a64-emit (list 'str-x 16 28 216))
-                     (xa-be-a64-emit (if frameless-p
-                                       (list 'mov-rr 16 29)
-                                       (list 'ldr-x 16 29 0)))
-                     (xa-be-a64-emit (list 'str-x 16 28 224)))))
+              (st4 (if (or no-tc-p raw-mv-p)
+                     st3
+                     (->> st3
+                       (xa-be-a64-emit-imm64 16 ng)
+                       (xa-be-a64-emit (list 'str-x 16 28 216))
+                       (xa-be-a64-emit (if frameless-p
+                                         (list 'mov-rr 16 29)
+                                         (list 'ldr-x 16 29 0)))
+                       (xa-be-a64-emit (list 'str-x 16 28 224))))))
          (->> st4
            (xa-be-a64-emit-prof-exit fr)
            (xa-be-a64-emit-epilogue fr)
@@ -1359,8 +1365,11 @@
          (let* ((cname (xa-air-v-callee-name args))
                 (flbl (xa-be-a64-fn-lbl cname fn-lbl-map))
                 (tg (xa-be-a64-retguard-code (xa-air-term-attrs term)))
-                (st1 (->> st
-                       (xa-be-a64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map)
+                (lay (xa-air-int-call-layout term (xa-air-ra-target-a64)))
+                (st0 (if (null lay)
+                       (xa-be-a64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map st)
+                       (xa-be-a64-emit-abi-args-setup lay (cdr args) nil valtbl loc-map vmap fr data-map t st)))
+                (st1 (->> st0
                        (xa-be-a64-emit-prof-exit fr)
                        (xa-be-a64-emit-epilogue fr))))
            (if (null tg)

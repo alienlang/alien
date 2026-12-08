@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 145 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3407,14 +3407,72 @@ def xa_be_a64_lower_inst_op_c(ins, ctx, st, opstr, args, dsts, valtbl):
 def xa_be_a64_mir_dump_root():
     return "xa-air-a64-mir-dump"
 
-# Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
-# ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
-def xa_be_a64_mir_dump_ev(afn, ir_list):
+# Collect all rodata pool labels referenced by `adr-lbl`/`adrp`/`add-lo12` in AArch64 MIR `insts`.
+def xa_be_a64_t2_collect_ro_lbls(insts, acc):
+    if (insts is None):
+        return acc
+    else:
+        ins = head(insts)
+        op = (head(ins) if pairp(ins) else None)
+        lbl = (nth(2, ins) if ((al_eq(op, sym("adr-lbl")) or al_eq(op, sym("adrp"))) and
+            (xa_list_len(ins) >= 3) and
+            stringp(nth(2, ins))) else (nth(3, ins) if (al_eq(op, sym("add-lo12")) and (xa_list_len(ins) >= 4) and stringp(nth(3, ins))) else None))
+        return xa_be_a64_t2_collect_ro_lbls(tail(insts), (map_put(acc, lbl, True) if stringp(lbl) else acc))
+
+# Scan reversed `xcmdata` for immutable 8B AArch64 pool entries `(50) (0 lbl) (46 bits)` whose `lbl` is in `want`.
+def xa_be_a64_t2_rodata_scan(xs, want, seen, acc):
+    if (xs is None):
+        return acc
+    else:
+        d0 = head(xs)
+        r1 = tail(xs)
+        if (pairp(d0) and
+            al_eq(head(d0), 46) and
+            numberp(head(tail(d0))) and
+            pairp(r1) and
+            pairp(head(r1)) and
+            al_eq(head(head(r1)), 0) and
+            stringp(head(tail(head(r1)))) and
+            (head(tail(head(r1))) in want) and
+            (not (head(tail(head(r1))) in seen)) and
+            pairp(tail(r1)) and
+            al_equal(head(tail(r1)), [50])):
+            lbl = head(tail(head(r1)))
+            bits = head(tail(d0))
+            row = (" (" + (xa_ir_sexp_esc(lbl) + (" " + (str(bits) + ")"))))
+            return xa_be_a64_t2_rodata_scan(tail(r1), want, map_put(seen, lbl, True), (row + acc))
+        else:
+            return xa_be_a64_t2_rodata_scan(r1, want, seen, acc)
+
+# Format optional ` (rodata (LBL BITS) ...)` evidence section for AArch64 rodata constants referenced in `ir-list`.
+def xa_be_a64_t2_fmt_rodata(ir_list, xcmdata):
+    if (xcmdata is None):
+        return ""
+    else:
+        want = xa_be_a64_t2_collect_ro_lbls(ir_list, {})
+        if al_num_eq(al_len(want), 0):
+            return ""
+        else:
+            rows = xa_be_a64_t2_rodata_scan(xcmdata, want, {}, "")
+            if al_equal(rows, ""):
+                return ""
+            else:
+                return (" (rodata" + (rows + ")"))
+
+# Text appended to one AArch64 dump entry for AIR function `afn`, MIR `ir-list` and `xcmdata`: includes `(rodata ...)`
+# when `ir-list` loads rodata pool constants for Tier-2 out-slot calls.
+def xa_be_a64_mir_dump_ev_data(afn, ir_list, xcmdata):
     t2 = xa_be_a64_tier2_dump_ev(afn, ir_list)
     if al_equal(t2, ""):
         return ""
     else:
-        return (" (ev 1 " + (t2 + ")"))
+        ro = (xa_be_a64_t2_fmt_rodata(ir_list, xcmdata) if (xa_be_a64_tier2_out_bytes(afn) > 0) else "")
+        return (" (ev 1 " + (t2 + (ro + ")")))
+
+# Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
+# ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
+def xa_be_a64_mir_dump_ev(afn, ir_list):
+    return xa_be_a64_mir_dump_ev_data(afn, ir_list, None)
 
 # Header of a Typed Alien-S AArch64 MIR dump in `mode`: today's `-v1` root with no AIR-H and no AIR-L (W13-A prints
 # the `-v2` root with the verified AIR-L module `air-l`).

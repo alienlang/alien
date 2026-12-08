@@ -2612,6 +2612,20 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             xrt_aln_script(repo, "tests/compiler/w13d_fpre_verify_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "w13b-layout-sites", "", [
+            repo,
+            need_cd,
+            "w13bsite",
+            xrt_aln_script(repo, "tests/compiler/w13b_layout_sites_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "w13b-mv-f64-abi", "", [
+            repo,
+            need_cd,
+            "w13bmv",
+            xrt_aln_script(repo, "tests/multi_target/w13b_mv_f64_abi_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "p12-typefacts", "", [
             repo,
             need_cd,

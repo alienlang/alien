@@ -677,19 +677,23 @@ func xaBeX64CloSelfPairs(vids any, locMap any, liveM any, acc any) any {
 
 // Resolve and emit cycle-free entry parameter and r10 closure-self copies plus overflow arg loads.
 func xaBeX64EmitEntryParams(airFn any, raRes any, locMap any, vmap any, fr any, target any, cloSelfVids any, st any) any {
-	params := xaAirFnParams(airFn)
-	liveM := xaBeX64FrLiveM(fr)
-	sp := xaBeX64EntryParamSplit(params, 0, 0, 0, locMap, vmap, liveM, target, nil, nil)
-	cloPairs := xaBeX64CloSelfPairs(cloSelfVids, locMap, liveM, nil)
-	regPairs := xaAppendFast(nth(0, sp), cloPairs)
-	extras := nth(1, sp)
-	hasExtraP := nth(2, sp)
-	movs := func() any { if (regPairs == nil) { return nil }; return xaBeX64ResolveParcopyFr(regPairs, fr) }()
-	if (pairp(movs) && alEq(alHead(movs), alSym("err"))) {
-		panic(alCat("Entry parcopy error: ", nth(1, movs)))
+	if alTruthy(xaAirIntFnV2P(airFn)) {
+		return xaBeX64EmitEntryParamsV2(airFn, raRes, locMap, vmap, fr, target, cloSelfVids, st)
 	} else {
-		st1 := xaBeX64EmitParcopyMovs(movs, fr, st)
-		return xaBeX64LoadExtraParams(hasExtraP, extras, fr, st1)
+		params := xaAirFnParams(airFn)
+		liveM := xaBeX64FrLiveM(fr)
+		sp := xaBeX64EntryParamSplit(params, 0, 0, 0, locMap, vmap, liveM, target, nil, nil)
+		cloPairs := xaBeX64CloSelfPairs(cloSelfVids, locMap, liveM, nil)
+		regPairs := xaAppendFast(nth(0, sp), cloPairs)
+		extras := nth(1, sp)
+		hasExtraP := nth(2, sp)
+		movs := func() any { if (regPairs == nil) { return nil }; return xaBeX64ResolveParcopyFr(regPairs, fr) }()
+		if (pairp(movs) && alEq(alHead(movs), alSym("err"))) {
+			panic(alCat("Entry parcopy error: ", nth(1, movs)))
+		} else {
+			st1 := xaBeX64EmitParcopyMovs(movs, fr, st)
+			return xaBeX64LoadExtraParams(hasExtraP, extras, fr, st1)
+		}
 	}
 }
 
@@ -2545,23 +2549,12 @@ func xaBeX64EmitCspRestoresIn(coldP any, saves any, fr any, st any) any {
 // (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
 func xaBeX64LowerInstOpC(ins any, ipos any, airFn any, ctx any, st any, opstr any, c0 any, c2 any, args any, dsts any, dataMap any, locMap any, vmap any, fr any, valtbl any, hasD0 any, d0 any, d0Ty any, d0Xloc any) any {
 	saves := xaBeX64CspSaves(ctx, ipos)
+	st0 := xaBeX64EmitCspSavesIn(nil, saves, fr, st)
 	return xaBeX64EmitCspRestoresIn(
 		nil,
 		saves,
 		fr,
-		xaBeX64LowerCallOp(
-			ins,
-			ctx,
-			xaBeX64EmitCspSavesIn(nil, saves, fr, st),
-			opstr,
-			args,
-			dsts,
-			dataMap,
-			locMap,
-			vmap,
-			fr,
-			valtbl,
-		),
+		func() any { if ((alEqual(opstr, "call") || alEqual(opstr, "call.u")) && (!(xaAirIntAbiAttr(ins) == nil))) { return xaBeX64LowerAbiCall(ins, ctx, st0, args, dsts, dataMap, locMap, vmap, fr, valtbl) }; return xaBeX64LowerCallOp(ins, ctx, st0, opstr, args, dsts, dataMap, locMap, vmap, fr, valtbl) }(),
 	)
 }
 

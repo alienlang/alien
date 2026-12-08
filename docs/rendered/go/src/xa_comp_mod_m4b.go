@@ -4842,7 +4842,7 @@ func xaDumpAirM4bImageTo(forms any, elfPath any, dumpPath any, o2 any) any {
 		userIrs,
 		initArgs,
 	}
-	smir := xaM4bFmtUserMirIrs(userIrs, jtblM, alCons("(\n", nil))
+	smir := xaM4bFmtUserMirIrs(userIrs, lfuncs, fnLblMap, jtblM, xaCmodXcmdata(modf), alCons("(\n", nil))
 	dump := xaCat5(
 		xaCat5(
 			"(",

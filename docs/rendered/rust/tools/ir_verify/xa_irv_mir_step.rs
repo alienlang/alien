@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 79 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 80 fns, 0 structs | 4 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -313,12 +313,24 @@ pub fn xav_amir_xidx_taint_p(fpm: XaiFpMap, rsp: i64, framed: bool, b: i64, i: i
     }
 }
 
+/// Return incoming Tier-2 stack-argument byte count for `fn-name` from `rt-tbls` slot 15 (0 when absent).
+// local
+fn xav_amir_fn_t2_in_b(rt_tbls: Vec<Val>, fn_name: String) -> i64 {
+    let m = xav_rt_tbl(rt_tbls, 15, None);
+    if ((!m.is_none()) && m.contains_key(fn_name)) {
+        m.get(fn_name)
+    } else {
+        0
+    }
+}
+
 /// True when load `ins` (GPR, XMM or SIB; `mkind`, `base`, `disp`, `width` from xav-amir-mem-info) may read a saved
 /// frame link, a stack address that no frame map follows: the own saved rbp `[entry-8, entry)` while rbp is saved, any
-/// word of the caller's frame above the return address (it holds the caller's saved rbp, and a runtime caller's frame
-/// may hold any stack address), or either through a frame address of unknown offset or a SIB frame base or index.
+/// word of the caller's frame above the return address outside the verified `[8, 8 + t2-in-b)` Tier-2 incoming
+/// stack-argument window (it holds the caller's saved rbp, and a runtime caller's frame may hold any stack address), or
+/// either through a frame address of unknown offset or a SIB frame base or index.
 // local
-fn xav_amir_link_load_p(ins: Vec<Val>, mkind: i64, base: i64, disp: i64, width: i64, rsp: i64, framed: bool, rbp_saved: bool, fpm: XaiFpMap) -> bool {
+fn xav_amir_link_load_p(ins: Vec<Val>, mkind: i64, base: i64, disp: i64, width: i64, rsp: i64, framed: bool, rbp_saved: bool, fpm: XaiFpMap, t2_in_b: i64) -> bool {
     if (mkind == 6) {
         (
             (!(xav_fp_base_ea(base, rsp, framed, fpm)).is_none()) ||
@@ -334,10 +346,11 @@ fn xav_amir_link_load_p(ins: Vec<Val>, mkind: i64, base: i64, disp: i64, width: 
             true
         } else {
             let lo = al_wrap((be + disp));
-            if (al_wrap((lo + width)) > 8) {
+            let hi = al_wrap((lo + width));
+            if ((hi > 8) && ((lo < 8) || (hi > al_wrap((8 + t2_in_b))))) {
                 true
             } else {
-                (if al_truthy(&(rbp_saved)) { ((lo < 0) && (al_wrap((lo + width)) > -8)) } else { None })
+                (if al_truthy(&(rbp_saved)) { ((lo < 0) && (hi > -8)) } else { None })
             }
         }
     }
@@ -347,11 +360,11 @@ fn xav_amir_link_load_p(ins: Vec<Val>, mkind: i64, base: i64, disp: i64, width: 
 /// may read a saved frame link (xav-amir-link-load-p) makes its destination a frame address of unknown offset, so the
 /// loaded word can be neither written through, stored, pushed, passed, returned nor moved into an XMM register.
 // local
-fn xav_amir_link_taint_fpm(f: XaiFpMap, ins: Vec<Val>, op: i64, mkind: i64, base: i64, disp: i64, width: i64, rsp: i64, framed: bool, rbp_saved: bool, fpm: XaiFpMap) -> XaiFpMap {
+fn xav_amir_link_taint_fpm(f: XaiFpMap, ins: Vec<Val>, op: i64, mkind: i64, base: i64, disp: i64, width: i64, rsp: i64, framed: bool, rbp_saved: bool, fpm: XaiFpMap, t2_in_b: i64) -> XaiFpMap {
     if (((mkind == 1) || ((mkind == 6) && (!((op == 196) || (op == 197) || (op == 210))))) &&
         (!(xav_i1(ins) == 4)) &&
         (!(xav_i1(ins) == 5)) &&
-        al_truthy(&(xav_amir_link_load_p(ins, mkind, base, disp, width, rsp, framed, rbp_saved, fpm)))) {
+        al_truthy(&(xav_amir_link_load_p(ins, mkind, base, disp, width, rsp, framed, rbp_saved, fpm, t2_in_b)))) {
         map_put(f, xav_i1(ins), sym("raw"))
     } else {
         f
@@ -541,7 +554,7 @@ pub fn xav_amir_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: 
         (rbp_end > gc_hi)) {
         (None, st, concat(fn_name, "@", idx.to_string(), ": R2 violation: unboxed float/SIMD write overlaps GC-root slots"))
     } else if ((mkind == 2) &&
-        al_truthy(&(xav_amir_link_load_p(ins, mkind, base, disp, width, rsp, framed, rbp_saved, fpm)))) {
+        al_truthy(&(xav_amir_link_load_p(ins, mkind, base, disp, width, rsp, framed, rbp_saved, fpm, xav_amir_fn_t2_in_b(rt_tbls, fn_name))))) {
         (None, st, concat(fn_name, "@", idx.to_string(), ": saved frame link escapes into an XMM register"))
     } else {
         xav_amir_step_regs(ins, prev_ins, prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, is_jtbl_last, l2b, rt_tbls, code_lbls, rmask, wmask, (mkind | (al_wrap((base << 4)) | (al_wrap((width << 10)) | (if al_truthy(&(is_uncounted_cs_save)) { 65536 } else { 0 })))), disp, be, sw)
@@ -1093,7 +1106,7 @@ fn xav_amir_step_cs(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, p
         } else {
             aux0
         };
-        let fpm1 = xav_amir_link_taint_fpm(xav_amir_step_fpm_inline(ins, prev_ins, op, rsp, framed, fpm, l2b, rmask, wmask, code_lbls, nhr_cs3), ins, op, mkind, base, disp, width, rsp, framed, rbp_saved, fpm);
+        let fpm1 = xav_amir_link_taint_fpm(xav_amir_step_fpm_inline(ins, prev_ins, op, rsp, framed, fpm, l2b, rmask, wmask, code_lbls, nhr_cs3), ins, op, mkind, base, disp, width, rsp, framed, rbp_saved, fpm, xav_amir_fn_t2_in_b(rt_tbls, fn_name));
         let nhr_seed = if (nhr_cs0 == nhr_cs3) {
             0
         } else {
@@ -3621,6 +3634,11 @@ pub fn xav_verify_air_form_rt(form: Val, rt_tbls: Vec<Val>) -> Val {
 } else {
     xav_amir_compute_interproc(mir_fns, llmaps, vec![fn_entries, code_lbls, strict_p, allow_fpx])
 };
+                    let fn_mvmin1 = if ((!mir_fns.is_none()) && dup_err.is_none() && b_err.is_none()) {
+                        xav_t2_seed_raw_mv_mvmin(nth(4, form), lmod, fn_mvmin, icache)
+                    } else {
+                        fn_mvmin
+                    };
                     let mir_nhr = if ((!mir_fns.is_none()) && dup_err.is_none() && b_err.is_none()) {
                         xav_amir_compute_nhr_set(mir_fns, nth(0, rt_tbls), icache)
                     } else {
@@ -3645,18 +3663,25 @@ pub fn xav_verify_air_form_rt(form: Val, rt_tbls: Vec<Val>) -> Val {
     mir_nhr,
     strict_p,
     fn_amasks,
-    fn_mvmin,
+    fn_mvmin1,
     icache,
     env_callers,
     env_roots,
     env_ext,
     mir_ipra,
-    dump_no_tc
+    dump_no_tc,
+    xav_t2_in_bytes_map(nth(4, form), lmod, HashMap::new())
 ], code_lbls, 0, 0) }) }) });
                     if ok_m.is_none() {
                         (None, concat("[", mode.to_string(), " MIR] ", msg_m), al_wrap((nf_h + nf_l)), m_fns, m_insts)
                     } else {
-                        (true, "OK", al_wrap((nf_h + nf_l)), m_fns, m_insts)
+                        let v2_p = (nth(1, xav_mir_dump_root_of(form, "x64")) == 2);
+                        let (ok_t2, msg_t2) = xav_x64_tier2_verify_mod(nth(4, form), lmod, v2_p);
+                        if ok_t2.is_none() {
+                            (None, concat("[", mode.to_string(), " MIR-T2] ", msg_t2), al_wrap((nf_h + nf_l)), m_fns, m_insts)
+                        } else {
+                            (true, "OK", al_wrap((nf_h + nf_l)), m_fns, m_insts)
+                        }
                     }
                 }
             }

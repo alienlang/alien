@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 131 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 133 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2000,10 +2000,11 @@ function xaM4bFnJtbls(insts: unknown, jtblM: unknown, seen: unknown, acc: unknow
   }
 }
 
-/** Format exact streamed user IR lists `user-irs` as `USER-MIR` entries `(flbl meta-ngc 0 nil ninsts jtbls)`. */
-export function xaM4bFmtUserMirIrs(irs: unknown, jtblM: unknown, acc: unknown): unknown {
+/** Build `fn-lbl -> normalized-insts` map across streamed `user-irs` for 1-to-1 `lfuncs`-ordered `--image` dumps. */
+// local
+function xaM4bIrsByLbl(irs: unknown, acc: unknown): unknown {
   if ((irs === null)) {
-    return xaJoinRev(cons(")\n", acc));
+    return acc;
   } else {
     const ninsts = xaNormInsts(head(irs));
     const flbl = (
@@ -2014,23 +2015,44 @@ export function xaM4bFmtUserMirIrs(irs: unknown, jtblM: unknown, acc: unknown): 
         ? nth(1n, head(ninsts))
         : ""
     );
-    const ngc = xaM4bIrMaxGcSlots(ninsts, 0n);
-    const jts = xaM4bFnJtbls(ninsts, jtblM, new Map(), null);
-    return xaM4bFmtUserMirIrs(tail(irs), jtblM, (
-      al_equal(flbl, "")
+    return xaM4bIrsByLbl(tail(irs), (al_equal(flbl, "") ? acc : mapPut(acc, flbl, ninsts)));
+  }
+}
+
+/** Tail loop formatting `lfuncs` in AIR-L order using `ir-m` (`fn-lbl -> ninsts`) and `jtbl-m` with `(ev 1 ...)` evidence. */
+// local
+function xaM4bFmtLfuncsMir(lfuncs: unknown, fnLblMap: unknown, irM: unknown, jtblM: unknown, mdata: unknown, acc: unknown): unknown {
+  if ((lfuncs === null)) {
+    return xaJoinRev(cons(")\n", acc));
+  } else {
+    const afn = head(lfuncs);
+    const flbl = xaBeX64FnLbl(xaAirFnName(afn), fnLblMap);
+    const ninsts = (irM.has(flbl) ? (irM.get(flbl) ?? null) : null);
+    return xaM4bFmtLfuncsMir(tail(lfuncs), fnLblMap, irM, jtblM, mdata, (
+      (ninsts === null)
         ? acc
-        : cons(
-          xaCat5(
-            "(",
-            xaIrSexpEsc(flbl),
-            xaCat3(" ", al_str(ngc), " 0 nil\n"),
-            xaIrSexpList(ninsts),
-            xaCat3(" ", xaDumpAirMirJtblsSexp(jts), ")\n")
-          ),
-          acc
-        )
+        : (() => {
+          const ngc = xaM4bIrMaxGcSlots(ninsts, 0n);
+          const jts = xaM4bFnJtbls(ninsts, jtblM, new Map(), null);
+          const evS = xaBeX64Tier2DumpEvData(afn, ninsts, mdata);
+          return cons(
+            xaCat5(
+              "(",
+              xaIrSexpEsc(flbl),
+              xaCat3(" ", al_str(ngc), " 0 nil\n"),
+              xaIrSexpList(ninsts),
+              xaCat4(" ", xaDumpAirMirJtblsSexp(jts), evS, ")\n")
+            ),
+            acc
+          );
+        })()
     ));
   }
+}
+
+/** Format exact streamed user IR lists `user-irs` in `lfuncs` order as `USER-MIR` entries `(flbl meta-ngc 0 nil ninsts jtbls ev)`. */
+export function xaM4bFmtUserMirIrs(irs: unknown, lfuncs: unknown, fnLblMap: unknown, jtblM: unknown, mdata: unknown, acc: unknown): unknown {
+  return xaM4bFmtLfuncsMir(lfuncs, fnLblMap, xaM4bIrsByLbl(irs, new Map()), jtblM, mdata, acc);
 }
 
 /** Record one code edge `(kd . tnm)` from `snm` into `em` if `lbl` resolves to a tiled code item in `items-v`. */

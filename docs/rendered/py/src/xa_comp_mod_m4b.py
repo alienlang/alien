@@ -4014,7 +4014,14 @@ def xa_dump_air_m4b_image_to(forms, elf_path, dump_path, o2):
         user_irs,
         init_args
     ]
-    smir = xa_m4b_fmt_user_mir_irs(user_irs, jtbl_m, cons("(\n", None))
+    smir = xa_m4b_fmt_user_mir_irs(
+        user_irs,
+        lfuncs,
+        fn_lbl_map,
+        jtbl_m,
+        xa_cmod_xcmdata(modf),
+        cons("(\n", None)
+    )
     dump = xa_cat5(
         xa_cat5(
             "(",
