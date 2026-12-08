@@ -269,10 +269,12 @@ def _u32_magic(d: int) -> Tuple[int, bool, int]:
 
 def _emit_u32_divmod(num: str, d: int, q: str, r: str, tmp: str) -> str:
     if d == 1:
-        return f"  mov.u32 {q}, {num};\n  mov.u32 {r}, 0;\n"
+        s = f"  mov.u32 {q}, {num};\n" if q != num else ""
+        return s + f"  mov.u32 {r}, 0;\n"
     if (d & (d - 1)) == 0:
         sh = d.bit_length() - 1
-        return f"  shr.u32 {q}, {num}, {sh};\n  and.b32 {r}, {num}, {d - 1};\n"
+        return f"  and.b32 {r}, {num}, {d - 1};\n  shr.u32 {q}, {num}, {sh};\n"
+    assert q != num and tmp != num and q != tmp, f"divmod reg aliasing: num={num} q={q} tmp={tmp}"
     m, add_flag, sh = _u32_magic(d)
     lines = [f"  mul.hi.u32 {q}, {num}, {m};"]
     if add_flag:
@@ -291,18 +293,30 @@ def _emit_u32_divmod(num: str, d: int, q: str, r: str, tmp: str) -> str:
 
 def _emit_u32_div_only(num: str, d: int, q: str, tmp: str) -> str:
     if d == 1:
-        return f"  mov.u32 {q}, {num};\n"
+        return f"  mov.u32 {q}, {num};\n" if q != num else ""
     if (d & (d - 1)) == 0:
         return f"  shr.u32 {q}, {num}, {d.bit_length() - 1};\n"
+    assert tmp != num and q != tmp, f"div_only reg aliasing: num={num} q={q} tmp={tmp}"
     m, add_flag, sh = _u32_magic(d)
-    lines = [f"  mul.hi.u32 {q}, {num}, {m};"]
     if add_flag:
-        lines.append(f"  sub.u32 {tmp}, {num}, {q};")
-        lines.append(f"  shr.u32 {tmp}, {tmp}, 1;")
-        lines.append(f"  add.u32 {q}, {q}, {tmp};")
+        if q == num:
+            lines = [
+                f"  mul.hi.u32 {tmp}, {num}, {m};",
+                f"  sub.u32 {q}, {num}, {tmp};",
+                f"  shr.u32 {q}, {q}, 1;",
+                f"  add.u32 {q}, {tmp}, {q};",
+            ]
+        else:
+            lines = [
+                f"  mul.hi.u32 {q}, {num}, {m};",
+                f"  sub.u32 {tmp}, {num}, {q};",
+                f"  shr.u32 {tmp}, {tmp}, 1;",
+                f"  add.u32 {q}, {q}, {tmp};",
+            ]
         if sh > 1:
             lines.append(f"  shr.u32 {q}, {q}, {sh - 1};")
     else:
+        lines = [f"  mul.hi.u32 {q}, {num}, {m};"]
         if sh > 0:
             lines.append(f"  shr.u32 {q}, {q}, {sh};")
     return "\n".join(lines) + "\n"
@@ -2420,6 +2434,13 @@ L_DONE:
             return "  ld.global.u16 %bh0, [%rd_t];\n  st.global.u16 [%rd_u], %bh0;\n"
         return "  ld.global.u8 %r_v, [%rd_t];\n  st.global.u8 [%rd_u], %r_v;\n"
 
+    def _add_scaled(dst: str, idx: str, st: int, tmp: str) -> List[str]:
+        if st > 0:
+            return [f"  mad.lo.u64 {dst}, {idx}, {st}, {dst};"]
+        if st < 0:
+            return [f"  mul.lo.u64 {tmp}, {idx}, {-st};", f"  sub.u64 {dst}, {dst}, {tmp};"]
+        return []
+
     def _build_idx_code(sh_t: Tuple[int, ...], st_t: Tuple[int, ...], off_v: int, use_u32: bool) -> str:
         nd = len(sh_t)
         if nd == 1 and st_t[0] == 1:
@@ -2435,16 +2456,17 @@ L_DONE:
                 if d == 0:
                     if st != 0:
                         lines.append("  cvt.u64.u32 %rd_c, %r_rem;")
-                        lines.append(f"  mad.lo.u64 %rd_src, %rd_c, {st}, %rd_src;")
+                        lines.extend(_add_scaled("%rd_src", "%rd_c", st, "%rd_t"))
                 elif dim == 1:
                     continue
                 elif st == 0:
-                    lines.append(_emit_u32_div_only("%r_rem", dim, "%r_rem", "%r_tmp").rstrip("\n"))
+                    lines.append(_emit_u32_div_only("%r_rem", dim, "%r_q", "%r_tmp").rstrip("\n"))
+                    lines.append("  mov.u32 %r_rem, %r_q;")
                 else:
                     lines.append(_emit_u32_divmod("%r_rem", dim, "%r_q", "%r_c", "%r_tmp").rstrip("\n"))
                     lines.append("  mov.u32 %r_rem, %r_q;")
                     lines.append("  cvt.u64.u32 %rd_c, %r_c;")
-                    lines.append(f"  mad.lo.u64 %rd_src, %rd_c, {st}, %rd_src;")
+                    lines.extend(_add_scaled("%rd_src", "%rd_c", st, "%rd_t"))
         else:
             lines.append("  mov.u64 %rd_rem, %rd_idx;")
             for d in range(nd - 1, -1, -1):
@@ -2452,18 +2474,18 @@ L_DONE:
                 st = st_t[d]
                 if d == 0:
                     if st != 0:
-                        lines.append(f"  mad.lo.u64 %rd_src, %rd_rem, {st}, %rd_src;")
+                        lines.extend(_add_scaled("%rd_src", "%rd_rem", st, "%rd_t"))
                 elif dim == 1:
                     continue
                 elif (dim & (dim - 1)) == 0:
                     if st != 0:
                         lines.append(f"  and.b64 %rd_c, %rd_rem, {dim - 1};")
-                        lines.append(f"  mad.lo.u64 %rd_src, %rd_c, {st}, %rd_src;")
+                        lines.extend(_add_scaled("%rd_src", "%rd_c", st, "%rd_t"))
                     lines.append(f"  shr.u64 %rd_rem, %rd_rem, {dim.bit_length() - 1};")
                 else:
                     if st != 0:
                         lines.append(f"  rem.u64 %rd_c, %rd_rem, {dim};")
-                        lines.append(f"  mad.lo.u64 %rd_src, %rd_c, {st}, %rd_src;")
+                        lines.extend(_add_scaled("%rd_src", "%rd_c", st, "%rd_t"))
                     lines.append(f"  div.u64 %rd_rem, %rd_rem, {dim};")
         return "\n".join(lines) + "\n"
 
