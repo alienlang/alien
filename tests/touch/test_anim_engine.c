@@ -653,6 +653,76 @@ static void test_review_regressions(void) {
     double mid = am_anim_interp(0.0, xs, ys, 2U, AM_INTERP_CLAMP, AM_EASE_LINEAR);
     double mid2 = am_anim_interp(0.5, xs, ys, 2U, AM_INTERP_CLAMP, AM_EASE_LINEAR);
     if (mid != -1.0e308 || mid2 != 0.0) { fprintf(stderr, "reg3 interp\n"); exit(1); }
+
+    /* 4. Large-mass spring (m=1e308, c=1e308, k=1e308) must not overflow 2*m to +Inf (gamma=0.5, not 0). */
+    AmSpringConfig huge_m = {1.0e308, 1.0e308, 1.0e308, 0.01, 0.01};
+    AmAnimHandle h4 = am_anim_spring_start(&eng, 40U, AM_ANIM_PROP_TRANSLATE_X_Q4, AM_ANIM_FMT_Q4, 0.0, 0.0, 100.0, huge_m);
+    if (!am_anim_handle_valid(h4)) { fprintf(stderr, "reg4 huge_m start\n"); exit(1); }
+    for (int i = 0; i < 600 && am_anim_is_active(&eng, h4); ++i) {
+        (void)am_anim_tick(&eng, 100000U, NULL, 0U);
+    }
+    if (am_anim_is_active(&eng, h4)) { fprintf(stderr, "reg4 huge_m damped spring failed to settle\n"); exit(1); }
+
+    /* 5. Extreme over-damped spring (zeta = 5e199 where zeta*zeta overflows) stays finite and decays at r1=-k/c. */
+    AmSpringConfig z_inf = {1.0, 1.0e100, 1.0e-200, 0.01, 0.01};
+    AmAnimHandle h5 = am_anim_spring_start(&eng, 50U, AM_ANIM_PROP_TRANSLATE_X_Q4, AM_ANIM_FMT_Q4, 0.0, 0.0, 10.0, z_inf);
+    if (!am_anim_handle_valid(h5)) { fprintf(stderr, "reg5 z_inf start\n"); exit(1); }
+    (void)am_anim_tick(&eng, 100000U, NULL, 0U);
+    double p5 = 0.0, v5 = 0.0;
+    if (!am_anim_get_state(&eng, h5, &p5, &v5) || !(p5 >= 0.0 && p5 < 1.0)) {
+        fprintf(stderr, "reg5 z_inf wrong decay p=%g v=%g\n", p5, v5);
+        exit(1);
+    }
+    am_anim_cancel(&eng, h5);
+
+    /* 6. Decay with ultra-small k*dt_s (decel near 1.0) moves accurately without catastrophic cancellation. */
+    AmDecayConfig tiny_k = am_anim_decay_default(1.0 - 1.0e-15);
+    tiny_k.vel_eps = 0.1;
+    AmAnimHandle h6 = am_anim_decay_start(&eng, 60U, AM_ANIM_PROP_SCROLL_Y_Q4, AM_ANIM_FMT_Q4, 0.0, 1000.0, tiny_k);
+    if (!am_anim_handle_valid(h6)) { fprintf(stderr, "reg6 tiny_k start\n"); exit(1); }
+    (void)am_anim_tick(&eng, 10000U, NULL, 0U); /* dt = 0.01s -> dx ~= 10.0 */
+    double p6 = 0.0, v6 = 0.0;
+    if (!am_anim_get_state(&eng, h6, &p6, &v6) || fabs(p6 - 10.0) > 1.0e-6) {
+        fprintf(stderr, "reg6 tiny_k cancelled dx=%g\n", p6);
+        exit(1);
+    }
+    am_anim_cancel(&eng, h6);
+
+    /* 7. Rubber-band with huge dim & coeff does not overflow abs_off*coeff to +Inf. */
+    double rb = am_anim_rubber_band(10.0, 1.0e308, 1.0e308);
+    double rb_exp = (10.0 / 11.0) * 1.0e308;
+    if (!(fabs(rb - rb_exp) / rb_exp < 1.0e-12)) { fprintf(stderr, "reg7 rubber_band overflow %g\n", rb); exit(1); }
+
+    /* 8. pick_detent & snap_detent skip leading NaN even when remaining detent is DBL_MAX or +/-1.5e308 away. */
+    double nan_v = 0.0 / 0.0;
+    const double d_max[2] = {nan_v, 1.7976931348623157e+308};
+    const double d_far[2] = {nan_v, -1.5e308};
+    if (am_anim_pick_detent(0.0, 0.0, AM_ANIM_DECEL_NORMAL, d_max, 2U) != 1U) { fprintf(stderr, "reg8 d_max\n"); exit(1); }
+    if (am_anim_pick_detent(1.5e308, 0.0, AM_ANIM_DECEL_NORMAL, d_far, 2U) != 1U) { fprintf(stderr, "reg8 d_far\n"); exit(1); }
+
+    /* 9. hero_eval rejects NaN/Inf in from/to; hero_start rejects stiffness underflowing float to 0.0f. */
+    AmHeroRect bad_from = { (float)nan_v, 0.0f, 10.0f, 10.0f, 0.0f, 1.0f };
+    AmHeroRect ok_to = { 10.0f, 10.0f, 20.0f, 20.0f, 4.0f, 1.0f };
+    AmHeroRect he = am_anim_hero_eval(&bad_from, &ok_to, 0.5);
+    if (!isfinite(he.x) || he.x != 0.0f || he.w != 0.0f) { fprintf(stderr, "reg9 hero_eval nan\n"); exit(1); }
+    AmSpringConfig tiny_stiff = { 1.0e-50, 1.0, 1.0, 1.0e-50, 1.0e-50 };
+    if (am_anim_handle_valid(am_anim_hero_start(&eng, 90U, ok_to, ok_to, 0.0, 0.0, 1.0, tiny_stiff))) {
+        fprintf(stderr, "reg9 tiny_stiff accepted\n");
+        exit(1);
+    }
+
+    /* 10. interp with +/-1e308 input_range computes exact interior & extended values; count==1 rejects NaN input. */
+    const double x_wide[2] = {-1.0e308, 1.0e308};
+    const double y_wide[2] = {0.0, 100.0};
+    double w_mid = am_anim_interp(0.0, x_wide, y_wide, 2U, AM_INTERP_CLAMP, AM_EASE_LINEAR);
+    double w_ext = am_anim_interp(-1.5e308, x_wide, y_wide, 2U, AM_INTERP_EXTEND, AM_EASE_LINEAR);
+    const double x_nan1[1] = {nan_v};
+    const double y_ok1[1] = {42.0};
+    if (fabs(w_mid - 50.0) > 1.0e-9 || fabs(w_ext - (-25.0)) > 1.0e-9 ||
+        am_anim_interp(0.0, x_nan1, y_ok1, 1U, AM_INTERP_CLAMP, AM_EASE_LINEAR) != 0.0) {
+        fprintf(stderr, "reg10 wide interp mid=%g ext=%g\n", w_mid, w_ext);
+        exit(1);
+    }
 }
 
 int main(void) {

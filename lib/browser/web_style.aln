@@ -1113,7 +1113,7 @@
            ((or (fx= fk 11) (fx= fk 12))
             (let ((req (ruleentry-anc-mask e)))
               (if (or (not (fx= (fxand anc req) req)) (and (fx= fk 12) (not (equal tg (ruleentry-fast-tag e)))))
-                (match-bucket (cdr xs) tg anc acls atag hdoc nid quirks work max-work acc)
+                (match-bucket (cdr xs) tg anc acls atag hdoc nid quirks (fx+ work 1) max-work acc)
                 (let ((d1 (get-or acls (ruleentry-fast-sub e) 0))
                       (d2 (get-or acls (ruleentry-fast-anc2 e) 0)))
                   (cond
@@ -1131,7 +1131,7 @@
                   (rc (ruleentry-fast-anc2 e)))
               (if (or (not (fx= (fxand anc req) req))
                       (and (not quirks) (fx> (len rc) 0) (fx= (get-or acls rc 0) 0)))
-                (match-bucket (cdr xs) tg anc acls atag hdoc nid quirks work max-work acc)
+                (match-bucket (cdr xs) tg anc acls atag hdoc nid quirks (fx+ work 1) max-work acc)
                 (let* ((csel (css/compiledrule-sel cr))
                        (hit (if (null csel) nil (cs/css-matches-compiled? hdoc nid csel))))
                   (match-bucket (cdr xs) tg anc acls atag hdoc nid quirks (fx+ work 1) max-work
