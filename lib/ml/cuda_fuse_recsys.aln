@@ -93,16 +93,18 @@
   (def layernorm-launch-spec ((n gr/MlNode) (nodes vec)) -> any
     (if (eq (gr/mlnode-dtype n) 'f32) (layernorm-launch-spec-dt n nodes) nil))
 
-  ;; CR8-W3: the same launch spec for an f32, bf16 or f16 LayerNorm (16-bit rows need an even width), or nil. The
-  ;; kernel comes from layernorm-ast-dt with the node's dtype.
+  ;; Launch spec for an f32, bf16 or f16 LayerNorm served by layernorm-ast-dt (f32 any positive width, 16-bit
+  ;; cols % 4 = 0 matching ln-warp-fwd-ast-dt), or nil.
   (def layernorm-launch-spec-dt ((n gr/MlNode) (nodes vec)) -> any
     (if (eq (gr/mlnode-op n) 'layer-norm)
       (let* ((w (at nodes (cadr (gr/mlnode-input-idxs n))))
              (cols (sh/shape-numel (gr/mlnode-shape w)))
              (numel (sh/shape-numel (gr/mlnode-shape n)))
-             (rows (if (fx> cols 0) (fx/ numel cols) 0)))
-        (if (and (fx> rows 0) (fx<= rows 2147483647) (fx<= cols 2147483647) (lw/ln-warp-dt-ok-p (gr/mlnode-dtype n) cols))
-          (let* ((dt (gr/mlnode-dtype n)) (rpb (lw/ln-warp-fwd-rows-per-block-dt dt rows cols)))
+             (rows (if (fx> cols 0) (fx/ numel cols) 0))
+             (dt (gr/mlnode-dtype n)))
+        (if (and (fx> rows 0) (fx<= rows 2147483647) (fx<= cols 2147483647)
+                 (or (eq dt 'f32) (lw/ln-warp-fwd-u64-p dt cols)))
+          (let ((rpb (lw/ln-warp-fwd-rows-per-block-dt dt rows cols)))
             (list (fx/ (fx+ rows (fx- rpb 1)) rpb) cols (car (gr/mlnode-attrs n)) rows rpb
                   (lw/ln-warp-fwd-lanes-dt dt cols)))
           nil))
