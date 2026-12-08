@@ -201,14 +201,16 @@
       c1)))
 
 ;; Abstract value loaded with width w bytes from taint s and range flag fx (signed-p: sign-extending load); raw-p
-;; means the bytes come from raw data or header words, never from a stored pointer. Any other load of a word or more
-;; may carry a pointer back (a 16- or 32-byte load in a vector lane too), so it is unattributed.
+;; means the bytes come from raw data or header words, never from a stored pointer. Any other load may carry a
+;; pointer's bytes back (a 16- or 32-byte load in a vector lane, or a sub-word load whose halves reassemble a pointer
+;; to public data that xor with another pointer would re-attribute), so it is unattributed.
 (def xcb-loaded-av (s fx (w i64) (signed-p bool) (raw-p bool))
-  (cond
-    ((fx= w 8) (xct-mk s 0 0 nil fx (if raw-p nil (xct-unk-rs)) nil))
-    ((fx> w 8) (xct-mk s 0 0 nil nil (if raw-p nil (xct-unk-rs)) nil))
-    (signed-p (xct-mk s 0 0 nil t nil nil))
-    (t (xct-zext (xct-mk s 0 0 nil nil nil nil) (fx* w 8)))))
+  (let ((rs (if raw-p nil (xct-unk-rs))))
+    (cond
+      ((fx= w 8) (xct-mk s 0 0 nil fx rs nil))
+      ((fx> w 8) (xct-mk s 0 0 nil nil rs nil))
+      (signed-p (xct-mk s 0 0 nil t rs nil))
+      (t (xct-zext (xct-mk s 0 0 nil nil rs nil) (fx* w 8))))))
 
 ;; Narrow a stack or thread-context slot value to a w-byte load (signed-p: sign-extending). The low bytes of a
 ;; pointer keep its region set (xct-mem-rs), so a pointer reassembled from partial loads still reaches its regions.
@@ -301,7 +303,7 @@
               (tco (if (and tc-p (fx< ix 0)) (xca-tc-off base disp) nil))
               (fix-ok (and (not (null tco)) (fx= w 8)
                            (or (xct-tc-fix-slot-p tco v) (and (xct-tc-val-slot-p tco) (not (xct-s v))))))
-              (c1b (if (and tc-p (or (xct-s v) (xct-store-taint c1 v)) (not fix-ok))
+              (c1b (if (and tc-p (xct-reach-taint c1 v) (not fix-ok))
                      (xct-viol c1 (cat (xcb-where c idx) ": secret store into the thread control block"))
                      c1))
               (ids (xct-base-ids base))
@@ -316,12 +318,13 @@
          (if unk (xcb-unk-store c3 st1 v) (values c3 st1)))))))
 
 ;; A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
-;; any stack slot: join its taint into every tracked slot of this frame, and when it is secret set the sticky
-;; "unkst" flag so callers also taint their own frames after every call (the pointer may reach a caller frame).
+;; any stack slot or thread-context word: join its taint into every tracked slot of this frame, forget the
+;; path-tracked thread-context words (xcb-drop-tc), and when it is secret set the sticky "unkst" flag so callers
+;; also taint their own frames after every call (the pointer may reach a caller frame).
 (def xcb-unk-store ((c xai-cfg-map) st v)
   (let* ((s (xct-store-taint c v))
          (d (xct-mk s 0 0 nil nil (if (or (not (null (xct-rs v))) (not (null (xct-so v)))) (xct-unk-rs) nil) nil))
-         (st2 (xcb-taint-slots st d))
+         (st2 (xcb-drop-tc (xcb-taint-slots st d)))
          (c2 (if (and s (not (get c "unkst"))) (put (put c "unkst" t) "sver" (fx+ (get-or c "sver" 0) 1)) c)))
     (values c2 st2)))
 
@@ -738,27 +741,21 @@
 
 ;; Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
 ;; the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
-;; (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
-;; read from it is widened to carry no known constant bits that could prune a reachable branch.
+;; (including stores later in execution order, on sibling paths, before a runtime helper call or in another frame),
+;; so every word read from it, tracked or not, is widened (xct-tc-widen).
 (def xcb-tc-path-load ((c xai-cfg-map) st (off i64) (where str))
   (let* ((k (xcb-tc-key off))
          (v (if (null k) nil (get (at st 0) k))))
-    (cond
-      ((and (not (null v)) (not (xct-top-like-p v))) (values c v))
-      ((null k) (xct-tc-load c off where))
-      (t (bind (c1 gv) (xct-tc-load c off where) (values c1 (xct-tc-widen gv (xct-tc-val-slot-p off))))))))
+    (if (and (not (null v)) (not (xct-top-like-p v)))
+      (values c v)
+      (bind (c1 gv) (xct-tc-load c off where) (values c1 (xct-tc-widen gv))))))
 
-;; Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
-;; value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
-;; Every other known bit, non-negativity and object position is dropped.
-(def xct-tc-widen (v (slot-p bool))
-  (let ((rs (cond
-              ((not (null (xct-so v))) (xct-unk-rs))
-              (slot-p (xct-rs v))
-              (t nil))))
-    (if (and slot-p (xct-fixnum-p v))
-      (xct-mk (xct-s v) 7 0 nil (xct-fx v) rs nil)
-      (xct-mk (xct-s v) 0 0 nil (if slot-p (xct-fx v) nil) rs nil))))
+;; Flow-insensitive fallback value of a thread-context word: only v's taint and its region set as its bytes carry it
+;; (xct-mem-rs: a frame address stored in another frame is never rebased, so it becomes unattributed). The word may
+;; still hold whatever it held before any store the map joins, so every known bit (a value slot's fixnum tag too), the
+;; range flag, non-negativity and object position is dropped, and no reload of it can prune a reachable branch.
+(def xct-tc-widen (v)
+  (xct-mk (xct-s v) 0 0 nil nil (xct-mem-rs v) nil))
 
 ;; Seed the entry function's extra-argument words into the entry state's path-tracked pseudo registers as well, so
 ;; its prologue reloads them exactly (the "gs" fallback is widened).
@@ -791,7 +788,7 @@
        (let* ((off (nth 1 ins))
               (v (xcb-reg st (nth 2 ins)))
               (fix-ok (or (xct-tc-fix-slot-p off v) (and (xct-tc-val-slot-p off) (not (xct-s v)))))
-              (c1 (if (and (or (xct-s v) (xct-store-taint c v)) (not fix-ok))
+              (c1 (if (and (xct-reach-taint c v) (not fix-ok))
                     (xct-viol c (cat (xcb-where c idx) ": secret store into the thread control block"))
                     c)))
          (values (xcb-tc-gs-store c1 off 8 v) (if (fx= (fxand off 7) 0) (xcb-tc-path-store st off v) (xcb-drop-tc st)) 0 nil)))
