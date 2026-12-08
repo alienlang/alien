@@ -234451,9 +234451,15 @@ NG U2 ^ !NG0 xA8w
   (let ((a (car args)))
     (if (and (pairp a) (symbolp (car a)) (equal (str (car a)) "quote")) (nth 1 a) a)))
 
-;; Nominal (or base) code a cast evaluates to, normalized through stypes `st`.
-(def xa-nt-cast-code (args st)
-  (xa-norm-type-in (xa-nt-cast-type args) st t nil t))
+;; Nominal (or base) code a cast evaluates to, normalized through stypes `st` in the scope of the enclosing generated
+;; helper `fn`: its own header parameters erase to `any` even where a declared nullary type shares one's name.
+(def xa-nt-cast-code (args st fn)
+  (let ((tps (xa-nt-fn-plain-tps fn st)))
+    (xa-norm-type-in (xa-nt-cast-type args) st t (if (null tps) nil (xa-str-list-to-avl tps nil)) t)))
+
+;; Plain (non-effect) explicit header parameters of function `fn` (` ?gfntp:<fn>`), or nil.
+(def xa-nt-fn-plain-tps (fn st)
+  (if (or (null st) (null (stringp fn))) nil (xa-nt-plain-tps (xa-sb-get-val (cat " ?gfntp:" fn) st) nil)))
 
 ;; Canonical disjointness class of a mono code: `"*"` overlaps every class.
 (def xa-nt-code-cls-of (c)
@@ -234788,9 +234794,12 @@ NG U2 ^ !NG0 xA8w
   (let ((i (string-find s "struct:" 0)))
     (if (< i 0) (cat acc s) (xa-nt-strip-struct-pfx (sub s (+ i 7) (len s)) (cat acc (sub s 0 i))))))
 
-;; Generic term of a cast's quoted raw type.
+;; Generic term of a cast's quoted raw type, in the scope of the enclosing generated helper: its own header
+;; parameters read as their rigid skolems even where a declared nullary type shares one's name.
 (def xa-nt-gcast-term (args state)
-  (xa-gtyp-raw-eval (xa-nt-cast-type args) nil (vec-ref state 3) nil))
+  (let* ((st0 (vec-ref state 3))
+         (tps (xa-nt-fn-plain-tps (vec-ref state 0) st0)))
+    (xa-gtyp-raw-eval (xa-nt-cast-type args) (if (null tps) nil (xa-gtyp-skolem-tmap tps nil)) st0 nil)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Section 5: affine and borrowed newtypes (`!N`, `&N`, bare affine `N`)
@@ -261693,7 +261702,7 @@ NG U2 ^ !NG0 xA8w
      (xa-typ-cont 0 kstk state))
     ((equal hn0 "__xa_future")
      (xa-typ-cont "future" kstk state))
-    ((xa-nt-cast-head-p hn0) (xa-typ-cont (xa-nt-cast-code args (nth 2 state)) kstk state))
+    ((xa-nt-cast-head-p hn0) (xa-typ-cont (xa-nt-cast-code args (nth 2 state) (car state)) kstk state))
     ((not (null (xa-sb-has-p hn0 env))) (xa-typ-cont 0 kstk state))
     ((xa-sb-has-p hn0 (nth 5 state))
      (let* ((fhit (xa-sb-get-val hn0 (nth 1 state)))
@@ -263067,7 +263076,8 @@ NG U2 ^ !NG0 xA8w
 
 ;; Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
 ;; `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string). A bare name resolves to its `tmap` binding, else
-;; to a declared nullary type, else to an implicit module-wide type parameter, else to a builtin or struct name.
+;; to a declared nullary type, else to an implicit module-wide type parameter, else to a builtin or struct name; in
+;; a type argument slot its generic type uses as a vector length or row, a shadowed implicit parameter stays itself.
 (def xa-gtyp-raw-eval (rawt tmap st0 kstk)
   (cond
     ((or (null rawt) (equal rawt 0)) (xa-gtyp-raw-cont nil tmap st0 kstk))
@@ -263100,9 +263110,11 @@ NG U2 ^ !NG0 xA8w
        (if (not (null thit))
          (xa-gtyp-raw-cont (cdr thit) tmap st0 kstk)
          (let ((alltp (xa-sb-get-val " ?all_tparams" st0)))
-           (if (and (xa-sb-has-p low alltp) (null (xa-tparam-shadowed-p low st0 t)))
-             (xa-gtyp-raw-cont (list "tp" low) tmap st0 kstk)
-             (xa-gtyp-raw-cont (xa-gtyp-norm-base (xa-gtyp-sym-type low st0)) tmap st0 kstk))))))
+           (cond
+             ((null (xa-sb-has-p low alltp)) (xa-gtyp-raw-cont (xa-gtyp-norm-base (xa-gtyp-sym-type low st0)) tmap st0 kstk))
+             ((null (xa-tparam-shadowed-p low st0 t)) (xa-gtyp-raw-cont (list "tp" low) tmap st0 kstk))
+             ((xa-gtyp-lr-slot-p kstk st0) (xa-gtyp-raw-cont (xa-gtyp-lr-term low tmap) tmap st0 kstk))
+             (t (xa-gtyp-raw-cont (xa-gtyp-norm-base (xa-gtyp-sym-type low st0)) tmap st0 kstk)))))))
     ((and (pairp rawt) (symbolp (car rawt)))
      (let* ((hs (string-downcase (str (car rawt))))
             (tm (xa-sb-get-val (cat " ?typmeta:" hs) st0)))
@@ -263210,6 +263222,13 @@ NG U2 ^ !NG0 xA8w
     acc
     (xa-gtyp-skolem-tmap (cdr tps) (xa-avl-put (car tps) (list "tp" (car tps)) acc))))
 
+;; Rigid map of the plain (non-effect) parameters of type metadata `tm` (` ?typmeta:<n>`) for reading the raw field
+;; types of an instance whose arguments are unknown: each stays the declaration's own parameter even where a declared
+;; nullary type shares its name. Nil for a non-generic declaration.
+(def xa-gtyp-tm-own-tmap (tm)
+  (let ((tps (if (or (null tm) (null (pairp (nth 1 tm)))) nil (xa-nt-plain-tps (nth 1 tm) nil))))
+    (if (null tps) nil (xa-gtyp-skolem-tmap tps nil))))
+
 ;; Instantiates a list of raw surface type expressions under a type-parameter substitution map `tmap`.
 (def xa-gtyp-raw-list (xs tmap st0 acc)
   (if (null xs)
@@ -263224,22 +263243,114 @@ NG U2 ^ !NG0 xA8w
 
 ;; Allocates fresh unification variables `("uv" id)` for every generic type parameter referenced in a signature.
 ;; With the module's `st0` (an implicit module-wide parameter set), a name a declared nullary type shadows stays
-;; that type (`xa-tparam-shadowed-p`); a nil `st0` marks `alltp` as the signature's own header scope.
+;; that type in a type-name position (`xa-tparam-shadowed-p`), but a vector length or record row variable spelled
+;; with it is still the implicit parameter and gets its variable under `xa-gtyp-lr-key`; `stk` is then the signature
+;; `(rawps rawret)`. A nil `st0` marks `alltp` as the signature's own header scope.
 (def xa-gtyp-fresh-tmap-loop (stk alltp tmap gid st0)
+  (xa-gtyp-fresh-tmap-walk stk alltp tmap gid st0 stk nil))
+
+;; Worker of `xa-gtyp-fresh-tmap-loop`: `shd` collects the shadowed names met in `sig`, which then binds those it uses
+;; as lengths or rows (`xa-gtyp-fresh-lr-loop`).
+(def xa-gtyp-fresh-tmap-walk (stk alltp tmap gid st0 sig shd)
   (if (or (null alltp) (null stk))
-    (cons tmap gid)
+    (if (null shd) (cons tmap gid) (xa-gtyp-fresh-lr-loop (xa-gtyp-lr-roots sig) shd tmap gid st0))
     (let* ((x (car stk))
            (rem (cdr stk)))
       (cond
         ((symbolp x)
          (let ((low (string-downcase (str x))))
-           (if (and (not (null (xa-sb-has-p low alltp))) (null (xa-sb-has-p low tmap))
-                 (or (null st0) (null (xa-tparam-shadowed-p low st0 t))))
-             (xa-gtyp-fresh-tmap-loop rem alltp (xa-avl-put low (list "uv" gid) tmap) (+ gid 1) st0)
-             (xa-gtyp-fresh-tmap-loop rem alltp tmap gid st0))))
+           (cond
+             ((or (null (xa-sb-has-p low alltp)) (not (null (xa-sb-has-p low tmap))))
+              (xa-gtyp-fresh-tmap-walk rem alltp tmap gid st0 sig shd))
+             ((or (null st0) (null (xa-tparam-shadowed-p low st0 t)))
+              (xa-gtyp-fresh-tmap-walk rem alltp (xa-avl-put low (list "uv" gid) tmap) (+ gid 1) st0 sig shd))
+             (t (xa-gtyp-fresh-tmap-walk rem alltp tmap gid st0 sig (xa-avl-put low t shd))))))
         ((pairp x)
-         (xa-gtyp-fresh-tmap-loop (cons (car x) (cons (cdr x) rem)) alltp tmap gid st0))
-        (t (xa-gtyp-fresh-tmap-loop rem alltp tmap gid st0))))))
+         (xa-gtyp-fresh-tmap-walk (cons (car x) (cons (cdr x) rem)) alltp tmap gid st0 sig shd))
+        (t (xa-gtyp-fresh-tmap-walk rem alltp tmap gid st0 sig shd))))))
+
+;; `tmap` key of an implicit parameter used as a vector length or record row variable while a declared nullary type
+;; of the same name shadows it in type-name positions, so the two meanings of one spelling never share an entry.
+(def xa-gtyp-lr-key (nm) (cat " ?lr:" nm))
+
+;; Name a `tmap` key spells: the parameter inside an `xa-gtyp-lr-key`, else the key itself.
+(def xa-gtyp-lr-plain (k)
+  (if (and (stringp k) (> (len k) 5) (string-eq-at k 0 " ?lr:")) (sub k 5 (len k)) k))
+
+;; Binding `(t . term)` of length or row variable `nm` in `tmap`: its own entry (a header parameter, or an implicit
+;; one no declared type shadows), else its `xa-gtyp-lr-key` entry, else nil.
+(def xa-gtyp-lr-get (nm tmap)
+  (let ((hit (xa-avl-get nm tmap)))
+    (if (or (not (null hit)) (null tmap) (null (stringp nm))) hit (xa-avl-get (xa-gtyp-lr-key nm) tmap))))
+
+;; `xa-gtyp-lr-plain` of every key in `ks`, in order.
+(def xa-gtyp-lr-plain-list (ks acc)
+  (if (null ks) (reverse acc) (xa-gtyp-lr-plain-list (cdr ks) (cons (xa-gtyp-lr-plain (car ks)) acc))))
+
+;; Role-scan worklist (`xa-vecn-roles-push`) of a signature `(rawps rawret)`: each parameter type, then the result.
+(def xa-gtyp-lr-roots (sig)
+  (xa-vecn-roles-push-args (car sig) (if (pairp (cdr sig)) (list (cons (nth 1 sig) nil)) nil)))
+
+;; Gives each name of `shd` that the role-scan worklist `stk` meets as a vector length or a record row variable a
+;; fresh variable under its `xa-gtyp-lr-key`. Returns `(tmap . gid)`.
+(def xa-gtyp-fresh-lr-loop (stk shd tmap gid st0)
+  (if (null stk)
+    (cons tmap gid)
+    (let* ((it (car stk))
+           (typ (car it))
+           (rem (cdr stk)))
+      (cond
+        ((and (not (null (cdr it))) (symbolp typ) (not (null typ)))
+         (let* ((low (string-downcase (str typ)))
+                (k (xa-gtyp-lr-key low)))
+           (if (and (not (null (xa-sb-has-p low shd))) (null (xa-sb-has-p k tmap)))
+             (xa-gtyp-fresh-lr-loop rem shd (xa-avl-put k (list "uv" gid) tmap) (+ gid 1) st0)
+             (xa-gtyp-fresh-lr-loop rem shd tmap gid st0))))
+        ((and (pairp typ) (xa-proper-list-p typ)) (xa-gtyp-fresh-lr-loop (xa-gtyp-lr-push typ rem st0) shd tmap gid st0))
+        (t (xa-gtyp-fresh-lr-loop rem shd tmap gid st0))))))
+
+;; `xa-vecn-roles-push` of `typ`, except that each argument of a generic declared type application is pushed in the
+;; role its parameter has inside that declaration (`xa-gtyp-tparam-role`).
+(def xa-gtyp-lr-push (typ rem st0)
+  (let* ((h (car typ))
+         (hs (if (and (symbolp h) (not (null h))) (string-downcase (str h)) nil))
+         (tm (if (null hs) nil (xa-sb-get-val (cat " ?typmeta:" hs) st0))))
+    (if (or (null tm) (not (> (nth 0 tm) 0)) (not (null (xa-vecn-parse typ))) (xa-rec-type-p typ))
+      (xa-vecn-roles-push typ rem)
+      (xa-gtyp-lr-push-targs hs (cdr typ) 0 st0 rem))))
+
+;; Pushes the type arguments `args` of generic type `hs`, from parameter index `idx` on, each in its parameter's role.
+(def xa-gtyp-lr-push-targs (hs args idx st0 rem)
+  (if (null (pairp args))
+    rem
+    (xa-gtyp-lr-push-targs hs (cdr args) (+ idx 1) st0 (cons (cons (car args) (xa-gtyp-tparam-role hs idx st0)) rem))))
+
+;; Role of the `idx`-th parameter of declared generic type `hs` inside its own definition: t when it only names vector
+;; lengths, `row` when it only names record row variables, else nil (a value type, or no such parameter).
+(def xa-gtyp-tparam-role (hs idx st0)
+  (let* ((tm (xa-sb-get-val (cat " ?typmeta:" hs) st0))
+         (p (if (or (null tm) (not (> (nth 0 tm) 0))) nil (xa-nth-safe idx (nth 1 tm)))))
+    (if (null (stringp p))
+      nil
+      (let* ((raws (if (nth 3 tm) (xa-data-vars-raw-types (nth 2 tm) nil) (nth 2 tm)))
+             (rr (xa-vecn-roles-loop (xa-vecn-roles-push-args raws nil) (xa-str-list-to-avl (nth 1 tm) nil) nil nil)))
+        (cond
+          ((not (null (xa-sb-has-p p (cdr rr)))) nil)
+          ((not (null (xa-sb-has-p p (car rr)))) t)
+          ((not (null (xa-sb-has-p (cat " row:" p) (car rr)))) 'row)
+          (t nil))))))
+
+;; True when the innermost frame of `xa-gtyp-raw-eval`'s stack `kstk` is a type argument slot that its declared
+;; generic type uses as a vector length or record row variable (`xa-gtyp-tparam-role`).
+(def xa-gtyp-lr-slot-p (kstk st0)
+  (let ((fr (if (pairp kstk) (car kstk) nil)))
+    (and (pairp fr) (equal (car fr) 0) (stringp (nth 1 fr))
+         (not (null (xa-gtyp-tparam-role (nth 1 fr) (xa-list-len (nth 2 fr)) st0))))))
+
+;; Term of implicit length or row variable `low` in `tmap` (`xa-gtyp-lr-get`), else its rigid `("tp" low)`.
+(def xa-gtyp-lr-term (low tmap)
+  (let ((h (xa-gtyp-lr-get low tmap)))
+    (if (null h) (list "tp" low) (cdr h))))
 
 ;; Marks type parameters absent from a variant's fields as bottom, so joins can use the other variant's payload type.
 (def xa-gtyp-variant-bottom (params used tmap)
@@ -264448,12 +264559,14 @@ NG U2 ^ !NG0 xA8w
              (xa-gtyp-eff-tp-recheck-if hn frec ghit bound nil state dyn)))))))
 
 ;; Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
-;; as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+;; as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading; a length
+;; or row variable instantiated under `xa-gtyp-lr-key` is marked by its own name, the one its body reads. Returns
 ;; `dyn`, its work clock advanced in a sandbox.
-(def xa-gtyp-eff-tp-recheck-if (hn frec ghit bound neg state dyn)
-  (if (null bound)
+(def xa-gtyp-eff-tp-recheck-if (hn frec ghit bound0 neg state dyn)
+  (if (null bound0)
     dyn
-    (let ((prev (xa-sb-get-val (cat (if neg " ?effntp-active:" " ?efftp-active:") hn) (vec-ref state 3))))
+    (let ((bound (xa-gtyp-lr-plain-list bound0 nil))
+          (prev (xa-sb-get-val (cat (if neg " ?effntp-active:" " ?efftp-active:") hn) (vec-ref state 3))))
       (if (xa-gtyp-str-list-in-avl-p bound prev)
         dyn
         (let ((w (xa-gtyp-eff-tp-recheck hn frec ghit (xa-str-list-to-avl bound prev) neg state (cdr dyn))))
@@ -268002,7 +268115,7 @@ NG U2 ^ !NG0 xA8w
          (if (and (numberp idx) (>= idx 1))
            (let ((tm (xa-sb-get-val (cat " ?typmeta:" (sub rk 7 (len rk))) st0)))
              (if (and (not (null tm)) (null (nth 3 tm)) (<= idx (xa-list-len (nth 2 tm))))
-               (cons (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) nil st0 nil) dyn1)
+               (cons (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) (xa-gtyp-tm-own-tmap tm) st0 nil) dyn1)
                (cons (xa-gtyp-norm-base (xa-typ-st-field rk idx st0)) dyn1)))
            (xa-gtyp-vecref-neg-chk hn t0 idx state (cons (if (vec-ref state 10) (xa-gtyp-tp-elem t0 "#e") nil) dyn1)))))
       ((and (equal hn "at") (equal (xa-gtyp-tp-ref-kind t0) "pair"))
@@ -269777,7 +269890,7 @@ NG U2 ^ !NG0 xA8w
 (def xa-gtyp-fresh-uvs-eval (tp tmap uvmap kstk gid)
   (cond
     ((and (pairp tp) (equal (car tp) "tp") (not (null tmap)))
-     (let ((th (if (stringp (nth 1 tp)) (xa-avl-get (nth 1 tp) tmap) nil)))
+     (let ((th (if (stringp (nth 1 tp)) (xa-gtyp-lr-get (nth 1 tp) tmap) nil)))
        (xa-gtyp-fresh-uvs-cont (if (null th) tp (cdr th)) tmap uvmap kstk gid)))
     ((and (pairp tp) (equal (car tp) "uv"))
      (let* ((uk (str (nth 1 tp)))
@@ -272207,11 +272320,13 @@ NG U2 ^ !NG0 xA8w
 (def xa-gtyp-tmap-names (tmap)
   (if (null tmap) nil (map-keys tmap)))
 
-;; Fresh variables for the type parameters a polymorphic function's signature `raw` mentions: its own explicit
-;; `(def (name tp ...) ...)` parameters, then the module-wide data/struct parameters no declared nullary type shadows.
-(def xa-gtyp-fn-tparam-tmap (fn raw st0)
-  (let ((fr (xa-gtyp-fresh-tmap-loop (list raw) (xa-str-list-to-avl (xa-sb-get-val (cat " ?gfntp:" fn) st0) nil) nil 0 nil)))
-    (car (xa-gtyp-fresh-tmap-loop (list raw) (xa-sb-get-val " ?all_tparams" st0) (car fr) (cdr fr) st0))))
+;; Fresh variables for the type parameters a polymorphic function's signature `(rawps rawret)` mentions: its own
+;; explicit `(def (name tp ...) ...)` parameters, then the module-wide data/struct parameters no declared nullary type
+;; shadows (or that it uses as a length or row variable).
+(def xa-gtyp-fn-tparam-tmap (fn rawps rawret st0)
+  (let* ((sig (list rawps rawret))
+         (fr (xa-gtyp-fresh-tmap-loop sig (xa-str-list-to-avl (xa-sb-get-val (cat " ?gfntp:" fn) st0) nil) nil 0 nil)))
+    (car (xa-gtyp-fresh-tmap-loop sig (xa-sb-get-val " ?all_tparams" st0) (car fr) (cdr fr) st0))))
 
 ;; Probes a polymorphic body's result with selected parameters overridden to bottom, reusing its mutability facts. The
 ;; probe's substitution carries `" ?probe"`: it only computes bottom flags, so bottom sink checks stay off there.
@@ -272312,7 +272427,7 @@ NG U2 ^ !NG0 xA8w
                (t nil))))
       (if (or (null ghit) (null raw) (null (nth 3 (get funs fn))))
         (xa-gtyp-flag-cands-idx (cdr names) funs st0 gidx grtbl decl acc)
-        (let* ((qs (xa-gtyp-tmap-names (xa-gtyp-fn-tparam-tmap fn raw st0)))
+        (let* ((qs (xa-gtyp-tmap-names (xa-gtyp-fn-tparam-tmap fn (if decl nil raw) (if decl raw nil) st0)))
                (c (if (null qs)
                     nil
                     (let* ((tm (xa-gtyp-marker-tmap qs nil))
@@ -276147,7 +276262,7 @@ NG U2 ^ !NG0 xA8w
       ((and (stringp t0) (xa-typ-is-struct-p t0))
        (let ((tm (xa-sb-get-val (cat " ?typmeta:" (sub t0 7 (len t0))) st0)))
          (if (and (not (null tm)) (null (nth 3 tm)) (<= idx (xa-list-len (nth 2 tm))))
-           (cons (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) nil st0 nil) dyn1)
+           (cons (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) (xa-gtyp-tm-own-tmap tm) st0 nil) dyn1)
            (xa-gtyp-nom-at-type t0 idx tm st0 dyn1))))
       (t (xa-gtyp-vecref-neg-chk hn t0 idx state (xa-gtyp-eval-vecref-prim t0 dyn1))))))
 
@@ -291708,16 +291823,18 @@ NG U2 ^ !NG0 xA8w
 ;; the variants holding it, so `(at (Live pure-g) 1)` keeps its callback contract; otherwise the slot's base type.
 (def xa-gtyp-nom-at-type (t0 idx tm st0 dyn1)
   (let ((nt (if (and (not (null tm)) (nth 3 tm) (xa-gtyp-nom-negclaim-p t0 (car dyn1)))
-              (xa-gtyp-adt-held-slots (nth 2 tm) idx st0 nil)
+              (xa-gtyp-adt-held-slots (nth 2 tm) idx (xa-gtyp-tm-own-tmap tm) st0 nil)
               nil)))
     (cons (if (null nt) (xa-gtyp-norm-base (xa-typ-st-field t0 idx st0)) (xa-gtyp-mk-or nt)) dyn1)))
 
-;; Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does).
-(def xa-gtyp-adt-held-slots (vars idx st0 acc)
+;; Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does), its own
+;; parameters read through `tmap`.
+(def xa-gtyp-adt-held-slots (vars idx tmap st0 acc)
   (cond
     ((null vars) (reverse acc))
-    ((or (null (pairp (car vars))) (< (xa-list-len (cdr (car vars))) idx)) (xa-gtyp-adt-held-slots (cdr vars) idx st0 acc))
-    (t (xa-gtyp-adt-held-slots (cdr vars) idx st0 (cons (xa-gtyp-raw-eval (nth (- idx 1) (cdr (car vars))) nil st0 nil) acc)))))
+    ((or (null (pairp (car vars))) (< (xa-list-len (cdr (car vars))) idx)) (xa-gtyp-adt-held-slots (cdr vars) idx tmap st0 acc))
+    (t (xa-gtyp-adt-held-slots (cdr vars) idx tmap st0
+         (cons (xa-gtyp-raw-eval (nth (- idx 1) (cdr (car vars))) tmap st0 nil) acc)))))
 
 ;; At `(apply f a1 ... an xs)` with `f` of unknown or bare `fn` type, checks every argument and spread element as one
 ;; filling an `any` parameter (`xa-gtyp-chk-apply-claims`): nothing checks what such a callee does with a value owing a
@@ -293067,7 +293184,7 @@ NG U2 ^ !NG0 xA8w
   (cond
     ((xa-vlin-p l) (xa-vlu-fresh-len l tmap uvmap gid))
     ((and (xa-vecn-len-rigid-p l) (not (null tmap)))
-     (let ((th (xa-avl-get (nth 1 l) tmap)))
+     (let ((th (xa-gtyp-lr-get (nth 1 l) tmap)))
        (list (if (null th) l (cdr th)) uvmap gid)))
     ((xa-vecn-len-var-p l)
      (let* ((uk (str (nth 1 l)))
@@ -293616,7 +293733,7 @@ NG U2 ^ !NG0 xA8w
 
 ;; Converts a canonical surface name to the enclosing unifier's rigid or flexible identity.
 (def xa-vlin-raw-name (nm rawt tmap st0)
-  (let ((hit (xa-avl-get nm tmap)))
+  (let ((hit (xa-gtyp-lr-get nm tmap)))
     (cond
       (hit (cdr hit))
       ((xa-sb-has-p nm (xa-sb-get-val " ?all_tparams" st0)) (list "tp" nm))
@@ -294532,7 +294649,7 @@ NG U2 ^ !NG0 xA8w
     (let* ((nm (car ks))
            (v (get tmap nm)))
       (xa-vlu-tmap-names-loop (cdr ks) tmap
-        (if (xa-vecn-len-var-p v) (xa-avl-put (xa-gtyp-uv-key (nth 1 v)) nm acc) acc)))))
+        (if (xa-vecn-len-var-p v) (xa-avl-put (xa-gtyp-uv-key (nth 1 v)) (xa-gtyp-lr-plain nm) acc) acc)))))
 
 ;; Merges `tmap` length display names into `subst`'s `" ?vlnames"` map when `tmap` is non-empty.
 (def xa-vlu-note-tmap-names (tmap subst)
@@ -300818,11 +300935,11 @@ NG U2 ^ !NG0 xA8w
 ;;; ---------------------------------------------------------------------------
 
 ;; Row term of a raw row variable name: its binding in `tmap` (an instantiated variable at a call site, a skolem in
-;; its own body), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
+;; its own body, `xa-gtyp-lr-get`), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
 (def xa-gtrec-raw-row (rv tmap st0)
   (if (null rv)
     nil
-    (let ((hit (xa-avl-get rv tmap)))
+    (let ((hit (xa-gtyp-lr-get rv tmap)))
       (cond
         ((not (null hit)) (cdr hit))
         ((xa-sb-has-p rv (xa-sb-get-val " ?all_tparams" st0)) (list "tp" rv))

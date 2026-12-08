@@ -1,0 +1,26 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; A generic newtype's own header parameter stays generic in its generated helpers (make-, -val, -with-val) next to a
+;; declared nullary struct A or newtype Foo of the same name, which keep their declared meaning everywhere else.
+(newtype (Wrap a) a)
+(struct A ((x i64)))
+(newtype (Tagged foo) foo)
+(newtype Foo i64)
+(struct Holder ((w (Wrap i64)) (a A)))
+
+;; An explicit header parameter named like the struct, wrapped twice.
+(def (wrap-twice a) ((x a)) -> (Wrap (Wrap a)) (make-Wrap (make-Wrap x)))
+
+;; Unwraps a Tagged Foo down to its i64.
+(def foo-of ((t (Tagged Foo))) -> i64 (Foo-val (Tagged-val t)))
+
+;; Instantiates both generic newtypes at strings, numbers and the colliding declared types.
+(def main () -> (list i64)
+  (list (len (Wrap-val (make-Wrap "hello")))
+        (Wrap-val (Wrap-with-val (make-Wrap 1) 20))
+        (A-x (Wrap-val (make-Wrap (make-A 33))))
+        (Wrap-val (Holder-w (make-Holder (make-Wrap 5) (make-A 4))))
+        (A-x (Holder-a (make-Holder (make-Wrap 5) (make-A 4))))
+        (Wrap-val (Wrap-val (wrap-twice 41)))
+        (len (Tagged-val (make-Tagged "abc")))
+        (foo-of (make-Tagged (make-Foo 12)))
+        (Foo-val (make-Foo 7))))
