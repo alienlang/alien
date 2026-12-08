@@ -880,7 +880,8 @@ int  am_dev_tape_checkpoint(AmDevTape *tape, AmApp *app);
 int  am_dev_tape_record(AmDevTape *tape, const uint8_t *amev, size_t len);
 /* Replays `tape` against `ambc`: starts from the checkpoint AMST (auto-
  * migrating when AM_RELOAD_FLAG_AUTO_MIGRATE is set), runs every recorded
- * AMEV turn through the NEW update(), and emits the final differential AMBP
+ * AMEV turn through the NEW update() (each turn with a fresh per-turn fuel
+ * and work budget, as it ran live), and emits the final differential AMBP
  * patch (or MEASURE_PENDING). On any trap the app is restored to its exact
  * prior committed state / code / tree and out_report->failed_turn_idx names
  * the offending turn. */
