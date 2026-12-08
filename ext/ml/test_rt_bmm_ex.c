@@ -291,8 +291,36 @@ static void test_validation_and_empty(RtFfiState *st) {
     CHECK(alien_ml_ffi_upload(st, RT_FFI_I32, i32_buf, 8, &hi32) == RT_FFI_OK);
 
     char cmd[256];
-    /* Wrong arity */
-    snprintf(cmd, sizeof(cmd), "V1 1 BMM_EX %" PRIu64 " %" PRIu64 " 1 2 2 2 0 0 f32", hbf, hf16);
+    /* Omitted flags mean no transpose; omitted alpha means 1. */
+    const uint16_t two_bf16 = 0x4000, three_f16 = 0x4200;
+    uint64_t hx = 0, hy = 0;
+    CHECK(alien_ml_ffi_upload(st, RT_FFI_BF16, &two_bf16, 1, &hx) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_upload(st, RT_FFI_F16, &three_f16, 1, &hy) == RT_FFI_OK);
+    const char *forms[] = {"f32", "f32 0.5", "0 0 f32"};
+    const float values[] = {6.0f, 3.0f, 6.0f};
+    for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); ++i) {
+        snprintf(cmd, sizeof(cmd), "V1 1 BMM_EX %" PRIu64 " %" PRIu64 " 1 1 1 1 %s", hx, hy, forms[i]);
+        uint64_t h = rpc_ok_u64(st, cmd), bytes = 0;
+        float value = 0;
+        CHECK(alien_ml_ffi_download(st, h, &value, sizeof(value), &bytes) == RT_FFI_OK);
+        CHECK(bytes == sizeof(value) && value == values[i]);
+        CHECK(alien_ml_ffi_free(st, h) == RT_FFI_OK);
+    }
+    uint64_t pid = rpc_ok_u64(st, "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 1 1 1 1 f32");
+    uint64_t in[] = {hx, hy}, out = 0, bytes = 0;
+    int32_t n_out = 0;
+    float value = 0;
+    CHECK(alien_ml_ffi_plan_run(st, (int64_t)pid, in, 2, NULL, 0, &out, 1, &n_out) == RT_FFI_OK && n_out == 1);
+    CHECK(alien_ml_ffi_download(st, out, &value, sizeof(value), &bytes) == RT_FFI_OK);
+    CHECK(bytes == sizeof(value) && value == 6.0f);
+    CHECK(alien_ml_ffi_free(st, out) == RT_FFI_OK);
+    snprintf(cmd, sizeof(cmd), "V1 2 PLAN_FREE %" PRIu64, pid);
+    char reply[256];
+    rpc_raw(st, cmd, reply, sizeof(reply));
+    CHECK(strncmp(reply, "OK ", 3) == 0);
+    CHECK(alien_ml_ffi_free(st, hx) == RT_FFI_OK && alien_ml_ffi_free(st, hy) == RT_FFI_OK);
+    /* Missing dtype and extra arguments are still invalid. */
+    snprintf(cmd, sizeof(cmd), "V1 1 BMM_EX %" PRIu64 " %" PRIu64 " 1 2 2 2", hbf, hf16);
     rpc_expect_err(st, cmd, "ERR_PARSE");
     snprintf(cmd, sizeof(cmd), "V1 1 BMM_EX %" PRIu64 " %" PRIu64 " 1 2 2 2 0 0 f32 1.0 extra", hbf, hf16);
     rpc_expect_err(st, cmd, "ERR_PARSE");
@@ -335,7 +363,7 @@ static void test_validation_and_empty(RtFfiState *st) {
     rpc_expect_err(st, cmd, "ERR_STALE_HANDLE");
 
     /* Malformed PLAN_CREATE_INLINE BMM_EX lines rejected at compile time */
-    rpc_expect_err(st, "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 1 2 2 2 0 0 f32", "ERR_PARSE");
+    rpc_expect_err(st, "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 1 2 2 2", "ERR_PARSE");
     rpc_expect_err(st, "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 1 2 2 2 2 0 f32 1.0", "ERR_PARSE");
     rpc_expect_err(st, "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 1 2 2 2 0 0 i32 1.0", "ERR_PARSE");
     rpc_expect_err(st, "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 1 2 2 2 0 0 f32 0x7fc00000", "ERR_PARSE");

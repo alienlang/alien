@@ -1952,24 +1952,18 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
                                out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "BMM_EX") == 0) {
-        if (ntoks != 11) {
+        int64_t dims[6];
+        RtDtype out_dt;
+        AlienArg alpha_arg;
+        if (!rt_bmm_ex_parse(toks, ntoks, dims, &out_dt, &alpha_arg)) {
             strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "BMM_EX expects 10 args: A B batch M N K trans_a trans_b out_dtype alpha");
+            snprintf(errbuf, errsz, "expected BMM_EX A B batch M N K [ta tb] out_dtype [alpha]");
             return false;
         }
         uint64_t ha = 0, hb = 0;
         if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return false;
         if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
-        int64_t B = 0, M = 0, N = 0, K = 0, ta = 0, tb = 0;
-        RtDtype out_dt = DT_F32;
-        AlienArg alpha_arg;
-        if (!rt_parse_i64(toks[3], &B) || !rt_parse_i64(toks[4], &M) || !rt_parse_i64(toks[5], &N) ||
-            !rt_parse_i64(toks[6], &K) || !rt_parse_i64(toks[7], &ta) || !rt_parse_i64(toks[8], &tb) ||
-            !rt_parse_dtype(toks[9], &out_dt) || !rt_parse_scalar_val(DT_F32, toks[10], &alpha_arg)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "bad BMM_EX args");
-            return false;
-        }
+        int64_t B = dims[0], M = dims[1], N = dims[2], K = dims[3], ta = dims[4], tb = dims[5];
         if ((ta != 0 && ta != 1) || (tb != 0 && tb != 1) || !isfinite(alpha_arg.val.f32)) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "BMM_EX requires 0/1 transpose flags and finite alpha");
