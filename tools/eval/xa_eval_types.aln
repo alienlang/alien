@@ -2367,6 +2367,8 @@
           (get smap (sym (cat "__t15_ctor:" h))))
          ((not (null (get smap (sym (cat "__t15_gctor:" h)))))
           (xae-t18b-infer-t15-gctor (get smap (sym (cat "__t15_gctor:" h))) args env ctx))
+         ((and (pairp (get-or smap '__nt_names nil)) (not (null (xae-t21n-helper-ty h args env ctx))))
+          (xae-t21n-helper-ty h args env ctx))
          ((and (fx> (len h) 5) (equal (sub h 0 5) "make-")
                (not (null (get smap (sym (cat "__stype:" (sub h 5 (len h)))))))
                (equal (get smap (sym (cat "__typ_decl:" (sub h 5 (len h))))) 0))
