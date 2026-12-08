@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 167 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 168 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -448,7 +448,7 @@ def xa_be_a64_tco_fn_ok_p(xs, sv_m, has_cand):
                 cand = (
                     (
                         al_or(
-                            xa_be_a64_peep_rt_sv_p(tgt),
+                            xa_be_a64_tco_rt_ok_p(tgt),
                             lambda: (
                                 al_bool((not (sv_m is None))) and
                                 (al_bool((not al_eq(sv_m, True))) and al_bool((tgt in sv_m)))
@@ -577,7 +577,7 @@ def xa_be_a64_tco_rewrite(xs, sv_m, epi_m, acc):
                     (
                         (
                             al_or(
-                                xa_be_a64_peep_rt_sv_p(tgt),
+                                xa_be_a64_tco_rt_ok_p(tgt),
                                 lambda: (
                                     al_bool((not (sv_m is None))) and
                                     (al_bool((not al_eq(sv_m, True))) and al_bool((tgt in sv_m)))
@@ -597,6 +597,16 @@ def xa_be_a64_tco_rewrite(xs, sv_m, epi_m, acc):
                 return xa_be_a64_tco_rewrite(tail(ep), sv_m, epi_m, cons([sym("b"), nth(1, ins)], xa_rev_prepend(head(ep), acc)))
         else:
             return xa_be_a64_tco_rewrite(tail(xs), sv_m, epi_m, cons(ins, acc))
+
+# Runtime helpers the sibling TCO may tail-jump to: single-value allocators (`xa-be-a64-peep-rt-sv-p`) whose only
+# failure, out of memory, is a fatal exit. Every other helper can raise a catchable error (`vec-ref` out of bounds,
+# `car` of a non-pair, a non-fixnum `+`), whose backtrace would lose the frame of the function that tail-jumped, the one
+# whose operation failed; x86-64 keeps that call a call, so both targets print the same frames.
+def xa_be_a64_tco_rt_ok_p(lbl):
+    return (
+        stringp(lbl) and
+        (al_equal(lbl, "rt_alloc") or (al_equal(lbl, "rt_alloc_slow") or al_equal(lbl, "rt_b_cons")))
+    )
 
 # Sibling tail-call optimization for framed non-profiled functions without escaping `x29` or stack args:
 # turns `bl sv-callee; [str xzr,[x28,#224]]; <canonical epilogue>; ret` into `<canonical epilogue>; b sv-callee`.

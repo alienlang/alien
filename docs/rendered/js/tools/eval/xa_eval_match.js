@@ -2754,14 +2754,18 @@ function xaeBForce(args, genv) {
 
 xaeDefB(xaeBFuturep, "futurep", xaeFuturep, any);
 
-/** Maps a callable across vector elements under the task barrier, returning a new immutable vector. */
+/**
+ * Maps a callable across vector elements under the task barrier, returning a new immutable vector. Each element call
+ * is non-tail (`xae-apply-task-nt`, like `pmap`): a typed callee's `-> T` checks its own element result, never the
+ * enclosing definition's pending typed tail return (that is the result vector).
+ */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaePmapVecLoop(fn, v, i, n, genv, acc) {
   if ((i >= n)) {
     return [vec(...reverse(acc)), genv];
   } else {
-    const [val, ng] = xaeApplyTask(fn, [al_at(v, i)], genv);
-    return xaePmapVecLoop(fn, v, al_wrap((i + 1n)), n, ng, cons(xaeSingle(val), acc));
+    const [val, ng] = xaeApplyTaskNt(fn, [al_at(v, i)], genv);
+    return xaePmapVecLoop(fn, v, al_wrap((i + 1n)), n, ng, cons(val, acc));
   }
 }
 
@@ -2780,12 +2784,15 @@ function xaeBPmapVec(args, genv) {
   }
 }
 
-/** Evaluates one pfold element by applying fn then combine under the task barrier. */
+/**
+ * Evaluates one pfold element by applying fn then combine under the task barrier, both non-tail so a typed callee's
+ * `-> T` checks its own result rather than joining the caller's pending typed tail return.
+ */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaePfoldStep(fn, combine, el, acc, genv) {
-  const [mapped, ng1] = xaeApplyTask(fn, [el], genv);
-  const [nacc, ng2] = xaeApplyTask(combine, [acc, xaeSingle(mapped)], ng1);
-  return [xaeSingle(nacc), ng2];
+  const [mapped, ng1] = xaeApplyTaskNt(fn, [el], genv);
+  const [nacc, ng2] = xaeApplyTaskNt(combine, [acc, mapped], ng1);
+  return [nacc, ng2];
 }
 
 /** Folds a proper list left-to-right with xae-pfold-step under the task barrier. */
@@ -2865,8 +2872,8 @@ function xaePfoldChunks(fn, combine, init, coll, kind, n, k, j, lo, total, genv)
     if ((j === 0n)) {
       return xaePfoldChunks(fn, combine, init, coll, kind, n, k, (j + 1n), hi, r, g1);
     } else {
-      const [nt, g2] = xaeApplyTask(combine, [total, xaeSingle(r)], g1);
-      return xaePfoldChunks(fn, combine, init, coll, kind, n, k, (j + 1n), hi, xaeSingle(nt), g2);
+      const [nt, g2] = xaeApplyTaskNt(combine, [total, xaeSingle(r)], g1);
+      return xaePfoldChunks(fn, combine, init, coll, kind, n, k, (j + 1n), hi, nt, g2);
     }
   }
 }

@@ -554,7 +554,7 @@ xa_trat_norm_proj(P, Ctx, Self, Bud, Path) ->
     Tlow = xa_trat_owner(Alow, Ctx),
     Trec = xa_trmp_trec(Tlow, Ctx),
     _Ar = xa_trmp_chk_arity(al_str(al_car(P)), xa_trmp_trec_n(Trec), xa_list_len(al_cdr(P))),
-    Key = ("normalize|" ++ (Tlow ++ ("|" ++ (format_sexp(xa_trmp_keys(al_cdr(P), nil)) ++ ("|" ++ Alow))))),
+    Key = ("normalize|" ++ xa_tr_k3(Tlow, format_sexp(xa_trmp_keys(al_cdr(P), nil)), Alow)),
     _B = case (Bud =< 0) of
         true -> xa_trat_budget_err(Tlow, Ctx);
         false -> true
@@ -581,13 +581,13 @@ xa_trat_lookup(Alow, Tlow, Tys, Ctx, Self) ->
     end,
     Ab = case (Ident =:= nil orelse Ident =:= []) of
         true -> nil;
-        false -> xa_avl_get(("ab:" ++ (Tlow ++ ("|" ++ Ident))), Ctx)
+        false -> xa_avl_get(("ab:" ++ xa_tr_k2(Tlow, Ident)), Ctx)
     end,
     case al_null((Sh =:= fail)) of
         true -> xa_trat_bound_in(Alow, al_nth(2, Self), Sh);
         false -> case (not (Ab =:= nil orelse Ab =:= [])) of
             true -> xa_trat_must_bind(Alow, Tlow, Tys, xa_trat_bound_in(Alow, al_cdr(Ab), nil), Ctx);
-            false -> case (al_truthy(Ident) andalso al_truthy(xa_sb_has_p(("i:" ++ (Tlow ++ ("|" ++ Ident))), Ctx))) of
+            false -> case (al_truthy(Ident) andalso al_truthy(xa_sb_has_p(("i:" ++ xa_tr_k2(Tlow, Ident)), Ctx))) of
                 true -> xa_trat_must_bind(Alow, Tlow, Tys, nil, Ctx);
                 false -> xa_trat_lookup_pp(Alow, Tys, xa_trmp_pp_of(Tlow, Ctx), Ctx)
             end

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 221 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 226 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2377,12 +2377,41 @@ function xaeT18bNormDyn(typ, smap) {
   }
 }
 
-/** Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag `|__struct_ dyn:<tname>|`. */
+/**
+ * Tag text after `__struct_ dyn:` of a dyn over trait `tname`, the compiler's nominal (`xa-trdyn-nom-name`): a plain
+ * name (non-empty, not `|`-led, no `|(`) as is, any other length-prefixed as `|<len>:<tname>`, so a printed dyn value
+ * is identical in both engines.
+ */
+/** @param {string} tname @returns {string} */
+function xaeT18bDynNom(tname) {
+  if (((al_len(tname) > 0n) && (!(al_at(tname, 0n) === 124n)) && (stringFind(tname, "|(", 0n) < 0n))) {
+    return tname;
+  } else {
+    return ("|" + al_str(al_len(tname)) + ":" + tname);
+  }
+}
+
+/** Trait name of the tag text after `__struct_ dyn:` (`xae-t18b-dyn-nom` inverted). */
+/** @param {string} s @returns {string} */
+function xaeT18bDynUnnom(s) {
+  const c = (((al_len(s) > 2n) && (al_at(s, 0n) === 124n)) ? stringFind(s, ":", 1n) : -1n);
+  const n = ((c > 1n) ? xaeParseUintLoop(s, 1n, c, 0n) : -1n);
+  if (((n >= 0n) && (al_wrap((c + al_wrap((1n + n)))) <= al_len(s)))) {
+    return al_sub(s, al_wrap((c + 1n)), al_wrap((c + al_wrap((1n + n)))));
+  } else {
+    return s;
+  }
+}
+
+/**
+ * Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag
+ * `|__struct_ dyn:<nom>|`, `<nom>` the `xae-t18b-dyn-nom` spelling of `tname`.
+ */
 /** @param {string} pt @returns {boolean} */
 function xaeT18bDynOkP(pt, v, smap) {
   const tname = al_sub(pt, 4n, al_len(pt));
   const slots = xaeT18bDynSlots(tname, smap);
-  const tag = stringToSymbol(("__struct_ dyn:" + tname));
+  const tag = stringToSymbol(("__struct_ dyn:" + xaeT18bDynNom(tname)));
   return (
     al_truthy(xaePlainVecP(v))
       ? (
@@ -2415,7 +2444,7 @@ function xaeT18bDynValP(v) {
 /** @param {string} tr @param {string} m @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeT18bDispDyn(dval, tr, m, argVals, smap, genv, d) {
   const tags = stringDowncase(al_str(al_at(dval, 0n)));
-  const dynTr = al_sub(tags, 14n, al_len(tags));
+  const dynTr = xaeT18bDynUnnom(al_sub(tags, 14n, al_len(tags)));
   const sidx = xaeT18bDynMethodSlot(dynTr, tr, m, smap);
   if ((sidx < 0n)) {
     return xaeRaise(("Type error: type (dyn " + dynTr + ") does not implement trait " + tr + " (calling trait method " + m + ")"));
@@ -2566,7 +2595,7 @@ function xaeT18bEvalPackDynD(args, lenv, genv, d) {
       const slots = xaeT18bDynSlots(tname, smap1);
       const thunks = xaeT18bBuildThunks(slots, tname, selfVal, smap1, ng1, null);
       const _rc = xaeT18bRtChkPack(tname, spec, eargs, abinds, selfVal, smap1);
-      const tag = stringToSymbol(("__struct_ dyn:" + tname));
+      const tag = stringToSymbol(("__struct_ dyn:" + xaeT18bDynNom(tname)));
       return [vec(...(cons(tag, cons(selfVal, thunks)))), ng1];
     }
   }
@@ -3113,8 +3142,18 @@ function xaeT18bInferTy(e, env, tpset, ctx) {
 function xaeT18bInferCall(h, args, env, tpset, ctx) {
   const smap = al_at(ctx, 0n);
   if (al_equal(h, "quote")) {
-    if ((pairp(args) && symbolp(head(args)) && (!(head(args) === null)))) {
+    if ((!pairp(args))) {
+      return null;
+    } else if (al_eq(head(args), true)) {
+      return sym("bool");
+    } else if ((symbolp(head(args)) && (!(head(args) === null)))) {
       return sym("sym");
+    } else if (f64p(head(args))) {
+      return sym("f64");
+    } else if (stringp(head(args))) {
+      return sym("str");
+    } else if ((numberp(head(args)) && al_truthy(xaeFix61p(head(args))))) {
+      return sym("i64");
     } else {
       return null;
     }
@@ -3179,12 +3218,104 @@ function xaeT18bInferCall(h, args, env, tpset, ctx) {
     return xaeT18bInferAcc(((al_at(ctx, 3n)).get(h) ?? null), args, env, tpset, ctx);
   } else if ((al_at(ctx, 1n)).has(h)) {
     return xaeT18bInferFnCall(((al_at(ctx, 1n)).get(h) ?? null), args, env, tpset, ctx);
-  } else if ((al_equal(h, "cat") || al_equal(h, "str") || al_equal(h, "sub") || al_equal(h, "format-sexp"))) {
-    return sym("str");
-  } else if ((al_equal(h, "len") || al_equal(h, "fx+") || al_equal(h, "fx-") || al_equal(h, "fx*"))) {
+  } else {
+    return xaeT18bInferBi(h, args, env, tpset, ctx);
+  }
+}
+
+/**
+ * Result type of an unshadowed builtin call, the table of the compiler's `xa-tr-builtin-ty` (trait Pass B), so a
+ * `pack-dyn` operand such as `(+ n 1)` or `(< a b)` (one a macro template often splices in) resolves the same
+ * receiver in both engines; nil for any other builtin.
+ */
+// local
+/** @param {string} h */
+function xaeT18bInferBi(h, args, env, tpset, ctx) {
+  if ((xaeStrIndex(h, ["len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte"], 0n) >= 0n)) {
     return sym("i64");
-  } else if ((al_equal(h, "f64+") || al_equal(h, "f64-") || al_equal(h, "f64*"))) {
+  } else if ((xaeStrIndex(h, ["cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp"], 0n) >= 0n)) {
+    return sym("str");
+  } else if (al_equal(h, "sym")) {
+    return sym("sym");
+  } else if ((xaeStrIndex(
+    h,
+    [
+      "null",
+      "pairp",
+      "vecp",
+      "mapp",
+      "numberp",
+      "stringp",
+      "symbolp",
+      "f64p",
+      "not",
+      "equal",
+      "eq",
+      "<",
+      ">",
+      "<=",
+      ">=",
+      "=",
+      "fx<",
+      "fx>",
+      "fx<=",
+      "fx>=",
+      "fx=",
+      "f64<",
+      "f64>",
+      "f64="
+    ],
+    0n
+  ) >= 0n)) {
+    return sym("bool");
+  } else if ((xaeStrIndex(h, ["f64+", "f64-", "f64*", "f64/", "float"], 0n) >= 0n)) {
     return sym("f64");
+  } else if (al_equal(h, "list")) {
+    return xaeT18bUniformListTy(xaeT18bInferList(args, env, tpset, ctx, null), null);
+  } else if ((xaeStrIndex(h, ["+", "-", "*"], 0n) >= 0n)) {
+    const tys = xaeT18bInferList(args, env, tpset, ctx, null);
+    if (al_truthy(xaeT18bAllNamedP(tys, "i64"))) {
+      return sym("i64");
+    } else if (al_truthy(xaeT18bAllNamedP(tys, "f64"))) {
+      return sym("f64");
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** True when every inferred type of `tys` is the named type `want` (case-insensitive), as `xa-tr-all-ty-p`. */
+// local
+/** @param {string} want @returns {boolean} */
+function xaeT18bAllNamedP(tys, want) {
+  if ((tys === null)) {
+    return true;
+  } else if ((symbolp(head(tys)) &&
+    (!(head(tys) === null)) &&
+    al_equal(stringDowncase(al_str(head(tys))), want))) {
+    return xaeT18bAllNamedP(tail(tys), want);
+  } else {
+    return null;
+  }
+}
+
+/** `(list T)` when every element type of `tys` is known and they all agree, else nil, as `xa-tr-uniform-ty`. */
+// local
+function xaeT18bUniformListTy(tys, first) {
+  if ((tys === null)) {
+    if ((first === null)) {
+      return null;
+    } else {
+      return [sym("list"), first];
+    }
+  } else if ((head(tys) === null)) {
+    return null;
+  } else if ((first === null)) {
+    return xaeT18bUniformListTy(tail(tys), head(tys));
+  } else if (al_equal(stringDowncase(xaeFormatSexp(head(tys))), stringDowncase(xaeFormatSexp(first)))) {
+    return xaeT18bUniformListTy(tail(tys), first);
   } else {
     return null;
   }

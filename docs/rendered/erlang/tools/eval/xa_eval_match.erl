@@ -2996,14 +2996,16 @@ xae_b_force(Args, Genv) ->
         false -> xae_raise(("force expects future, got " ++ xae_format_sexp(F)))
     end.
 
-%% Maps a callable across vector elements under the task barrier, returning a new immutable vector.
+%% Maps a callable across vector elements under the task barrier, returning a new immutable vector. Each element call
+%% is non-tail (`xae-apply-task-nt`, like `pmap`): a typed callee's `-> T` checks its own element result, never the
+%% enclosing definition's pending typed tail return (that is the result vector).
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_pmap_vec_loop(Fn, V, I, N, Genv, Acc) ->
     case (I >= N) of
         true -> {values, al_apply(vec, lists:reverse(Acc)), Genv};
         false ->
-            {values, Val, Ng} = xae_apply_task(Fn, [al_at(V, I)], Genv),
-            xae_pmap_vec_loop(Fn, V, al_wrap((I + 1)), N, Ng, al_cons(xae_single(Val), Acc))
+            {values, Val, Ng} = xae_apply_task_nt(Fn, [al_at(V, I)], Genv),
+            xae_pmap_vec_loop(Fn, V, al_wrap((I + 1)), N, Ng, al_cons(Val, Acc))
     end.
 
 %% Builtin handler for pmap-vec validating callable and boxed-vector arguments (rejecting raw structs for AOT parity) before task-isolated mapping.
@@ -3020,12 +3022,13 @@ xae_b_pmap_vec(Args, Genv) ->
         end
     end.
 
-%% Evaluates one pfold element by applying fn then combine under the task barrier.
+%% Evaluates one pfold element by applying fn then combine under the task barrier, both non-tail so a typed callee's
+%% `-> T` checks its own result rather than joining the caller's pending typed tail return.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_pfold_step(Fn, Combine, El, Acc, Genv) ->
-    {values, Mapped, Ng1} = xae_apply_task(Fn, [El], Genv),
-    {values, Nacc, Ng2} = xae_apply_task(Combine, [Acc, xae_single(Mapped)], Ng1),
-    {values, xae_single(Nacc), Ng2}.
+    {values, Mapped, Ng1} = xae_apply_task_nt(Fn, [El], Genv),
+    {values, Nacc, Ng2} = xae_apply_task_nt(Combine, [Acc, Mapped], Ng1),
+    {values, Nacc, Ng2}.
 
 %% Folds a proper list left-to-right with xae-pfold-step under the task barrier.
 % !caps: (!io !fs !net !exec !actors !jit !try)
@@ -3082,8 +3085,8 @@ xae_pfold_chunks(Fn, Combine, Init, Coll, Kind, N, K, J, Lo, Total, Genv) ->
             case (J == 0) of
                 true -> xae_pfold_chunks(Fn, Combine, Init, Coll, Kind, N, K, (J + 1), Hi, R, G1);
                 false ->
-                    {values, Nt, G2} = xae_apply_task(Combine, [Total, xae_single(R)], G1),
-                    xae_pfold_chunks(Fn, Combine, Init, Coll, Kind, N, K, (J + 1), Hi, xae_single(Nt), G2)
+                    {values, Nt, G2} = xae_apply_task_nt(Combine, [Total, xae_single(R)], G1),
+                    xae_pfold_chunks(Fn, Combine, Init, Coll, Kind, N, K, (J + 1), Hi, Nt, G2)
             end
     end.
 
