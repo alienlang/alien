@@ -3251,6 +3251,8 @@ fn xa_be_a64_lower_inst_op_g3(ins: Val, st: Val, opstr: Val, args: Val, dsts: Va
         105 => {
             if (opstr == "l.i64.to.ptr") {
                 xa_be_a64_move_op_to_xloc(d0_xloc, head(args), loc_map, vmap, fr, None, data_map, st)
+            } else if (opstr == "l.isa") {
+                xa_be_a64_lower_isa(ins, dsts, args, loc_map, vmap, fr, data_map, st)
             } else if (opstr == "l.icache.flush") {
                 let ldc_r = xa_be_a64_new_lbl(".La_icdc_", st);
                 let ldc = head(ldc_r);

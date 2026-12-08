@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 262 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 269 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1640,6 +1640,8 @@ def xa_air_op_info_l_fl(op):
         return ["l", "op", 1, 1, 0, 1024]
     elif al_equal(op, "l.icache.flush"):
         return ["l", "op", 2, 2, 128, 1024]
+    elif al_equal(op, "l.isa"):
+        return ["l", "op", 0, 4, 131, 1552]
     elif al_equal(op, "l.le"):
         return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "l.lt"):
@@ -3645,4 +3647,202 @@ def xa_air_ffi_nogc_p(nm):
             )
         )
     )
+
+# Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.
+def xa_air_isa_info(kind):
+    if (al_equal(kind, "x64-in8") or
+        al_equal(kind, "x64-in16") or
+        al_equal(kind, "x64-in32") or
+        al_equal(kind, "x64-rdmsr")):
+        return ["x64", 1, 1, None]
+    elif (al_equal(kind, "x64-out8") or
+        al_equal(kind, "x64-out16") or
+        al_equal(kind, "x64-out32") or
+        al_equal(kind, "x64-wrmsr")):
+        return ["x64", 2, 0, None]
+    elif al_equal(kind, "x64-cpuid"):
+        return ["x64", 2, 4, None]
+    elif al_equal(kind, "x64-rdtsc"):
+        return ["x64", 0, 1, None]
+    elif (al_equal(kind, "x64-rdrand") or al_equal(kind, "x64-rdseed")):
+        return ["x64", 0, 2, None]
+    elif al_equal(kind, "x64-hlt"):
+        return ["x64", 0, 0, None]
+    elif al_equal(kind, "a64-mrs"):
+        return ["a64", 0, 1, "r"]
+    elif al_equal(kind, "a64-msr"):
+        return ["a64", 1, 0, "w"]
+    elif (al_equal(kind, "a64-rndr") or al_equal(kind, "a64-rndrrs")):
+        return ["a64", 0, 2, None]
+    elif (al_equal(kind, "a64-hvc0") or al_equal(kind, "a64-smc0")):
+        return ["a64", 4, 4, None]
+    elif (al_equal(kind, "a64-wfi") or
+        al_equal(kind, "a64-dsb-sy") or
+        al_equal(kind, "a64-dsb-ish") or
+        al_equal(kind, "a64-dsb-ishst") or
+        al_equal(kind, "a64-isb")):
+        return ["a64", 0, 0, None]
+    elif (al_equal(kind, "a64-dc-cvac") or
+        al_equal(kind, "a64-dc-civac") or
+        al_equal(kind, "a64-dc-ivac") or
+        al_equal(kind, "a64-ic-ivau")):
+        return ["a64", 1, 0, None]
+    else:
+        return None
+
+# Tail-recursively compares two strings of equal length ASCII case-insensitively.
+# local
+def xa_air_ascii_eq_ci_loop(a, b, i, n):
+    if (i >= n):
+        return True
+    else:
+        ca = al_at(a, i)
+        cb = al_at(b, i)
+        ua = (al_wrap((ca - 32)) if ((ca >= 97) and (ca <= 122)) else ca)
+        ub = (al_wrap((cb - 32)) if ((cb >= 97) and (cb <= 122)) else cb)
+        if al_num_eq(ua, ub):
+            return xa_air_ascii_eq_ci_loop(a, b, al_wrap((i + 1)), n)
+        else:
+            return None
+
+# True when string `a` equals ASCII uppercase string `b` case-insensitively.
+# local
+def xa_air_ascii_eq_ci(a, b):
+    return (
+        (xa_air_ascii_eq_ci_loop(a, b, 0, al_len(b)) if al_num_eq(al_len(a), al_len(b)) else None)
+        if stringp(a)
+        else None
+    )
+
+# Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
+def xa_air_a64_sysreg_info(name):
+    if al_truthy(xa_air_ascii_eq_ci(name, "CNTVCT_EL0")):
+        return [24322, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "CNTFRQ_EL0")):
+        return [24320, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "CNTV_CTL_EL0")):
+        return [24345, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "CNTV_CVAL_EL0")):
+        return [24346, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "CNTV_TVAL_EL0")):
+        return [24344, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "MPIDR_EL1")):
+        return [16389, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ID_AA64ISAR0_EL1")):
+        return [16432, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "RNDR")):
+        return [22816, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "RNDRRS")):
+        return [22817, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_PMR_EL1")):
+        return [16944, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_IAR0_EL1")):
+        return [17984, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_EOIR0_EL1")):
+        return [17985, "wo"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_HPPIR0_EL1")):
+        return [17986, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_BPR0_EL1")):
+        return [17987, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_DIR_EL1")):
+        return [18009, "wo"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_RPR_EL1")):
+        return [18011, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_SGI1R_EL1")):
+        return [18013, "wo"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_ASGI1R_EL1")):
+        return [18014, "wo"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_SGI0R_EL1")):
+        return [18015, "wo"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_IAR1_EL1")):
+        return [18016, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_EOIR1_EL1")):
+        return [18017, "wo"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_HPPIR1_EL1")):
+        return [18018, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_BPR1_EL1")):
+        return [18019, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_CTLR_EL1")):
+        return [18020, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_SRE_EL1")):
+        return [18021, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_IGRPEN0_EL1")):
+        return [18022, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_IGRPEN1_EL1")):
+        return [18023, "rw"]
+    else:
+        return None
+
+# Checks that every operand in `args` has type `i64` for `l.isa`.
+# local
+def xa_air_v_check_isa_args(args, valtbl, fn_name, blk_name, src, errs):
+    if (args is None):
+        return errs
+    else:
+        ty = xa_air_v_op_type(head(args), valtbl)
+        e1 = (
+            errs
+            if ((not (ty is None)) and al_truthy(xa_air_v_type_is_p(ty, "i64")))
+            else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.isa operands must have type i64")
+        )
+        return xa_air_v_check_isa_args(tail(args), valtbl, fn_name, blk_name, src, e1)
+
+# Checks that every destination in `dsts` has type `i64` for `l.isa`.
+# local
+def xa_air_v_check_isa_dsts(dsts, fn_name, blk_name, src, errs):
+    if (dsts is None):
+        return errs
+    else:
+        ty = xa_air_v_dst_type(head(dsts))
+        e1 = (
+            errs
+            if al_truthy(xa_air_v_type_is_p(ty, "i64"))
+            else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.isa destinations must have type i64")
+        )
+        return xa_air_v_check_isa_dsts(tail(dsts), fn_name, blk_name, src, e1)
+
+# Fail-closed AIR verifier check for privileged `l.isa` instructions (kind, arity, i64 types, and sysreg allowlist).
+def xa_air_v_check_isa_inst(inst, valtbl, fn_name, blk_name, errs):
+    attrs = xa_air_inst_attrs(inst)
+    args = xa_air_inst_args(inst)
+    dsts = xa_air_inst_dsts(inst)
+    src = xa_air_inst_src(inst)
+    ka = xa_air_v_get_attr(attrs, "isa")
+    kind = (tail(ka) if ((not (ka is None)) and stringp(tail(ka))) else None)
+    info = (None if (kind is None) else xa_air_isa_info(kind))
+    if (info is None):
+        return xa_air_v_push_err(errs, fn_name, blk_name, src, "l.isa requires valid (attr isa ...) kind")
+    else:
+        nargs = nth(1, info)
+        ndsts = nth(2, info)
+        sdir = nth(3, info)
+        e1 = (
+            errs
+            if al_num_eq(xa_list_len(args), nargs)
+            else xa_air_v_push_err(errs, fn_name, blk_name, src, ("l.isa wrong arg count for " + kind))
+        )
+        e2 = (
+            e1
+            if al_num_eq(xa_list_len(dsts), ndsts)
+            else xa_air_v_push_err(e1, fn_name, blk_name, src, ("l.isa wrong dst count for " + kind))
+        )
+        e3 = xa_air_v_check_isa_args(args, valtbl, fn_name, blk_name, src, e2)
+        e4 = xa_air_v_check_isa_dsts(dsts, fn_name, blk_name, src, e3)
+        sa = xa_air_v_get_attr(attrs, "sysreg")
+        if (sdir is None):
+            if (sa is None):
+                return e4
+            else:
+                return xa_air_v_push_err(e4, fn_name, blk_name, src, ("l.isa unexpected sysreg attr for " + kind))
+        else:
+            sname = (tail(sa) if ((not (sa is None)) and stringp(tail(sa))) else None)
+            sinfo = (None if (sname is None) else xa_air_a64_sysreg_info(sname))
+            if (sinfo is None):
+                return xa_air_v_push_err(e4, fn_name, blk_name, src, "l.isa unknown or disallowed AArch64 sysreg")
+            elif (al_equal(sdir, "r") and al_equal(nth(1, sinfo), "wo")):
+                return xa_air_v_push_err(e4, fn_name, blk_name, src, ("l.isa cannot read write-only sysreg " + sname))
+            elif (al_equal(sdir, "w") and al_equal(nth(1, sinfo), "ro")):
+                return xa_air_v_push_err(e4, fn_name, blk_name, src, ("l.isa cannot write read-only sysreg " + sname))
+            else:
+                return e4
 

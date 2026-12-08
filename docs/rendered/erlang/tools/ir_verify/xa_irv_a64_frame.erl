@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 13 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 17 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_t2_fn_in_bytes/2, xav_t2_in_bytes_map/3, xav_a64_link_load_p/3, xav_a64_link_taint_mask/4, xav_a64_inst_policy_err/8, xav_a64_exit_ptr_err/2]).
+-export([xav_t2_fn_in_bytes/2, xav_t2_in_bytes_map/3, xav_a64_link_load_p/3, xav_a64_link_taint_mask/4, xav_a64_d4a_priv_op_p/1, xav_a64_chk_d4a_op/3, xav_a64_inst_policy_err/8, xav_a64_exit_ptr_err/2]).
 
 %% True when GPR `r` (0..30) holds a frame, TC or catch-record pointer of unknown offset (`unk-m`, `ctop-m`, `ccand-m`,
 %% `crec-m`).
@@ -194,20 +194,97 @@ xav_a64_fp_load_op_p(Op) ->
         _ -> nil
     end.
 
-%% Per-instruction policy of the AArch64 step: an FP/SIMD load that may read a saved frame link or a private TC word
-%% is refused (no register map follows an FP/SIMD register), then the call, indirect call, label and FP/SIMD move policy
-%% (xav-a64-check-inst-policy). "" or why.
+%% Return true when `op` is a D4a privileged AArch64 ISA instruction allowed in non-strict MIR and rejected under `--strict-unpriv`.
+% -spec xav_a64_d4a_priv_op_p(any()) -> boolean().
+xav_a64_d4a_priv_op_p(Op) ->
+    case Op of
+        AlCase_1 when AlCase_1 =:= 'mrs-sysreg'; AlCase_1 =:= 'msr-sysreg'; AlCase_1 =:= hvc; AlCase_1 =:= smc; AlCase_1 =:= wfi; AlCase_1 =:= 'dc-cvac'; AlCase_1 =:= 'dc-civac'; AlCase_1 =:= 'dc-ivac'; AlCase_1 =:= 'ic-ivau' -> true;
+        _ -> nil
+    end.
+
+%% True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with read (`ro` or `rw`) access.
+% local
+% -spec xav_a64_sysreg_readable_p(integer()) -> boolean().
+xav_a64_sysreg_readable_p(Enc) ->
+    case Enc of
+        AlCase_1 when AlCase_1 =:= 16389; AlCase_1 =:= 16432; AlCase_1 =:= 16944; AlCase_1 =:= 17984; AlCase_1 =:= 17986; AlCase_1 =:= 17987; AlCase_1 =:= 18011; AlCase_1 =:= 18016; AlCase_1 =:= 18018; AlCase_1 =:= 18019; AlCase_1 =:= 18020; AlCase_1 =:= 18021; AlCase_1 =:= 18022; AlCase_1 =:= 18023; AlCase_1 =:= 22816; AlCase_1 =:= 22817; AlCase_1 =:= 24320; AlCase_1 =:= 24322; AlCase_1 =:= 24344; AlCase_1 =:= 24345; AlCase_1 =:= 24346 -> true;
+        _ -> nil
+    end.
+
+%% True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with write (`wo` or `rw`) access.
+% local
+% -spec xav_a64_sysreg_writable_p(integer()) -> boolean().
+xav_a64_sysreg_writable_p(Enc) ->
+    case Enc of
+        AlCase_1 when AlCase_1 =:= 16944; AlCase_1 =:= 17985; AlCase_1 =:= 17987; AlCase_1 =:= 18009; AlCase_1 =:= 18013; AlCase_1 =:= 18014; AlCase_1 =:= 18015; AlCase_1 =:= 18017; AlCase_1 =:= 18019; AlCase_1 =:= 18020; AlCase_1 =:= 18021; AlCase_1 =:= 18022; AlCase_1 =:= 18023; AlCase_1 =:= 24344; AlCase_1 =:= 24345; AlCase_1 =:= 24346 -> true;
+        _ -> nil
+    end.
+
+%% Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op.
+% -spec xav_a64_chk_d4a_op(list(), string(), integer()) -> string().
+xav_a64_chk_d4a_op(Ins, FnName, Idx) ->
+    Op = al_car(Ins),
+    N = xav_list_len(Ins),
+    case Op of
+        'mrs-sysreg' -> case (not ((N =:= 3) andalso
+            al_truthy(xav_a64_gpr30_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i2(Ins))) andalso
+            (xav_i2(Ins) >= 0) andalso
+            (xav_i2(Ins) =< 65535))) of
+            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mrs-sysreg operands");
+            false -> case (not al_truthy(xav_a64_sysreg_readable_p(xav_i2(Ins)))) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": disallowed mrs-sysreg encoding: " ++ al_str(xav_i2(Ins)));
+                false -> ""
+            end
+        end;
+        'msr-sysreg' -> case (not ((N =:= 3) andalso
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i2(Ins))) andalso
+            (xav_i2(Ins) >= 0) andalso
+            (xav_i2(Ins) =< 65535))) of
+            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid msr-sysreg operands");
+            false -> case (xav_i1(Ins) =:= 28) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden msr-sysreg from x28");
+                false -> case (not al_truthy(xav_a64_sysreg_writable_p(xav_i2(Ins)))) of
+                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": disallowed msr-sysreg encoding: " ++ al_str(xav_i2(Ins)));
+                    false -> ""
+                end
+            end
+        end;
+        AlCase_1 when AlCase_1 =:= hvc; AlCase_1 =:= smc -> case ((N =:= 2) andalso
+            al_truthy(xav_a64_fx_p(xav_i1(Ins))) andalso
+            (xav_i1(Ins) >= 0) andalso
+            (xav_i1(Ins) =< 65535)) of
+            true -> "";
+            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid " ++ al_str(Op) ++ " immediate")
+        end;
+        wfi -> case (N =:= 1) of
+            true -> "";
+            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": unexpected operand on wfi")
+        end;
+        AlCase_2 when AlCase_2 =:= 'dc-cvac'; AlCase_2 =:= 'dc-civac'; AlCase_2 =:= 'dc-ivac'; AlCase_2 =:= 'ic-ivau' -> case ((N =:= 2) andalso al_truthy(xav_a64_gpr30_p(xav_i1(Ins)))) of
+            true -> "";
+            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid " ++ al_str(Op) ++ " register operand")
+        end;
+        _ -> (FnName ++ "@" ++ al_str(Idx) ++ ": unknown D4a privileged opcode: " ++ al_str(Op))
+    end.
+
+%% Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
+%% load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
 % -spec xav_a64_inst_policy_err(list(), list(), xai_str_set(), xai_str_set(), boolean(), string(), integer(), integer()) -> string().
 xav_a64_inst_policy_err(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx, T2InB) ->
     K = case al_truthy(xav_a64_fp_load_op_p(al_car(Ins))) of
         true -> xav_a64_link_load_kind(Ins, St, T2InB);
         false -> 0
     end,
-    case (K =:= 1) of
-        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": saved frame link escapes into an FP/SIMD register");
-        false -> case (K =:= 2) of
-            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": private thread-context word escapes into an FP/SIMD register");
-            false -> xav_a64_check_inst_policy(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx)
+    case (al_truthy(StrictP) andalso al_truthy(xav_a64_d4a_priv_op_p(al_car(Ins)))) of
+        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden privileged/system instruction under --strict-unpriv: " ++ al_str(al_car(Ins)));
+        false -> case (K =:= 1) of
+            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": saved frame link escapes into an FP/SIMD register");
+            false -> case (K =:= 2) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": private thread-context word escapes into an FP/SIMD register");
+                false -> xav_a64_check_inst_policy(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx)
+            end
         end
     end.
 

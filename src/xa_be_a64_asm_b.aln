@@ -1387,7 +1387,7 @@
 (def xa-be-a64-peep-live-ud (ins bl-use trap-live call-use-m)
   (let ((op (car ins)))
     (case op
-      ((lbl b b-far bcond bcond-far ret dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex nop align8 align16 align32 brk
+      ((lbl b b-far bcond bcond-far ret dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex nop align8 align16 align32 brk
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h
@@ -1397,7 +1397,7 @@
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        0)
       ((movz movn adr-lbl adr-lbl-add adr-ldr-x cset
-        mrs-cntvct mrs-tpidr mrs-ctr-el0
+        mrs-cntvct mrs-tpidr mrs-ctr-el0 mrs-sysreg
         fmov-xd fmov-xs fcvtzs-xd
         v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
        (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29))
@@ -1433,7 +1433,7 @@
                (fxor (xa-be-a64-peep-gbit (nth 3 ins)) (xa-be-a64-peep-gbit (nth 4 ins))))
          (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
       ((cmp-i cmn-i cmp-i12 cmn-i12 ccmp-i tst-bm tst-bm0 cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far
-        dc-cvau ic-ivau msr-tpidr br)
+        dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr msr-sysreg br)
        (xa-be-a64-peep-gbit (cadr ins)))
       ((cmp-r cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r tst-r-lsl tst-r-lsr tst-r-asr
         str-x stur-x str-w stur-w str-h stur-h str-b stur-b

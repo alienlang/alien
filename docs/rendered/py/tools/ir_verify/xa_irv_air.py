@@ -1265,6 +1265,7 @@ def xav_air_op_rows() -> list[Any]:
         ["l.hl.set", 1, 1, True],
         ["l.i64.to.ptr", 1, 1, True],
         ["l.icache.flush", 2, 2, True],
+        ["l.isa", 0, 4, True],
         ["l.le", 2, 2, None],
         ["l.lt", 2, 2, None],
         ["l.load", 3, 3, None],
