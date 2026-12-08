@@ -2072,7 +2072,8 @@ pub fn xal_type_kind_in(ty: Val, tp_env: Val, smap: Val, dmap: Val, allow_aval: 
                     al_eq(ik, sym("str")) ||
                     al_eq(ik, sym("float")) ||
                     al_eq(ik, sym("sym")) ||
-                    al_truthy(&(xal_t12_symset_kind_p(ik))))) {
+                    al_truthy(&(xal_t12_symset_kind_p(ik))) ||
+                    al_truthy(&(xal_t21a_nt_opt_inner_p(ik, smap))))) {
                 vec![sym("opt"), ik]
             } else {
                 None

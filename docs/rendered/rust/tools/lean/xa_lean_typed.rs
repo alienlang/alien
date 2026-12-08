@@ -3075,10 +3075,19 @@ pub fn xal_emit_par_let_temps(pnames: Val, vstrs: Val, bstr: Val, idx: Val, tnam
     }
 }
 
-/// Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool`.
+/// Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool` (a newtype
+/// `<n>-p` predicate is canonical t/nil and stays `'bool`).
 pub fn xal_typed_expr(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: Val, expected_k: Val) -> Val {
     let ek = xal_strip_utd(expected_k);
-    xal_opt_coerce_res(xal_taint_result(expr, tsigs, xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, ek)), ek)
+    let r = xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, ek);
+    xal_opt_coerce_res(if (pairp(expr) &&
+            symbolp(head(expr)) &&
+            (!vt.contains_key(head(expr))) &&
+            (!(xal_t21a_pred_nt(head(expr), xal_tenv_smap(tenv))).is_none())) {
+        r
+    } else {
+        xal_taint_result(expr, tsigs, r)
+    }, ek)
 }
 
 /// Verify argument kinds and emit the selected ADT constructor.
@@ -3821,6 +3830,8 @@ fn xal_typed_expr_call(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val, tenv
         xal_typed_expr_adt(hd, args, len_2, vt, tsigs, tenv, expected_k, vmap, smap, dmap)
     } else if ((!sop.is_none()) && sop.contains_key(hd)) {
         xal_typed_expr_struct(hd, args, len_2, vt, tsigs, tenv, expected_k, sop, smap, dmap)
+    } else if ((!vt.contains_key(hd)) && (!(xal_t21a_pred_nt(hd, smap)).is_none())) {
+        xal_t21a_typed_pred(xal_t21a_pred_nt(hd, smap), args, vt, tsigs, tenv)
     } else if tsigs.contains_key(hd) {
         let sig = tsigs.get(hd);
         let rk = al_at(sig, 0);
@@ -3980,10 +3991,19 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 let r1 = xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, None);
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
-                    al_truthy(&(xal_int_operand_pair_ok_p(head(r0), head(r1), xal_fx_cmp_op_p(hd))))) {
+                    (al_truthy(&(xal_int_operand_pair_ok_p(head(r0), head(r1), xal_fx_cmp_op_p(hd)))) ||
+                        ((head(r0) == head(r1)) && al_truthy(&(xal_t21a_nt_cmp_kind_p(hd, head(r0), tenv)))))) {
                     let is_fx = xal_fx_cmp_op_p(hd);
-                    let s0 = (if al_truthy(&(is_fx)) { concat("(aFxWrap ", tail(r0), ")") } else { tail(r0) });
-                    let s1 = (if al_truthy(&(is_fx)) { concat("(aFxWrap ", tail(r1), ")") } else { tail(r1) });
+                    let s0 = if al_truthy(&(is_fx)) {
+                        concat("(aFxWrap ", tail(r0), ")")
+                    } else {
+                        xal_t21a_nt_cmp_term(head(r0), tail(r0), tenv)
+                    };
+                    let s1 = if al_truthy(&(is_fx)) {
+                        concat("(aFxWrap ", tail(r1), ")")
+                    } else {
+                        xal_t21a_nt_cmp_term(head(r1), tail(r1), tenv)
+                    };
                     let cmp = concat(s0, " ", cop, " ", s1);
                     cons(sym("bool"), (if al_truthy(&(prop_ctx)) { cmp } else { concat("(decide (", cmp, "))") }))
                 } else {
@@ -4009,7 +4029,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                     (!r1.is_none()) &&
                     (al_truthy(&(xal_t12_sym_cmp_ok_p(head(r0), head(r1)))) ||
                         ((head(r0) == head(r1)) && al_truthy(&(xal_comparison_kind_p(hd, head(r0), tenv)))))) {
-                    let cmp = concat(tail(r0), " = ", tail(r1));
+                    let cmp = concat(xal_t21a_nt_cmp_term(head(r0), tail(r0), tenv), " = ", xal_t21a_nt_cmp_term(head(r1), tail(r1), tenv));
                     cons(sym("bool"), (if al_truthy(&(prop_ctx)) { cmp } else { concat("(decide (", cmp, "))") }))
                 } else {
                     None

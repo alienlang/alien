@@ -231622,12 +231622,30 @@ NG U2 ^ !NG0 xA8w
       ((and (equal pfx "!") (null aff))
        (error (cat "Type error: !" (cat n (cat " is not a unique type: newtype " (cat n (cat " erases to "
          (cat (format-sexp (car rep)) ", which has no unique form"))))))))
-      ((and (equal pfx "&") (null aff))
-       (error (cat "Type error: &" (cat n (cat " is not a borrow type: newtype " (cat n (cat " erases to "
-         (cat (format-sexp (car rep)) ", which has no borrowed form"))))))))
+      ((equal pfx "&")
+       (let ((amp (if (pairp rep) (xa-nt-amp-base (car rep)) nil)))
+         (if (null amp)
+           (error (cat "Type error: &" (cat n (cat " is not a borrow type: newtype " (cat n (cat " erases to "
+             (cat (format-sexp (car rep)) ", which has no borrowed form")))))))
+           (list '__xa_ntb raw amp))))
       ((null aff) raw)
-      ((equal pfx "&") (list '__xa_ntb raw (xa-nt-amp-of (car rep))))
       (t (list '__xa_ntu raw (car rep))))))
+
+;; The `!` spelling of a plain container base (`f64-vec` -> `!f64-vec`, `(vec str)` -> `(!vec str)`), or nil for a
+;; base that is not a symbol or a proper application headed by one.
+(def xa-nt-bang-of (b)
+  (cond
+    ((and (symbolp b) (not (null b))) (sym (cat "!" (str b))))
+    ((and (pairp b) (xa-proper-list-p b) (symbolp (car b)) (not (null (car b)))) (cons (sym (cat "!" (str (car b)))) (cdr b)))
+    (t nil)))
+
+;; The `&` base of a borrowable erased base: the `&` spelling of an affine `!B`, or of a plain `B` whose `!B` is a
+;; well-formed unique type (`vec`, `map`, `record`, `strbuf`, a packed vector); nil for a scalar or other base.
+(def xa-nt-amp-base (raw)
+  (if (xa-nt-affine-raw-p raw)
+    (xa-nt-amp-of raw)
+    (let ((bang (xa-nt-bang-of raw)))
+      (if (and (not (null bang)) (xa-bor-valid-bang-p bang)) (xa-nt-amp-of bang) nil))))
 
 ;; Newtype name and prefix of a type head symbol (`Buf`, `!Buf`, `&Buf`), as `(n . pfx)`, or nil.
 (def xa-nt-head-ref (h stbl)
@@ -231743,30 +231761,42 @@ NG U2 ^ !NG0 xA8w
 (def xa-nt-rw-forms (forms stbl)
   (if (null (xa-sb-has-p " ?nt" stbl)) forms (xa-nt-rw-list forms stbl nil)))
 
-;; Newtype name when `hn` is the field accessor of an affine newtype in stypes `st`, else nil.
+;; Newtype name when `hn` is the field accessor of a borrowable newtype (an affine base, or a plain base with a
+;; borrowed form) in stypes `st`, else nil.
 (def xa-nt-affine-acc-name (hn ns st)
   (cond
     ((null ns) nil)
     ((let* ((n (car ns))
             (m (xa-sb-get-val (cat " ?ntmeta:" n) st))
             (rep (xa-nt-rep n st)))
-       (and (pairp rep) (nth 2 rep) (pairp m) (equal hn (cat n (cat "-" (nth 4 m))))))
+       (and (pairp rep) (pairp m) (equal hn (cat n (cat "-" (nth 4 m))))
+         (or (nth 2 rep) (not (null (xa-nt-amp-base (car rep)))))))
      (car ns))
     (t (xa-nt-affine-acc-name hn (cdr ns) st))))
 
-;; True when `a` is an affine newtype field accessor applied to one variable: in a borrow position (a read-only
-;; builtin operand) it projects that variable in borrow mode instead of consuming it.
-(def xa-nt-proj-call-p (a st)
+;; True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
+(def xa-nt-proj-step-p (a st)
   (and (pairp a) (symbolp (car a)) (not (null (car a))) (pairp (cdr a)) (null (cdr (cdr a)))
-    (symbolp (nth 1 a)) (not (null (nth 1 a)))
     (not (null (xa-nt-affine-acc-name (str (car a)) (xa-sb-get-val " ?nt_names" st) st)))))
+
+;; Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
+(def xa-nt-proj-root (a st)
+  (cond
+    ((null (xa-nt-proj-step-p a st)) nil)
+    ((and (symbolp (nth 1 a)) (not (null (nth 1 a)))) (nth 1 a))
+    (t (xa-nt-proj-root (nth 1 a) st))))
+
+;; True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
+;; read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+(def xa-nt-proj-call-p (a st)
+  (not (null (xa-nt-proj-root a st))))
 
 ;; Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
 (def xa-nt-unproj-args (args st acc)
   (cond
     ((or (null st) (null (xa-sb-has-p " ?nt" st))) args)
     ((null (pairp args)) (xa-rev-prepend acc args))
-    ((xa-nt-proj-call-p (car args) st) (xa-nt-unproj-args (cdr args) st (cons (nth 1 (car args)) acc)))
+    ((xa-nt-proj-call-p (car args) st) (xa-nt-unproj-args (cdr args) st (cons (xa-nt-proj-root (car args) st) acc)))
     (t (xa-nt-unproj-args (cdr args) st (cons (car args) acc)))))
 
 ;; Module qualification of a `!`- or `&`-prefixed type symbol: the name after the prefix is qualified like any type
@@ -256949,6 +256979,7 @@ NG U2 ^ !NG0 xA8w
     ((null stk) acc)
     ((null (pairp (car stk))) (xa-trdyn-collect (cdr stk) acc ctx))
     ((xa-trdyn-head-p (car stk) "quote") (xa-trdyn-collect (cdr stk) acc ctx))
+    ((xa-trdyn-qq-form-p (car stk)) (xa-trdyn-collect (xa-trdyn-qq-holes (car stk) (cdr stk)) acc ctx))
     ((xa-trdyn-dyn-ty-p (car stk) ctx) (xa-trdyn-collect (cdr stk) (cons (nth 1 (car stk)) acc) ctx))
     ((xa-trdyn-pack-form-p (car stk))
      (xa-trdyn-collect (xa-append-fast (cdr (cdr (car stk))) (cdr stk))
@@ -256970,6 +257001,15 @@ NG U2 ^ !NG0 xA8w
 ;; `(pack-dyn t)` that merely names the symbol is never read as one.
 (def xa-trdyn-pack-form-p (x)
   (and (xa-trdyn-head-p x "pack-dyn") (pairp (cdr x)) (pairp (cdr (cdr x))) (null (cdr (cdr (cdr x))))))
+
+;; Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
+;; holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+(def xa-trdyn-qq-form-p (x)
+  (and (xa-trdyn-head-p x "quasiquote") (pairp (cdr x)) (null (cdr (cdr x)))))
+
+;; Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
+(def xa-trdyn-qq-holes (x rest)
+  (xa-append-fast (xa-chk-push-qq-unq-raw (list (cons (nth 1 x) 0)) nil) rest))
 
 ;; Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
 ;; `(f x dyn (g))` names no dyn type); a dotted tail is pushed as one item.
@@ -257073,11 +257113,12 @@ NG U2 ^ !NG0 xA8w
     (list 'fn (cons selft ps) ret (xa-tref-render (xa-tref-norm (nth 4 r) sigma)))))
 
 ;; Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
-;; `(pack-dyn <nominal> e)`, quoted data excluded.
+;; `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
 (def xa-trdyn-rw (x ctx)
   (cond
     ((null (pairp x)) x)
     ((xa-trdyn-head-p x "quote") x)
+    ((xa-trdyn-qq-form-p x) (list (car x) (xa-trdyn-rw-qq (nth 1 x) 0 ctx)))
     ((xa-trdyn-dyn-ty-p x ctx) (xa-trdyn-spec-type (nth 1 x) ctx))
     ((xa-trdyn-pack-form-p x)
      (cons (car x) (cons (xa-trdyn-nominal (nth 1 x) ctx) (xa-trdyn-rw-elems (cdr (cdr x)) ctx nil))))
@@ -257092,6 +257133,27 @@ NG U2 ^ !NG0 xA8w
 ;; Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
 (def xa-trdyn-rw1 (x ctx)
   (xa-trdyn-rw x ctx))
+
+;; Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
+;; templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+(def xa-trdyn-rw-qq (x depth ctx)
+  (cond
+    ((null (pairp x)) x)
+    ((and (or (xa-trdyn-head-p x "unquote") (xa-trdyn-head-p x "unquote-splicing")) (pairp (cdr x)) (null (cdr (cdr x))))
+     (list (car x) (if (equal depth 0) (xa-trdyn-rw1 (nth 1 x) ctx) (xa-trdyn-rw-qq1 (nth 1 x) (- depth 1) ctx))))
+    ((xa-trdyn-qq-form-p x) (list (car x) (xa-trdyn-rw-qq1 (nth 1 x) (+ depth 1) ctx)))
+    ((xa-trdyn-head-p x "__xa_vec_lit") (cons (car x) (xa-trdyn-rw-qq-elems (cdr x) depth ctx nil)))
+    (t (cons (xa-trdyn-rw-qq1 (car x) depth ctx) (xa-trdyn-rw-qq1 (cdr x) depth ctx)))))
+
+;; Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
+(def xa-trdyn-rw-qq-elems (xs depth ctx acc)
+  (if (pairp xs)
+    (xa-trdyn-rw-qq-elems (cdr xs) depth ctx (cons (xa-trdyn-rw-qq1 (car xs) depth ctx) acc))
+    (xa-rev-prepend acc xs)))
+
+;; Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
+(def xa-trdyn-rw-qq1 (x depth ctx)
+  (xa-trdyn-rw-qq x depth ctx))
 
 ;; Pass A entry (Section 4.2): checks object safety for every trait a dyn type or pack-dyn names, prepends one
 ;; metadata-only struct record per nominal (no constructor, predicate or accessor) and rewrites dyn types; takes
@@ -286354,7 +286416,7 @@ NG U2 ^ !NG0 xA8w
                         (uhit (xa-uq-utbl-get hn utbl))
                         (pu (if (or (null uhit) (null (cdr uhit))) nil (car (cdr uhit))))
                         (ru (if (or (null uhit) (null (cdr uhit))) nil (cdr (cdr uhit))))
-                        (bs (xa-bor-collect-lent args pu env nil))
+                        (bs (xa-bor-collect-lent (xa-nt-unproj-args args (xa-nth-safe 4 state) nil) pu env nil))
                         (k1 (cons (list 'ret-fn ru) kstk)))
                    (xa-uq-eval-fn-args args 0 pu hn env dead uid (if (null bs) k1 (cons (list 'chk-borrows bs) k1)) state))
                  (let ((argc (xa-list-len args)))

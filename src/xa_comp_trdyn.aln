@@ -341,7 +341,6 @@
 (def xa-trdyn-needs-p (stk n)
   (cond
     ((null stk) nil)
-    ((xa-trdyn-qq-form-p (car stk)) (xa-trdyn-needs-p (xa-trdyn-qq-holes (car stk) (cdr stk)) (+ n 1)))
     ((pairp (car stk))
      (if (xa-trdyn-pack-form-p (car stk))
        t

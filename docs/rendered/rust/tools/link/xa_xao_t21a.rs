@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 39 fns, 0 structs | 4 effectful]
-// effects: pmap=1
+// [Alien pure view (rust) | 43 fns, 0 structs | 4 effectful]
+// effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -422,6 +422,58 @@ pub fn xal_t21a_chk_producer(pidx: i64, ictx: Vec<Val>) -> bool {
     } else {
         true
     }
+}
+
+/// True when a producer in `pids` publishes Wave-T21 records without the `t21` marker (its producer check would trap).
+// local
+fn xal_t21a_pids_pending_p(pids: XalIntlist, pmap: XalIdxvecmap) -> bool {
+    if pids.is_none() {
+        None
+    } else {
+        let pinfo = pmap.get(head(pids));
+        if (al_truthy(&(pinfo)) && al_truthy(&(al_at(pinfo, 2)))) {
+            true
+        } else {
+            xal_t21a_pids_pending_p(tail(pids), pmap)
+        }
+    }
+}
+
+/// True when some unit's isolated interface names a sibling newtype without the `t21` marker it gains only from its
+/// own phase-2 re-derivation.
+pub fn xal_t21a_any_pending_p(ictx: Vec<Val>) -> bool {
+    let pmap = al_at(xal_t21a_info_of(ictx), 1);
+    xal_t21a_pids_pending_p(map_keys(pmap), pmap)
+}
+
+/// Marks every pending producer of `pmap` as carrying the marker (status `(vec t needs nil)`).
+// local
+fn xal_t21a_relax_pmap(ks: XalIntlist, pmap: XalIdxvecmap) -> XalIdxvecmap {
+    if ks.is_none() {
+        pmap
+    } else {
+        let pinfo = pmap.get(head(ks));
+        xal_t21a_relax_pmap(tail(ks), if (al_truthy(&(pinfo)) && al_truthy(&(al_at(pinfo, 2)))) {
+            map_put(pmap, head(ks), vec![true, al_at(pinfo, 1), None])
+        } else {
+            pmap
+        })
+    }
+}
+
+/// Phase-2-only interface context in which pending producers' groups count as marked: every unit of the build comes
+/// from the same compiler, and the strict context is still used for the final interfaces and every object compile.
+pub fn xal_t21a_relax_pending(ictx: Vec<Val>) -> Vec<Val> {
+    let info = xal_t21a_info_of(ictx);
+    vec![
+        al_at(ictx, 0),
+        al_at(ictx, 1),
+        al_at(ictx, 2),
+        al_at(ictx, 3),
+        al_vec_get_or(ictx, 4, None),
+        al_vec_get_or(ictx, 5, None),
+        vec![al_at(info, 0), xal_t21a_relax_pmap(map_keys(al_at(info, 1)), al_at(info, 1))]
+    ]
 }
 
 /// True when producer `pidx` carries `(__xa_xif_feat "t21")`.

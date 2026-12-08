@@ -341,61 +341,97 @@ function xaeTestT21aDiagnostics() {
                                                                 ))
                                                                   ? (
                                                                     al_truthy(xaeAssertErrMsg(
-                                                                      "t21a-diag-14-bang-param-non-fbip",
-                                                                      "(newtype (Id a) i64) (def f ((u (!Id str))) -> i64 0) 1",
-                                                                      "Type error: !id is not a unique type: newtype id erases to i64, which has no unique form",
+                                                                      "t24-diag-14-bang-plain-container",
+                                                                      "(newtype Scores f64-vec) (def f ((u !Scores)) -> i64 0) 1",
+                                                                      "Type error: !scores is not a unique type: newtype scores erases to f64-vec, which has no unique form",
                                                                       env
                                                                     ))
                                                                       ? (
-                                                                        al_truthy(xaeAssertErrMsg(
-                                                                          "t21a-diag-15-amp-param-non-fbip",
-                                                                          "(newtype (Id a) i64) (def f ((u (&Id str))) -> i64 0) 1",
-                                                                          "Type error: &id is not a borrow type: newtype id erases to i64, which has no borrowed form",
+                                                                        al_truthy(xaeAssertRun(
+                                                                          "t24-amp-plain-container-bases",
+                                                                          "(newtype Names (vec str)) (newtype Ids i64-vec) (newtype Tab (map str i64)) (newtype Text strbuf)\n         (def- nn ((n &Names)) -> i64 (vec-len (names-val n)))\n         (def- il ((m &Ids)) -> i64 (i64-vec-len (ids-val m)))\n         (def- tg ((m &Tab)) -> i64 (map-get-or (tab-val m) \"a\" 0))\n         (def- relend ((n &Names)) -> i64 (+ (nn n) (nn n)))\n         (list (relend (make-names (vec \"a\" \"b\"))) (il (make-ids (i64-vec-make 3 0)))\n               (tg (make-tab (put (map) \"a\" 7))))",
+                                                                          [4n, 3n, 7n],
                                                                           env
                                                                         ))
                                                                           ? (
-                                                                            al_truthy(xaeAssertErrMsg(
-                                                                              "t21a-diag-14-bang-f64-non-fbip",
-                                                                              "(newtype Price f64 amount) (def f ((p !Price)) -> i64 0) 1",
-                                                                              "Type error: !price is not a unique type: newtype price erases to f64, which has no unique form",
+                                                                            al_truthy(xaeAssertRun(
+                                                                              "t24-qq-pack-dyn-macro",
+                                                                              "(trait (Get a) (get-v ((x a)) -> i64))\n         (impl (Get i64) (def get-v ((x i64)) -> i64 (+ x 1)))\n         (defmacro pk (e) `(pack-dyn Get ,e))\n         (defmacro pkt (tr e) `(pack-dyn ,tr ,e))\n         (list (get-v (pk 41)) (get-v (pkt Get 1)))",
+                                                                              [42n, 2n],
                                                                               env
                                                                             ))
                                                                               ? (
                                                                                 al_truthy(xaeAssertErrMsg(
-                                                                                  "t21a-diag-15-amp-f64-non-fbip",
-                                                                                  "(newtype Price f64 amount) (def f ((p &Price)) -> i64 0) 1",
-                                                                                  "Type error: &price is not a borrow type: newtype price erases to f64, which has no borrowed form",
+                                                                                  "t24-qq-pack-dyn-unknown-trait",
+                                                                                  "(trait (Get a) (get-v ((x a)) -> i64))\n         (impl (Get i64) (def get-v ((x i64)) -> i64 (+ x 1)))\n         (defmacro pkt (tr e) `(pack-dyn ,tr ,e))\n         (get-v (pkt Nope 1))",
+                                                                                  "Type error: unknown trait nope in a dyn type",
                                                                                   env
                                                                                 ))
                                                                                   ? (
                                                                                     al_truthy(xaeAssertErrMsg(
-                                                                                      "t21a-diag-16-cycle-2",
-                                                                                      "(newtype A B) (newtype B A) 1",
-                                                                                      "newtype: cyclic newtype definition a -> b -> a",
+                                                                                      "t21a-diag-14-bang-param-non-fbip",
+                                                                                      "(newtype (Id a) i64) (def f ((u (!Id str))) -> i64 0) 1",
+                                                                                      "Type error: !id is not a unique type: newtype id erases to i64, which has no unique form",
                                                                                       env
                                                                                     ))
                                                                                       ? (
                                                                                         al_truthy(xaeAssertErrMsg(
-                                                                                          "t21a-diag-16-cycle-self",
-                                                                                          "(newtype A A) 1",
-                                                                                          "newtype: cyclic newtype definition a -> a",
+                                                                                          "t21a-diag-15-amp-param-non-fbip",
+                                                                                          "(newtype (Id a) i64) (def f ((u (&Id str))) -> i64 0) 1",
+                                                                                          "Type error: &id is not a borrow type: newtype id erases to i64, which has no borrowed form",
                                                                                           env
                                                                                         ))
                                                                                           ? (
                                                                                             al_truthy(xaeAssertErrMsg(
-                                                                                              "t21a-diag-17-len-param-vec",
-                                                                                              "(newtype (Buf N) (vec i64 N)) 1",
-                                                                                              "newtype: length parameter n is not supported in a newtype header",
+                                                                                              "t21a-diag-14-bang-f64-non-fbip",
+                                                                                              "(newtype Price f64 amount) (def f ((p !Price)) -> i64 0) 1",
+                                                                                              "Type error: !price is not a unique type: newtype price erases to f64, which has no unique form",
                                                                                               env
                                                                                             ))
                                                                                               ? (
                                                                                                 al_truthy(xaeAssertErrMsg(
-                                                                                                  "t21a-diag-17-len-param-f64vec",
-                                                                                                  "(newtype (Buf N) (f64-vec N)) 1",
-                                                                                                  "newtype: length parameter n is not supported in a newtype header",
+                                                                                                  "t21a-diag-15-amp-f64-non-fbip",
+                                                                                                  "(newtype Price f64 amount) (def f ((p &Price)) -> i64 0) 1",
+                                                                                                  "Type error: &price is not a borrow type: newtype price erases to f64, which has no borrowed form",
                                                                                                   env
                                                                                                 ))
-                                                                                                  ? xaeAssertErrMsg("t21a-thread-bad-head", "(->> 1 (newtype UserId))", "Invalid ->> step", env)
+                                                                                                  ? (
+                                                                                                    al_truthy(xaeAssertErrMsg(
+                                                                                                      "t21a-diag-16-cycle-2",
+                                                                                                      "(newtype A B) (newtype B A) 1",
+                                                                                                      "newtype: cyclic newtype definition a -> b -> a",
+                                                                                                      env
+                                                                                                    ))
+                                                                                                      ? (
+                                                                                                        al_truthy(xaeAssertErrMsg(
+                                                                                                          "t21a-diag-16-cycle-self",
+                                                                                                          "(newtype A A) 1",
+                                                                                                          "newtype: cyclic newtype definition a -> a",
+                                                                                                          env
+                                                                                                        ))
+                                                                                                          ? (
+                                                                                                            al_truthy(xaeAssertErrMsg(
+                                                                                                              "t21a-diag-17-len-param-vec",
+                                                                                                              "(newtype (Buf N) (vec i64 N)) 1",
+                                                                                                              "newtype: length parameter n is not supported in a newtype header",
+                                                                                                              env
+                                                                                                            ))
+                                                                                                              ? (
+                                                                                                                al_truthy(xaeAssertErrMsg(
+                                                                                                                  "t21a-diag-17-len-param-f64vec",
+                                                                                                                  "(newtype (Buf N) (f64-vec N)) 1",
+                                                                                                                  "newtype: length parameter n is not supported in a newtype header",
+                                                                                                                  env
+                                                                                                                ))
+                                                                                                                  ? xaeAssertErrMsg("t21a-thread-bad-head", "(->> 1 (newtype UserId))", "Invalid ->> step", env)
+                                                                                                                  : null
+                                                                                                              )
+                                                                                                              : null
+                                                                                                          )
+                                                                                                          : null
+                                                                                                      )
+                                                                                                      : null
+                                                                                                  )
                                                                                                   : null
                                                                                               )
                                                                                               : null

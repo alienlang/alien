@@ -2286,7 +2286,7 @@ xae_t18b_supers_obj_safe_reason(Sups, Smap, Seen) ->
 xae_t18b_chk_object_safe(Tname, Smap) ->
     Trec = xae_lookup_trait(Tname, Smap),
     case (Trec =:= nil orelse Trec =:= []) of
-        true -> xae_raise(("Type error: unknown trait " ++ Tname ++ " in dyn type"));
+        true -> xae_raise(("Type error: unknown trait " ++ Tname ++ " in a dyn type"));
         false ->
             Reason = xae_t18b_obj_safe_reason(Tname, Smap, #{}),
             case (Reason =:= nil orelse Reason =:= []) of
@@ -3889,6 +3889,10 @@ xae_t18b_audit_pack_dyn(Args, Env, Tpset, Effset, Cns, Wcons, Ctx) ->
             Tname = al_at(Sp, 0),
             Eargs = al_at(Sp, 1),
             Abinds = al_at(Sp, 2),
+            _Kt = case al_null(xae_lookup_trait(Tname, Smap)) of
+                true -> xae_raise(("Type error: unknown trait " ++ Tname ++ " in a dyn type"));
+                false -> true
+            end,
             _Vd = xae_t18b_validate_dyn_type([Spec], Smap, Tpset, Effset),
             _Ea = xae_t18b_audit_expr(al_car(al_cdr(Args)), Env, Tpset, Effset, Cns, Wcons, Ctx),
             Cty0 = xae_t18b_infer_ty(al_car(al_cdr(Args)), Env, Tpset, Ctx),
@@ -4190,7 +4194,8 @@ xae_t18b_audit_ifmatch(H, Args, Env, Tpset, Effset, Cns, Wcons, Ctx) ->
             end
     end.
 
-%% Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, opacity, `:where` calls, and nested `(dyn ...)`.
+%% Walks one expression checking `(pack-dyn ...)`, forged `|__struct_ dyn:...|` tags (quoted or quasiquoted data
+%% included, as the compiler's `xa-trdyn-chk-forge`), opacity, `:where` calls, nested `(dyn ...)` and quasiquote holes.
 % local
 % -spec xae_t18b_audit_expr(any(), any(), any(), any(), any(), any(), any()) -> boolean().
 xae_t18b_audit_expr(E, Env, Tpset, Effset, Cns, Wcons, Ctx) ->
@@ -4208,7 +4213,13 @@ xae_t18b_audit_expr(E, Env, Tpset, Effset, Cns, Wcons, Ctx) ->
                 false ->
                     H = string:lowercase(al_str(Hd)),
                     case ((H =:= "quote") orelse (H =:= "quasiquote")) of
-                        true -> true;
+                        true -> case al_truthy(xae_t18b_has_forged_dyn_p(Args)) of
+                            true -> xae_raise("Type error: dyn values are built only by pack-dyn");
+                            false -> case (H =:= "quasiquote") of
+                                true -> xae_t18b_audit_exprs(xae_t12_qq_code(E), Env, Tpset, Effset, Cns, Wcons, Ctx);
+                                false -> true
+                            end
+                        end;
                         false -> case (H =:= "__xa_vec_lit") of
                             true -> case al_truthy(xae_t18b_has_forged_dyn_p(Args)) of
                                 true -> xae_raise("Type error: dyn values are built only by pack-dyn");

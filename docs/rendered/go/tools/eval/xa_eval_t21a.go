@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 50 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 51 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1014,7 +1014,7 @@ func xaeT21aValidateQualSym(isAmp bool, tail string, smap any, intarg any) bool 
 		return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level")
 	} else if (alTruthy(isAmp) && alTruthy(intarg)) {
 		return xaeRaise(alCat("Type error: unknown type &", tail))
-	} else if (!(alTruthy(xaeT21aBangNtOkP(tail, smap)))) {
+	} else if (!(alTruthy(xaeT21aQualNtOkP(isAmp, tail, smap)))) {
 		return xaeT21aRaiseBadQual(isAmp, tail, smap)
 	} else {
 		ar := xaeLookupTdeclArity(tail, smap)
@@ -1032,7 +1032,7 @@ func xaeT21aValidateQualApp(isAmp bool, tail string, args any, smap any, tpset a
 		return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level")
 	} else if (alTruthy(isAmp) && alTruthy(intarg)) {
 		return xaeRaise(alCat("Type error: unknown parameterized type &", tail))
-	} else if (!(alTruthy(xaeT21aBangNtOkP(tail, smap)))) {
+	} else if (!(alTruthy(xaeT21aQualNtOkP(isAmp, tail, smap)))) {
 		return xaeT21aRaiseBadQual(isAmp, tail, smap)
 	} else {
 		ar := xaeLookupTdeclArity(tail, smap)
@@ -1109,6 +1109,13 @@ func xaeT21aBangNtOkP(s string, smap any) bool {
 				alTruthy(xaeStrPfxP(pt, "i32vn:")) ||
 				alTruthy(xaeStrPfxP(pt, "u8vn:"))))
 	}
+}
+
+// True when `!N` (an affine container base) or `&N` (any container base with a borrowed form, affine or plain)
+// is admissible for newtype `s`, matching the compiler's messages 14 and 15.
+func xaeT21aQualNtOkP(isAmp bool, s string, smap any) bool {
+	return (alTruthy(xaeT21aBangNtOkP(s, smap)) &&
+		(alTruthy(isAmp) || (!(alMapGetOr(smap, alSym(alCat("__nt_affine:", s)), nil) == nil))))
 }
 
 // True when lowercase name `low` is a declared newtype in `smap`.
