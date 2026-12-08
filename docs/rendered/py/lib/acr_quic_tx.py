@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 57 fns, 8 structs | 9 effectful]
+# [Alien pure view (python) | 60 fns, 8 structs | 9 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -39,7 +39,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_quic_tx
 
-# export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+# export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-precompute-next-rx, ku-unprotect-1rtt, ku-unprotect-1rtt-cached, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
 import acr_net as net
 
@@ -274,9 +274,19 @@ def acr_quic_tx__ku_fail(ku: AcrQuicTx__QKeyUp) -> AcrQuicTx__KuOpenRes:
         None
     )
 
+# Pre-derive the next-phase 1-RTT receive (secret . (key . iv)) once per epoch so forged flipped-phase packets do 0 HKDF work.
+def acr_quic_tx__ku_precompute_next_rx(cipher: int, rx_sec: str) -> tuple[str, tuple[str, str]]:
+    if (not al_truthy(qc.quic_secret_len_ok(rx_sec))):
+        return cons("", cons("", ""))
+    else:
+        ns = qc.quic_next_app_secret(rx_sec)
+        kv = acr_quic_tx__ku_derive_key_iv(cipher, ns)
+        return cons(ns, kv)
+
 # Unprotect a 1-RTT short header packet with RFC 9001 Section 6 Key Update and Section 6.4 out-of-order
 # previous-phase key retention; AEAD authentication MUST succeed before any key update is committed.
-def acr_quic_tx__ku_unprotect_1rtt(ku: AcrQuicTx__QKeyUp, cipher: int, pkt: str, pnoff: int, end: int, cur_key: str, cur_iv: str, hp: str, largest: int) -> AcrQuicTx__KuOpenRes:
+# Uses precomputed next-phase (n-sec, n-key, n-iv) when provided so unauthenticated packets never trigger HKDF.
+def acr_quic_tx__ku_unprotect_1rtt_cached(ku: AcrQuicTx__QKeyUp, cipher: int, pkt: str, pnoff: int, end: int, cur_key: str, cur_iv: str, hp: str, largest: int, n_sec: str, n_key: str, n_iv: str) -> AcrQuicTx__KuOpenRes:
     u = qc.unmask_short_cipher(cipher, pkt, pnoff, end, hp, largest)
     if (u is None):
         return acr_quic_tx__ku_fail(ku)
@@ -315,9 +325,14 @@ def acr_quic_tx__ku_unprotect_1rtt(ku: AcrQuicTx__QKeyUp, cipher: int, pkt: str,
         elif (not al_truthy(qc.quic_secret_len_ok(acr_quic_tx__qkeyup_rx_sec(ku)))):
             return acr_quic_tx__ku_fail(ku)
         else:
-            ns = qc.quic_next_app_secret(acr_quic_tx__qkeyup_rx_sec(ku))
-            kv = acr_quic_tx__ku_derive_key_iv(cipher, ns)
-            pt = qc.open_short_unmasked(cipher, pkt, u, end, head(kv), tail(kv))
+            use_cache = (
+                al_bool((al_len(n_sec) > 0)) and
+                (al_bool((al_len(n_key) > 0)) and al_bool((al_len(n_iv) > 0)))
+            )
+            ns = (n_sec if al_truthy(use_cache) else qc.quic_next_app_secret(acr_quic_tx__qkeyup_rx_sec(ku)))
+            nk = (n_key if al_truthy(use_cache) else head(acr_quic_tx__ku_derive_key_iv(cipher, ns)))
+            niv = (n_iv if al_truthy(use_cache) else tail(acr_quic_tx__ku_derive_key_iv(cipher, ns)))
+            pt = qc.open_short_unmasked(cipher, pkt, u, end, nk, niv)
             if (pt is None):
                 return acr_quic_tx__ku_fail(ku)
             else:
@@ -337,7 +352,11 @@ def acr_quic_tx__ku_unprotect_1rtt(ku: AcrQuicTx__QKeyUp, cipher: int, pkt: str,
                     acr_quic_tx__qkeyup_integ_limit(ku),
                     acr_quic_tx__qkeyup_conf_limit(ku)
                 )
-                return acr_quic_tx__make_kuopenres(2, pn, pt, b0, ku2, head(kv), tail(kv), rot_tx)
+                return acr_quic_tx__make_kuopenres(2, pn, pt, b0, ku2, nk, niv, rot_tx)
+
+# Unprotect a 1-RTT short header packet without a precomputed next-phase key cache (derives on demand).
+def acr_quic_tx__ku_unprotect_1rtt(ku: AcrQuicTx__QKeyUp, cipher: int, pkt: str, pnoff: int, end: int, cur_key: str, cur_iv: str, hp: str, largest: int) -> AcrQuicTx__KuOpenRes:
+    return acr_quic_tx__ku_unprotect_1rtt_cached(ku, cipher, pkt, pnoff, end, cur_key, cur_iv, hp, largest, "", "", "")
 
 # Outcome of processing one TLS 1.3 handshake message inside QUIC CRYPTO frames.
 @dataclass(frozen=True)
@@ -365,6 +384,24 @@ def acr_quic_tx__hs_err(code: int, reason: str, hs: w.Qhs, fl: w.Qflow) -> AcrQu
 def acr_quic_tx__hs_ok(hs: w.Qhs, fl: w.Qflow) -> AcrQuicTx__HsStepRes:
     return acr_quic_tx__make_hsstepres(-1, "", hs, fl, "", "", "", "", "", "", None, 0)
 
+# Drop ephemeral private material, handshake secrets, and transcript once handshake completes so live QHs cannot
+# reconstruct initial 1-RTT secrets after key updates.
+# local
+def acr_quic_tx__qhs_scrub(hs: w.Qhs, step: int) -> w.Qhs:
+    return w.make_qhs(
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        w.qhs_peer_key(hs),
+        step,
+        w.qhs_cipher(hs),
+        w.qhs_cipher_pref(hs)
+    )
+
 # Client: ServerHello -> cipher suite, X25519/X25519MLKEM768 secret, handshake traffic secrets.
 # local
 def acr_quic_tx__hs_cli_sh(hs: w.Qhs, fl: w.Qflow, body: str, raw: str) -> AcrQuicTx__HsStepRes:
@@ -379,15 +416,18 @@ def acr_quic_tx__hs_cli_sh(hs: w.Qhs, fl: w.Qflow, body: str, raw: str) -> AcrQu
         else:
             tr = (w.qhs_transcript(hs) + raw)
             sec = w.hs_secrets(shared, tc.tls_th(cipher, tr))
-            hs2 = w.qhs_with_cipher(
-                w.qhs_with_step(
-                    w.qhs_with_s_hs(
-                        w.qhs_with_c_hs(w.qhs_with_hs_secret(w.qhs_with_transcript(hs, tr), nth(0, sec)), nth(1, sec)),
-                        nth(2, sec)
+            hs2 = w.qhs_with_priv(
+                w.qhs_with_cipher(
+                    w.qhs_with_step(
+                        w.qhs_with_s_hs(
+                            w.qhs_with_c_hs(w.qhs_with_hs_secret(w.qhs_with_transcript(hs, tr), nth(0, sec)), nth(1, sec)),
+                            nth(2, sec)
+                        ),
+                        1
                     ),
-                    1
+                    cipher
                 ),
-                cipher
+                ""
             )
             return acr_quic_tx__make_hsstepres(-1, "", hs2, fl, "", "", nth(1, sec), nth(2, sec), "", "", None, 0)
 
@@ -446,7 +486,7 @@ def acr_quic_tx__hs_cli_fin(hs: w.Qhs, fl: w.Qflow, body: str, raw: str) -> AcrQ
         th = tc.tls_th(w.qhs_cipher(hs), tr)
         aps = w.ap_secrets(w.qhs_hs_secret(hs), th)
         cfin = w.hs_wrap(20, w.finished_mac(w.qhs_c_hs(hs), th))
-        hs2 = w.qhs_with_step(w.qhs_with_transcript(hs, tr), 5)
+        hs2 = acr_quic_tx__qhs_scrub(hs, 5)
         return acr_quic_tx__make_hsstepres(-1, "", hs2, fl, "", cfin, "", "", head(aps), tail(aps), True, 1)
 
 # Server: ClientHello -> ServerHello, full server flight, handshake and 1-RTT traffic secrets.
@@ -486,15 +526,18 @@ def acr_quic_tx__hs_srv_ch(hs: w.Qhs, fl: w.Qflow, alpn: str, seed: str, pub: st
                 sfin = w.hs_wrap(20, w.finished_mac(nth(2, sec), tc.tls_th(cipher, tr3)))
                 tr4 = (tr3 + sfin)
                 aps = w.ap_secrets(nth(0, sec), tc.tls_th(cipher, tr4))
-                hs2 = w.qhs_with_cipher(
-                    w.qhs_with_step(
-                        w.qhs_with_s_hs(
-                            w.qhs_with_c_hs(w.qhs_with_hs_secret(w.qhs_with_transcript(hs, tr4), nth(0, sec)), nth(1, sec)),
-                            nth(2, sec)
+                hs2 = w.qhs_with_priv(
+                    w.qhs_with_cipher(
+                        w.qhs_with_step(
+                            w.qhs_with_s_hs(
+                                w.qhs_with_c_hs(w.qhs_with_hs_secret(w.qhs_with_transcript(hs, tr4), nth(0, sec)), nth(1, sec)),
+                                nth(2, sec)
+                            ),
+                            11
                         ),
-                        11
+                        cipher
                     ),
-                    cipher
+                    ""
                 )
                 return acr_quic_tx__make_hsstepres(
                     -1,
@@ -511,14 +554,27 @@ def acr_quic_tx__hs_srv_ch(hs: w.Qhs, fl: w.Qflow, alpn: str, seed: str, pub: st
                     0
                 )
 
-# Server: client Finished -> verify MAC and mark handshake established.
+# Server: client Finished -> verify MAC, scrub handshake secrets, and mark handshake established.
 # local
 def acr_quic_tx__hs_srv_fin(hs: w.Qhs, fl: w.Qflow, body: str) -> AcrQuicTx__HsStepRes:
     expect = w.finished_mac(w.qhs_c_hs(hs), tc.tls_th(w.qhs_cipher(hs), w.qhs_transcript(hs)))
     if (not al_truthy(w.ct_eq(body, expect))):
         return acr_quic_tx__hs_err(307, "client Finished mismatch", hs, fl)
     else:
-        return acr_quic_tx__make_hsstepres(-1, "", w.qhs_with_step(hs, 12), fl, "", "", "", "", "", "", True, 2)
+        return acr_quic_tx__make_hsstepres(
+            -1,
+            "",
+            acr_quic_tx__qhs_scrub(hs, 12),
+            fl,
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            True,
+            2
+        )
 
 # Dispatch one complete TLS 1.3 handshake message by role, space, and expected step.
 def acr_quic_tx__hs_step_msg(cl: bool, i: int, mt: int, hs: w.Qhs, fl: w.Qflow, alpn: str, seed: str, pub: str, dcid: str, odcid: str, local_tp: str, body: str, raw: str) -> AcrQuicTx__HsStepRes:

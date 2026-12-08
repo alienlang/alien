@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 74 fns, 2 structs | 0 effectful]
+// [Alien pure view (js) | 69 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -489,73 +489,6 @@ function acr_tls_crypto__edHashToScalar(h) {
   return edReduce64Ct(h);
 }
 
-/** Multiply a nonnegative decimal string by 256 and add one byte using fixnum digits. */
-// local
-/** @param {string} s @param {bigint} i @param {bigint} carry @param {string} acc @returns {string} */
-function acr_tls_crypto__decimalMulByteLoop(s, i, carry, acc) {
-  if ((i < 0n)) {
-    if ((carry === 0n)) {
-      return acc;
-    } else {
-      return (al_str(carry) + acc);
-    }
-  } else {
-    const v = al_wrap((al_wrap((al_wrap((al_at(s, i) - 48n)) * 256n)) + carry));
-    const digit = al_mod(v, 10n);
-    return acr_tls_crypto__decimalMulByteLoop(s, al_wrap((i - 1n)), al_wrap(al_div(v, 10n)), (bytesByte(al_wrap((48n + digit))) + acc));
-  }
-}
-
-/** Decode bytes to a decimal string so arbitrary integers never cross a typed boundary. */
-// local
-/** @param {string} s @param {bigint} i @param {string} v @returns {string} */
-function acr_tls_crypto__beToDecimalLoop(s, i, v) {
-  if ((i >= al_len(s))) {
-    return v;
-  } else {
-    return acr_tls_crypto__beToDecimalLoop(s, al_wrap((i + 1n)), acr_tls_crypto__decimalMulByteLoop(v, al_wrap((al_len(v) - 1n)), al_at(s, i), ""));
-  }
-}
-
-/** Emit fixed-width bytes while carrying the exact value as a decimal string. */
-// local
-/** @param {string} v @param {bigint} n @param {readonly string[]} acc @returns {string} */
-function acr_tls_crypto__intStringToBeLoop(v, n, acc) {
-  if ((n === 0n)) {
-    return bytesConcat(acc);
-  } else {
-    const number = al_int(v);
-    return acr_tls_crypto__intStringToBeLoop(al_str(al_div(number, 256n)), al_wrap((n - 1n)), cons(bytesByte(al_int(al_mod(number, 256n))), acc));
-  }
-}
-
-/** Count significant bits while carrying the exact value as decimal text. */
-// local
-/** @param {string} v @param {bigint} n @returns {bigint} */
-function acr_tls_crypto__intBitLength(v, n) {
-  const number = al_int(v);
-  if ((number === 0n)) {
-    return n;
-  } else {
-    return acr_tls_crypto__intBitLength(al_str(al_div(number, 2n)), al_wrap((n + 1n)));
-  }
-}
-
-/** Binary modular exponentiation with exact state serialized across recursive calls. */
-// local
-/** @param {string} baseStr @param {string} expStr @param {string} mStr @param {string} accStr @returns {string} */
-function acr_tls_crypto__modPowLoop(baseStr, expStr, mStr, accStr) {
-  const base = al_int(baseStr);
-  const exp = al_int(expStr);
-  const m = al_int(mStr);
-  const acc = al_int(accStr);
-  if ((exp === 0n)) {
-    return accStr;
-  } else {
-    return acr_tls_crypto__modPowLoop(al_str(al_mod((base * base), m)), al_str(al_div(exp, 2n)), mStr, al_str(((al_mod(exp, 2n) === 1n) ? al_mod((acc * base), m) : acc)));
-  }
-}
-
 /**
  * Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields: each function parses the coordinates
  * it needs into local exact integers and binds the field prime p (115792...) or the group order n locally.
@@ -654,7 +587,7 @@ function acr_tls_crypto__p256MulLoop(kStr, p, acc) {
 /** @param {AcrTlsCrypto__P256Point} p @returns {string} */
 function acr_tls_crypto__p256AffineX(p) {
   const pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
-  const zi = al_int(acr_tls_crypto__modPowLoop(al_str(al_mod(al_int(acr_tls_crypto__p256pointZ(p)), pp)), al_str((pp - 2n)), al_str(pp), "1"));
+  const zi = x509c.modPow(al_mod(al_int(acr_tls_crypto__p256pointZ(p)), pp), (pp - 2n), pp);
   const zi2 = al_mod((zi * zi), pp);
   return al_str(al_mod((al_int(acr_tls_crypto__p256pointX(p)) * zi2), pp));
 }
@@ -666,8 +599,8 @@ function acr_tls_crypto__p256DecodePublic(wire) {
     return null;
   } else {
     const pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
-    const x = al_int(acr_tls_crypto__beToDecimalLoop(al_sub(wire, 1n, 33n), 0n, "0"));
-    const y = al_int(acr_tls_crypto__beToDecimalLoop(al_sub(wire, 33n, 65n), 0n, "0"));
+    const x = x509c.bytesToUint(al_sub(wire, 1n, 33n));
+    const y = x509c.bytesToUint(al_sub(wire, 33n, 65n));
     if (((x >= pp) ||
       (y >= pp) ||
       (!(al_mod((y * y), pp) === al_mod(((((x * x) * x) - (3n * x)) + 41058363725152142129326129780047268409114441015993725554835256314039467401291n), pp))))) {
@@ -695,7 +628,7 @@ function acr_tls_crypto__derPositiveInteger(s, off, end) {
       ((n > 1n) && (al_at(s, start) === 0n) && ((al_at(s, al_wrap((start + 1n))) & 128n) === 0n)))) {
       return null;
     } else {
-      return cons(al_str(al_int(acr_tls_crypto__beToDecimalLoop(al_sub(s, start, next), 0n, "0"))), next);
+      return cons(al_str(x509c.bytesToUint(al_sub(s, start, next))), next);
     }
   }
 }
@@ -738,8 +671,8 @@ function acr_tls_crypto__ecdsaP256VerifyImpl(publicKey, msg, signature) {
     if (((r_2 <= 0n) || (r_2 >= pn) || (s <= 0n) || (s >= pn))) {
       return null;
     } else {
-      const w = al_int(acr_tls_crypto__modPowLoop(al_str(al_mod(s, pn)), al_str((pn - 2n)), al_str(pn), "1"));
-      const z = al_int(acr_tls_crypto__beToDecimalLoop(sha256(msg), 0n, "0"));
+      const w = x509c.modPow(al_mod(s, pn), (pn - 2n), pn);
+      const z = x509c.bytesToUint(sha256(msg));
       const u1 = al_mod((z * w), pn);
       const u2 = al_mod((r_2 * w), pn);
       const g = acr_tls_crypto__makeP256point(
@@ -841,7 +774,7 @@ function acr_tls_crypto__pssDbPrefixOk(db, i, one) {
   }
 }
 
-/** Recover a fixed-width RSA encoded message after checking modulus and signature lengths up front. */
+/** Recover a fixed-width RSA encoded message using binary BigInt arithmetic after checking lengths up front. */
 // local
 /** @param {string} modulus @param {bigint} exponent @param {string} signature @returns {(string | null)} */
 function acr_tls_crypto__rsaRecover(modulus, exponent, signature) {
@@ -855,12 +788,19 @@ function acr_tls_crypto__rsaRecover(modulus, exponent, signature) {
     ((al_at(modulus, al_wrap((k - 1n))) & 1n) === 0n))) {
     return null;
   } else {
-    const n = al_int(acr_tls_crypto__beToDecimalLoop(modulus, 0n, "0"));
-    const s = al_int(acr_tls_crypto__beToDecimalLoop(signature, 0n, "0"));
+    const n = x509c.bytesToUint(modulus);
+    const s = x509c.bytesToUint(signature);
     if (((s >= n) || (n === 0n))) {
       return null;
     } else {
-      return acr_tls_crypto__intStringToBeLoop(acr_tls_crypto__modPowLoop(al_str(s), al_str(exponent), al_str(n), "1"), k, null);
+      const __xar_m = x509c.uintToBytesBe(x509c.modPow(s, exponent, n), k);
+      if (false) {
+        return b;
+      }
+      if (false) {
+        return null;
+      }
+      return null;
     }
   }
 }
@@ -873,7 +813,7 @@ function acr_tls_crypto__rsaPssSha256VerifyImpl(modulus, exponent, msg, signatur
     return null;
   } else {
     const emLen = al_len(em);
-    const emBits = al_wrap((acr_tls_crypto__intBitLength(acr_tls_crypto__beToDecimalLoop(modulus, 0n, "0"), 0n) - 1n));
+    const emBits = al_wrap((al_wrap((emLen * 8n)) - 1n));
     const unused = al_wrap((al_wrap((emLen * 8n)) - emBits));
     const dbLen = al_wrap((emLen - 33n));
     if (((dbLen <= 32n) ||

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 57 fns, 8 structs | 9 effectful]
+// [Alien pure view (go) | 60 fns, 8 structs | 9 effectful]
 package acr_quic_tx
 
 // Alien semantics helpers used below
@@ -137,7 +137,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_quic_tx
 
-// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-precompute-next-rx, ku-unprotect-1rtt, ku-unprotect-1rtt-cached, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
 // import acr_net as net
 
@@ -382,9 +382,21 @@ func kuFail(ku QKeyUp) KuOpenRes {
 	return makeKuopenres(0, -1, "", 0, qkeyupWithRxFails(ku, alWrap((qkeyupRxFails(ku) + 1))), "", "", nil)
 }
 
+// Pre-derive the next-phase 1-RTT receive (secret . (key . iv)) once per epoch so forged flipped-phase packets do 0 HKDF work.
+func kuPrecomputeNextRx(cipher int64, rxSec string) struct{ Head string; Tail struct{ Head string; Tail string } } {
+	if (!alTruthy(qc.quicSecretLenOk(rxSec))) {
+		return struct{ Head string; Tail struct{ Head string; Tail string } }{Head: "", Tail: alCons("", "")}
+	} else {
+		ns := qc.quicNextAppSecret(rxSec)
+		kv := kuDeriveKeyIv(cipher, ns)
+		return struct{ Head string; Tail struct{ Head string; Tail string } }{Head: ns, Tail: kv}
+	}
+}
+
 // Unprotect a 1-RTT short header packet with RFC 9001 Section 6 Key Update and Section 6.4 out-of-order
 // previous-phase key retention; AEAD authentication MUST succeed before any key update is committed.
-func kuUnprotect1rtt(ku QKeyUp, cipher int64, pkt string, pnoff int64, end int64, curKey string, curIv string, hp string, largest int64) KuOpenRes {
+// Uses precomputed next-phase (n-sec, n-key, n-iv) when provided so unauthenticated packets never trigger HKDF.
+func kuUnprotect1rttCached(ku QKeyUp, cipher int64, pkt string, pnoff int64, end int64, curKey string, curIv string, hp string, largest int64, nSec string, nKey string, nIv string) KuOpenRes {
 	u := qc.unmaskShortCipher(cipher, pkt, pnoff, end, hp, largest)
 	if (u == nil) {
 		return kuFail(ku)
@@ -415,9 +427,11 @@ func kuUnprotect1rtt(ku QKeyUp, cipher int64, pkt string, pnoff int64, end int64
 		} else if (!alTruthy(qc.quicSecretLenOk(qkeyupRxSec(ku)))) {
 			return kuFail(ku)
 		} else {
-			ns := qc.quicNextAppSecret(qkeyupRxSec(ku))
-			kv := kuDeriveKeyIv(cipher, ns)
-			pt := qc.openShortUnmasked(cipher, pkt, u, end, alHead(kv), alTail(kv))
+			useCache := ((alLen(nSec) > 0) && (alLen(nKey) > 0) && (alLen(nIv) > 0))
+			ns := func() any { if alTruthy(useCache) { return nSec }; return qc.quicNextAppSecret(qkeyupRxSec(ku)) }()
+			nk := func() any { if alTruthy(useCache) { return nKey }; return alHead(kuDeriveKeyIv(cipher, ns)) }()
+			niv := func() any { if alTruthy(useCache) { return nIv }; return alTail(kuDeriveKeyIv(cipher, ns)) }()
+			pt := qc.openShortUnmasked(cipher, pkt, u, end, nk, niv)
 			if (pt == nil) {
 				return kuFail(ku)
 			} else {
@@ -437,10 +451,15 @@ func kuUnprotect1rtt(ku QKeyUp, cipher int64, pkt string, pnoff int64, end int64
 					qkeyupIntegLimit(ku),
 					qkeyupConfLimit(ku),
 				)
-				return makeKuopenres(2, pn, pt, b0, ku2, alHead(kv), alTail(kv), rotTx)
+				return makeKuopenres(2, pn, pt, b0, ku2, nk, niv, rotTx)
 			}
 		}
 	}
+}
+
+// Unprotect a 1-RTT short header packet without a precomputed next-phase key cache (derives on demand).
+func kuUnprotect1rtt(ku QKeyUp, cipher int64, pkt string, pnoff int64, end int64, curKey string, curIv string, hp string, largest int64) KuOpenRes {
+	return kuUnprotect1rttCached(ku, cipher, pkt, pnoff, end, curKey, curIv, hp, largest, "", "", "")
 }
 
 // Outcome of processing one TLS 1.3 handshake message inside QUIC CRYPTO frames.
@@ -475,6 +494,25 @@ func hsOk(hs w.Qhs, fl w.Qflow) HsStepRes {
 	return makeHsstepres(-1, "", hs, fl, "", "", "", "", "", "", nil, 0)
 }
 
+// Drop ephemeral private material, handshake secrets, and transcript once handshake completes so live QHs cannot
+// reconstruct initial 1-RTT secrets after key updates.
+// local
+func qhsScrub(hs w.Qhs, step int64) w.Qhs {
+	return w.makeQhs(
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		w.qhsPeerKey(hs),
+		step,
+		w.qhsCipher(hs),
+		w.qhsCipherPref(hs),
+	)
+}
+
 // Client: ServerHello -> cipher suite, X25519/X25519MLKEM768 secret, handshake traffic secrets.
 // local
 func hsCliSh(hs w.Qhs, fl w.Qflow, body string, raw string) HsStepRes {
@@ -489,15 +527,18 @@ func hsCliSh(hs w.Qhs, fl w.Qflow, body string, raw string) HsStepRes {
 		} else {
 			tr := alCat(w.qhsTranscript(hs), raw)
 			sec := w.hsSecrets(shared, tc.tlsTh(cipher, tr))
-			hs2 := w.qhsWithCipher(
-				w.qhsWithStep(
-					w.qhsWithSHs(
-						w.qhsWithCHs(w.qhsWithHsSecret(w.qhsWithTranscript(hs, tr), nth(0, sec)), nth(1, sec)),
-						nth(2, sec),
+			hs2 := w.qhsWithPriv(
+				w.qhsWithCipher(
+					w.qhsWithStep(
+						w.qhsWithSHs(
+							w.qhsWithCHs(w.qhsWithHsSecret(w.qhsWithTranscript(hs, tr), nth(0, sec)), nth(1, sec)),
+							nth(2, sec),
+						),
+						1,
 					),
-					1,
+					cipher,
 				),
-				cipher,
+				"",
 			)
 			return makeHsstepres(-1, "", hs2, fl, "", "", nth(1, sec), nth(2, sec), "", "", nil, 0)
 		}
@@ -570,7 +611,7 @@ func hsCliFin(hs w.Qhs, fl w.Qflow, body string, raw string) HsStepRes {
 		th := tc.tlsTh(w.qhsCipher(hs), tr)
 		aps := w.apSecrets(w.qhsHsSecret(hs), th)
 		cfin := w.hsWrap(20, w.finishedMac(w.qhsCHs(hs), th))
-		hs2 := w.qhsWithStep(w.qhsWithTranscript(hs, tr), 5)
+		hs2 := qhsScrub(hs, 5)
 		return makeHsstepres(-1, "", hs2, fl, "", cfin, "", "", alHead(aps), alTail(aps), true, 1)
 	}
 }
@@ -612,15 +653,18 @@ func hsSrvCh(hs w.Qhs, fl w.Qflow, alpn string, seed string, pub string, dcid st
 				sfin := w.hsWrap(20, w.finishedMac(nth(2, sec), tc.tlsTh(cipher, tr3)))
 				tr4 := alCat(tr3, sfin)
 				aps := w.apSecrets(nth(0, sec), tc.tlsTh(cipher, tr4))
-				hs2 := w.qhsWithCipher(
-					w.qhsWithStep(
-						w.qhsWithSHs(
-							w.qhsWithCHs(w.qhsWithHsSecret(w.qhsWithTranscript(hs, tr4), nth(0, sec)), nth(1, sec)),
-							nth(2, sec),
+				hs2 := w.qhsWithPriv(
+					w.qhsWithCipher(
+						w.qhsWithStep(
+							w.qhsWithSHs(
+								w.qhsWithCHs(w.qhsWithHsSecret(w.qhsWithTranscript(hs, tr4), nth(0, sec)), nth(1, sec)),
+								nth(2, sec),
+							),
+							11,
 						),
-						11,
+						cipher,
 					),
-					cipher,
+					"",
 				)
 				return makeHsstepres(
 					-1,
@@ -641,14 +685,14 @@ func hsSrvCh(hs w.Qhs, fl w.Qflow, alpn string, seed string, pub string, dcid st
 	}
 }
 
-// Server: client Finished -> verify MAC and mark handshake established.
+// Server: client Finished -> verify MAC, scrub handshake secrets, and mark handshake established.
 // local
 func hsSrvFin(hs w.Qhs, fl w.Qflow, body string) HsStepRes {
 	expect := w.finishedMac(w.qhsCHs(hs), tc.tlsTh(w.qhsCipher(hs), w.qhsTranscript(hs)))
 	if (!(alTruthy(w.ctEq(body, expect)))) {
 		return hsErr(307, "client Finished mismatch", hs, fl)
 	} else {
-		return makeHsstepres(-1, "", w.qhsWithStep(hs, 12), fl, "", "", "", "", "", "", true, 2)
+		return makeHsstepres(-1, "", qhsScrub(hs, 12), fl, "", "", "", "", "", "", true, 2)
 	}
 }
 

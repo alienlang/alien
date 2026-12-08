@@ -971,6 +971,7 @@ class AcrQuic__QConn:
     rd: Pid[AcrQuic__QMsg] | None
     ku: qtx.Qkeyup
     ku_prev_exp: int
+    ku_next_rx: AcrQuic__QKeys
     gso: qtx.Qgso
     app_goaway: int
 
@@ -1073,6 +1074,7 @@ def acr_quic__new_conn(client: bool, fd: int, ip: str, port: int, dcid: str, sci
         rd,
         qtx.ku_empty(),
         -1,
+        acr_quic__no_keys(),
         qtx.make_qgso(True, None, 0, 0),
         -1
     )
@@ -1278,10 +1280,16 @@ def acr_quic__hs_msg(c: AcrQuic__QConn, i: int, mt: int, body: str, raw: str) ->
             else c3
         )
         c5 = (
-            acr_quic__qconn_with_ku(
-                acr_quic__install_keys(c4, 2, acr_quic__quic_derive_keys_for(cipher, qtx.hsstepres_ap_tx(r)), acr_quic__quic_derive_keys_for(cipher, qtx.hsstepres_ap_rx(r))),
-                qtx.ku_init(cipher, qtx.hsstepres_ap_tx(r), qtx.hsstepres_ap_rx(r))
-            )
+            (
+                lambda nxt:
+                    acr_quic__qconn_with_ku_next_rx(
+                        acr_quic__qconn_with_ku(
+                            acr_quic__install_keys(c4, 2, acr_quic__quic_derive_keys_for(cipher, qtx.hsstepres_ap_tx(r)), acr_quic__quic_derive_keys_for(cipher, qtx.hsstepres_ap_rx(r))),
+                            qtx.ku_init(cipher, qtx.hsstepres_ap_tx(r), qtx.hsstepres_ap_rx(r))
+                        ),
+                        acr_quic__make_qkeys(head(tail(nxt)), tail(tail(nxt)), head(nxt))
+                    )
+            )(qtx.ku_precompute_next_rx(cipher, qtx.hsstepres_ap_rx(r)))
             if (al_len(qtx.hsstepres_ap_tx(r)) > 0)
             else c4
         )
@@ -1922,9 +1930,13 @@ def acr_quic__commit_1rtt_ku(c: AcrQuic__QConn, sp: AcrQuic__QSpace, rx: AcrQuic
     else:
         nrx = acr_quic__make_qkeys(qtx.kuopenres_rx_key(res), qtx.kuopenres_rx_iv(res), acr_quic__qkeys_hp(rx))
         exp = al_wrap((now + al_wrap((3 * qtx.pto_deadline_val(0, True, acr_quic__qconn_cc(c), 2)))))
-        c1 = acr_quic__qconn_with_ku_prev_exp(
-            acr_quic__qconn_with_ku(acr_quic__cset(c, 2, acr_quic__qspace_with_rx(sp, nrx)), ku2),
-            exp
+        nxt = qtx.ku_precompute_next_rx(qhs_cipher(acr_quic__qconn_hs(c)), qtx.qkeyup_rx_sec(ku2))
+        c1 = acr_quic__qconn_with_ku_next_rx(
+            acr_quic__qconn_with_ku_prev_exp(
+                acr_quic__qconn_with_ku(acr_quic__cset(c, 2, acr_quic__qspace_with_rx(sp, nrx)), ku2),
+                exp
+            ),
+            acr_quic__make_qkeys(head(tail(nxt)), tail(tail(nxt)), head(nxt))
         )
         if al_truthy(qtx.kuopenres_rotate_tx(res)):
             return acr_quic__rotate_tx_keys(c1)
@@ -1947,7 +1959,8 @@ def acr_quic__on_1rtt_packet(c0: AcrQuic__QConn, pkt: str, h: AcrQuic__QHdr, now
     c = acr_quic__expire_prev_ku(c0, now)
     sp = acr_quic__qconn_sp2(c)
     rx = acr_quic__qspace_rx(sp)
-    res = qtx.ku_unprotect_1rtt(
+    nrx_c = acr_quic__qconn_ku_next_rx(c)
+    res = qtx.ku_unprotect_1rtt_cached(
         acr_quic__qconn_ku(c),
         qhs_cipher(acr_quic__qconn_hs(c)),
         pkt,
@@ -1956,7 +1969,10 @@ def acr_quic__on_1rtt_packet(c0: AcrQuic__QConn, pkt: str, h: AcrQuic__QHdr, now
         acr_quic__qkeys_key(rx),
         acr_quic__qkeys_iv(rx),
         acr_quic__qkeys_hp(rx),
-        acr_quic__qspace_largest_rx(sp)
+        acr_quic__qspace_largest_rx(sp),
+        acr_quic__qkeys_hp(nrx_c),
+        acr_quic__qkeys_key(nrx_c),
+        acr_quic__qkeys_iv(nrx_c)
     )
     st = qtx.kuopenres_status(res)
     ku2 = qtx.kuopenres_ku(res)
@@ -2094,7 +2110,8 @@ def acr_quic__on_mig_dgram(c: AcrQuic__QConn, d: str, ip: str, port: int, now: i
             c_ex = acr_quic__expire_prev_ku(c, now)
             sp2 = acr_quic__qconn_sp2(c_ex)
             rx = acr_quic__qspace_rx(sp2)
-            res = qtx.ku_unprotect_1rtt(
+            nrx_c = acr_quic__qconn_ku_next_rx(c_ex)
+            res = qtx.ku_unprotect_1rtt_cached(
                 acr_quic__qconn_ku(c_ex),
                 qhs_cipher(acr_quic__qconn_hs(c_ex)),
                 d,
@@ -2103,7 +2120,10 @@ def acr_quic__on_mig_dgram(c: AcrQuic__QConn, d: str, ip: str, port: int, now: i
                 acr_quic__qkeys_key(rx),
                 acr_quic__qkeys_iv(rx),
                 acr_quic__qkeys_hp(rx),
-                acr_quic__qspace_largest_rx(sp2)
+                acr_quic__qspace_largest_rx(sp2),
+                acr_quic__qkeys_hp(nrx_c),
+                acr_quic__qkeys_key(nrx_c),
+                acr_quic__qkeys_iv(nrx_c)
             )
             st = qtx.kuopenres_status(res)
             ku2 = qtx.kuopenres_ku(res)

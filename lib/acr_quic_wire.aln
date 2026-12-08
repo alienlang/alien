@@ -36,7 +36,7 @@
     qcnt-retx qcnt-dropped qcnt-app-elic qcnt-with-sent qcnt-with-recv qcnt-with-lost qcnt-with-retx
     qcnt-with-dropped qcnt-with-app-elic QHs make-qhs qhs-priv qhs-pub qhs-random qhs-transcript
     qhs-hs-secret qhs-c-hs qhs-s-hs qhs-peer-key qhs-step qhs-cipher qhs-cipher-pref
-    qhs-with-transcript qhs-with-hs-secret qhs-with-c-hs qhs-with-s-hs qhs-with-peer-key
+    qhs-with-priv qhs-with-transcript qhs-with-hs-secret qhs-with-c-hs qhs-with-s-hs qhs-with-peer-key
     qhs-with-step qhs-with-cipher new-stream seed-bytes random-seed sent-bytes
     take-ranges ranges-add-loop drop-ranges ranges-has RxIns rxins-chunks rxins-off rxins-data rxins-ok
     stream-chunk-cap crypto-chunk-cap ck-count ck-bytes reasm-insert chunks-len rev-onto tp-int tp-bytes
