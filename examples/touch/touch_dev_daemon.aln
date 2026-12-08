@@ -90,7 +90,10 @@
                    (next-w (cdr ar)))
               (print (cat "[dev] seq=" (str seq) " mode=err watch_us=" watch-us
                           " compile_us=" (str compile-us) " ack=" (if (null ack) "eof" ack)))
-              (if once 0 (daemon-loop proc app-path sess (+ seq 1) once prefer-delta replay next-w))))
+              (cond
+                ((null ack) 1)
+                (once 0)
+                (t (daemon-loop proc app-path sess (+ seq 1) once prefer-delta replay next-w)))))
            ((ic/IncOk next-sess ambc amdp stats)
             (let ((m (ic/incstats-mode stats)))
               (if (= m (ic/INC-MODE-NOOP))
@@ -111,9 +114,10 @@
                               " wire_bytes=" (str (len wire))
                               " kind=" (kind-name kind)
                               " ack=" (if (null ack) "eof" ack)))
-                  (if once
-                    0
-                    (daemon-loop proc app-path next-sess (+ seq 1) once prefer-delta replay next-w)))))))))
+                  (cond
+                    ((null ack) 1)
+                    (once 0)
+                    (t (daemon-loop proc app-path next-sess (+ seq 1) once prefer-delta replay next-w))))))))))
       (t (daemon-loop proc app-path sess seq once prefer-delta replay nil)))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -141,12 +145,13 @@
                (let* ((proc (proc-spawn (list tool "push-hub" port "--watch" app-path)))
                       (ready (proc-read-line proc)))
                  (if (or (null ready) (not (s/starts-with ready "LISTEN ")))
-                   (progn (print-err "push-hub failed to start") (proc-write proc "Q\n") (proc-wait proc) 1)
+                   (progn (print-err "push-hub failed to start") (xa-try (lambda () (proc-write proc "Q\n"))) (proc-wait proc) 1)
                    (progn
                      (print (cat "[dev] ready " ready " cold_us=" (str cold-us)
                                  " ambc_bytes=" (str (len ambc0)) " app=" app-path
                                  (if replay " replay=on" "")))
                      (let ((rc (daemon-loop proc app-path sess0 1 once prefer-delta replay nil)))
-                       (proc-write proc "Q\n")
+                       ;; The hub may already be gone (EOF): a failed Q write must not turn a clean stop into a crash.
+                       (xa-try (lambda () (proc-write proc "Q\n")))
                        (proc-wait proc)
                        rc))))))))))))
