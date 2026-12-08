@@ -737,6 +737,9 @@ fun xaOpId(op: Any?): Long {
                         op == "div-r" -> {
                             return 65L
                         }
+                        op == "div-r32" -> {
+                            return 238L
+                        }
                         op == "divsd-xx" -> {
                             return 89L
                         }
@@ -3838,7 +3841,7 @@ fun xaGcdRegpos(op: Any?): Any? {
         1L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 56L, 69L, 77L, 78L, 189L, 139L, 163L -> {
             return listOf(1L, 2L)
         }
-        4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 15L, 16L, 18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 70L, 80L, 84L, 93L, 132L, 137L, 183L, 138L, 207L, 141L, 177L, 178L, 235L, 236L -> {
+        4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 15L, 16L, 18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 67L, 70L, 80L, 84L, 93L, 132L, 137L, 183L, 138L, 207L, 141L, 177L, 178L, 235L, 236L -> {
             return listOf(1L)
         }
         2L, 14L, 38L, 135L, 143L -> {
@@ -4220,7 +4223,7 @@ fun xaGcdFwd(xs: Any?, i: Any?, gen: Any?, kill: Any?, evs: Any?, st: Any?): Any
         val ins = xs.first
         val op = ins.first
         when (op) {
-            10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 4L, 61L, 62L, 63L, 64L, 65L, 66L, 57L, 58L, 67L, 18L, 20L, 70L, 137L, 183L, 138L, 207L -> {
+            10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 4L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 57L, 58L, 67L, 18L, 20L, 70L, 137L, 183L, 138L, 207L -> {
                 if (ins.second.first == 5L || st[5] != null) {
                     return xaGcdFwdGen(xs, i, gen, kill, evs, st)
                 } else {
@@ -5719,6 +5722,9 @@ private fun xaGasInstHigh(op: Any?, ins: Any?): Any? {
         }
         214L -> {
             return xaCat5("  vsqrtpd ", xaYmmName(nth(1L, ins)), ", ", xaYmmName(nth(2L, ins)), "\n")
+        }
+        238L -> {
+            return xaCat3("  div ", xaReg32Name(nth(1L, ins)), "\n")
         }
         186L -> {
             when (nth(1L, ins)) {

@@ -310,7 +310,8 @@
 
 ;; Path B of `rt_gc_run`: 2-Gen minor GC (when no major request and nursery survivors fit in old-gen); promotes nursery live set into old-gen then publishes the new bump.
 (def- xa-air-rt-w1s-rt-gc-run-path-b-form (acr-pool-p)
-  `(if (and (== maj_req 0) (!= ns 0) (!= os 0) (u<= (+ ob used_n) oe))
+  `(if (and (== maj_req 0) (!= ns 0) (!= os 0)
+            (u<= (+ ob used_n) ,(if acr-pool-p '(call "rt_acr_old_soft_end" tc os oe nsz) 'oe)))
      (let ((to_slot i64 (+ tc 56))
            (scan_s i64 ob)
            (nsz_cur i64 (if (u> ne ns) (- ne ns) 0)))
@@ -337,7 +338,7 @@
                (sys-void munmap alt_s (- alt_e alt_s)))
              (tc-store old-alt-start 0)
              (tc-store old-alt-end 0)))
-         ,@(if acr-pool-p (list (xa-air-rt-w1s-acr-grow-young)) nil)
+         ,@(if acr-pool-p (list (xa-air-rt-w1s-acr-grow-young '(- new_ob scan_s))) nil)
          (set! ne (call "rt_w1s_nursery_next_end" ns ne (- new_ob scan_s)))
          (tc-store nursery-end ne)
          (hp-set ns)
@@ -350,16 +351,17 @@
          (call-void "rt_w1s_sync_arenas" tc ns)
          (ret)))))
 
-;; Move an emptied ACR nursery only after all roots and weak objects have been processed.
-(def- xa-air-rt-w1s-acr-grow-young ()
+;; Move an emptied ACR nursery only after all roots and weak objects have been processed; surv-expr names the bytes
+;; the collection promoted (a minor one's, 0 after a major one), rt_acr_nursery_grow's evidence of surviving data.
+(def- xa-air-rt-w1s-acr-grow-young (surv-expr)
   ;; A large allocation sent directly to old space can drive repeated major collections even when young is sparse.
-  '(let ((large i64 (if (and (u>= maj_req (shr nsz 1)) (u<= maj_req 131072)) 1 0)))
+  `(let ((large i64 (if (and (u>= maj_req (shr nsz 1)) (u<= maj_req 131072)) 1 0)))
      (if (and (== alt_s 0) (u>= nsz 16384) (or (u>= used_n (shr nsz 1)) (!= large 0)))
-       (let ((next i64 (call "rt_acr_nursery_grow" ns nsz large)))
+       (let ((next i64 (call "rt_acr_nursery_grow" ns nsz large ,surv-expr)))
          (if (!= next 0)
            (progn (set! ns next) (set! ne (tc-load nursery-end))))))))
 
-;; Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 512 KiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
+;; Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 2 MiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
 (def- xa-air-rt-w1s-rt-gc-run-path-c-alloc (acr-pool-p)
   (if acr-pool-p
     '(if (== new_old 0)
@@ -367,7 +369,9 @@
          (if (u<= new_sz 65536) (set! new_sz 65536)
            (if (u<= new_sz 131072) (set! new_sz 131072)
              (if (u<= new_sz 262144) (set! new_sz 262144)
-               (if (u<= new_sz 524288) (set! new_sz 524288)))))
+               (if (u<= new_sz 524288) (set! new_sz 524288)
+                 (if (u<= new_sz 1048576) (set! new_sz 1048576)
+                   (if (u<= new_sz 2097152) (set! new_sz 2097152)))))))
          (set! new_old (call "rt_acr_old_alloc" new_sz))
          (if (or (<= new_old 0) (u> new_old -4096))
            (let ((min_sz i64 (if (== (arch-id) 1) (and (+ need0 16383) -16384) (and (+ need0 4095) -4096))))
@@ -451,10 +455,10 @@
     '(if (and (!= os 0) (u> oe os) (== ring_keep 0))
        (sys-void munmap os (- oe os)))))
 
-;; Path C plain to-space trim statement: stock trims all plain old-gens; ACR leaves pooled <= 512 KiB power-of-2 slabs untrimmed so they recycle intact.
+;; Path C plain to-space trim statement: stock trims all plain old-gens; ACR leaves pooled <= 2 MiB power-of-2 slabs untrimmed so they recycle intact (rt_acr_old_soft_end then bounds what minor collections promote into one).
 (def- xa-air-rt-w1s-rt-gc-run-path-c-trim (acr-pool-p)
   (if acr-pool-p
-    '(if (or (u> new_sz 524288) (u< new_sz 65536) (!= (and new_sz (- new_sz 1)) 0))
+    '(if (or (u> new_sz 2097152) (u< new_sz 65536) (!= (and new_sz (- new_sz 1)) 0))
        (call-void "rt_w1s_old_trim" new_old new_sz (- final_to new_old) extra_need ysz))
     '(call-void "rt_w1s_old_trim" new_old new_sz (- final_to new_old) extra_need ysz)))
 
@@ -500,7 +504,7 @@
            (sys-void munmap alt_s (- alt_e alt_s))))
        (tc-store old-alt-start 0)
        (tc-store old-alt-end 0)
-       ,@(if acr-pool-p (list (xa-air-rt-w1s-acr-grow-young)) nil)
+       ,@(if acr-pool-p (list (xa-air-rt-w1s-acr-grow-young 0)) nil)
        (if (!= ns 0)
          (progn
            (set! ne (call "rt_w1s_nursery_soft_end" ns ne))

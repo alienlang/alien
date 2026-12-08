@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 56 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -135,6 +135,7 @@ func alStr(x any) string {
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -1340,6 +1341,329 @@ func xaBeA64P9PeepSelftest() any {
 		panic("a64 P9 NHR selftest failed")
 	} else {
 		return true
+	}
+}
+
+// local
+func xaBeA64HcImmWeight(op any, idx any, c any) int64 {
+	if ((!numberp(c)) || f64p(c)) {
+		return 0
+	} else if ((alEqual(op, "l.mul") || alEqual(op, "l.umulh") || alEqual(op, "l.mulh")) && (idx == 1)) {
+		if ((c < 0) || (c > 65535)) {
+			return 8
+		} else if (c > 1) {
+			return 3
+		} else {
+			return 0
+		}
+	} else if ((alEqual(op, "l.udiv") || alEqual(op, "l.sdiv")) && (idx == 0)) {
+		if ((c < 0) || (c > 65535)) {
+			return 6
+		} else {
+			return 0
+		}
+	} else if (alEqual(op, "l.add") ||
+		alEqual(op, "l.sub") ||
+		alEqual(op, "l.lt") ||
+		alEqual(op, "l.le") ||
+		alEqual(op, "l.gt") ||
+		alEqual(op, "l.ge") ||
+		alEqual(op, "l.eq") ||
+		alEqual(op, "l.ne")) {
+		if ((c >= 0) && (c <= 4095)) {
+			return 0
+		} else if ((c < 0) || (c > 65535)) {
+			return 6
+		} else {
+			return 2
+		}
+	} else {
+		return 0
+	}
+}
+
+// local
+func xaBeA64HcAddCnt(c any, w int64, cntM any, ks any) any {
+	if (w <= 0) {
+		return alCons(cntM, ks)
+	} else {
+		prev := func() any { if alHas(cntM, c) { return alGet(cntM, c) }; return 0 }()
+		nks := func() any { if (prev == 0) { return alCons(c, ks) }; return ks }()
+		return alCons(alPut(cntM, c, alWrap((prev + w))), nks)
+	}
+}
+
+// local
+func xaBeA64HcCountInsts(insts []any, i int64, n int64, valtbl any, cntM any, ks any) any {
+	if (i >= n) {
+		return alCons(cntM, ks)
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		dsts := xaAirInstDsts(ins)
+		i64Ok := (pairp(dsts) &&
+			(alEqual(alStr(xaAirVDstType(alHead(dsts))), "i64") ||
+				(alEqual(alStr(xaAirVDstType(alHead(dsts))), "b1") &&
+					pairp(args) &&
+					alEqual(alStr(xaAirVOpType(nth(0, args), valtbl)), "i64"))))
+		if ((!alTruthy(i64Ok)) ||
+			(!pairp(args)) ||
+			(!pairp(alTail(args))) ||
+			(alEqual(op, "l.add") && alEqual(nth(1, args), []any{alSym("imm-i"), 0}))) {
+			return xaBeA64HcCountInsts(insts, alWrap((i + 1)), n, valtbl, cntM, ks)
+		} else {
+			a0 := nth(0, args)
+			a1 := nth(1, args)
+			r0 := func() any { if alEq(xaAirVOpTag(a0), alSym("imm-i")) { return xaBeA64HcAddCnt(xaAirVOpArg1(a0), xaBeA64HcImmWeight(op, 0, xaAirVOpArg1(a0)), cntM, ks) }; return alCons(cntM, ks) }()
+			r1 := func() any {
+				if alEq(xaAirVOpTag(a1), alSym("imm-i")) {
+					return xaBeA64HcAddCnt(
+						xaAirVOpArg1(a1),
+						xaBeA64HcImmWeight(op, 1, xaAirVOpArg1(a1)),
+						alHead(r0),
+						alTail(r0),
+					)
+				} else {
+					return r0
+				}
+			}()
+			return xaBeA64HcCountInsts(insts, alWrap((i + 1)), n, valtbl, alHead(r1), alTail(r1))
+		}
+	}
+}
+
+// local
+func xaBeA64HcCountBlks(bids any, bm any, valtbl any, cntM any, ks any) any {
+	if (bids == nil) {
+		return alCons(cntM, ks)
+	} else {
+		iv := alGet(bm, alHead(bids))
+		r := xaBeA64HcCountInsts(iv, 0, alLen(iv), valtbl, cntM, ks)
+		return xaBeA64HcCountBlks(alTail(bids), bm, valtbl, alHead(r), alTail(r))
+	}
+}
+
+// local
+func xaBeA64HcPickBest(ks any, cntM any, taken any, bestK any, bestW int64) any {
+	if (ks == nil) {
+		return bestK
+	} else {
+		k := alHead(ks)
+		w := alGet(cntM, k)
+		if ((!(alHas(taken, k))) && (w > bestW)) {
+			return xaBeA64HcPickBest(alTail(ks), cntM, taken, k, w)
+		} else {
+			return xaBeA64HcPickBest(alTail(ks), cntM, taken, bestK, bestW)
+		}
+	}
+}
+
+// local
+func xaBeA64HcPickN(ks any, cntM any, valtbl any, rem int64, id int64, km any, insAcc any) any {
+	if (rem <= 0) {
+		return []any{km, reverse(insAcc), id}
+	} else {
+		bk := xaBeA64HcPickBest(ks, cntM, km, nil, 3)
+		if (bk == nil) {
+			return []any{km, reverse(insAcc), id}
+		} else {
+			fr := xaAirOptFreshVar("_a64k_", id, valtbl)
+			vn := alHead(fr)
+			mi := xaAirMkInst(
+				[]any{[]any{vn, "i64"}},
+				"l.add",
+				[]any{[]any{alSym("imm-i"), bk}, []any{alSym("imm-i"), 0}},
+				nil,
+				nil,
+				nil,
+			)
+			return xaBeA64HcPickN(
+				ks,
+				cntM,
+				valtbl,
+				alWrap((rem - 1)),
+				alTail(fr),
+				alPut(km, bk, vn),
+				alCons(mi, insAcc),
+			)
+		}
+	}
+}
+
+// local
+func xaBeA64HcRwInsts(insts []any, i int64, n int64, valtbl any, km any, acc any, chg any) any {
+	if (i >= n) {
+		if alTruthy(chg) {
+			return xaAirListToVec(reverse(acc))
+		} else {
+			return nil
+		}
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		dsts := xaAirInstDsts(ins)
+		i64Ok := (pairp(dsts) &&
+			(alEqual(alStr(xaAirVDstType(alHead(dsts))), "i64") ||
+				(alEqual(alStr(xaAirVDstType(alHead(dsts))), "b1") &&
+					pairp(args) &&
+					alEqual(alStr(xaAirVOpType(nth(0, args), valtbl)), "i64"))))
+		if ((!alTruthy(i64Ok)) ||
+			(!pairp(args)) ||
+			(!pairp(alTail(args))) ||
+			(alEqual(op, "l.add") && alEqual(nth(1, args), []any{alSym("imm-i"), 0}))) {
+			return xaBeA64HcRwInsts(insts, alWrap((i + 1)), n, valtbl, km, alCons(ins, acc), chg)
+		} else {
+			a0 := nth(0, args)
+			a1 := nth(1, args)
+			h0 := (alEq(xaAirVOpTag(a0), alSym("imm-i")) &&
+				(xaBeA64HcImmWeight(op, 0, xaAirVOpArg1(a0)) > 0) &&
+				alHas(km, xaAirVOpArg1(a0)))
+			h1 := (alEq(xaAirVOpTag(a1), alSym("imm-i")) &&
+				(xaBeA64HcImmWeight(op, 1, xaAirVOpArg1(a1)) > 0) &&
+				alHas(km, xaAirVOpArg1(a1)))
+			if (alTruthy(h0) || alTruthy(h1)) {
+				na0 := func() any { if alTruthy(h0) { return []any{alSym("var"), alGet(km, xaAirVOpArg1(a0))} }; return a0 }()
+				na1 := func() any { if alTruthy(h1) { return []any{alSym("var"), alGet(km, xaAirVOpArg1(a1))} }; return a1 }()
+				nins := xaAirMkInst(
+					dsts,
+					xaAirInstOp(ins),
+					alCons(na0, alCons(na1, alTail(alTail(args)))),
+					xaAirInstFacts(ins),
+					xaAirInstSrc(ins),
+					xaAirInstAttrs(ins),
+				)
+				return xaBeA64HcRwInsts(insts, alWrap((i + 1)), n, valtbl, km, alCons(nins, acc), true)
+			} else {
+				return xaBeA64HcRwInsts(insts, alWrap((i + 1)), n, valtbl, km, alCons(ins, acc), chg)
+			}
+		}
+	}
+}
+
+// local
+func xaBeA64HcRwBlks(bids any, bm any, valtbl any, km any) any {
+	if (bids == nil) {
+		return bm
+	} else {
+		b := alHead(bids)
+		iv := alGet(bm, b)
+		nv := xaBeA64HcRwInsts(iv, 0, alLen(iv), valtbl, km, nil, nil)
+		return xaBeA64HcRwBlks(
+			alTail(bids),
+			func() any { if (nv == nil) { return bm }; return alPut(bm, b, nv) }(),
+			valtbl,
+			km,
+		)
+	}
+}
+
+// local
+func xaBeA64HcLoops(hdrs any, hm any, predsM any, rn any, rpo any, blocks any, blkidx any, valtbl any, bm any, entryIns any, id int64, chg any) any {
+	if (hdrs == nil) {
+		return []any{bm, entryIns, id, chg}
+	} else {
+		h := alHead(hdrs)
+		li := xaAirOptLicmLoopInfo(h, hm, predsM, rn, rpo, bm, blocks, blkidx, valtbl)
+		bids := nth(1, li)
+		pre := nth(2, li)
+		if ((pre == nil) || (!(alTruthy(xaAirOptLhLoopSafeP(bids, bm))))) {
+			return xaBeA64HcLoops(alTail(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, id, chg)
+		} else {
+			cr := xaBeA64HcCountBlks(bids, bm, valtbl, map[any]any{}, nil)
+			pr := xaBeA64HcPickN(alTail(cr), alHead(cr), valtbl, 6, id, map[any]any{}, nil)
+			km := nth(0, pr)
+			pins := nth(1, pr)
+			if (pins == nil) {
+				return xaBeA64HcLoops(
+					alTail(hdrs),
+					hm,
+					predsM,
+					rn,
+					rpo,
+					blocks,
+					blkidx,
+					valtbl,
+					bm,
+					entryIns,
+					nth(2, pr),
+					chg,
+				)
+			} else {
+				bm1 := xaBeA64HcRwBlks(bids, bm, valtbl, km)
+				if alEq(pre, alSym("entry")) {
+					return xaBeA64HcLoops(
+						alTail(hdrs),
+						hm,
+						predsM,
+						rn,
+						rpo,
+						blocks,
+						blkidx,
+						valtbl,
+						bm1,
+						xaAppendFast(entryIns, pins),
+						nth(2, pr),
+						true,
+					)
+				} else {
+					pv := alGet(bm1, pre)
+					npv := xaAirOptLicmVecAppend(pv, 0, alLen(pv), pins, nil)
+					return xaBeA64HcLoops(
+						alTail(hdrs),
+						hm,
+						predsM,
+						rn,
+						rpo,
+						blocks,
+						blkidx,
+						valtbl,
+						alPut(bm1, pre, npv),
+						entryIns,
+						nth(2, pr),
+						true,
+					)
+				}
+			}
+		}
+	}
+}
+
+// Hoist up to 6 multi-instruction / >12-bit immediates out of call-free natural loops on AArch64.
+func xaBeA64HoistLoopConsts(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := func() any { if vecp(blocks) { return alLen(blocks) }; return 0 }()
+	blkidx := xaAirFnBlkidx(fn)
+	if ((nb <= 1) ||
+		(blkidx == nil) ||
+		alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "isr")) ||
+		(!(alTruthy(xaAirOptLicmHasRetreatP(blocks, 0, nb, blkidx)))) ||
+		alTruthy(xaAirOptHasHandlerP(blocks, 0, nb)) ||
+		alTruthy(xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0, nb, nil), blocks))) {
+		return fn
+	} else {
+		valtbl := xaAirFnValtbl(fn)
+		pri := xaAirOptBlksPri(blocks, blkidx)
+		predsM := nth(0, pri)
+		rpo := nth(1, pri)
+		idom := nth(2, pri)
+		hm := xaAirOptLicmBackedges(rpo, blocks, blkidx, idom, map[any]any{})
+		if (alLen(hm) == 0) {
+			return fn
+		} else {
+			rn := xaAirOptBuildRpoNum(rpo, 0, map[any]any{})
+			bm0 := xaAirOptLicmBmInit(blocks, 0, nb, map[any]any{})
+			hdrs := xaAirOptLicmHeaders(rpo, hm, nil)
+			res := xaBeA64HcLoops(hdrs, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm0, nil, 0, nil)
+			if (!(alTruthy(nth(3, res)))) {
+				return fn
+			} else {
+				blks := xaAirOptLicmBlksFromBm(blocks, 0, nb, nth(0, res), nil)
+				blks2 := func() any { if (nth(1, res) == nil) { return blks }; return xaAirOptLicmEntryPre(blks, nth(1, res), blkidx, valtbl) }()
+				return xaAirOptRebuildFn(fn, xaAirListToVec(blks2))
+			}
+		}
 	}
 }
 

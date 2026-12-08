@@ -6183,6 +6183,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       case int64_t{64}:
       case int64_t{65}:
       case int64_t{66}:
+      case int64_t{238}:
       {
         return int64_t{5};
       }

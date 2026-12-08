@@ -780,12 +780,12 @@
             (set! hd nx)))
         (ret)))
 
-    ;; Unmap every pooled old-gen slab retained in worker TC tc's four magazines (+127536 + b*16). No-TC.
+    ;; Unmap every pooled old-gen slab retained in worker TC tc's six magazines (+127792 + b*16). No-TC.
     (routine "rt_acr_lib_drain_old_mags" ((tc i64)) -> ()
       (attrs noguard no-tc)
       (let ((b i64 0))
-        (while (< b 4)
-          (let* ((mslot i64 (+ tc (+ 127536 (shl b 4))))
+        (while (< b 6)
+          (let* ((mslot i64 (+ tc (+ 127792 (shl b 4))))
                  (hd i64 (load i64 (i64->ptr mslot) 0))
                  (sz i64 (shl 65536 b)))
             (store i64 (i64->ptr mslot) 0 0)
@@ -874,6 +874,7 @@
       (store-rel i64 (i64->ptr (sym-addr "acr_tcp_cur")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_tcp_batches")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 0)
+      (store-rel i64 (i64->ptr (sym-addr "acr_nur_grown")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_cblk_ptr")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_cblk_end")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_stpl_ptr")) 0 0)

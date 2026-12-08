@@ -2493,27 +2493,28 @@ fun xaAirPrepCmod(forms: Any?, capsStr: Any?, shk: Any?, prof: Any?, pure: Any?,
     return xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, null)
 }
 
-// Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
-// function's intermediate forms are live at a time (no materialized H-opt or H2L module).
-fun xaAirOptHlFnsLoop(fns: Any?, dataKinds: Any?, acc: Any?): Any? {
+// Fused per-function AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over a module's functions.
+fun xaAirOptHlFnsLoop(fns: Any?, dataKinds: Any?, kdCtx: Any?, acc: Any?): Any? {
     if (fns == null) {
         return reverse(acc)
     } else {
         return xaAirOptHlFnsLoop(
             fns.second,
             dataKinds,
-            Pair(xaAirOptLFn(xaAirH2lFnWithData(xaAirOptHFnDk(fns.first, dataKinds), dataKinds)), acc)
+            kdCtx,
+            Pair(xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(fns.first, dataKinds), dataKinds), kdCtx)), acc)
         )
     }
 }
 
-// Parallel worker running fused AIR-H opt -> H-to-L -> AIR-L opt over one contiguous slice of functions.
+// Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
 fun xaAirOptHlParChunk(task: Any?): Any? {
-    return xaAirOptHlFnsLoop(task.first, task.second, null)
+    val sh = task.second
+    return xaAirOptHlFnsLoop(task.first, sh.first, sh.second, null)
 }
 
-// Build contiguous order-preserving chunks of functions paired with shared `data-kinds` for `pmap-vec`.
-fun xaAirOptHlSplitLoop(fns: Any?, k: Any?, nworkers: Any?, q: Any?, r: Any?, dataKinds: Any?, acc: Any?): Any? {
+// Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
+fun xaAirOptHlSplitLoop(fns: Any?, k: Any?, nworkers: Any?, q: Any?, r: Any?, shared: Any?, acc: Any?): Any? {
     if (k >= nworkers) {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -2525,8 +2526,8 @@ fun xaAirOptHlSplitLoop(fns: Any?, k: Any?, nworkers: Any?, q: Any?, r: Any?, da
             nworkers,
             q,
             r,
-            dataKinds,
-            Pair(Pair(pr.first, dataKinds), acc)
+            shared,
+            Pair(Pair(pr.first, shared), acc)
         )
     }
 }
@@ -2541,19 +2542,20 @@ fun xaAirOptHlMergeLoop(resVec: Any?, idx: Any?, n: Any?, accRev: Any?): Any? {
 }
 
 // Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
-// module-wide W13-C certifier runs first, before any split.
-fun xaAirOptHlFns(fns0: Any?, dataKinds0: Any?): Any? {
+// module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+fun xaAirOptHlFns(fns0: Any?, dataKinds0: Any?, modData: Any?): Any? {
     val wcr = xaAirWproofCertifyFns(fns0, dataKinds0)
     val fns = wcr.first
     val dataKinds = wcr.second
+    val kdCtx = xaAirOptKdCollectSeeds(fns, modData)
     val n = xaListLen(fns)
     if (n >= 24L) {
         val nw = 8L
-        val tasks = xaAirOptHlSplitLoop(fns, 0L, nw, n / nw, n % nw, dataKinds, null)
+        val tasks = xaAirOptHlSplitLoop(fns, 0L, nw, n / nw, n % nw, Pair(dataKinds, kdCtx), null)
         val resVec = pmapVec(xaAirOptHlParChunk, tasks)
         return xaAirOptHlMergeLoop(resVec, 0L, resVec.size, null)
     } else {
-        return xaAirOptHlFnsLoop(fns, dataKinds, null)
+        return xaAirOptHlFnsLoop(fns, dataKinds, kdCtx, null)
     }
 }
 
@@ -2578,7 +2580,7 @@ fun xaAirOptCompileHmodOpts(fastP: Any?, hmod: Any?, noInlineP: Any?): Any? {
             val hmod1 = if (noInlineP != null) hmod else xaAirOptHInlineMod(hmod)
             val dataKinds = xaAirH2lBuildDataKinds(xaAirModData(hmod1), emptyMap())
             val privP = xaAirVHasAttrP(xaAirModAttrs(hmod1), "privileged")
-            val lfns = xaAirLFixEffectsOpts(xaAirOptHlFns(xaAirModFuncs(hmod1), dataKinds), privP)
+            val lfns = xaAirLFixEffectsOpts(xaAirOptHlFns(xaAirModFuncs(hmod1), dataKinds, xaAirModData(hmod1)), privP)
             return xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), lfns, xaAirModAttrs(hmod1))
         }
     }

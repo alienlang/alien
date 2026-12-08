@@ -1083,6 +1083,24 @@ func xaAcrLinksLinkApi() any {
 						alSym("let"),
 						[]any{
 							[]any{
+								alSym("lf"),
+								alSym("i64"),
+								[]any{alSym("call"), "rt_acr_tbl_alive_lf", alSym("dst_local")},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym(">="), alSym("lf"), 0},
+							[]any{
+								alSym("ret"),
+								[]any{alSym("if"), []any{alSym("!="), alSym("lf"), 0}, []any{alSym("true")}, []any{nil}},
+							},
+						},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
 								alSym("target"),
 								alSym("i64"),
 								[]any{alSym("call"), "rt_acr_tbl_lookup", alSym("dst_local")},

@@ -1048,51 +1048,43 @@ func xaBeX64WrapRegWidth(_ reg: Any?, _ wty: Any?, _ signedP: Any?, _ st: Any?) 
 
 /// Lower signed/unsigned division and remainder with explicit zero-divisor trap (rt_div_zero)
 /// and signed INT64_MIN / -1 overflow guard so x86-64 idiv never raises #DE.
-func xaBeX64EmitDivrem(_ opstr: Any?, _ d0Ty: Any?, _ dstXloc: Any?, _ opA: Any?, _ opB: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ dataMap: Any?, _ st: Any?) -> Any? {
+/// Signed/unsigned div/rem (`l.sdiv`/`l.udiv`/`l.srem`/`l.urem`) with div-by-zero trap (skipped when `(attr nz t)`),
+/// 32-bit `div r32` fast path when `(attr u32 t)` proves operands in `[0, 2^32-1]`, and INT64_MIN/-1 guard
+/// (skipped when numerator is a known non-INT64_MIN immediate).
+func xaBeX64EmitDivrem(_ opstr: Any?, _ d0Ty: Any?, _ dstXloc: Any?, _ opA: Any?, _ opB: Any?, _ attrs: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ dataMap: Any?, _ st: Any?) -> Any? {
     let signedP = (opstr == "l.sdiv" || opstr == "l.srem")
     let remP = (opstr == "l.srem" || opstr == "l.urem")
+    let nzP = xaBeX64AttrFlagP(attrs, "nz")
     let wty = String(d0Ty)
-    let lzR = xaBeX64NewLbl(".Ldivz_", st)
-    let ldivz = lzR.0
-    let st1 = ({
-        let __th_1 = lzR.1
+    let u32P = (!(signedP != nil) && !(remP != nil) && wty == "i64" && xaBeX64AttrFlagP(attrs, "u32") != nil)
+    let st0 = ({
+        let __th_1 = st
         let __th_2 = xaBeX64LoadOpGpr(opB, 11, locMap, vmap, fr, nil, dataMap, __th_1)
         let __th_3 = xaBeX64LoadOpGpr(opA, 0, locMap, vmap, fr, nil, dataMap, __th_2)
         let __th_4 = xaBeX64WrapRegWidth(11, wty, signedP, __th_3)
-        let __th_5 = xaBeX64WrapRegWidth(0, wty, signedP, __th_4)
-        let __th_6 = xaBeX64Emit([28, 11, 11], __th_5)
-        let __th_7 = xaBeX64Emit([5, "e", ldivz], __th_6)
-        let __th_8 = xaBeX64EmitCold([0, ldivz], __th_7)
-        return xaBeX64EmitTrapCallCold("rt_div_zero", fr, __th_8)
+        return xaBeX64WrapRegWidth(0, wty, signedP, __th_4)
+    }())
+    let st1 = ({
+        if nzP != nil {
+            return st0
+        } else {
+            let lzR = xaBeX64NewLbl(".Ldivz_", st0)
+            let ldivz = lzR.0
+            let __th_1 = lzR.1
+            let __th_2 = xaBeX64Emit([28, 11, 11], __th_1)
+            let __th_3 = xaBeX64Emit([5, "e", ldivz], __th_2)
+            let __th_4 = xaBeX64EmitCold([0, ldivz], __th_3)
+            return xaBeX64EmitTrapCallCold("rt_div_zero", fr, __th_4)
+        }
     }())
     if signedP != nil {
-        let l1 = xaBeX64NewLbl(".Ldivok_", st1)
-        let lok = l1.0
-        let l2 = xaBeX64NewLbl(".Ldivdn_", l1.1)
-        let ldn = l2.0
-        let resR = (remP != nil ? 2 : 0)
-        let st2 = ({
-            let __th_1 = l2.1
-            let __th_2 = xaBeX64Emit([10, 11, -1], __th_1)
-            let __th_3 = xaBeX64Emit([5, "ne", lok], __th_2)
-            let __th_4 = xaBeX64Emit([4, 2, -9223372036854775808], __th_3)
-            let __th_5 = xaBeX64Emit([22, 0, 2], __th_4)
-            let __th_6 = xaBeX64Emit([5, "ne", lok], __th_5)
-            let __th_7 = xaBeX64Emit([4, resR, (remP != nil ? 0 : -9223372036854775808)], __th_6)
-            let __th_8 = xaBeX64Emit([7, ldn], __th_7)
-            let __th_9 = xaBeX64Emit([0, lok], __th_8)
-            let __th_10 = xaBeX64Emit([52], __th_9)
-            let __th_11 = xaBeX64Emit([66, 11], __th_10)
-            let __th_12 = xaBeX64Emit([0, ldn], __th_11)
-            return xaBeX64WrapRegWidth(resR, wty, signedP, __th_12)
-        }())
-        return xaBeX64StoreGpr(dstXloc, resR, st2)
+        return xaBeX64EmitDivremSigned(remP, wty, dstXloc, opA, st1)
     } else {
         let resR = (remP != nil ? 2 : 0)
         let st2 = ({
             let __th_1 = st1
-            let __th_2 = xaBeX64Emit([27, 2, 2], __th_1)
-            let __th_3 = xaBeX64Emit([65, 11], __th_2)
+            let __th_2 = xaBeX64Emit([163, 2, 2], __th_1)
+            let __th_3 = xaBeX64Emit([(u32P != nil ? 238 : 65), 11], __th_2)
             return xaBeX64WrapRegWidth(resR, wty, true, __th_3)
         }())
         return xaBeX64StoreGpr(dstXloc, resR, st2)

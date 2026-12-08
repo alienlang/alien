@@ -1013,6 +1013,8 @@ pub fn xa_be_a64_inst_word(ins: Val, pc_vaddr: Val, lbls: Val) -> Val {
         xa_be_a64_dproc2_word(2596277248, a1, a2, a3)
     } else if __xar_case_k == sym("udiv") {
         xa_be_a64_dproc2_word(2596276224, a1, a2, a3)
+    } else if __xar_case_k == sym("udiv32") {
+        xa_be_a64_dproc2_word(448792576, a1, a2, a3)
     } else if __xar_case_k == sym("lslv") {
         xa_be_a64_dproc2_word(2596282368, a1, a2, a3)
     } else if __xar_case_k == sym("lsrv") {

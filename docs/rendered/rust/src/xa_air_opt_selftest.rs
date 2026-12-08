@@ -2792,7 +2792,7 @@ pub fn xa_air_opt_st_scan_iv_selftest() -> Val {
                 ],
                 xa_air_opt_st_srng_binop_checks()
             ),
-            xa_air_opt_su_selftest()
+            append(xa_air_opt_su_selftest(), xa_air_opt_kd_selftest())
         )
     }
 }

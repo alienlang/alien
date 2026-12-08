@@ -2818,6 +2818,7 @@ function xaBeA64IpraInsMask(ins: unknown, own: unknown, lblM: unknown): unknown 
     case sym("msub"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -4293,9 +4294,10 @@ export function xaBeA64CompileFnWithTgtIpra(airLFn0: unknown, fnLblMap: unknown,
 /** Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state. */
 // local
 function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, svM: unknown, nhr: unknown, ipra: unknown): unknown {
+  const airLFn0b = (al_truthy(fastRaP) ? airLFn0 : xaBeA64HoistLoopConsts(airLFn0));
   const ipraM = ((ipra === null) ? null : al_vec_ref(ipra, 1n));
   const ipraLblM = ((ipra === null) ? null : al_vec_ref(ipra, 2n));
-  const rm = xaBeA64RaRematNhrIpra(airLFn0, fastRaP, checkP, target, fnLblMap, xaBeA64NhrResolve(nhr, airLFn0, cmod, fastRaP), ipraM);
+  const rm = xaBeA64RaRematNhrIpra(airLFn0b, fastRaP, checkP, target, fnLblMap, xaBeA64NhrResolve(nhr, airLFn0b, cmod, fastRaP), ipraM);
   const airLFn = nth(0n, rm);
   const mirRes = nth(1n, rm);
   const mfn = nth(0n, mirRes);

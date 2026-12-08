@@ -2354,31 +2354,32 @@ export function xaAirPrepCmod(forms: unknown, capsStr: unknown, shk: unknown, pr
   return xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, null);
 }
 
-/**
- * Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
- * function's intermediate forms are live at a time (no materialized H-opt or H2L module).
- */
-export function xaAirOptHlFnsLoop(fns: unknown, dataKinds: unknown, acc: unknown): unknown {
+/** Fused per-function AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over a module's functions. */
+export function xaAirOptHlFnsLoop(fns: unknown, dataKinds: unknown, kdCtx: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return reverse(acc);
   } else {
-    return xaAirOptHlFnsLoop(tail(fns), dataKinds, cons(xaAirOptLFn(xaAirH2lFnWithData(xaAirOptHFnDk(head(fns), dataKinds), dataKinds)), acc));
+    return xaAirOptHlFnsLoop(tail(fns), dataKinds, kdCtx, cons(
+      xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(head(fns), dataKinds), dataKinds), kdCtx)),
+      acc
+    ));
   }
 }
 
-/** Parallel worker running fused AIR-H opt -> H-to-L -> AIR-L opt over one contiguous slice of functions. */
+/** Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice. */
 export function xaAirOptHlParChunk(task: unknown): unknown {
-  return xaAirOptHlFnsLoop(head(task), tail(task), null);
+  const sh = tail(task);
+  return xaAirOptHlFnsLoop(head(task), head(sh), tail(sh), null);
 }
 
-/** Build contiguous order-preserving chunks of functions paired with shared `data-kinds` for `pmap-vec`. */
-export function xaAirOptHlSplitLoop(fns: unknown, k: unknown, nworkers: unknown, q: unknown, r: unknown, dataKinds: unknown, acc: unknown): unknown {
+/** Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`. */
+export function xaAirOptHlSplitLoop(fns: unknown, k: unknown, nworkers: unknown, q: unknown, r: unknown, shared: unknown, acc: unknown): unknown {
   if ((k >= nworkers)) {
     return xaAirListToVec(reverse(acc));
   } else {
     const ck = al_wrap((q + ((k < r) ? 1n : 0n)));
     const pr = xaTakeDrop(fns, ck, null);
-    return xaAirOptHlSplitLoop(tail(pr), al_wrap((k + 1n)), nworkers, q, r, dataKinds, cons(cons(head(pr), dataKinds), acc));
+    return xaAirOptHlSplitLoop(tail(pr), al_wrap((k + 1n)), nworkers, q, r, shared, cons(cons(head(pr), shared), acc));
   }
 }
 
@@ -2393,20 +2394,21 @@ export function xaAirOptHlMergeLoop(resVec: unknown, idx: unknown, n: unknown, a
 
 /**
  * Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
- * module-wide W13-C certifier runs first, before any split.
+ * module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
  */
-export function xaAirOptHlFns(fns0: unknown, dataKinds0: unknown): unknown {
+export function xaAirOptHlFns(fns0: unknown, dataKinds0: unknown, modData: unknown): unknown {
   const wcr = xaAirWproofCertifyFns(fns0, dataKinds0);
   const fns = head(wcr);
   const dataKinds = tail(wcr);
+  const kdCtx = xaAirOptKdCollectSeeds(fns, modData);
   const n = xaListLen(fns);
   if ((n >= 24n)) {
     const nw = 8n;
-    const tasks = xaAirOptHlSplitLoop(fns, 0n, nw, al_wrap(al_div(n, nw)), al_mod(n, nw), dataKinds, null);
+    const tasks = xaAirOptHlSplitLoop(fns, 0n, nw, al_wrap(al_div(n, nw)), al_mod(n, nw), cons(dataKinds, kdCtx), null);
     const resVec = pmapVec(xaAirOptHlParChunk, tasks);
     return xaAirOptHlMergeLoop(resVec, 0n, al_len(resVec), null);
   } else {
-    return xaAirOptHlFnsLoop(fns, dataKinds, null);
+    return xaAirOptHlFnsLoop(fns, dataKinds, kdCtx, null);
   }
 }
 
@@ -2430,7 +2432,7 @@ export function xaAirOptCompileHmodOpts(fastP: unknown, hmod: unknown, noInlineP
     const hmod1 = (al_truthy(noInlineP) ? hmod : xaAirOptHInlineMod(hmod));
     const dataKinds = xaAirH2lBuildDataKinds(xaAirModData(hmod1), new Map());
     const privP = xaAirVHasAttrP(xaAirModAttrs(hmod1), "privileged");
-    const lfns = xaAirLFixEffectsOpts(xaAirOptHlFns(xaAirModFuncs(hmod1), dataKinds), privP);
+    const lfns = xaAirLFixEffectsOpts(xaAirOptHlFns(xaAirModFuncs(hmod1), dataKinds, xaAirModData(hmod1)), privP);
     return xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), lfns, xaAirModAttrs(hmod1));
   }
 }

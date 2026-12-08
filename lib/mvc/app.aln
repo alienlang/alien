@@ -490,37 +490,39 @@
                (await-rate-ans ct b backstop)))
             (_ (proxy/drain-503-resp)))))))
 
-  ;; Extract separated rate-key components using the exact live order (ip -> bearer -> pre-session -> opened cookie).
-  (def- extract-rate-uid ((r Runtime) (req wt/WebReq) (now i64) (subject (? str)) (pre (? mvc/SessionData))) -> (pair i64 sym)
-    (cond
-      ((not (null pre)) (cons (mvc/sessiondata-uid pre) 'pre))
-      ((not (null subject)) (cons 0 'none))
-      (t (match (sess/session-read (sess/sessioncfg-cookie (ctrl/mvcdispatchcfg-session (runtime-ctrl r))) req now)
-           ((res/Ok s) (if (null s) (cons 0 'none) (cons (mvc/sessiondata-uid s) 'cookie)))
-           (_ (cons 0 'none))))))
-
-  ;; Return no response on admission; actor failure is never interpreted as a token. Supports both legacy and Wave 7 gates.
-  (def- rate-rejection ((r Runtime) (req wt/WebReq) (env wt/ReqEnv) (subject (? str)) (pre (? mvc/SessionData)))
-      -> (? wt/WebResp) (!io !actors !try)
+  ;; Run rate-limit admission (Wave 7 gate or legacy gate), validating any cookie UID against the repository
+  ;; before assigning a principal bucket and caching the validated PreVerified token for controller reuse.
+  (def- rate-admit ((r Runtime) (req wt/WebReq) (env wt/ReqEnv) (pv (? ctrl/PreVerified)) (has-ct bool))
+      -> Admit (!io !actors !try)
     (let ((rgate (rtext-rate-gate (runtime-ext r))))
       (if (and (null rgate) (not (runtime-rate-on r)))
-        nil
+        (make-admit nil pv has-ct)
         (let* ((peer (wt/webreq-peer-addr req))
                (info (proxy/proxy-extract-client req (runtime-trusted r)))
                (cip (proxy/clientinfo-client-ip info))
                (ctrust (proxy/clientinfo-trusted-p info))
-               (bearer (or subject ""))
-               (up (extract-rate-uid r req (wt/reqenv-now-unix env) subject pre)))
-          (if (not (null rgate))
-            (mvc-rate-gate-call rgate (wt/reqenv-tenant env) peer cip ctrust bearer (car up) (cdr up) (wt/webreq-path req))
-            (let* ((ref (net/acr-monotonic-ns)) ((me (pid GateReply)) (self))
-                   (key (ext/rate-key-string peer cip ctrust bearer (car up))))
-              (send (runtime-gate r) (RateCheck ref key (now-ms) me))
-              (recv-match
-                ((RateAnswer tag retry) :when (fx= ref tag)
-                 (if (fx<= retry 0) nil
-                   (wt/resp-with-header (wt/resp-text 429 "Too Many Requests") "Retry-After" (str (fx/ (fx+ retry 999) 1000)))))
-                ((:after 500) (proxy/drain-503-resp)))))))))
+               (subj (if (null pv) nil (ctrl/preverified-subject pv)))
+               (bearer (or subj ""))
+               (now (wt/reqenv-now-unix env))
+               (need-uid (and (null subj) (or (not (null rgate)) (equal cip ""))))
+               (vp (if need-uid
+                     (ctrl/mvc-pre-verify-rate-session (runtime-ctrl r) req now pv
+                       (lambda ((s mvc/SessionData)) -> (res/Result mvc/AuthUser wt/WebErr) (lookup-user r s now)))
+                     (cons 0 pv)))
+               (uid (car vp))
+               (pv1 (cdr vp))
+               (usrc (cond ((fx<= uid 0) 'none) ((not (null pv)) 'pre) (t 'cookie)))
+               ((blk (? wt/WebResp))
+                (if (not (null rgate))
+                  (mvc-rate-gate-call rgate (wt/reqenv-tenant env) peer cip ctrust bearer uid usrc (wt/webreq-path req))
+                  (let* ((ref (net/acr-monotonic-ns)) ((me (pid GateReply)) (self))
+                         (key (ext/rate-key-string peer cip ctrust bearer uid)))
+                    (send (runtime-gate r) (RateCheck ref key (now-ms) me))
+                    (recv-match
+                      ((RateAnswer tag retry) :when (fx= ref tag)
+                       (if (fx<= retry 0) nil (ext/ext-rate-429-resp (fx/ (fx+ retry 999) 1000))))
+                      ((:after 500) (proxy/drain-503-resp)))))))
+          (make-admit blk pv1 has-ct)))))
 
   ;; Build one read op used both for initial rendering and the snapshot endpoint.
   (def mvc-stream-watermark-op ((channel str)) -> mdl/ReadSubOp
@@ -652,7 +654,7 @@
           ((res/Ok mask) (values nil (not (fx= (fxand mask 8) 0))))))))
 
   ;; Feed the already verified bearer subject or pre-body session (wrapped in an unforgeable ctrl/PreVerified
-  ;; token) to rate limiting and forward it to the controller without repeating crypto verification.
+  ;; token) to rate limiting and forward it to the controller without repeating crypto or repo verification.
   (def- admit-request ((r Runtime) (req wt/WebReq) (env wt/ReqEnv) (body-p bool) (has-ct bool)) -> Admit (!io !actors !try)
     (let* ((path (wt/webreq-path req))
            (now (wt/reqenv-now-unix env))
@@ -664,10 +666,8 @@
         ((and body-p (not bearer) (not (mw/csrf-safe-method-p (wt/webreq-method req))))
          (match (ctrl/mvc-pre-verify-session (runtime-ctrl r) req now)
            ((res/Err w) (make-admit w nil has-ct))
-           ((res/Ok spv) (make-admit (rate-rejection r req env nil (ctrl/preverified-session spv)) spv has-ct))))
-        (t
-         (let ((subj (if (null bpv) nil (ctrl/preverified-subject bpv))))
-           (make-admit (rate-rejection r req env subj nil) bpv has-ct))))))
+           ((res/Ok spv) (rate-admit r req env spv has-ct))))
+        (t (rate-admit r req env bpv has-ct)))))
 
   ;; Run the required controller pipeline. A failed action cannot strand a socket or a drain admission. The
   ;; 'epoch-checked-all controller looks up every cookie session, anonymous ones included, so a revoked anonymous
@@ -917,7 +917,8 @@
       (head srv/H1Head) (req wt/WebReq) (prefix str) (e mvc/MvcEntropy) (env wt/ReqEnv) (slot i64) (seq i64) (ad Admit)
       (ka bool)) -> Served (!io !actors !try !fs-ro !fs)
     (let* ((n (srv/h1head-content-len head))
-           (body (if (fx>= (len prefix) n) (res/Ok prefix) (read-body fd (fx- n (len prefix)) (list prefix) (fx+ (now-ms) 5000)))))
+           (read-net (fx< (len prefix) n))
+           (body (if read-net (read-body fd (fx- n (len prefix)) (list prefix) (fx+ (now-ms) 5000)) (res/Ok prefix))))
       (match body
         ((res/Err st) (write-secure fd r req env e (wt/resp-text st (wt/http-status-reason st)) nil ""))
         ((res/Ok data)
@@ -927,8 +928,9 @@
                      ((fx= (len data) n) data)
                      (t (sub data 0 n))))
                  (rest (if (fx> (len data) n) (sub data n (len data)) ""))
-                 (req2 (if (fx= n 0) req (make-request head bytes))))
-            (write-ka fd (run-finite action ex-dir r req2 e env slot seq ad)
+                 (req2 (if (fx= n 0) req (make-request head bytes)))
+                 (ad2 (if read-net (make-admit nil (ctrl/mvc-pre-verified-drop-auth (admit-pv ad)) (admit-has-ct ad)) ad)))
+            (write-ka fd (run-finite action ex-dir r req2 e env slot seq ad2)
               (equal (wt/webreq-method req) "HEAD") ka rest))))))
 
   ;; Admit before reading the body. No chunks, trailers, or 100-continue are accepted. A rejection sent before the

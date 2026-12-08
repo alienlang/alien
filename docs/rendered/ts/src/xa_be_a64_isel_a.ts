@@ -1066,11 +1066,26 @@ export function xaBeA64EmitShift(skind: unknown, dty: unknown, dstXloc: unknown,
   }
 }
 
-/** Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; must guard div0!) */
-export function xaBeA64EmitDivrem(opstr: unknown, d0Ty: unknown, dstXloc: unknown, opA: unknown, opB: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+/**
+ * Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; guards div0 unless `(attr nz t)`).
+ * Uses 32-bit `udiv32` when `(attr u32 t)` proves both operands fit in [0, 2^32-1], and stages constant operands
+ * in scratch `x16`/`x17` when `not rem-p` to avoid spilling live allocated GPRs.
+ */
+export function xaBeA64EmitDivrem(opstr: unknown, d0Ty: unknown, dstXloc: unknown, opA: unknown, opB: unknown, attrs: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
   const signedP = (al_equal(opstr, "l.sdiv") || al_equal(opstr, "l.srem"));
   const remP = (al_equal(opstr, "l.srem") || al_equal(opstr, "l.urem"));
+  const nzP = xaBeA64AttrFlagP(attrs, "nz");
+  const u32P = (
+    (!al_truthy(signedP))
+      ? (
+        (!al_truthy(remP))
+          ? (al_equal(al_str(d0Ty), "i64") ? xaBeA64AttrFlagP(attrs, "u32") : null)
+          : null
+      )
+      : null
+  );
   const wty = al_str(d0Ty);
+  const sub64P = (al_equal(wty, "i8") || (al_equal(wty, "i16") || al_equal(wty, "i32")));
   const dg = xaBeA64OpGprId(dstXloc);
   const ag = (
     al_eq(xaAirVOpTag(opA), sym("var"))
@@ -1082,7 +1097,8 @@ export function xaBeA64EmitDivrem(opstr: unknown, d0Ty: unknown, dstXloc: unknow
       ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opB), locMap, vmap, fr))
       : -1n
   );
-  const needT0 = (al_truthy(remP) ? remP : (al_bool((ag < 0n)) || al_bool((bg < 0n))));
+  const aConstP = al_eq(xaAirVOpTag(opA), sym("imm-i"));
+  const bConstP = al_eq(xaAirVOpTag(opB), sym("imm-i"));
   const forb = (() => {
     const f0 = ((dg >= 0n) ? [dg] : null);
     const f1 = ((ag >= 0n) ? cons(ag, f0) : f0);
@@ -1096,23 +1112,19 @@ export function xaBeA64EmitDivrem(opstr: unknown, d0Ty: unknown, dstXloc: unknow
   const t1 = xaBeA64PickGprTemp(cons(t0, forb));
   const tmp0 = xaBeA64FrTmp0(fr);
   const tmp1 = xaBeA64FrTmp1(fr);
-  const ra = (
-    ((ag >= 0n) && (!(al_equal(wty, "i8") || al_equal(wty, "i16") || al_equal(wty, "i32"))))
-      ? ag
-      : t0
-  );
-  const rb = (
-    ((bg >= 0n) && (!(al_equal(wty, "i8") || al_equal(wty, "i16") || al_equal(wty, "i32"))))
-      ? bg
-      : t1
-  );
-  const saveT0 = al_bool((!(ra === ag)));
-  const saveT1 = al_bool((!(rb === bg)));
+  const useS16A = ((!al_truthy(remP)) ? ((!al_truthy(sub64P)) ? ((ag < 0n) ? aConstP : null) : null) : null);
+  const useS17B = ((!al_truthy(remP)) ? ((!al_truthy(sub64P)) ? ((bg < 0n) ? bConstP : null) : null) : null);
+  const ra = (((ag >= 0n) && (!al_truthy(sub64P))) ? ag : (al_truthy(useS16A) ? 16n : t0));
+  const rb = (((bg >= 0n) && (!al_truthy(sub64P))) ? bg : (al_truthy(useS17B) ? 17n : t1));
+  const saveT0 = (al_bool((!(ra === ag))) && al_bool((!al_truthy(useS16A))));
+  const saveT1 = (al_bool((!(rb === bg))) && al_bool((!al_truthy(useS17B))));
+  const loadA = al_bool((!(ra === ag)));
+  const loadB = al_bool((!(rb === bg)));
   const rD = ((dg >= 0n) ? dg : 16n);
   const s0 = (al_truthy(saveT0) ? xaBeA64EmitStoreOff(sym("x"), ra, 29n, tmp0, 17n, st) : st);
   const s1 = (al_truthy(saveT1) ? xaBeA64EmitStoreOff(sym("x"), rb, 29n, tmp1, 17n, s0) : s0);
   const s2 = (
-    al_truthy(saveT0)
+    al_truthy(loadA)
       ? (() => {
         const __th_1 = s1;
         const __th_2 = xaBeA64LoadOpGpr(opA, ra, locMap, vmap, fr, null, dataMap, __th_1);
@@ -1121,7 +1133,7 @@ export function xaBeA64EmitDivrem(opstr: unknown, d0Ty: unknown, dstXloc: unknow
       : s1
   );
   const s3 = (
-    al_truthy(saveT1)
+    al_truthy(loadB)
       ? (() => {
         const __th_1 = s2;
         const __th_2 = xaBeA64LoadOpGpr(opB, rb, locMap, vmap, fr, null, dataMap, __th_1);
@@ -1129,15 +1141,19 @@ export function xaBeA64EmitDivrem(opstr: unknown, d0Ty: unknown, dstXloc: unknow
       })()
       : s2
   );
-  const divOp = (al_truthy(signedP) ? sym("sdiv") : sym("udiv"));
-  const lzR = xaBeA64NewLbl(".La_divz_", s3);
-  const ldivz = head(lzR);
-  const s4 = (() => {
-    const __th_1 = tail(lzR);
-    const __th_2 = xaBeA64Emit([sym("cbz"), rb, ldivz], __th_1);
-    const __th_3 = xaBeA64EmitCold([sym("lbl"), ldivz], __th_2);
-    return xaBeA64EmitTrapCallCold("rt_div_zero", fr, __th_3);
-  })();
+  const divOp = (al_truthy(signedP) ? sym("sdiv") : (al_truthy(u32P) ? sym("udiv32") : sym("udiv")));
+  const s4 = (
+    al_truthy(nzP)
+      ? s3
+      : (() => {
+        const lzR = xaBeA64NewLbl(".La_divz_", s3);
+        const ldivz = head(lzR);
+        const __th_1 = tail(lzR);
+        const __th_2 = xaBeA64Emit([sym("cbz"), rb, ldivz], __th_1);
+        const __th_3 = xaBeA64EmitCold([sym("lbl"), ldivz], __th_2);
+        return xaBeA64EmitTrapCallCold("rt_div_zero", fr, __th_3);
+      })()
+  );
   const s5 = (
     al_truthy(remP)
       ? (() => {

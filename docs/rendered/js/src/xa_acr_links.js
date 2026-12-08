@@ -789,6 +789,15 @@ function xaAcrLinksLinkApi() {
           ],
           [
             sym("let"),
+            [[sym("lf"), sym("i64"), [sym("call"), "rt_acr_tbl_alive_lf", sym("dst_local")]]],
+            [
+              sym("if"),
+              [sym(">="), sym("lf"), 0n],
+              [sym("ret"), [sym("if"), [sym("!="), sym("lf"), 0n], [sym("true")], [null]]]
+            ]
+          ],
+          [
+            sym("let"),
             [[sym("target"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
             [sym("if"), [sym("=="), sym("target"), 0n], [sym("ret"), [null]]],
             [

@@ -2216,14 +2216,14 @@ func xaAcrLibFreeRoutines() any {
 				[]any{[]any{alSym("b"), alSym("i64"), 0}},
 				[]any{
 					alSym("while"),
-					[]any{alSym("<"), alSym("b"), 4},
+					[]any{alSym("<"), alSym("b"), 6},
 					[]any{
 						alSym("let*"),
 						[]any{
 							[]any{
 								alSym("mslot"),
 								alSym("i64"),
-								[]any{alSym("+"), alSym("tc"), []any{alSym("+"), 127536, []any{alSym("shl"), alSym("b"), 4}}},
+								[]any{alSym("+"), alSym("tc"), []any{alSym("+"), 127792, []any{alSym("shl"), alSym("b"), 4}}},
 							},
 							[]any{
 								alSym("hd"),
@@ -2700,6 +2700,13 @@ func xaAcrLibGateRoutines() any {
 				alSym("store-rel"),
 				alSym("i64"),
 				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tc_attached"}},
+				0,
+				0,
+			},
+			[]any{
+				alSym("store-rel"),
+				alSym("i64"),
+				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_nur_grown"}},
 				0,
 				0,
 			},

@@ -2462,6 +2462,19 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
                                             ),
                                             listOf("set!", "min_dl", "td")
                                         )
+                                    ),
+                                    listOf(
+                                        "let",
+                                        listOf(listOf("tdo", "i64", listOf("call", "rt_acr_old_trim_due"))),
+                                        listOf(
+                                            "if",
+                                            listOf(
+                                                "and",
+                                                listOf(">", "tdo", 0L),
+                                                listOf("or", listOf("==", "min_dl", 0L), listOf("<", "tdo", "min_dl"))
+                                            ),
+                                            listOf("set!", "min_dl", "tdo")
+                                        )
                                     )
                                 )
                             ),
@@ -3993,6 +4006,11 @@ private fun xaAcrRtSchedStartup(): Any? {
                         ),
                         listOf("nw", "i64", listOf("if", listOf("!=", "sim_seed", 0L), 1L, "nw_env")),
                         listOf(
+                            "nur_budget",
+                            "i64",
+                            listOf("if", listOf("<", "nw", 8L), 33554432L, listOf("*", "nw", 4194304L))
+                        ),
+                        listOf(
                             "budget",
                             "i64",
                             listOf(
@@ -4353,6 +4371,13 @@ private fun xaAcrRtSchedStartup(): Any? {
                         "steal_en"
                     ),
                     listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nworkers")), 0L, "nw"),
+                    listOf(
+                        "store-rel",
+                        "i64",
+                        listOf("i64->ptr", listOf("sym-addr", "acr_nur_budget")),
+                        0L,
+                        "nur_budget"
+                    ),
                     listOf(
                         "store-rel",
                         "i64",
@@ -5045,7 +5070,21 @@ private fun xaAcrRtSchedActorExit(): Any? {
                                     listOf(
                                         "if",
                                         listOf("and", listOf("!=", "ns", 0L), listOf(">", "nsz", 0L)),
-                                        listOf("sys-void", "munmap", "ns", "nsz")
+                                        listOf(
+                                            "progn",
+                                            listOf("sys-void", "munmap", "ns", "nsz"),
+                                            listOf(
+                                                "if",
+                                                listOf("!=", "slab1", 0L),
+                                                listOf(
+                                                    "xadd",
+                                                    "i64",
+                                                    listOf("i64->ptr", listOf("sym-addr", "acr_nur_grown")),
+                                                    0L,
+                                                    listOf("-", 0L, "nsz")
+                                                )
+                                            )
+                                        )
                                     )
                                 )
                             ),
