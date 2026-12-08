@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 181 fns, 0 structs | 28 effectful]
+// [Alien pure view (ts) | 215 fns, 0 structs | 28 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -46,6 +46,11 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -1887,7 +1892,8 @@ export function xaXifItemKindP(it: unknown, kind: unknown): unknown {
 
 /**
  * Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
- * linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`).
+ * linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`,
+ * and W13-C `abi-entry` records, which are no meta forms, to `xa-xif-abi-entry-stale-items`).
  */
 export function xaXifPickItemMetas(items: unknown, acc: unknown): unknown {
   if ((items === null)) {
@@ -1897,7 +1903,8 @@ export function xaXifPickItemMetas(items: unknown, acc: unknown): unknown {
     return xaXifPickItemMetas(tail(items), (
       (al_truthy(xaXifItemKindP(it, "xif-meta")) &&
         (!al_truthy(xaXifDbasePinItemP(it))) &&
-        (!(al_truthy(xaTgxMetaP(nth(1n, it))))))
+        (!(al_truthy(xaTgxMetaP(nth(1n, it))))) &&
+        (!al_truthy(xaXifAbiItemP(it))))
         ? cons(nth(1n, it), acc)
         : acc
     ));
@@ -3537,11 +3544,586 @@ export function xaCheckEncSizes(codeinsts: unknown): unknown {
 }
 
 /**
- * Interface items of an XAO unit without its stale XIF1 `abi-entry` records (a record whose provider object, symbol,
- * ABI version, target or options no longer match), so the importer is rebuilt once with the record disabled and calls
- * the checked entry. No `abi-entry` record exists yet, so the items are returned unchanged.
+ * Hex texts of the x86-64 encodings of code-IR instructions `insts` laid out from address 0 (label alist `lbls`), one
+ * per instruction: the encoder side of the linker length-decoder tiling self-test (tests/compiler/w13c_abi_entry_test).
+ */
+export function xaIrEncTileHex(insts: unknown, lbls: unknown): unknown {
+  return xaIrEncTileLoop(insts, 0n, lbls, null);
+}
+
+/** Encoding loop of xa-ir-enc-tile-hex at address `pos`. */
+export function xaIrEncTileLoop(insts: unknown, pos: unknown, lbls: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    return reverse(acc);
+  } else {
+    const chs = reverse(xaEncInstRaw(head(insts), pos, lbls, null));
+    return xaIrEncTileLoop(tail(insts), al_wrap((pos + xaEncChunksLen(chs, 0n))), lbls, cons(xaChunksToHexSafe(chs), acc));
+  }
+}
+
+/** SHA-256 round constants. */
+export function xaXifShaK(): unknown {
+  return [
+    1116352408n,
+    1899447441n,
+    3049323471n,
+    3921009573n,
+    961987163n,
+    1508970993n,
+    2453635748n,
+    2870763221n,
+    3624381080n,
+    310598401n,
+    607225278n,
+    1426881987n,
+    1925078388n,
+    2162078206n,
+    2614888103n,
+    3248222580n,
+    3835390401n,
+    4022224774n,
+    264347078n,
+    604807628n,
+    770255983n,
+    1249150122n,
+    1555081692n,
+    1996064986n,
+    2554220882n,
+    2821834349n,
+    2952996808n,
+    3210313671n,
+    3336571891n,
+    3584528711n,
+    113926993n,
+    338241895n,
+    666307205n,
+    773529912n,
+    1294757372n,
+    1396182291n,
+    1695183700n,
+    1986661051n,
+    2177026350n,
+    2456956037n,
+    2730485921n,
+    2820302411n,
+    3259730800n,
+    3345764771n,
+    3516065817n,
+    3600352804n,
+    4094571909n,
+    275423344n,
+    430227734n,
+    506948616n,
+    659060556n,
+    883997877n,
+    958139571n,
+    1322822218n,
+    1537002063n,
+    1747873779n,
+    1955562222n,
+    2024104815n,
+    2227730452n,
+    2361852424n,
+    2428436474n,
+    2756734187n,
+    3204031479n,
+    3329325298n
+  ];
+}
+
+/** 32-bit right rotation of `x` by `n`. */
+export function xaXifRotr(x: unknown, n: unknown): unknown {
+  return ((x >> (n & 63n)) | al_wrap(((x & al_wrap((al_wrap((1n << (n & 63n))) - 1n))) << (al_wrap((32n - n)) & 63n))));
+}
+
+/** Message bytes of string `s` (positions `i..`) consed in reverse onto `acc`. */
+export function xaXifShaBytes(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaXifShaBytes(s, al_wrap((i + 1n)), n, cons(al_at(s, i), acc));
+  }
+}
+
+/** `k` zero bytes consed onto `acc`. */
+export function xaXifShaZeros(k: unknown, acc: unknown): unknown {
+  if ((k <= 0n)) {
+    return acc;
+  } else {
+    return xaXifShaZeros(al_wrap((k - 1n)), cons(0n, acc));
+  }
+}
+
+/** Big-endian bytes of the 64-bit bit length `bits`, the last `k` of them consed onto `acc` (low byte first). */
+export function xaXifShaLen(bits: unknown, k: unknown, acc: unknown): unknown {
+  if ((k <= 0n)) {
+    return acc;
+  } else {
+    return xaXifShaLen((bits >> 8n), al_wrap((k - 1n)), cons((bits & 255n), acc));
+  }
+}
+
+/** Padded message of `s` as a byte vector (a multiple of 64 bytes). */
+export function xaXifShaPad(s: unknown): unknown {
+  const n = al_len(s);
+  const r0 = cons(128n, xaXifShaBytes(s, 0n, n, null));
+  const z = (al_wrap((56n - al_mod(al_wrap((n + 1n)), 64n))) & 63n);
+  const r1 = xaXifShaZeros(z, r0);
+  return xaAirListToVec(xaRevPrepend(r1, xaXifShaLen(al_wrap((n * 8n)), 8n, null)));
+}
+
+/** Message schedule word `t` of the block at byte offset `off`, from the reversed list `ws` of words `0..t-1`. */
+export function xaXifShaW(m: unknown, off: unknown, t: unknown, ws: unknown): unknown {
+  if ((t < 16n)) {
+    return (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((4n * t))))) << 24n)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4n * t)) + 1n))))) << 16n)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4n * t)) + 2n))))) << 8n)) | al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4n * t)) + 3n))))))));
+  } else {
+    const w2 = nth(1n, ws);
+    const w7 = nth(6n, ws);
+    const w15 = nth(14n, ws);
+    const w16 = nth(15n, ws);
+    const s0 = (xaXifRotr(w15, 7n) ^ (xaXifRotr(w15, 18n) ^ (w15 >> 3n)));
+    const s1 = (xaXifRotr(w2, 17n) ^ (xaXifRotr(w2, 19n) ^ (w2 >> 10n)));
+    return (al_wrap((al_wrap((w16 + s0)) + al_wrap((w7 + s1)))) & 4294967295n);
+  }
+}
+
+/** The 64 schedule words of the block at `off`, in reverse order. */
+export function xaXifShaSched(m: unknown, off: unknown, t: unknown, ws: unknown): unknown {
+  if ((t >= 64n)) {
+    return ws;
+  } else {
+    return xaXifShaSched(m, off, al_wrap((t + 1n)), cons(xaXifShaW(m, off, t, ws), ws));
+  }
+}
+
+/** Compression rounds `t..63` over the working state `st` (`(a b c d e f g h)`) with schedule vector `w`. */
+export function xaXifShaRounds(st: unknown, w: unknown, t: unknown, k: unknown): unknown {
+  if ((t >= 64n)) {
+    return st;
+  } else {
+    const a = nth(0n, st);
+    const b = nth(1n, st);
+    const c = nth(2n, st);
+    const d = nth(3n, st);
+    const e = nth(4n, st);
+    const f = nth(5n, st);
+    const g = nth(6n, st);
+    const h = nth(7n, st);
+    const s1 = (xaXifRotr(e, 6n) ^ (xaXifRotr(e, 11n) ^ xaXifRotr(e, 25n)));
+    const ch = ((e & f) ^ ((e ^ 4294967295n) & g));
+    const t1 = (al_wrap((al_wrap((h + s1)) + al_wrap((ch + al_wrap((al_vec_ref(k, t) + al_vec_ref(w, t))))))) & 4294967295n);
+    const s0 = (xaXifRotr(a, 2n) ^ (xaXifRotr(a, 13n) ^ xaXifRotr(a, 22n)));
+    const mj = ((a & b) ^ ((a & c) ^ (b & c)));
+    const t2 = (al_wrap((s0 + mj)) & 4294967295n);
+    return xaXifShaRounds([(al_wrap((t1 + t2)) & 4294967295n), a, b, c, (al_wrap((d + t1)) & 4294967295n), e, f, g], w, al_wrap((t + 1n)), k);
+  }
+}
+
+/** Pairwise 32-bit sums of state lists `xs` and `ys`. */
+export function xaXifShaAdd(xs: unknown, ys: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaXifShaAdd(tail(xs), tail(ys), cons((al_wrap((head(xs) + head(ys))) & 4294967295n), acc));
+  }
+}
+
+/** Hash state after the blocks of padded message `m` from byte offset `off`. */
+export function xaXifShaBlocks(m: unknown, off: unknown, hs: unknown, k: unknown): unknown {
+  if ((off >= al_len(m))) {
+    return hs;
+  } else {
+    const w = xaAirListToVec(reverse(xaXifShaSched(m, off, 0n, null)));
+    return xaXifShaBlocks(m, al_wrap((off + 64n)), xaXifShaAdd(hs, xaXifShaRounds(hs, w, 0n, k), null), k);
+  }
+}
+
+/** Eight lowercase hex digits of the 32-bit word `x`, consed onto `acc` for xa-join-rev. */
+export function xaXifShaHex8(x: unknown, i: unknown, acc: unknown): unknown {
+  if ((i < 0n)) {
+    return acc;
+  } else {
+    return xaXifShaHex8(x, al_wrap((i - 1n)), cons(
+      al_sub("0123456789abcdef", ((x >> (al_wrap((4n * i)) & 63n)) & 15n), al_wrap((((x >> (al_wrap((4n * i)) & 63n)) & 15n) + 1n))),
+      acc
+    ));
+  }
+}
+
+/** Lowercase hex SHA-256 digest of the byte string `s`. */
+export function xaXifSha256Hex(s: unknown): unknown {
+  const hs = xaXifShaBlocks(xaXifShaPad(s), 0n, [
+    1779033703n,
+    3144134277n,
+    1013904242n,
+    2773480762n,
+    1359893119n,
+    2600822924n,
+    528734635n,
+    1541459225n
+  ], xaXifShaK());
+  return xaJoinRev(xaXifShaHexLoop(hs, null));
+}
+
+/** Hex digits of every state word of `hs`, consed in order for xa-join-rev. */
+export function xaXifShaHexLoop(hs: unknown, acc: unknown): unknown {
+  if ((hs === null)) {
+    return acc;
+  } else {
+    return xaXifShaHexLoop(tail(hs), xaXifShaHex8(head(hs), 7n, acc));
+  }
+}
+
+/** True for one record field `(key ...)` whose key is `k`. */
+export function xaXifAbiFieldP(f: unknown, k: unknown): unknown {
+  return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), k)));
+}
+
+/** Field `(k ...)` of `abi-entry` record `m`, else nil. */
+export function xaXifAbiField(m: unknown, k: unknown): unknown {
+  if ((!pairp(m))) {
+    return null;
+  } else if (al_truthy(xaXifAbiFieldP(head(m), k))) {
+    return head(m);
+  } else {
+    return xaXifAbiField(tail(m), k);
+  }
+}
+
+/** True for an `(abi-entry ...)` record form. */
+export function xaXifAbiEntryP(m: unknown): unknown {
+  return (pairp(m) && (symbolp(head(m)) && al_equal(stringDowncase(al_str(head(m))), "abi-entry")));
+}
+
+/** Record fields of `m` (after the head and the two names) without the `obj` field. */
+export function xaXifAbiNoObj(fs: unknown, acc: unknown): unknown {
+  if ((fs === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaXifAbiFieldP(head(fs), "obj"))) {
+    return xaXifAbiNoObj(tail(fs), acc);
+  } else {
+    return xaXifAbiNoObj(tail(fs), cons(head(fs), acc));
+  }
+}
+
+/**
+ * `<h16>` of `abi-entry` record `m`: the first 16 hex digits of the SHA-256 of its canonical text without the
+ * worker symbol and the `obj` field.
+ */
+export function xaXifAbiEntryH16(m: unknown): unknown {
+  return al_sub((xaXifSha256Hex(xaStdFormatSexp(cons(sym("abi-entry"), cons(nth(1n, m), xaXifAbiNoObj(tail(tail(tail(m))), null)))))), 0n, 16n);
+}
+
+/** Hidden global alias `__air_w_<h16>_<name>` of `abi-entry` record `m`. */
+export function xaXifAbiEntryWsym(m: unknown): unknown {
+  return ("__air_w_" + (xaXifAbiEntryH16(m) + ("_" + nth(1n, m))));
+}
+
+/**
+ * Record of a finalized worker of `name` in provider module `prov`: its kind, ordered parameter and result reps,
+ * dropped guards `(I FACT)`, the importer-visible target triple and semantic options, and the provider object hash.
+ */
+export function xaXifAbiEntryMk(name: unknown, prov: unknown, kind: unknown, params: unknown, rets: unknown, dropped: unknown, target: unknown, opts: unknown, obj: unknown): unknown {
+  const m0 = [
+    sym("abi-entry"),
+    name,
+    "",
+    [sym("abi"), 1n],
+    [sym("provider"), prov],
+    [sym("target"), target],
+    [sym("opts"), opts],
+    [sym("obj"), obj],
+    [sym("worker-kind"), stringToSymbol(kind)],
+    cons(sym("params"), params),
+    cons(sym("rets"), rets),
+    cons(sym("dropped-guards"), dropped)
+  ];
+  return cons(sym("abi-entry"), cons(name, cons(xaXifAbiEntryWsym(m0), tail(tail(tail(m0))))));
+}
+
+/** XIF1 metadata line of record `m`. */
+export function xaXifAbiEntryLine(m: unknown): unknown {
+  return ("M " + (xaXifEscLine(xaStdFormatSexp(m)) + "\n"));
+}
+
+/** True when every element of `xs` is a rep symbol (`val`, `i64`, `f64`). */
+export function xaXifAbiRepsP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if ((!pairp(xs))) {
+    return null;
+  } else if ((symbolp(head(xs)) &&
+    al_truthy((() => {
+      const r = al_str(head(xs));
+      return (al_equal(r, "val") || (al_equal(r, "i64") || al_equal(r, "f64")));
+    })()))) {
+    return xaXifAbiRepsP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** True when every element of `xs` is a dropped guard `(I FACT)` with a non-negative index. */
+export function xaXifAbiGuardsP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if ((!pairp(xs))) {
+    return null;
+  } else if ((pairp(head(xs)) && numberp(head(head(xs))) && (head(head(xs)) >= 0n) && pairp(tail(head(xs))))) {
+    return xaXifAbiGuardsP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
+ * `obj`, a known worker kind, rep lists, dropped guards, and a worker symbol equal to the alias recomputed from it.
+ */
+export function xaXifAbiEntryValidP(m: unknown): unknown {
+  const ab = xaXifAbiField(m, "abi");
+  const pv = xaXifAbiField(m, "provider");
+  const tg = xaXifAbiField(m, "target");
+  const op = xaXifAbiField(m, "opts");
+  const ob = xaXifAbiField(m, "obj");
+  const wk = xaXifAbiField(m, "worker-kind");
+  const ps = xaXifAbiField(m, "params");
+  const rs = xaXifAbiField(m, "rets");
+  const dg = xaXifAbiField(m, "dropped-guards");
+  return (
+    al_truthy(xaXifAbiEntryP(m))
+      ? (
+        al_truthy(xaProperListP(m))
+          ? (
+            stringp(nth(1n, m))
+              ? (
+                stringp(nth(2n, m))
+                  ? (
+                    pairp(ab)
+                      ? (
+                        al_equal(nth(1n, ab), 1n)
+                          ? (
+                            pairp(pv)
+                              ? (
+                                stringp(nth(1n, pv))
+                                  ? (
+                                    (al_len(nth(1n, pv)) > 0n)
+                                      ? (
+                                        pairp(tg)
+                                          ? (
+                                            stringp(nth(1n, tg))
+                                              ? (
+                                                pairp(op)
+                                                  ? (
+                                                    stringp(nth(1n, op))
+                                                      ? (
+                                                        pairp(ob)
+                                                          ? (
+                                                            stringp(nth(1n, ob))
+                                                              ? (
+                                                                (al_len(nth(1n, ob)) === 64n)
+                                                                  ? (
+                                                                    pairp(wk)
+                                                                      ? (
+                                                                        al_truthy((() => {
+                                                                          const k = al_str(nth(1n, wk));
+                                                                          return (al_equal(k, "raw-f64") || (al_equal(k, "unchecked") || al_equal(k, "raw-f64+unchecked")));
+                                                                        })())
+                                                                          ? (
+                                                                            pairp(ps)
+                                                                              ? (
+                                                                                al_truthy(xaXifAbiRepsP(tail(ps)))
+                                                                                  ? (
+                                                                                    pairp(rs)
+                                                                                      ? (
+                                                                                        al_truthy(xaXifAbiRepsP(tail(rs)))
+                                                                                          ? (
+                                                                                            pairp(dg)
+                                                                                              ? (al_truthy(xaXifAbiGuardsP(tail(dg))) ? al_equal(nth(2n, m), xaXifAbiEntryWsym(m)) : null)
+                                                                                              : null
+                                                                                          )
+                                                                                          : null
+                                                                                      )
+                                                                                      : null
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True for an interface item `(xif-meta (abi-entry ...))`. */
+export function xaXifAbiItemP(it: unknown): unknown {
+  return (
+    al_truthy(xaXifItemKindP(it, "xif-meta"))
+      ? (pairp(tail(it)) ? xaXifAbiEntryP(nth(1n, it)) : null)
+      : null
+  );
+}
+
+/**
+ * Items `items` without every stale `abi-entry` record (malformed, another ABI version, or a worker symbol that no
+ * longer matches the record), consed in order onto `acc`.
+ */
+export function xaXifAbiEntryStaleLoop(items: unknown, acc: unknown): unknown {
+  if ((items === null)) {
+    return reverse(acc);
+  } else if ((al_truthy(xaXifAbiItemP(head(items))) &&
+    (!(al_truthy(xaXifAbiEntryValidP(nth(1n, head(items)))))))) {
+    return xaXifAbiEntryStaleLoop(tail(items), acc);
+  } else {
+    return xaXifAbiEntryStaleLoop(tail(items), cons(head(items), acc));
+  }
+}
+
+/**
+ * Interface items of an XAO unit without its stale XIF1 `abi-entry` records, so a rebuilt importer never depends on a
+ * stale record and calls the checked entry; items without any record come back unchanged (`eq`).
  */
 export function xaXifAbiEntryStaleItems(items: unknown): unknown {
-  return items;
+  if (al_truthy(xaXifAbiAnyP(items))) {
+    return xaXifAbiEntryStaleLoop(items, null);
+  } else {
+    return items;
+  }
+}
+
+/** True when some item of `items` is an `abi-entry` record. */
+export function xaXifAbiAnyP(items: unknown): unknown {
+  if ((items === null)) {
+    return null;
+  } else if (al_truthy(xaXifAbiItemP(head(items)))) {
+    return true;
+  } else {
+    return xaXifAbiAnyP(tail(items));
+  }
+}
+
+/**
+ * XIF1 `abi-entry` self-test: SHA-256 known answers (empty, `abc`, the 56-byte two-block vector, 64 `a`s), a built
+ * record validates and its alias carries the recomputed `<h16>` (independent of `obj`, dependent on the provider), tampered or foreign-version records are invalid,
+ * and the stale filter drops exactly the invalid records. Returns the failing labels (nil when all pass).
+ */
+export function xaXifAbiEntrySelftest(): unknown {
+  const obj = "0000000000000000000000000000000000000000000000000000000000000000";
+  const r = xaXifAbiEntryMk("rows", "m1", "unchecked", [sym("val"), sym("val"), sym("val")], [sym("val")], [[0n, [sym("len-lin"), 1n, [1n, 1n]]]], "x86_64-linux", "o2", obj);
+  const r2 = xaXifAbiEntryMk("rows", "m2", "unchecked", [sym("val"), sym("val"), sym("val")], [sym("val")], [[0n, [sym("len-lin"), 1n, [1n, 1n]]]], "x86_64-linux", "o2", obj);
+  const badName = cons(sym("abi-entry"), cons("other", tail(tail(r))));
+  const badAbi = xaXifAbiStSet(r, "abi", [sym("abi"), 2n]);
+  const items = [
+    [sym("xif-meta"), r],
+    [sym("xif-sig"), "f", 1n, null],
+    [sym("xif-meta"), badName],
+    [sym("xif-meta"), badAbi]
+  ];
+  const cs = [
+    cons(
+      "sha-empty",
+      al_equal(xaXifSha256Hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    ),
+    cons(
+      "sha-abc",
+      al_equal(xaXifSha256Hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    ),
+    cons(
+      "sha-2blk",
+      al_equal(xaXifSha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    ),
+    cons(
+      "sha-64a",
+      al_equal(xaXifSha256Hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+    ),
+    cons("valid", xaXifAbiEntryValidP(r)),
+    cons("alias", al_equal(nth(2n, r), ("__air_w_" + (xaXifAbiEntryH16(r) + "_rows")))),
+    cons(
+      "obj-free-h16",
+      al_equal(xaXifAbiEntryH16(r), xaXifAbiEntryH16(xaXifAbiStSet(r, "obj", [sym("obj"), "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"])))
+    ),
+    cons(
+      "provider-h16",
+      (al_truthy(xaXifAbiEntryValidP(r2)) ? al_bool((!(al_equal(nth(2n, r), nth(2n, r2))))) : null)
+    ),
+    cons(
+      "no-provider",
+      al_bool((!(al_truthy(xaXifAbiEntryValidP(xaXifAbiStSet(r, "provider", [sym("provider"), ""]))))))
+    ),
+    cons("tampered", al_bool((!al_truthy(xaXifAbiEntryValidP(badName))))),
+    cons("version", al_bool((!al_truthy(xaXifAbiEntryValidP(badAbi))))),
+    cons("stale", al_equal(xaXifAbiEntryStaleItems(items), [head(items), nth(1n, items)])),
+    cons(
+      "no-records-eq",
+      (() => {
+        const xs = [[sym("xif-sig"), "f", 1n, null]];
+        return al_eq(xaXifAbiEntryStaleItems(xs), xs);
+      })()
+    )
+  ];
+  return xaXifAbiStFails(cs, null);
+}
+
+/** Record `m` with its field `k` replaced by `f`. */
+export function xaXifAbiStSet(m: unknown, k: unknown, f: unknown): unknown {
+  return cons(
+    head(m),
+    cons(nth(1n, m), cons(nth(2n, m), xaXifAbiStSetLoop(tail(tail(tail(m))), k, f, null)))
+  );
+}
+
+/** Field replacement loop of xa-xif-abi-st-set. */
+export function xaXifAbiStSetLoop(fs: unknown, k: unknown, f: unknown, acc: unknown): unknown {
+  if ((fs === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaXifAbiFieldP(head(fs), k))) {
+    return xaXifAbiStSetLoop(tail(fs), k, f, cons(f, acc));
+  } else {
+    return xaXifAbiStSetLoop(tail(fs), k, f, cons(head(fs), acc));
+  }
+}
+
+/** Labels of the failing `(label . ok)` cases of `cs`. */
+export function xaXifAbiStFails(cs: unknown, acc: unknown): unknown {
+  if ((cs === null)) {
+    return reverse(acc);
+  } else if (al_truthy(tail(head(cs)))) {
+    return xaXifAbiStFails(tail(cs), acc);
+  } else {
+    return xaXifAbiStFails(tail(cs), cons(head(head(cs)), acc));
+  }
 }
 

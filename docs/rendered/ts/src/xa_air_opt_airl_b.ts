@@ -4411,10 +4411,11 @@ export function xaAirOptLKindGuardFold(fn: unknown): unknown {
  * box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
  * invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn) and
  * straight-line bounds-check window coalescing (xa-air-opt-bw-fn), and, last, writable-flag threading between chained
- * in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
+ * in-place FBIP updates (xa-air-opt-pwf-fn, final CFG); W13-C first drops stale peer facts (xa-air-wproof-peer-drop)
+ * and last revalidates (or demotes) `wproof` sites on the result.
  */
 export function xaAirOptLFn(fn0: unknown): unknown {
-  const f0 = xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(fn0))));
+  const f0 = xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))));
   const f1 = xaAirOptLicmFn(f0);
   const caps1 = xaAirFnCaps(f1);
   const f2 = (
@@ -4425,7 +4426,7 @@ export function xaAirOptLFn(fn0: unknown): unknown {
       ? xaAirOptLFnCore(f1)
       : f1
   );
-  return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))));
+  return xaAirWproofLCheck(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2))))));
 }
 
 /**

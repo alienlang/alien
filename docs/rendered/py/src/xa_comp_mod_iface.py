@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 181 fns, 0 structs | 28 effectful]
+# [Alien pure view (python) | 215 fns, 0 structs | 28 effectful]
 # effects: sys-exec=2, xa-jit-call=1, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -48,6 +48,7 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
@@ -1652,7 +1653,8 @@ def xa_xif_item_kind_p(it, kind):
     return (pairp(it) and (symbolp(head(it)) and al_equal(string_downcase(str(head(it))), kind)))
 
 # Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
-# linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`).
+# linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`,
+# and W13-C `abi-entry` records, which are no meta forms, to `xa-xif-abi-entry-stale-items`).
 def xa_xif_pick_item_metas(items, acc):
     if (items is None):
         return reverse(acc)
@@ -1662,7 +1664,8 @@ def xa_xif_pick_item_metas(items, acc):
             cons(nth(1, it), acc)
             if (al_truthy(xa_xif_item_kind_p(it, "xif-meta")) and
                 (not al_truthy(xa_xif_dbase_pin_item_p(it))) and
-                (not al_truthy(xa_tgx_meta_p(nth(1, it)))))
+                (not al_truthy(xa_tgx_meta_p(nth(1, it)))) and
+                (not al_truthy(xa_xif_abi_item_p(it))))
             else acc
         ))
 
@@ -2817,9 +2820,514 @@ def xa_check_enc_sizes(codeinsts):
     rcode = nth(2, rel)
     return xa_check_enc_sizes_loop(rcode, codeoff, codeend, tbl1, 0)
 
-# Interface items of an XAO unit without its stale XIF1 `abi-entry` records (a record whose provider object, symbol,
-# ABI version, target or options no longer match), so the importer is rebuilt once with the record disabled and calls
-# the checked entry. No `abi-entry` record exists yet, so the items are returned unchanged.
+# Hex texts of the x86-64 encodings of code-IR instructions `insts` laid out from address 0 (label alist `lbls`), one
+# per instruction: the encoder side of the linker length-decoder tiling self-test (tests/compiler/w13c_abi_entry_test).
+def xa_ir_enc_tile_hex(insts, lbls):
+    return xa_ir_enc_tile_loop(insts, 0, lbls, None)
+
+# Encoding loop of xa-ir-enc-tile-hex at address `pos`.
+def xa_ir_enc_tile_loop(insts, pos, lbls, acc):
+    if (insts is None):
+        return reverse(acc)
+    else:
+        chs = reverse(xa_enc_inst_raw(head(insts), pos, lbls, None))
+        return xa_ir_enc_tile_loop(tail(insts), al_wrap((pos + xa_enc_chunks_len(chs, 0))), lbls, cons(xa_chunks_to_hex_safe(chs), acc))
+
+# SHA-256 round constants.
+def xa_xif_sha_k():
+    return [
+        1116352408,
+        1899447441,
+        3049323471,
+        3921009573,
+        961987163,
+        1508970993,
+        2453635748,
+        2870763221,
+        3624381080,
+        310598401,
+        607225278,
+        1426881987,
+        1925078388,
+        2162078206,
+        2614888103,
+        3248222580,
+        3835390401,
+        4022224774,
+        264347078,
+        604807628,
+        770255983,
+        1249150122,
+        1555081692,
+        1996064986,
+        2554220882,
+        2821834349,
+        2952996808,
+        3210313671,
+        3336571891,
+        3584528711,
+        113926993,
+        338241895,
+        666307205,
+        773529912,
+        1294757372,
+        1396182291,
+        1695183700,
+        1986661051,
+        2177026350,
+        2456956037,
+        2730485921,
+        2820302411,
+        3259730800,
+        3345764771,
+        3516065817,
+        3600352804,
+        4094571909,
+        275423344,
+        430227734,
+        506948616,
+        659060556,
+        883997877,
+        958139571,
+        1322822218,
+        1537002063,
+        1747873779,
+        1955562222,
+        2024104815,
+        2227730452,
+        2361852424,
+        2428436474,
+        2756734187,
+        3204031479,
+        3329325298
+    ]
+
+# 32-bit right rotation of `x` by `n`.
+def xa_xif_rotr(x, n):
+    return ((x >> (n & 63)) | al_wrap(((x & al_wrap((al_wrap((1 << (n & 63))) - 1))) << (al_wrap((32 - n)) & 63))))
+
+# Message bytes of string `s` (positions `i..`) consed in reverse onto `acc`.
+def xa_xif_sha_bytes(s, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        return xa_xif_sha_bytes(s, al_wrap((i + 1)), n, cons(al_at(s, i), acc))
+
+# `k` zero bytes consed onto `acc`.
+def xa_xif_sha_zeros(k, acc):
+    if (k <= 0):
+        return acc
+    else:
+        return xa_xif_sha_zeros(al_wrap((k - 1)), cons(0, acc))
+
+# Big-endian bytes of the 64-bit bit length `bits`, the last `k` of them consed onto `acc` (low byte first).
+def xa_xif_sha_len(bits, k, acc):
+    if (k <= 0):
+        return acc
+    else:
+        return xa_xif_sha_len((bits >> 8), al_wrap((k - 1)), cons((bits & 255), acc))
+
+# Padded message of `s` as a byte vector (a multiple of 64 bytes).
+def xa_xif_sha_pad(s):
+    n = al_len(s)
+    r0 = cons(128, xa_xif_sha_bytes(s, 0, n, None))
+    z = (al_wrap((56 - (al_wrap((n + 1)) % 64))) & 63)
+    r1 = xa_xif_sha_zeros(z, r0)
+    return xa_air_list_to_vec(xa_rev_prepend(r1, xa_xif_sha_len(al_wrap((n * 8)), 8, None)))
+
+# Message schedule word `t` of the block at byte offset `off`, from the reversed list `ws` of words `0..t-1`.
+def xa_xif_sha_w(m, off, t, ws):
+    if (t < 16):
+        return (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((4 * t))))) << 24)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4 * t)) + 1))))) << 16)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4 * t)) + 2))))) << 8)) | al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4 * t)) + 3))))))))
+    else:
+        w2 = nth(1, ws)
+        w7 = nth(6, ws)
+        w15 = nth(14, ws)
+        w16 = nth(15, ws)
+        s0 = (xa_xif_rotr(w15, 7) ^ (xa_xif_rotr(w15, 18) ^ (w15 >> 3)))
+        s1 = (xa_xif_rotr(w2, 17) ^ (xa_xif_rotr(w2, 19) ^ (w2 >> 10)))
+        return (al_wrap((al_wrap((w16 + s0)) + al_wrap((w7 + s1)))) & 4294967295)
+
+# The 64 schedule words of the block at `off`, in reverse order.
+def xa_xif_sha_sched(m, off, t, ws):
+    if (t >= 64):
+        return ws
+    else:
+        return xa_xif_sha_sched(m, off, al_wrap((t + 1)), cons(xa_xif_sha_w(m, off, t, ws), ws))
+
+# Compression rounds `t..63` over the working state `st` (`(a b c d e f g h)`) with schedule vector `w`.
+def xa_xif_sha_rounds(st, w, t, k):
+    if (t >= 64):
+        return st
+    else:
+        a = nth(0, st)
+        b = nth(1, st)
+        c = nth(2, st)
+        d = nth(3, st)
+        e = nth(4, st)
+        f = nth(5, st)
+        g = nth(6, st)
+        h = nth(7, st)
+        s1 = (xa_xif_rotr(e, 6) ^ (xa_xif_rotr(e, 11) ^ xa_xif_rotr(e, 25)))
+        ch = ((e & f) ^ ((e ^ 4294967295) & g))
+        t1 = (al_wrap((al_wrap((h + s1)) + al_wrap((ch + al_wrap((al_vec_ref(k, t) + al_vec_ref(w, t))))))) & 4294967295)
+        s0 = (xa_xif_rotr(a, 2) ^ (xa_xif_rotr(a, 13) ^ xa_xif_rotr(a, 22)))
+        mj = ((a & b) ^ ((a & c) ^ (b & c)))
+        t2 = (al_wrap((s0 + mj)) & 4294967295)
+        return xa_xif_sha_rounds([(al_wrap((t1 + t2)) & 4294967295), a, b, c, (al_wrap((d + t1)) & 4294967295), e, f, g], w, al_wrap((t + 1)), k)
+
+# Pairwise 32-bit sums of state lists `xs` and `ys`.
+def xa_xif_sha_add(xs, ys, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_xif_sha_add(tail(xs), tail(ys), cons((al_wrap((head(xs) + head(ys))) & 4294967295), acc))
+
+# Hash state after the blocks of padded message `m` from byte offset `off`.
+def xa_xif_sha_blocks(m, off, hs, k):
+    if (off >= al_len(m)):
+        return hs
+    else:
+        w = xa_air_list_to_vec(reverse(xa_xif_sha_sched(m, off, 0, None)))
+        return xa_xif_sha_blocks(m, al_wrap((off + 64)), xa_xif_sha_add(hs, xa_xif_sha_rounds(hs, w, 0, k), None), k)
+
+# Eight lowercase hex digits of the 32-bit word `x`, consed onto `acc` for xa-join-rev.
+def xa_xif_sha_hex8(x, i, acc):
+    if (i < 0):
+        return acc
+    else:
+        return xa_xif_sha_hex8(x, al_wrap((i - 1)), cons(
+            al_sub("0123456789abcdef", ((x >> (al_wrap((4 * i)) & 63)) & 15), al_wrap((((x >> (al_wrap((4 * i)) & 63)) & 15) + 1))),
+            acc
+        ))
+
+# Lowercase hex SHA-256 digest of the byte string `s`.
+def xa_xif_sha256_hex(s):
+    hs = xa_xif_sha_blocks(xa_xif_sha_pad(s), 0, [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225], xa_xif_sha_k())
+    return xa_join_rev(xa_xif_sha_hex_loop(hs, None))
+
+# Hex digits of every state word of `hs`, consed in order for xa-join-rev.
+def xa_xif_sha_hex_loop(hs, acc):
+    if (hs is None):
+        return acc
+    else:
+        return xa_xif_sha_hex_loop(tail(hs), xa_xif_sha_hex8(head(hs), 7, acc))
+
+# True for one record field `(key ...)` whose key is `k`.
+def xa_xif_abi_field_p(f, k):
+    return (pairp(f) and (symbolp(head(f)) and al_equal(string_downcase(str(head(f))), k)))
+
+# Field `(k ...)` of `abi-entry` record `m`, else nil.
+def xa_xif_abi_field(m, k):
+    if (not pairp(m)):
+        return None
+    elif al_truthy(xa_xif_abi_field_p(head(m), k)):
+        return head(m)
+    else:
+        return xa_xif_abi_field(tail(m), k)
+
+# True for an `(abi-entry ...)` record form.
+def xa_xif_abi_entry_p(m):
+    return (pairp(m) and (symbolp(head(m)) and al_equal(string_downcase(str(head(m))), "abi-entry")))
+
+# Record fields of `m` (after the head and the two names) without the `obj` field.
+def xa_xif_abi_no_obj(fs, acc):
+    if (fs is None):
+        return reverse(acc)
+    elif al_truthy(xa_xif_abi_field_p(head(fs), "obj")):
+        return xa_xif_abi_no_obj(tail(fs), acc)
+    else:
+        return xa_xif_abi_no_obj(tail(fs), cons(head(fs), acc))
+
+# `<h16>` of `abi-entry` record `m`: the first 16 hex digits of the SHA-256 of its canonical text without the
+# worker symbol and the `obj` field.
+def xa_xif_abi_entry_h16(m):
+    return al_sub((xa_xif_sha256_hex(xa_std_format_sexp(cons(sym("abi-entry"), cons(nth(1, m), xa_xif_abi_no_obj(tail(tail(tail(m))), None)))))), 0, 16)
+
+# Hidden global alias `__air_w_<h16>_<name>` of `abi-entry` record `m`.
+def xa_xif_abi_entry_wsym(m):
+    return ("__air_w_" + (xa_xif_abi_entry_h16(m) + ("_" + nth(1, m))))
+
+# Record of a finalized worker of `name` in provider module `prov`: its kind, ordered parameter and result reps,
+# dropped guards `(I FACT)`, the importer-visible target triple and semantic options, and the provider object hash.
+def xa_xif_abi_entry_mk(name, prov, kind, params, rets, dropped, target, opts, obj):
+    m0 = [
+        sym("abi-entry"),
+        name,
+        "",
+        [sym("abi"), 1],
+        [sym("provider"), prov],
+        [sym("target"), target],
+        [sym("opts"), opts],
+        [sym("obj"), obj],
+        [sym("worker-kind"), string_to_symbol(kind)],
+        cons(sym("params"), params),
+        cons(sym("rets"), rets),
+        cons(sym("dropped-guards"), dropped)
+    ]
+    return cons(sym("abi-entry"), cons(name, cons(xa_xif_abi_entry_wsym(m0), tail(tail(tail(m0))))))
+
+# XIF1 metadata line of record `m`.
+def xa_xif_abi_entry_line(m):
+    return ("M " + (xa_xif_esc_line(xa_std_format_sexp(m)) + "\n"))
+
+# True when every element of `xs` is a rep symbol (`val`, `i64`, `f64`).
+def xa_xif_abi_reps_p(xs):
+    if (xs is None):
+        return True
+    elif (not pairp(xs)):
+        return None
+    elif (symbolp(head(xs)) and
+        al_truthy((lambda r: (al_equal(r, "val") or (al_equal(r, "i64") or al_equal(r, "f64"))))(str(head(xs))))):
+        return xa_xif_abi_reps_p(tail(xs))
+    else:
+        return None
+
+# True when every element of `xs` is a dropped guard `(I FACT)` with a non-negative index.
+def xa_xif_abi_guards_p(xs):
+    if (xs is None):
+        return True
+    elif (not pairp(xs)):
+        return None
+    elif (pairp(head(xs)) and
+        numberp(head(head(xs))) and
+        (head(head(xs)) >= 0) and
+        pairp(tail(head(xs)))):
+        return xa_xif_abi_guards_p(tail(xs))
+    else:
+        return None
+
+# True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
+# `obj`, a known worker kind, rep lists, dropped guards, and a worker symbol equal to the alias recomputed from it.
+def xa_xif_abi_entry_valid_p(m):
+    ab = xa_xif_abi_field(m, "abi")
+    pv = xa_xif_abi_field(m, "provider")
+    tg = xa_xif_abi_field(m, "target")
+    op = xa_xif_abi_field(m, "opts")
+    ob = xa_xif_abi_field(m, "obj")
+    wk = xa_xif_abi_field(m, "worker-kind")
+    ps = xa_xif_abi_field(m, "params")
+    rs = xa_xif_abi_field(m, "rets")
+    dg = xa_xif_abi_field(m, "dropped-guards")
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                (
+                                                                                    (
+                                                                                        (
+                                                                                            (
+                                                                                                (
+                                                                                                    al_equal(nth(2, m), xa_xif_abi_entry_wsym(m))
+                                                                                                    if al_truthy(xa_xif_abi_guards_p(tail(dg)))
+                                                                                                    else None
+                                                                                                )
+                                                                                                if pairp(dg)
+                                                                                                else None
+                                                                                            )
+                                                                                            if al_truthy(xa_xif_abi_reps_p(tail(rs)))
+                                                                                            else None
+                                                                                        )
+                                                                                        if pairp(rs)
+                                                                                        else None
+                                                                                    )
+                                                                                    if al_truthy(xa_xif_abi_reps_p(tail(ps)))
+                                                                                    else None
+                                                                                )
+                                                                                if pairp(ps)
+                                                                                else None
+                                                                            )
+                                                                            if al_truthy((
+                                                                                lambda k:
+                                                                                    (al_equal(k, "raw-f64") or (al_equal(k, "unchecked") or al_equal(k, "raw-f64+unchecked")))
+                                                                            )(str(nth(1, wk))))
+                                                                            else None
+                                                                        )
+                                                                        if pairp(wk)
+                                                                        else None
+                                                                    )
+                                                                    if al_num_eq(al_len(nth(1, ob)), 64)
+                                                                    else None
+                                                                )
+                                                                if stringp(nth(1, ob))
+                                                                else None
+                                                            )
+                                                            if pairp(ob)
+                                                            else None
+                                                        )
+                                                        if stringp(nth(1, op))
+                                                        else None
+                                                    )
+                                                    if pairp(op)
+                                                    else None
+                                                )
+                                                if stringp(nth(1, tg))
+                                                else None
+                                            )
+                                            if pairp(tg)
+                                            else None
+                                        )
+                                        if (al_len(nth(1, pv)) > 0)
+                                        else None
+                                    )
+                                    if stringp(nth(1, pv))
+                                    else None
+                                )
+                                if pairp(pv)
+                                else None
+                            )
+                            if al_equal(nth(1, ab), 1)
+                            else None
+                        )
+                        if pairp(ab)
+                        else None
+                    )
+                    if stringp(nth(2, m))
+                    else None
+                )
+                if stringp(nth(1, m))
+                else None
+            )
+            if al_truthy(xa_proper_list_p(m))
+            else None
+        )
+        if al_truthy(xa_xif_abi_entry_p(m))
+        else None
+    )
+
+# True for an interface item `(xif-meta (abi-entry ...))`.
+def xa_xif_abi_item_p(it):
+    return (
+        (xa_xif_abi_entry_p(nth(1, it)) if pairp(tail(it)) else None)
+        if al_truthy(xa_xif_item_kind_p(it, "xif-meta"))
+        else None
+    )
+
+# Items `items` without every stale `abi-entry` record (malformed, another ABI version, or a worker symbol that no
+# longer matches the record), consed in order onto `acc`.
+def xa_xif_abi_entry_stale_loop(items, acc):
+    if (items is None):
+        return reverse(acc)
+    elif (al_truthy(xa_xif_abi_item_p(head(items))) and
+        (not al_truthy(xa_xif_abi_entry_valid_p(nth(1, head(items)))))):
+        return xa_xif_abi_entry_stale_loop(tail(items), acc)
+    else:
+        return xa_xif_abi_entry_stale_loop(tail(items), cons(head(items), acc))
+
+# Interface items of an XAO unit without its stale XIF1 `abi-entry` records, so a rebuilt importer never depends on a
+# stale record and calls the checked entry; items without any record come back unchanged (`eq`).
 def xa_xif_abi_entry_stale_items(items):
-    return items
+    if al_truthy(xa_xif_abi_any_p(items)):
+        return xa_xif_abi_entry_stale_loop(items, None)
+    else:
+        return items
+
+# True when some item of `items` is an `abi-entry` record.
+def xa_xif_abi_any_p(items):
+    if (items is None):
+        return None
+    elif al_truthy(xa_xif_abi_item_p(head(items))):
+        return True
+    else:
+        return xa_xif_abi_any_p(tail(items))
+
+# XIF1 `abi-entry` self-test: SHA-256 known answers (empty, `abc`, the 56-byte two-block vector, 64 `a`s), a built
+# record validates and its alias carries the recomputed `<h16>` (independent of `obj`, dependent on the provider), tampered or foreign-version records are invalid,
+# and the stale filter drops exactly the invalid records. Returns the failing labels (nil when all pass).
+def xa_xif_abi_entry_selftest():
+    obj = "0000000000000000000000000000000000000000000000000000000000000000"
+    r = xa_xif_abi_entry_mk("rows", "m1", "unchecked", [sym("val"), sym("val"), sym("val")], [sym("val")], [[0, [sym("len-lin"), 1, [1, 1]]]], "x86_64-linux", "o2", obj)
+    r2 = xa_xif_abi_entry_mk("rows", "m2", "unchecked", [sym("val"), sym("val"), sym("val")], [sym("val")], [[0, [sym("len-lin"), 1, [1, 1]]]], "x86_64-linux", "o2", obj)
+    bad_name = cons(sym("abi-entry"), cons("other", tail(tail(r))))
+    bad_abi = xa_xif_abi_st_set(r, "abi", [sym("abi"), 2])
+    items = [
+        [sym("xif-meta"), r],
+        [sym("xif-sig"), "f", 1, None],
+        [sym("xif-meta"), bad_name],
+        [sym("xif-meta"), bad_abi]
+    ]
+    cs = [
+        cons(
+            "sha-empty",
+            al_equal(xa_xif_sha256_hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        ),
+        cons(
+            "sha-abc",
+            al_equal(xa_xif_sha256_hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        ),
+        cons(
+            "sha-2blk",
+            al_equal(xa_xif_sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+        ),
+        cons(
+            "sha-64a",
+            al_equal(xa_xif_sha256_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+        ),
+        cons("valid", xa_xif_abi_entry_valid_p(r)),
+        cons("alias", al_equal(nth(2, r), ("__air_w_" + (xa_xif_abi_entry_h16(r) + "_rows")))),
+        cons(
+            "obj-free-h16",
+            al_equal(xa_xif_abi_entry_h16(r), xa_xif_abi_entry_h16(xa_xif_abi_st_set(r, "obj", [sym("obj"), "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"])))
+        ),
+        cons(
+            "provider-h16",
+            (
+                al_bool((not al_equal(nth(2, r), nth(2, r2))))
+                if al_truthy(xa_xif_abi_entry_valid_p(r2))
+                else None
+            )
+        ),
+        cons(
+            "no-provider",
+            al_bool((not al_truthy(xa_xif_abi_entry_valid_p(xa_xif_abi_st_set(r, "provider", [sym("provider"), ""])))))
+        ),
+        cons("tampered", al_bool((not al_truthy(xa_xif_abi_entry_valid_p(bad_name))))),
+        cons("version", al_bool((not al_truthy(xa_xif_abi_entry_valid_p(bad_abi))))),
+        cons("stale", al_equal(xa_xif_abi_entry_stale_items(items), [head(items), nth(1, items)])),
+        cons(
+            "no-records-eq",
+            (lambda xs: al_eq(xa_xif_abi_entry_stale_items(xs), xs))([[sym("xif-sig"), "f", 1, None]])
+        )
+    ]
+    return xa_xif_abi_st_fails(cs, None)
+
+# Record `m` with its field `k` replaced by `f`.
+def xa_xif_abi_st_set(m, k, f):
+    return cons(
+        head(m),
+        cons(nth(1, m), cons(nth(2, m), xa_xif_abi_st_set_loop(tail(tail(tail(m))), k, f, None)))
+    )
+
+# Field replacement loop of xa-xif-abi-st-set.
+def xa_xif_abi_st_set_loop(fs, k, f, acc):
+    if (fs is None):
+        return reverse(acc)
+    elif al_truthy(xa_xif_abi_field_p(head(fs), k)):
+        return xa_xif_abi_st_set_loop(tail(fs), k, f, cons(f, acc))
+    else:
+        return xa_xif_abi_st_set_loop(tail(fs), k, f, cons(head(fs), acc))
+
+# Labels of the failing `(label . ok)` cases of `cs`.
+def xa_xif_abi_st_fails(cs, acc):
+    if (cs is None):
+        return reverse(acc)
+    elif al_truthy(tail(head(cs))):
+        return xa_xif_abi_st_fails(tail(cs), acc)
+    else:
+        return xa_xif_abi_st_fails(tail(cs), cons(head(head(cs)), acc))
 

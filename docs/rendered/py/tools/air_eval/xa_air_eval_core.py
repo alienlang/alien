@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 172 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 175 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2582,7 +2582,7 @@ def xaire_val_len(v: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap):
     else:
         return (True, None)
 
-# Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of) under --check-facts.
+# Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of, len-lin, shape) under --check-facts.
 def xaire_check_fact(v: Any, fact: Any, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
     ok0, dv = xaire_deref(v, dead_gens)
     if (ok0 is None):
@@ -2658,10 +2658,53 @@ def xaire_check_fact(v: Any, fact: Any, env: XaaeEnvMap, dead_gens: XaaeGenSet, 
                         sym("fact-fail"),
                         (ctx + ": expected (len-of " + (tname + (")=" + (str(tlen) + (", got " + xaire_format_val(v))))))
                     ])
+        elif al_equal(hd, "len-lin"):
+            return xaire_check_len_lin(v, fact, env, dead_gens, mem, ctx)
+        elif al_equal(hd, "shape"):
+            return xaire_check_shape(dv, str(nth(1, fact)), ctx)
         else:
             return (True, None)
     else:
         return (True, None)
+
+# Exact `K + sum C*len(P)` of the `(C P)` peer terms `ts` of a `len-lin` fact in `env`, or `(values nil err)`.
+def xaire_len_lin_rhs(ts: Any, acc: Any, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
+    if (ts is None):
+        return (True, acc)
+    else:
+        pn = str(nth(1, head(ts)))
+        if (not (pn in env)):
+            return (None, [sym("fact-fail"), (ctx + ": len-lin peer not in scope: " + pn)])
+        else:
+            ok, l = xaire_val_len(env.get(pn), dead_gens, mem)
+            if (ok is None):
+                return (None, l)
+            elif (not numberp(l)):
+                return (None, [sym("fact-fail"), (ctx + ": len-lin peer " + (pn + " has no length"))])
+            else:
+                return xaire_len_lin_rhs(tail(ts), (acc + (nth(0, head(ts)) * l)), env, dead_gens, mem, ctx)
+
+# Dynamically verifies a W13-C `(len-lin K (C P) ...)` claim under --check-facts with exact arithmetic.
+def xaire_check_len_lin(v: Any, fact: Any, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
+    ok, l = xaire_val_len(v, dead_gens, mem)
+    if (ok is None):
+        return (None, l)
+    else:
+        okr, rhs = xaire_len_lin_rhs(tail(tail(fact)), nth(1, fact), env, dead_gens, mem, ctx)
+        if (okr is None):
+            return (None, rhs)
+        elif (numberp(l) and al_num_eq(l, rhs)):
+            return (True, None)
+        else:
+            return (None, [sym("fact-fail"), (ctx + ": expected len-lin length " + (str(rhs) + (", got " + str(l))))])
+
+# Dynamically verifies a W13-C `(shape NAME)` claim: the value is a struct whose name (or slot-0 symbol) is `NAME`.
+def xaire_check_shape(dv: Any, nm: str, ctx: str):
+    ok = (al_equal(str(nth(1, dv)), nm) if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else ((lambda s0: (al_equal(s0, nm) or al_equal(s0, ("__struct_" + nm))))(str(dv[0])) if (vecp(dv) and (al_len(dv) > 0)) else None))
+    if al_truthy(ok):
+        return (True, None)
+    else:
+        return (None, [sym("fact-fail"), (ctx + ": expected (shape " + (nm + ("), got " + xaire_format_val(dv))))])
 
 # Checks a list of AIR facts against a value, halting on the first fact-fail or dead-arena trap.
 def xaire_check_facts_list(v: Any, facts: XaaeAnyList, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 121 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2137,6 +2137,7 @@ func xaAirOptStFfiMvChecks() any {
 		xaAirOptStCheck(xaAirOptStW10bJoinLoopP(), "w10b-join-loop-fix"),
 		xaAirOptStCheck(xaAirOptStW10bBadBackedgeP(), "w10b-bad-backedge-kept"),
 		xaAirOptStCheck(xaAirOptStW10bSwapParamsP(), "w10b-swap-params-kept"),
+		xaAirOptStCheck((xaAirWproofSelftest() == nil), "w13c-wproof"),
 	}
 }
 
@@ -3049,6 +3050,109 @@ func xaAirOptStScanIvSelftest() any {
 			),
 			xaAirOptSuSelftest(),
 		)
+	}
+}
+
+// W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
+// its twin, and every weakening (another compared value, opposite polarity, another constant or peer, operand
+// substitution, a kill or a hoist above the guard, a W3 clause outside a twin or with a wrong fact, a clause-less or
+// address-taken worker) is demoted to the checked same-rep partner and rejected by the strict backstop; the AIR-L
+// peer drop removes stale `len-of` facts. Returns the failing labels (nil when all pass).
+func xaAirWproofSelftest() any {
+	site := "      (tailcall (sym __air_u_f) a b d))"
+	w1 := []any{[]any{0, "w12", alCons(1, []any{alCons(1, 1)})}}
+	w2 := []any{[]any{0, "w12", alCons(2, []any{alCons(1, 1)})}}
+	tw := []any{alCons(0, alCons(1, []any{alCons(1, 1)}))}
+	fOk := xaAirWproofStFn(xaAirWproofStSrc("s", "ok bad", "", site))
+	f3 := xaAirWproofStFn(xaAirWproofStSrc("r1", "ok bad", "", site))
+	w3 := []any{[]any{0, "w3", alCons(1, []any{alCons(1, 1)})}}
+	cs := []any{
+		alCons("pos", xaAirWproofStCaseP(fOk, w1, nil, true, nil)),
+		alCons("other-value", xaAirWproofStCaseP(
+			xaAirWproofStFn(xaAirWproofStSrc("r1", "ok bad", "", site)),
+			w1,
+			nil,
+			nil,
+			"f",
+		)),
+		alCons("polarity", xaAirWproofStCaseP(
+			xaAirWproofStFn(xaAirWproofStSrc("s", "bad ok", "", site)),
+			w1,
+			nil,
+			nil,
+			"f",
+		)),
+		alCons("constant", xaAirWproofStCaseP(fOk, w2, nil, nil, "f")),
+		alCons("substitution", xaAirWproofStCaseP(
+			xaAirWproofStFn(xaAirWproofStSrc("s", "ok bad", "", "      (tailcall (sym __air_u_f) b a d))")),
+			w1,
+			nil,
+			nil,
+			"f",
+		)),
+		alCons("kill", xaAirWproofStCaseP(
+			xaAirWproofStFn(xaAirWproofStSrc("s", "ok bad", "      (= (k val) (call (sym g) a))\n", site)),
+			w1,
+			nil,
+			nil,
+			"f",
+		)),
+		alCons("no-clause", xaAirWproofStCaseP(xaAirWproofStStrip(xaAirWproofStAttach(fOk, w1)), nil, true, nil, "f")),
+		alCons("user-name", func() any {
+			l := xaAirWproofLCheck(fOk)
+			return (alEqual(xaAirWproofStCallee(l, "ok"), "__air_u_f") &&
+				(xaAirWproofVerifyMod([]any{fOk}, nil) == nil))
+		}()),
+		alCons("w3-twin", xaAirWproofStCaseP(xaAirWproofStTwin(f3, tw), w3, nil, true, nil)),
+		alCons("w3-checked", xaAirWproofStCaseP(f3, w3, nil, nil, "f")),
+		alCons("w3-constant", xaAirWproofStCaseP(xaAirWproofStTwin(f3, tw), w2, nil, nil, "f")),
+		alCons("w3-peer", xaAirWproofStCaseP(
+			xaAirWproofStTwin(f3, []any{alCons(0, alCons(1, []any{alCons(2, 1)}))}),
+			w3,
+			nil,
+			nil,
+			"f",
+		)),
+		alCons("partners", (alEqual(xaAirWproofPartner("__air_u_f"), "f") &&
+			alEqual(xaAirWproofPartner("__air_lamu_f_f64"), "__air_lam_f_f64"))),
+		alCons("u2", pairp(
+			xaAirWproofVerifyMod(
+				[]any{
+					xaAirWproofStFn(
+						xaAirWproofStSrc(
+							"s",
+							"ok bad",
+							"      (= (k val) (l.sym.addr (sym __air_u_f)))\n",
+							"      (ret k))",
+						),
+					),
+					xaAirWproofStCalleeTwin(),
+				},
+				nil,
+			),
+		)),
+		alCons("cert-parse", (alHead(xaAirParseStr(
+			xaAirWproofStSrc(
+				"s",
+				"ok bad",
+				"      (= (k val) (h.const (i 0)) (facts (cert (len-lin 1))))\n",
+				"      (ret k))",
+			),
+		)) == nil)),
+		alCons("bounds", xaAirWproofStBoundsP()),
+		alCons("peer-drop", xaAirWproofStPeerDropP()),
+	}
+	return xaAirWproofStFails(cs, nil)
+}
+
+// Labels of the failing `(label . ok)` cases of `cs`.
+func xaAirWproofStFails(cs any, acc any) any {
+	if (cs == nil) {
+		return reverse(acc)
+	} else if alTruthy(alTail(alHead(cs))) {
+		return xaAirWproofStFails(alTail(cs), acc)
+	} else {
+		return xaAirWproofStFails(alTail(cs), alCons(alHead(alHead(cs)), acc))
 	}
 }
 

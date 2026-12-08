@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 119 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 121 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1857,7 +1857,8 @@ def xa_air_opt_st_ffi_mv_checks():
         xa_air_opt_st_check(xa_air_opt_st_w10b_join_diamond_p(), "w10b-join-diamond-fix"),
         xa_air_opt_st_check(xa_air_opt_st_w10b_join_loop_p(), "w10b-join-loop-fix"),
         xa_air_opt_st_check(xa_air_opt_st_w10b_bad_backedge_p(), "w10b-bad-backedge-kept"),
-        xa_air_opt_st_check(xa_air_opt_st_w10b_swap_params_p(), "w10b-swap-params-kept")
+        xa_air_opt_st_check(xa_air_opt_st_w10b_swap_params_p(), "w10b-swap-params-kept"),
+        xa_air_opt_st_check(al_bool((xa_air_wproof_selftest() is None)), "w13c-wproof")
     ]
 
 # Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
@@ -2683,4 +2684,144 @@ def xa_air_opt_st_scan_iv_selftest():
             ),
             xa_air_opt_su_selftest()
         )
+
+# W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
+# its twin, and every weakening (another compared value, opposite polarity, another constant or peer, operand
+# substitution, a kill or a hoist above the guard, a W3 clause outside a twin or with a wrong fact, a clause-less or
+# address-taken worker) is demoted to the checked same-rep partner and rejected by the strict backstop; the AIR-L
+# peer drop removes stale `len-of` facts. Returns the failing labels (nil when all pass).
+def xa_air_wproof_selftest():
+    site = "      (tailcall (sym __air_u_f) a b d))"
+    w1 = [[0, "w12", cons(1, [cons(1, 1)])]]
+    w2 = [[0, "w12", cons(2, [cons(1, 1)])]]
+    tw = [cons(0, cons(1, [cons(1, 1)]))]
+    f_ok = xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "ok bad", "", site))
+    f3 = xa_air_wproof_st_fn(xa_air_wproof_st_src("r1", "ok bad", "", site))
+    w3 = [[0, "w3", cons(1, [cons(1, 1)])]]
+    cs = [
+        cons("pos", xa_air_wproof_st_case_p(f_ok, w1, None, True, None)),
+        cons(
+            "other-value",
+            xa_air_wproof_st_case_p(
+                xa_air_wproof_st_fn(xa_air_wproof_st_src("r1", "ok bad", "", site)),
+                w1,
+                None,
+                None,
+                "f"
+            )
+        ),
+        cons(
+            "polarity",
+            xa_air_wproof_st_case_p(
+                xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "bad ok", "", site)),
+                w1,
+                None,
+                None,
+                "f"
+            )
+        ),
+        cons("constant", xa_air_wproof_st_case_p(f_ok, w2, None, None, "f")),
+        cons(
+            "substitution",
+            xa_air_wproof_st_case_p(
+                xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "ok bad", "", "      (tailcall (sym __air_u_f) b a d))")),
+                w1,
+                None,
+                None,
+                "f"
+            )
+        ),
+        cons(
+            "kill",
+            xa_air_wproof_st_case_p(
+                xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "ok bad", "      (= (k val) (call (sym g) a))\n", site)),
+                w1,
+                None,
+                None,
+                "f"
+            )
+        ),
+        cons(
+            "no-clause",
+            xa_air_wproof_st_case_p(
+                xa_air_wproof_st_strip(xa_air_wproof_st_attach(f_ok, w1)),
+                None,
+                True,
+                None,
+                "f"
+            )
+        ),
+        cons(
+            "user-name",
+            (
+                lambda l:
+                    (
+                        al_equal(xa_air_wproof_st_callee(l, "ok"), "__air_u_f") and
+                        al_bool((xa_air_wproof_verify_mod([f_ok], None) is None))
+                    )
+            )(xa_air_wproof_l_check(f_ok))
+        ),
+        cons("w3-twin", xa_air_wproof_st_case_p(xa_air_wproof_st_twin(f3, tw), w3, None, True, None)),
+        cons("w3-checked", xa_air_wproof_st_case_p(f3, w3, None, None, "f")),
+        cons("w3-constant", xa_air_wproof_st_case_p(xa_air_wproof_st_twin(f3, tw), w2, None, None, "f")),
+        cons(
+            "w3-peer",
+            xa_air_wproof_st_case_p(
+                xa_air_wproof_st_twin(f3, [cons(0, cons(1, [cons(2, 1)]))]),
+                w3,
+                None,
+                None,
+                "f"
+            )
+        ),
+        cons(
+            "partners",
+            (
+                al_equal(xa_air_wproof_partner("__air_u_f"), "f") and
+                al_equal(xa_air_wproof_partner("__air_lamu_f_f64"), "__air_lam_f_f64")
+            )
+        ),
+        cons(
+            "u2",
+            pairp(
+                xa_air_wproof_verify_mod(
+                    [
+                        xa_air_wproof_st_fn(
+                            xa_air_wproof_st_src(
+                                "s",
+                                "ok bad",
+                                "      (= (k val) (l.sym.addr (sym __air_u_f)))\n",
+                                "      (ret k))"
+                            )
+                        ),
+                        xa_air_wproof_st_callee_twin()
+                    ],
+                    None
+                )
+            )
+        ),
+        cons(
+            "cert-parse",
+            al_bool((head(xa_air_parse_str(
+                xa_air_wproof_st_src(
+                    "s",
+                    "ok bad",
+                    "      (= (k val) (h.const (i 0)) (facts (cert (len-lin 1))))\n",
+                    "      (ret k))"
+                )
+            )) is None))
+        ),
+        cons("bounds", xa_air_wproof_st_bounds_p()),
+        cons("peer-drop", xa_air_wproof_st_peer_drop_p())
+    ]
+    return xa_air_wproof_st_fails(cs, None)
+
+# Labels of the failing `(label . ok)` cases of `cs`.
+def xa_air_wproof_st_fails(cs, acc):
+    if (cs is None):
+        return reverse(acc)
+    elif al_truthy(tail(head(cs))):
+        return xa_air_wproof_st_fails(tail(cs), acc)
+    else:
+        return xa_air_wproof_st_fails(tail(cs), cons(head(head(cs)), acc))
 

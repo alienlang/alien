@@ -5542,7 +5542,10 @@ export function xaAirVerifyModOpts(mod: unknown, allowPrivP: unknown): unknown {
   return xaAirVerifyModExtOpts(mod, allowPrivP, null);
 }
 
-/** Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys. */
+/**
+ * Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys. The W13-C
+ * backstop (xa-air-wproof-verify-mod) rejects unproven worker calls and leaked claim facts.
+ */
 export function xaAirVerifyModExtOpts(mod: unknown, allowPrivP: unknown, extSigs: unknown): unknown {
   const funcs = xaAirModFuncs(mod);
   const modAttrs = xaAirModAttrs(mod);
@@ -5561,7 +5564,7 @@ export function xaAirVerifyModExtOpts(mod: unknown, allowPrivP: unknown, extSigs
   const fnMap = xaAirVAttachEffCaps(funcs, fnMap0, modPrivP);
   const e1 = tail(fmRes);
   const e1b = xaAirVCheckAllEntryAliases(funcs, fnMap, new Map(), e1);
-  const e2 = xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b);
+  const e2 = xaAirWproofVerifyMod(funcs, xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b));
   const errs = reverse(e2);
   return [al_bool((errs === null)), errs];
 }

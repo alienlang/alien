@@ -1214,13 +1214,15 @@
     (equal (string-downcase (str (car it))) kind)))
 
 ;; Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
-;; linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`).
+;; linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`,
+;; and W13-C `abi-entry` records, which are no meta forms, to `xa-xif-abi-entry-stale-items`).
 (def xa-xif-pick-item-metas (items acc)
   (if (null items)
     (reverse acc)
     (let ((it (car items)))
       (xa-xif-pick-item-metas (cdr items)
-        (if (and (xa-xif-item-kind-p it "xif-meta") (not (xa-xif-dbase-pin-item-p it)) (not (xa-tgx-meta-p (nth 1 it))))
+        (if (and (xa-xif-item-kind-p it "xif-meta") (not (xa-xif-dbase-pin-item-p it)) (not (xa-tgx-meta-p (nth 1 it)))
+                 (not (xa-xif-abi-item-p it)))
           (cons (nth 1 it) acc)
           acc)))))
 
@@ -2127,11 +2129,270 @@
          (rcode (nth 2 rel)))
     (xa-check-enc-sizes-loop rcode codeoff codeend tbl1 0)))
 
-;;; ============================================================================
-;;; Wave 13 track C hook (stub): stale XIF1 `abi-entry` records
-;;; ============================================================================
+;; Hex texts of the x86-64 encodings of code-IR instructions `insts` laid out from address 0 (label alist `lbls`), one
+;; per instruction: the encoder side of the linker length-decoder tiling self-test (tests/compiler/w13c_abi_entry_test).
+(def xa-ir-enc-tile-hex (insts lbls)
+  (xa-ir-enc-tile-loop insts 0 lbls nil))
 
-;; Interface items of an XAO unit without its stale XIF1 `abi-entry` records (a record whose provider object, symbol,
-;; ABI version, target or options no longer match), so the importer is rebuilt once with the record disabled and calls
-;; the checked entry. No `abi-entry` record exists yet, so the items are returned unchanged.
-(def xa-xif-abi-entry-stale-items (items) items)
+;; Encoding loop of xa-ir-enc-tile-hex at address `pos`.
+(def xa-ir-enc-tile-loop (insts pos lbls acc)
+  (if (null insts)
+    (reverse acc)
+    (let ((chs (reverse (xa-enc-inst-raw (car insts) pos lbls nil))))
+      (xa-ir-enc-tile-loop (cdr insts) (fx+ pos (xa-enc-chunks-len chs 0)) lbls (cons (xa-chunks-to-hex-safe chs) acc)))))
+
+;;; ============================================================================
+;;; Wave 13 track C: XIF1 `abi-entry` records (writer, reader, stale filter)
+;;; ============================================================================
+;;; One record per finalized guard-eliding worker:
+;;;   (abi-entry "<name>" "<worker-sym>" (abi 1) (provider "<module>") (target "<triple>") (opts "<fp>")
+;;;     (obj "<sha256>") (worker-kind raw-f64|unchecked|raw-f64+unchecked) (params REP ...) (rets REP ...)
+;;;     (dropped-guards (I FACT) ...))
+;;; `<worker-sym>` is the hidden alias `__air_w_<h16>_<name>`, `<h16>` the first 16 hex digits of the SHA-256 of the
+;;; record's canonical text without `worker-sym` and `obj` (xa-xif-abi-entry-h16), so the provider module identity is
+;;; hashed and two modules exporting the same name and signature get distinct aliases. The SHA-256 here is pure Stage-0
+;;; Alien (the cold bootstrap VM has no digest builtin); the linker shard recomputes the same digest with `sha256`.
+
+;; SHA-256 round constants.
+(def xa-xif-sha-k ()
+  (vec
+    1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221
+    3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580
+    3835390401 4022224774 264347078 604807628 770255983 1249150122 1555081692 1996064986
+    2554220882 2821834349 2952996808 3210313671 3336571891 3584528711 113926993 338241895
+    666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037
+    2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344
+    430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779
+    1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298))
+
+;; 32-bit right rotation of `x` by `n`.
+(def xa-xif-rotr (x n)
+  (fxor (fxshr x n) (fxshl (fxand x (fx- (fxshl 1 n) 1)) (fx- 32 n))))
+
+;; Message bytes of string `s` (positions `i..`) consed in reverse onto `acc`.
+(def xa-xif-sha-bytes (s i n acc)
+  (if (fx>= i n) acc (xa-xif-sha-bytes s (fx+ i 1) n (cons (char-code-at s i) acc))))
+
+;; `k` zero bytes consed onto `acc`.
+(def xa-xif-sha-zeros (k acc)
+  (if (fx<= k 0) acc (xa-xif-sha-zeros (fx- k 1) (cons 0 acc))))
+
+;; Big-endian bytes of the 64-bit bit length `bits`, the last `k` of them consed onto `acc` (low byte first).
+(def xa-xif-sha-len (bits k acc)
+  (if (fx<= k 0) acc (xa-xif-sha-len (fxshr bits 8) (fx- k 1) (cons (fxand bits 255) acc))))
+
+;; Padded message of `s` as a byte vector (a multiple of 64 bytes).
+(def xa-xif-sha-pad (s)
+  (let* ((n (len s))
+         (r0 (cons 128 (xa-xif-sha-bytes s 0 n nil)))
+         (z (fxand (fx- 56 (fxmod (fx+ n 1) 64)) 63))
+         (r1 (xa-xif-sha-zeros z r0)))
+    (xa-air-list-to-vec (xa-rev-prepend r1 (xa-xif-sha-len (fx* n 8) 8 nil)))))
+
+;; Message schedule word `t` of the block at byte offset `off`, from the reversed list `ws` of words `0..t-1`.
+(def xa-xif-sha-w (m off t ws)
+  (if (fx< t 16)
+    (fxor (fxshl (vec-ref m (fx+ off (fx* 4 t))) 24) (fxor (fxshl (vec-ref m (fx+ off (fx+ (fx* 4 t) 1))) 16)
+      (fxor (fxshl (vec-ref m (fx+ off (fx+ (fx* 4 t) 2))) 8) (vec-ref m (fx+ off (fx+ (fx* 4 t) 3))))))
+    (let* ((w2 (nth 1 ws)) (w7 (nth 6 ws)) (w15 (nth 14 ws)) (w16 (nth 15 ws))
+           (s0 (fxxor (xa-xif-rotr w15 7) (fxxor (xa-xif-rotr w15 18) (fxshr w15 3))))
+           (s1 (fxxor (xa-xif-rotr w2 17) (fxxor (xa-xif-rotr w2 19) (fxshr w2 10)))))
+      (fxand (fx+ (fx+ w16 s0) (fx+ w7 s1)) 4294967295))))
+
+;; The 64 schedule words of the block at `off`, in reverse order.
+(def xa-xif-sha-sched (m off t ws)
+  (if (fx>= t 64) ws (xa-xif-sha-sched m off (fx+ t 1) (cons (xa-xif-sha-w m off t ws) ws))))
+
+;; Compression rounds `t..63` over the working state `st` (`(a b c d e f g h)`) with schedule vector `w`.
+(def xa-xif-sha-rounds (st w t k)
+  (if (fx>= t 64)
+    st
+    (let* ((a (nth 0 st)) (b (nth 1 st)) (c (nth 2 st)) (d (nth 3 st))
+           (e (nth 4 st)) (f (nth 5 st)) (g (nth 6 st)) (h (nth 7 st))
+           (s1 (fxxor (xa-xif-rotr e 6) (fxxor (xa-xif-rotr e 11) (xa-xif-rotr e 25))))
+           (ch (fxxor (fxand e f) (fxand (fxxor e 4294967295) g)))
+           (t1 (fxand (fx+ (fx+ h s1) (fx+ ch (fx+ (vec-ref k t) (vec-ref w t)))) 4294967295))
+           (s0 (fxxor (xa-xif-rotr a 2) (fxxor (xa-xif-rotr a 13) (xa-xif-rotr a 22))))
+           (mj (fxxor (fxand a b) (fxxor (fxand a c) (fxand b c))))
+           (t2 (fxand (fx+ s0 mj) 4294967295)))
+      (xa-xif-sha-rounds (list (fxand (fx+ t1 t2) 4294967295) a b c (fxand (fx+ d t1) 4294967295) e f g) w (fx+ t 1) k))))
+
+;; Pairwise 32-bit sums of state lists `xs` and `ys`.
+(def xa-xif-sha-add (xs ys acc)
+  (if (null xs) (reverse acc) (xa-xif-sha-add (cdr xs) (cdr ys) (cons (fxand (fx+ (car xs) (car ys)) 4294967295) acc))))
+
+;; Hash state after the blocks of padded message `m` from byte offset `off`.
+(def xa-xif-sha-blocks (m off hs k)
+  (if (fx>= off (vec-len m))
+    hs
+    (let ((w (xa-air-list-to-vec (reverse (xa-xif-sha-sched m off 0 nil)))))
+      (xa-xif-sha-blocks m (fx+ off 64) (xa-xif-sha-add hs (xa-xif-sha-rounds hs w 0 k) nil) k))))
+
+;; Eight lowercase hex digits of the 32-bit word `x`, consed onto `acc` for xa-join-rev.
+(def xa-xif-sha-hex8 (x i acc)
+  (if (fx< i 0)
+    acc
+    (xa-xif-sha-hex8 x (fx- i 1) (cons (sub "0123456789abcdef" (fxand (fxshr x (fx* 4 i)) 15) (fx+ (fxand (fxshr x (fx* 4 i)) 15) 1)) acc))))
+
+;; Lowercase hex SHA-256 digest of the byte string `s`.
+(def xa-xif-sha256-hex (s)
+  (let ((hs (xa-xif-sha-blocks (xa-xif-sha-pad s) 0
+              (list 1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225) (xa-xif-sha-k))))
+    (xa-join-rev (xa-xif-sha-hex-loop hs nil))))
+
+;; Hex digits of every state word of `hs`, consed in order for xa-join-rev.
+(def xa-xif-sha-hex-loop (hs acc)
+  (if (null hs) acc (xa-xif-sha-hex-loop (cdr hs) (xa-xif-sha-hex8 (car hs) 7 acc))))
+
+;; True for one record field `(key ...)` whose key is `k`.
+(def xa-xif-abi-field-p (f k)
+  (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) k)))
+
+;; Field `(k ...)` of `abi-entry` record `m`, else nil.
+(def xa-xif-abi-field (m k)
+  (cond
+    ((not (pairp m)) nil)
+    ((xa-xif-abi-field-p (car m) k) (car m))
+    (t (xa-xif-abi-field (cdr m) k))))
+
+;; True for an `(abi-entry ...)` record form.
+(def xa-xif-abi-entry-p (m)
+  (and (pairp m) (symbolp (car m)) (equal (string-downcase (str (car m))) "abi-entry")))
+
+;; Record fields of `m` (after the head and the two names) without the `obj` field.
+(def xa-xif-abi-no-obj (fs acc)
+  (cond
+    ((null fs) (reverse acc))
+    ((xa-xif-abi-field-p (car fs) "obj") (xa-xif-abi-no-obj (cdr fs) acc))
+    (t (xa-xif-abi-no-obj (cdr fs) (cons (car fs) acc)))))
+
+;; `<h16>` of `abi-entry` record `m`: the first 16 hex digits of the SHA-256 of its canonical text without the
+;; worker symbol and the `obj` field.
+(def xa-xif-abi-entry-h16 (m)
+  (sub (xa-xif-sha256-hex (xa-std-format-sexp (cons 'abi-entry (cons (nth 1 m) (xa-xif-abi-no-obj (cdr (cdr (cdr m))) nil)))))
+    0 16))
+
+;; Hidden global alias `__air_w_<h16>_<name>` of `abi-entry` record `m`.
+(def xa-xif-abi-entry-wsym (m)
+  (cat "__air_w_" (cat (xa-xif-abi-entry-h16 m) (cat "_" (nth 1 m)))))
+
+;; Record of a finalized worker of `name` in provider module `prov`: its kind, ordered parameter and result reps,
+;; dropped guards `(I FACT)`, the importer-visible target triple and semantic options, and the provider object hash.
+(def xa-xif-abi-entry-mk (name prov kind params rets dropped target opts obj)
+  (let ((m0 (list 'abi-entry name "" (list 'abi 1) (list 'provider prov) (list 'target target) (list 'opts opts) (list 'obj obj)
+              (list 'worker-kind (string-to-symbol kind)) (cons 'params params) (cons 'rets rets) (cons 'dropped-guards dropped))))
+    (cons 'abi-entry (cons name (cons (xa-xif-abi-entry-wsym m0) (cdr (cdr (cdr m0))))))))
+
+;; XIF1 metadata line of record `m`.
+(def xa-xif-abi-entry-line (m)
+  (cat "M " (cat (xa-xif-esc-line (xa-std-format-sexp m)) "\n")))
+
+;; True when every element of `xs` is a rep symbol (`val`, `i64`, `f64`).
+(def xa-xif-abi-reps-p (xs)
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((and (symbolp (car xs)) (let ((r (str (car xs)))) (or (equal r "val") (equal r "i64") (equal r "f64"))))
+     (xa-xif-abi-reps-p (cdr xs)))
+    (t nil)))
+
+;; True when every element of `xs` is a dropped guard `(I FACT)` with a non-negative index.
+(def xa-xif-abi-guards-p (xs)
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((and (pairp (car xs)) (numberp (car (car xs))) (>= (car (car xs)) 0) (pairp (cdr (car xs)))) (xa-xif-abi-guards-p (cdr xs)))
+    (t nil)))
+
+;; True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
+;; `obj`, a known worker kind, rep lists, dropped guards, and a worker symbol equal to the alias recomputed from it.
+(def xa-xif-abi-entry-valid-p (m)
+  (let ((ab (xa-xif-abi-field m "abi"))
+        (pv (xa-xif-abi-field m "provider"))
+        (tg (xa-xif-abi-field m "target"))
+        (op (xa-xif-abi-field m "opts"))
+        (ob (xa-xif-abi-field m "obj"))
+        (wk (xa-xif-abi-field m "worker-kind"))
+        (ps (xa-xif-abi-field m "params"))
+        (rs (xa-xif-abi-field m "rets"))
+        (dg (xa-xif-abi-field m "dropped-guards")))
+    (and (xa-xif-abi-entry-p m) (xa-proper-list-p m) (stringp (nth 1 m)) (stringp (nth 2 m))
+         (pairp ab) (equal (nth 1 ab) 1) (pairp pv) (stringp (nth 1 pv)) (fx> (len (nth 1 pv)) 0) (pairp tg) (stringp (nth 1 tg)) (pairp op) (stringp (nth 1 op))
+         (pairp ob) (stringp (nth 1 ob)) (fx= (len (nth 1 ob)) 64)
+         (pairp wk) (let ((k (str (nth 1 wk)))) (or (equal k "raw-f64") (equal k "unchecked") (equal k "raw-f64+unchecked")))
+         (pairp ps) (xa-xif-abi-reps-p (cdr ps)) (pairp rs) (xa-xif-abi-reps-p (cdr rs)) (pairp dg) (xa-xif-abi-guards-p (cdr dg))
+         (equal (nth 2 m) (xa-xif-abi-entry-wsym m)))))
+
+;; True for an interface item `(xif-meta (abi-entry ...))`.
+(def xa-xif-abi-item-p (it)
+  (and (xa-xif-item-kind-p it "xif-meta") (pairp (cdr it)) (xa-xif-abi-entry-p (nth 1 it))))
+
+;; Items `items` without every stale `abi-entry` record (malformed, another ABI version, or a worker symbol that no
+;; longer matches the record), consed in order onto `acc`.
+(def xa-xif-abi-entry-stale-loop (items acc)
+  (cond
+    ((null items) (reverse acc))
+    ((and (xa-xif-abi-item-p (car items)) (not (xa-xif-abi-entry-valid-p (nth 1 (car items)))))
+     (xa-xif-abi-entry-stale-loop (cdr items) acc))
+    (t (xa-xif-abi-entry-stale-loop (cdr items) (cons (car items) acc)))))
+
+;; Interface items of an XAO unit without its stale XIF1 `abi-entry` records, so a rebuilt importer never depends on a
+;; stale record and calls the checked entry; items without any record come back unchanged (`eq`).
+(def xa-xif-abi-entry-stale-items (items)
+  (if (xa-xif-abi-any-p items) (xa-xif-abi-entry-stale-loop items nil) items))
+
+;; True when some item of `items` is an `abi-entry` record.
+(def xa-xif-abi-any-p (items)
+  (cond
+    ((null items) nil)
+    ((xa-xif-abi-item-p (car items)) t)
+    (t (xa-xif-abi-any-p (cdr items)))))
+
+;; XIF1 `abi-entry` self-test: SHA-256 known answers (empty, `abc`, the 56-byte two-block vector, 64 `a`s), a built
+;; record validates and its alias carries the recomputed `<h16>` (independent of `obj`, dependent on the provider), tampered or foreign-version records are invalid,
+;; and the stale filter drops exactly the invalid records. Returns the failing labels (nil when all pass).
+(def xa-xif-abi-entry-selftest ()
+  (let* ((obj "0000000000000000000000000000000000000000000000000000000000000000")
+         (r (xa-xif-abi-entry-mk "rows" "m1" "unchecked" (list 'val 'val 'val) (list 'val) (list (list 0 (list 'len-lin 1 (list 1 1))))
+              "x86_64-linux" "o2" obj))
+         (r2 (xa-xif-abi-entry-mk "rows" "m2" "unchecked" (list 'val 'val 'val) (list 'val) (list (list 0 (list 'len-lin 1 (list 1 1))))
+              "x86_64-linux" "o2" obj))
+         (bad-name (cons 'abi-entry (cons "other" (cdr (cdr r)))))
+         (bad-abi (xa-xif-abi-st-set r "abi" (list 'abi 2)))
+         (items (list (list 'xif-meta r) (list 'xif-sig "f" 1 nil) (list 'xif-meta bad-name) (list 'xif-meta bad-abi)))
+         (cs (list
+               (cons "sha-empty" (equal (xa-xif-sha256-hex "") "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+               (cons "sha-abc" (equal (xa-xif-sha256-hex "abc") "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+               (cons "sha-2blk" (equal (xa-xif-sha256-hex "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+                                       "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"))
+               (cons "sha-64a" (equal (xa-xif-sha256-hex "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                                      "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"))
+               (cons "valid" (xa-xif-abi-entry-valid-p r))
+               (cons "alias" (equal (nth 2 r) (cat "__air_w_" (cat (xa-xif-abi-entry-h16 r) "_rows"))))
+               (cons "obj-free-h16" (equal (xa-xif-abi-entry-h16 r)
+                                           (xa-xif-abi-entry-h16 (xa-xif-abi-st-set r "obj" (list 'obj "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f")))))
+               (cons "provider-h16" (and (xa-xif-abi-entry-valid-p r2) (not (equal (nth 2 r) (nth 2 r2)))))
+               (cons "no-provider" (not (xa-xif-abi-entry-valid-p (xa-xif-abi-st-set r "provider" (list 'provider "")))))
+               (cons "tampered" (not (xa-xif-abi-entry-valid-p bad-name)))
+               (cons "version" (not (xa-xif-abi-entry-valid-p bad-abi)))
+               (cons "stale" (equal (xa-xif-abi-entry-stale-items items) (list (car items) (nth 1 items))))
+               (cons "no-records-eq" (let ((xs (list (list 'xif-sig "f" 1 nil)))) (eq (xa-xif-abi-entry-stale-items xs) xs))))))
+    (xa-xif-abi-st-fails cs nil)))
+
+;; Record `m` with its field `k` replaced by `f`.
+(def xa-xif-abi-st-set (m k f)
+  (cons (car m) (cons (nth 1 m) (cons (nth 2 m) (xa-xif-abi-st-set-loop (cdr (cdr (cdr m))) k f nil)))))
+
+;; Field replacement loop of xa-xif-abi-st-set.
+(def xa-xif-abi-st-set-loop (fs k f acc)
+  (cond
+    ((null fs) (reverse acc))
+    ((xa-xif-abi-field-p (car fs) k) (xa-xif-abi-st-set-loop (cdr fs) k f (cons f acc)))
+    (t (xa-xif-abi-st-set-loop (cdr fs) k f (cons (car fs) acc)))))
+
+;; Labels of the failing `(label . ok)` cases of `cs`.
+(def xa-xif-abi-st-fails (cs acc)
+  (cond
+    ((null cs) (reverse acc))
+    ((cdr (car cs)) (xa-xif-abi-st-fails (cdr cs) acc))
+    (t (xa-xif-abi-st-fails (cdr cs) (cons (car (car cs)) acc)))))
