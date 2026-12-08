@@ -1136,6 +1136,7 @@ typedef struct {
     uint64_t cuda_launches;
     uint64_t cuda_syncs;
     uint64_t cublas_calls;
+    uint64_t lt_tune_scratch_allocs;
     double last_batch_ms;
     RtPool pool;
     RtSlot slots[RT_MAX_SLOTS];
