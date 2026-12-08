@@ -812,11 +812,16 @@
                    (xa-be-a64-wrap-reg-width r-d dty t))))
         (xa-be-a64-store-gpr dst-xloc r-d s2)))))
 
-;; Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; must guard div0!)
-(def xa-be-a64-emit-divrem (opstr d0-ty dst-xloc op-a op-b loc-map vmap fr data-map st)
+;; Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; guards div0 unless `(attr nz t)`).
+;; Uses 32-bit `udiv32` when `(attr u32 t)` proves both operands fit in [0, 2^32-1], and stages constant operands
+;; in scratch `x16`/`x17` when `not rem-p` to avoid spilling live allocated GPRs.
+(def xa-be-a64-emit-divrem (opstr d0-ty dst-xloc op-a op-b attrs loc-map vmap fr data-map st)
   (let* ((signed-p (or (equal opstr "l.sdiv") (equal opstr "l.srem")))
          (rem-p (or (equal opstr "l.srem") (equal opstr "l.urem")))
+         (nz-p (xa-be-a64-attr-flag-p attrs "nz"))
+         (u32-p (and (not signed-p) (not rem-p) (equal (str d0-ty) "i64") (xa-be-a64-attr-flag-p attrs "u32")))
          (wty (str d0-ty))
+         (sub64-p (or (equal wty "i8") (equal wty "i16") (equal wty "i32")))
          (dg (xa-be-a64-op-gpr-id dst-xloc))
          (ag (if (eq (xa-air-v-op-tag op-a) 'var)
                (xa-be-a64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-a) loc-map vmap fr))
@@ -824,7 +829,8 @@
          (bg (if (eq (xa-air-v-op-tag op-b) 'var)
                (xa-be-a64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-b) loc-map vmap fr))
                -1))
-         (need-t0 (or rem-p (fx< ag 0) (fx< bg 0)))
+         (a-const-p (eq (xa-air-v-op-tag op-a) 'imm-i))
+         (b-const-p (eq (xa-air-v-op-tag op-b) 'imm-i))
          (forb
            (let* ((f0 (if (fx>= dg 0) (list dg) nil))
                   (f1 (if (fx>= ag 0) (cons ag f0) f0)))
@@ -833,30 +839,36 @@
          (t1 (xa-be-a64-pick-gpr-temp (cons t0 forb)))
          (tmp0 (xa-be-a64-fr-tmp0 fr))
          (tmp1 (xa-be-a64-fr-tmp1 fr))
-         (ra (if (and (fx>= ag 0) (not (or (equal wty "i8") (equal wty "i16") (equal wty "i32")))) ag t0))
-         (rb (if (and (fx>= bg 0) (not (or (equal wty "i8") (equal wty "i16") (equal wty "i32")))) bg t1))
-         (save-t0 (not (fx= ra ag)))
-         (save-t1 (not (fx= rb bg)))
+         (use-s16-a (and (not rem-p) (not sub64-p) (fx< ag 0) a-const-p))
+         (use-s17-b (and (not rem-p) (not sub64-p) (fx< bg 0) b-const-p))
+         (ra (cond ((and (fx>= ag 0) (not sub64-p)) ag) (use-s16-a 16) (t t0)))
+         (rb (cond ((and (fx>= bg 0) (not sub64-p)) bg) (use-s17-b 17) (t t1)))
+         (save-t0 (and (not (fx= ra ag)) (not use-s16-a)))
+         (save-t1 (and (not (fx= rb bg)) (not use-s17-b)))
+         (load-a (not (fx= ra ag)))
+         (load-b (not (fx= rb bg)))
          (r-d (if (fx>= dg 0) dg 16))
          (s0 (if save-t0 (xa-be-a64-emit-store-off 'x ra 29 tmp0 17 st) st))
          (s1 (if save-t1 (xa-be-a64-emit-store-off 'x rb 29 tmp1 17 s0) s0))
-         (s2 (if save-t0
+         (s2 (if load-a
                (->> s1
                  (xa-be-a64-load-op-gpr op-a ra loc-map vmap fr nil data-map)
                  (xa-be-a64-wrap-reg-width ra wty signed-p))
                s1))
-         (s3 (if save-t1
+         (s3 (if load-b
                (->> s2
                  (xa-be-a64-load-op-gpr op-b rb loc-map vmap fr nil data-map)
                  (xa-be-a64-wrap-reg-width rb wty signed-p))
                s2))
-         (div-op (if signed-p 'sdiv 'udiv))
-         (lz-r (xa-be-a64-new-lbl ".La_divz_" s3))
-         (ldivz (car lz-r))
-         (s4 (->> (cdr lz-r)
-               (xa-be-a64-emit (list 'cbz rb ldivz))
-               (xa-be-a64-emit-cold (list 'lbl ldivz))
-               (xa-be-a64-emit-trap-call-cold "rt_div_zero" fr)))
+         (div-op (cond (signed-p 'sdiv) (u32-p 'udiv32) (t 'udiv)))
+         (s4 (if nz-p
+               s3
+               (let* ((lz-r (xa-be-a64-new-lbl ".La_divz_" s3))
+                      (ldivz (car lz-r)))
+                 (->> (cdr lz-r)
+                   (xa-be-a64-emit (list 'cbz rb ldivz))
+                   (xa-be-a64-emit-cold (list 'lbl ldivz))
+                   (xa-be-a64-emit-trap-call-cold "rt_div_zero" fr)))))
          (s5 (if rem-p
                (->> s4
                  (xa-be-a64-emit (list div-op 16 ra rb))
