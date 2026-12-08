@@ -1,0 +1,386 @@
+;;; lib/ml/plan_recsys_wire.aln -- Pure Tensor-DAG pattern matchers that wire RecSys CUDA kernels into lowering
+;;;
+;;; 100% pure (--caps none, zero !dyn). exec_rt.aln asks this module, while lowering a CUDA DAG for ml-run! or
+;;; ml-plan-compile!, whether a node (or a set of graph outputs) is one of:
+;;;   * a multi-input concat (f32 / bf16 / f16, 1..16 inputs, any axis): ONE ml.cuda_split_cat_fused chunk-cat
+;;;     launch over [outer, sum(d_i)] (dual-u64 words when every chunk is 128-bit aligned), instead of one
+;;;     copy_strided per input (plus an f32 round trip for 16-bit inputs);
+;;;   * graph outputs that are row / column slices partitioning one tensor along one axis (the autograd of a
+;;;     concat, e.g. MMoE expert / tower weight gradients): ONE fused split launch writing every slice;
+;;;   * an f32 LayerNorm over the last axis, either the 'layer-norm op or its f32 decomposition
+;;;     (mean = sum * 1/D, xc = x - mean, var = sum(xc * xc) * 1/D, rstd = rsqrt(var + eps), y = xc * rstd * w + b):
+;;;     ONE ml.cuda_ln_warp row kernel (f64 statistics) instead of ~10 reduce / elementwise launches.
+;;; Concat and split move bits, so they are exact. The LayerNorm kernel accumulates statistics in f64, so it
+;;; matches the decomposition to f32 rounding of the statistics, not bit for bit. Every decomposition
+;;; intermediate must have only the consumers the pattern accounts for and must not be a graph output.
+
+(module ml.plan_recsys_wire
+  (import ml.tensor :as ten)
+  (import ml.cuda_split_cat_fused :as scf)
+  (import ml.cuda_ln_warp :as lw)
+  (import ml.gpu_ir :as ir)
+  (import ml.gpu_fe :as fe)
+  (import ml.gpu_verify :as gv)
+  (import ml.exec_wire :as ew)
+  (export wired-gir sc-args ln-args ScSpec scspec-p scspec-dt scspec-rows scspec-dims scspec-aligned cat-spec sc-kernel-ast sc-kernel-key
+          sc-grid sc-scalars SplitGroup splitgroup-base splitgroup-slices splitgroup-spec split-groups
+          LnMatch lnmatch-p lnmatch-root lnmatch-x lnmatch-w lnmatch-b lnmatch-eps lnmatch-rows lnmatch-cols
+          ln-match ln-kernel-ast ln-grid ln-rpb ln-lanes)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared node helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Op symbol of a lazy op node, or nil.
+  (def- node-op ((tn ten/Tensor)) -> any
+    (let ((nd (ten/tensor-node tn)))
+      (if (and (pairp nd) (eq (car nd) 'op)) (cadr nd) nil)))
+
+  ;; Inputs of an op node.
+  (def- node-ins ((tn ten/Tensor)) -> (list ten/Tensor)
+    (at (ten/tensor-node tn) 2))
+
+  ;; Attributes of an op node.
+  (def- node-attrs ((tn ten/Tensor)) -> any
+    (at (ten/tensor-node tn) 3))
+
+  ;; Product of a list of dims.
+  (def- prod ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (prod (cdr xs) (fx* acc (car xs)))))
+
+  ;; First n elements of xs.
+  (def- take ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+  ;; Elements of xs after the first n.
+  (def- drop ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (null xs) (fx<= n 0)) xs (drop (cdr xs) (fx- n 1))))
+
+  ;; Last element of a non-empty list.
+  (def- last-of ((xs (list any))) -> any
+    (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
+
+  ;; Parses and statically verifies a wired kernel AST, returning (ok . unchecked GirKernel) or (err . msg).
+  (def wired-gir ((ast any)) -> (pair sym any)
+    (let ((pr (fe/parse-kernel ast)))
+      (if (not (eq (car pr) 'ok))
+        (cons 'err (cat "wired kernel parse error: " (str (cdr pr))))
+        (let ((vr (gv/verify-kernel (cdr pr))))
+          (if (eq (car vr) 'ok) (cons 'ok (ir/gir-with-checked (cdr vr) nil)) (cons 'err (cat "wired kernel verify error: " (str (cdr vr)))))))))
+
+  ;; "<rw>:<dt>:<ref>" slice launch tokens.
+  (def- slice-toks ((rw str) (dt sym) (refs (list str)) (acc (list str))) -> (list str)
+    (if (null refs) (reverse acc) (slice-toks rw dt (cdr refs) (cons (cat rw ":" (str dt) ":" (car refs)) acc))))
+
+  ;; True for the dtypes the split / cat kernels serve.
+  (def- sc-dt-p ((dt any)) -> bool
+    (scf/split-cat-dt-p dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fused chunk-cat / split launch specs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Launch spec of a [rows, sum(dims)] split or cat in dt: dims are per-chunk row widths in elements; aligned
+  ;; selects the dual-u64 kernels (every width a multiple of 2 f32 / 4 halves).
+  (struct ScSpec (dt sym) (rows i64) (dims (list i64)) (aligned bool))
+
+  ;; Builds a spec (nil when rows or a width is out of range); a zero-width chunk keeps the general kernel.
+  (def- make-spec ((dt sym) (rows i64) (dims (list i64))) -> (? ScSpec)
+    (let ((total (prod-sum dims 0)))
+      (if (and (fx> rows 0) (fx> total 0) (fx<= rows 1073741823) (fx<= total 1073741823)
+               (all-nonneg-p dims)
+               (fx<= rows (fx/ 2147483647 total)))
+        (make-scspec dt rows dims (and (all-pos-p dims) (scf/split-cat-u64-aligned-p dt dims)))
+        nil)))
+
+  ;; Sum of a list.
+  (def- prod-sum ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (prod-sum (cdr xs) (fx+ acc (car xs)))))
+
+  ;; True when every element is >= 0.
+  (def- all-nonneg-p ((xs (list i64))) -> bool
+    (or (null xs) (and (fx>= (car xs) 0) (all-nonneg-p (cdr xs)))))
+
+  ;; True when every element is > 0.
+  (def- all-pos-p ((xs (list i64))) -> bool
+    (or (null xs) (and (fx> (car xs) 0) (all-pos-p (cdr xs)))))
+
+  ;; Per-input widths d_i = shape_i[ax] * inner of a concat's inputs.
+  (def- cat-dims ((ins (list ten/Tensor)) (ax i64) (inner i64) (acc (list i64))) -> (list i64)
+    (if (null ins) (reverse acc)
+      (cat-dims (cdr ins) ax inner (cons (fx* (at (ten/tensor-shape (car ins)) ax) inner) acc))))
+
+  ;; True when every input has dtype dt.
+  (def- all-dt-p ((ins (list ten/Tensor)) (dt sym)) -> bool
+    (or (null ins) (and (eq (ten/tensor-dtype (car ins)) dt) (all-dt-p (cdr ins) dt))))
+
+  ;; Spec of a lazy 'concat node of 2..16 same-dtype f32 / bf16 / f16 inputs, or nil.
+  (def cat-spec ((tn ten/Tensor)) -> (? ScSpec)
+    (if (not (eq (node-op tn) 'concat))
+      nil
+      (let* ((ins (node-ins tn)) (k (length ins)) (dt (ten/tensor-dtype tn)) (shp (ten/tensor-shape tn))
+             (ax (car (node-attrs tn))))
+        (if (and (fx>= k 2) (fx<= k 16) (sc-dt-p dt) (all-dt-p ins dt) (fixnump ax) (fx>= ax 0) (fx< ax (length shp)))
+          (make-spec dt (prod (take shp ax) 1) (cat-dims ins ax (prod (drop shp (fx+ ax 1)) 1) nil))
+          nil))))
+
+  ;; Kernel AST of a split (split t) or cat over spec.
+  (def sc-kernel-ast ((split bool) (spec ScSpec)) -> any
+    (let ((dt (scspec-dt spec)) (k (length (scspec-dims spec))))
+      (cond
+        ((and split (scspec-aligned spec)) (scf/fused-split-u64-ast dt k))
+        (split (scf/fused-split-ast dt k))
+        ((scspec-aligned spec) (scf/fused-cat-u64-ast dt k))
+        (t (scf/fused-cat-ast dt k)))))
+
+  ;; Kernel-cache key of the kernel sc-kernel-ast builds (its PTX entry name).
+  (def sc-kernel-key ((split bool) (spec ScSpec)) -> str
+    (cat "alien_fused_" (if split "split_" "cat_") (str (length (scspec-dims spec)))
+         (if (scspec-aligned spec) "_u64_" "_") (str (scspec-dt spec))))
+
+  ;; Launch grid of the kernel sc-kernel-ast builds.
+  (def sc-grid ((spec ScSpec)) -> (list i64)
+    (let* ((dt (scspec-dt spec)) (rows (scspec-rows spec)) (total (prod-sum (scspec-dims spec) 0)))
+      (cond
+        ((scspec-aligned spec) (scf/split-cat-u64-grid rows (fx/ total (scf/split-cat-u64-div dt))))
+        ((eq dt 'f32) (scf/split-cat-elem-grid rows total))
+        (t (scf/split-cat-half-grid (fx/ (fx+ (fx* rows total) 1) 2))))))
+
+  ;; Trailing scalar launch tokens (rows, total, d_0 ..) in u64 words for aligned specs, else elements.
+  (def sc-scalars ((spec ScSpec)) -> (list str)
+    (let* ((dv (if (scspec-aligned spec) (scf/split-cat-u64-div (scspec-dt spec)) 1))
+           (ds (div-all (scspec-dims spec) dv nil)))
+      (cons (cat "s:i64:" (str (scspec-rows spec)))
+            (cons (cat "s:i64:" (str (prod-sum ds 0))) (int-toks ds nil)))))
+
+  ;; KERNEL_LAUNCH arguments of a split (src -> outs) or cat (ins -> out) over spec.
+  (def sc-args ((split bool) (spec ScSpec) (ins (list str)) (outs (list str))) -> (list str)
+    (append (slice-toks "r" (scspec-dt spec) ins nil) (append (slice-toks "w" (scspec-dt spec) outs nil) (sc-scalars spec))))
+
+  ;; Divides every width by dv.
+  (def- div-all ((xs (list i64)) (dv i64) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc) (div-all (cdr xs) dv (cons (fx/ (car xs) dv) acc))))
+
+  ;; "s:i64:<x>" tokens.
+  (def- int-toks ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (int-toks (cdr xs) (cons (cat "s:i64:" (str (car xs))) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Output split groups
+  ;; ---------------------------------------------------------------------------
+
+  ;; Slices (ordered by start) partitioning base along one axis, all graph outputs, with their launch spec.
+  (struct SplitGroup (base ten/Tensor) (slices (list ten/Tensor)) (spec ScSpec))
+
+  ;; The 'slice node under a chain of 'reshape views (unsqueeze / squeeze / reshape), or nil.
+  (def- strip-to-slice ((tn ten/Tensor)) -> any
+    (let ((op (node-op tn)))
+      (cond
+        ((eq op 'slice) tn)
+        ((and (eq op 'reshape) (fx= (length (node-ins tn)) 1)) (strip-to-slice (car (node-ins tn))))
+        (t nil))))
+
+  ;; Normalized axis of a slice node.
+  (def- slice-axis ((s ten/Tensor)) -> i64
+    (let ((a (car (node-attrs s))) (r (length (ten/tensor-shape (car (node-ins s))))))
+      (if (fx< a 0) (fx+ a r) a)))
+
+  ;; Groups un-memoized output slices by (base id, axis): an assoc list ((key . slices) ...).
+  (def- bucket-slices ((outs (list ten/Tensor)) (memo any) (seen any) (acc (list any))) -> (list any)
+    (if (null outs) acc
+      (let ((s (strip-to-slice (car outs))))
+        (if (or (null s) (has memo (ten/tensor-id s)) (has seen (ten/tensor-id s))
+                (not (sc-dt-p (ten/tensor-dtype s))))
+          (bucket-slices (cdr outs) memo seen acc)
+          (let ((key (list (ten/tensor-id (car (node-ins s))) (slice-axis s))))
+            (bucket-slices (cdr outs) memo (put seen (ten/tensor-id s) t) (assoc-push acc key s)))))))
+
+  ;; Pushes v onto the list stored under key in an assoc list.
+  (def- assoc-push ((al (list any)) (key any) (v any)) -> (list any)
+    (cond
+      ((null al) (list (cons key (list v))))
+      ((equal (car (car al)) key) (cons (cons key (cons v (cdr (car al)))) (cdr al)))
+      (t (cons (car al) (assoc-push (cdr al) key v)))))
+
+  ;; Insertion of slice s into ss ordered by start.
+  (def- insert-by-start ((s ten/Tensor) (ss (list ten/Tensor))) -> (list ten/Tensor)
+    (cond
+      ((null ss) (list s))
+      ((fx<= (cadr (node-attrs s)) (cadr (node-attrs (car ss)))) (cons s ss))
+      (t (cons (car ss) (insert-by-start s (cdr ss))))))
+
+  ;; Sorts slices by start.
+  (def- sort-slices ((ss (list ten/Tensor)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null ss) acc (sort-slices (cdr ss) (insert-by-start (car ss) acc))))
+
+  ;; True when sorted slices tile [pos, dim) exactly.
+  (def- tiles-p ((ss (list ten/Tensor)) (pos i64) (dim i64)) -> bool
+    (if (null ss) (fx= pos dim)
+      (let ((a (node-attrs (car ss))))
+        (and (fx= (cadr a) pos) (fx> (at a 2) pos) (tiles-p (cdr ss) (at a 2) dim)))))
+
+  ;; Split widths (end - start) * inner of sorted slices.
+  (def- slice-dims ((ss (list ten/Tensor)) (inner i64) (acc (list i64))) -> (list i64)
+    (if (null ss) (reverse acc)
+      (let ((a (node-attrs (car ss)))) (slice-dims (cdr ss) inner (cons (fx* (fx- (at a 2) (cadr a)) inner) acc)))))
+
+  ;; SplitGroup of one bucket, or nil when its slices do not tile the base axis or exceed 16.
+  (def- bucket-group ((ss0 (list ten/Tensor))) -> (? SplitGroup)
+    (let* ((ss (sort-slices ss0 nil)) (base (car (node-ins (car ss)))) (ax (slice-axis (car ss)))
+           (shp (ten/tensor-shape base)) (dim (if (fx< ax (length shp)) (at shp ax) -1)))
+      (if (and (fx>= (length ss) 2) (fx<= (length ss) 16) (fx> dim 0) (tiles-p ss 0 dim)
+               (eq (ten/tensor-dtype base) (ten/tensor-dtype (car ss))))
+        (let ((spec (make-spec (ten/tensor-dtype base) (prod (take shp ax) 1)
+                               (slice-dims ss (prod (drop shp (fx+ ax 1)) 1) nil))))
+          (if (null spec) nil (make-splitgroup base ss spec)))
+        nil)))
+
+  ;; Collects the groups of buckets.
+  (def- groups-of ((bs (list any)) (acc (list SplitGroup))) -> (list SplitGroup)
+    (if (null bs) (reverse acc)
+      (let ((g (bucket-group (cdr (car bs))))) (groups-of (cdr bs) (if (null g) acc (cons g acc))))))
+
+  ;; Every set of 2..16 graph outputs (possibly behind reshape views) that are slices tiling one base tensor
+  ;; along one axis, with the base's dtype in f32 / bf16 / f16. memo is the lowering memo (bound slices skip).
+  (def split-groups ((outputs (list ten/Tensor)) (memo any)) -> (list SplitGroup)
+    (groups-of (reverse (bucket-slices outputs memo (map) nil)) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; LayerNorm matcher
+  ;; ---------------------------------------------------------------------------
+
+  ;; One f32 LayerNorm over the last axis: rows x cols input x, [cols] weight w and bias b (nil = none).
+  (struct LnMatch (root ten/Tensor) (x ten/Tensor) (w ten/Tensor) (b any) (eps f64) (rows i64) (cols i64))
+
+  ;; True when x is an un-memoized lazy op with exactly n consumers that is not a graph output.
+  (def- inner-n-p ((x ten/Tensor) (n i64) (ctx any) (memo any)) -> bool
+    (let ((id (ten/tensor-id x)))
+      (and (null (ten/tensor-storage x)) (not (null (node-op x))) (not (has memo id))
+           (fx= (map-get-or (car ctx) id 0) n) (fx= (map-get-or (cdr ctx) id 0) 0))))
+
+  ;; Value of a scalar f32 fill (behind expand views), or nil.
+  (def- fill-val ((tn ten/Tensor)) -> any
+    (let ((op (node-op tn)))
+      (cond
+        ((and (eq op 'fill) (eq (ten/tensor-dtype tn) 'f32) (fx= (ten/tensor-numel tn) 1)) (car (node-attrs tn)))
+        ((eq op 'expand) (fill-val (car (node-ins tn))))
+        (t nil))))
+
+  ;; The [cols] tensor an expand node broadcasts along rows, or nil.
+  (def- row-src ((e ten/Tensor) (cols i64)) -> any
+    (if (eq (node-op e) 'expand)
+      (let* ((s (car (node-ins e))) (sh (ten/tensor-shape s)))
+        (if (and (pairp sh) (fx= (last-of sh) cols) (fx= (prod sh 1) cols) (eq (ten/tensor-dtype s) 'f32)) s nil))
+      nil))
+
+  ;; The [.., 1] statistic an expand node broadcasts along the last axis (single consumer), or nil.
+  (def- col-src ((e ten/Tensor) (ctx any) (memo any)) -> any
+    (if (and (eq (node-op e) 'expand) (inner-n-p e 1 ctx memo))
+      (let* ((s (car (node-ins e))) (sh (ten/tensor-shape s)))
+        (if (and (pairp sh) (fx= (last-of sh) 1)) s nil))
+      nil))
+
+  ;; Binary op inputs (p . q) of an op node, or nil.
+  (def- bin ((tn ten/Tensor) (op sym)) -> any
+    (if (and (eq (node-op tn) op) (fx= (length (node-ins tn)) 2)) (cons (car (node-ins tn)) (cadr (node-ins tn))) nil))
+
+  ;; True when f32 constant v equals f32(1 / cols).
+  (def- inv-cols-p ((v any) (cols i64)) -> bool
+    (and (f64p v) (f64= (f64 (f32-round v)) (f64 (f32-round (f64/ 1.0 (f64 cols)))))))
+
+  ;; Rounds an f64 through f32.
+  (def- f32-round ((v f64)) -> f64
+    (f32-vec-ref (f32-vec-from-list (list v)) 0))
+
+  ;; Statistic s * 1/cols where s = sum(y, -1, keepdim) over [.., cols]: returns y, or nil.
+  (def- mean-of ((m ten/Tensor) (cols i64) (ctx any) (memo any)) -> any
+    (let* ((pq (bin m 'mul)) (s (if (null pq) nil (car pq))) (c (if (null pq) nil (cdr pq))))
+      (if (and (not (null s)) (inner-n-p m 1 ctx memo) (eq (node-op s) 'sum) (inner-n-p s 1 ctx memo)
+               (inv-cols-p (fill-val c) cols) (fx= (last-of (ten/tensor-shape s)) 1)
+               (equal (car (node-attrs s)) (fx- (length (ten/tensor-shape s)) 1)))
+        (car (node-ins s))
+        nil)))
+
+  ;; (xc . eps) of rstd = rsqrt(mean(xc * xc) + eps) with the square's single-consumer chain, or nil.
+  (def- rstd-of ((r ten/Tensor) (cols i64) (ctx any) (memo any)) -> any
+    (let* ((v (if (and (eq (node-op r) 'rsqrt) (inner-n-p r 1 ctx memo)) (car (node-ins r)) nil))
+           (pq (if (and (not (null v)) (inner-n-p v 1 ctx memo)) (bin v 'add) nil))
+           (eps (if (null pq) nil (fill-val (cdr pq))))
+           (sq (if (null eps) nil (mean-of (car pq) cols ctx memo)))
+           (xx (if (or (null sq) (not (inner-n-p sq 1 ctx memo))) nil (bin sq 'mul))))
+      (if (and (not (null xx)) (equal (ten/tensor-id (car xx)) (ten/tensor-id (cdr xx))) (f64p eps))
+        (cons (car xx) eps)
+        nil)))
+
+  ;; (other . src) of binary node tn (op) whose one operand is the row broadcast of a [cols] tensor src, or nil.
+  (def- with-row ((tn ten/Tensor) (op sym) (cols i64)) -> any
+    (let* ((pq (bin tn op)) (sq (if (null pq) nil (row-src (cdr pq) cols))) (sp (if (or (null pq) (not (null sq))) nil (row-src (car pq) cols))))
+      (cond ((not (null sq)) (cons (car pq) sq)) ((not (null sp)) (cons (cdr pq) sp)) (t nil))))
+
+  ;; (xc . rstd) of xc * expand(rstd) in either operand order, or nil.
+  (def- with-col ((tn ten/Tensor) (ctx any) (memo any)) -> any
+    (let* ((pq (bin tn 'mul)) (rq (if (null pq) nil (col-src (cdr pq) ctx memo))) (rp (if (or (null pq) (not (null rq))) nil (col-src (car pq) ctx memo))))
+      (cond ((not (null rq)) (cons (car pq) rq)) ((not (null rp)) (cons (cdr pq) rp)) (t nil))))
+
+  ;; LnMatch of the decomposition rooted at an add node: (xc * rstd) * w + b, either operand order of each.
+  (def- ln-decomposed ((tn ten/Tensor) (ctx any) (memo any)) -> (? LnMatch)
+    (let* ((sh (ten/tensor-shape tn)) (cols (if (pairp sh) (last-of sh) 0))
+           (pb (with-row tn 'add cols))
+           (qw (if (or (null pb) (not (inner-n-p (car pb) 1 ctx memo))) nil (with-row (car pb) 'mul cols)))
+           (xr (if (or (null qw) (not (inner-n-p (car qw) 1 ctx memo))) nil (with-col (car qw) ctx memo)))
+           (re (if (null xr) nil (rstd-of (cdr xr) cols ctx memo)))
+           (xc (if (null re) nil (car xr)))
+           (sub (if (or (null xc) (not (equal (ten/tensor-id xc) (ten/tensor-id (car re)))) (not (inner-n-p xc 3 ctx memo)))
+                  nil (bin xc 'sub)))
+           (mu (if (null sub) nil (col-src (cdr sub) ctx memo)))
+           (x (if (null mu) nil (mean-of mu cols ctx memo))))
+      (if (and (not (null x)) (equal (ten/tensor-id x) (ten/tensor-id (car sub))) (eq (ten/tensor-dtype tn) 'f32)
+               (equal (ten/tensor-shape x) sh) (fx> cols 0))
+        (make-lnmatch tn x (cdr qw) (cdr pb) (f64 (f32-round (cdr re))) (fx/ (ten/tensor-numel tn) cols) cols)
+        nil)))
+
+  ;; LnMatch of an f32 'layer-norm op node (x w [b]) attrs (eps).
+  (def- ln-op ((tn ten/Tensor)) -> (? LnMatch)
+    (let* ((ins (node-ins tn)) (sh (ten/tensor-shape tn)) (cols (if (pairp sh) (last-of sh) 0))
+           (eps (car (node-attrs tn))))
+      (if (and (eq (ten/tensor-dtype tn) 'f32) (fx> cols 0) (f64p eps) (fx>= (length ins) 2))
+        (make-lnmatch tn (car ins) (cadr ins) (if (fx= (length ins) 3) (at ins 2) nil) eps
+                      (fx/ (ten/tensor-numel tn) cols) cols)
+        nil)))
+
+  ;; LnMatch rooted at tn (the 'layer-norm op, or with ctx the decomposition's final add), else nil. ctx is
+  ;; cuda_fuse_lower's (use-counts . output-counts) context (nil disables the decomposition) and memo the
+  ;; lowering memo. Rows must fit the kernel's i32 arguments.
+  (def ln-match ((tn ten/Tensor) (ctx any) (memo any)) -> (? LnMatch)
+    (let* ((op (node-op tn))
+           (m (cond
+                ((eq op 'layer-norm) (ln-op tn))
+                ((and (eq op 'add) (not (null ctx))) (ln-decomposed tn ctx memo))
+                (t nil))))
+      (if (and (not (null m)) (fx> (lnmatch-rows m) 0) (fx<= (lnmatch-rows m) 2147483647)
+               (fx<= (lnmatch-cols m) 2147483647))
+        m
+        nil)))
+
+  ;; The f32 warp LayerNorm forward kernel (with or without bias).
+  (def ln-kernel-ast ((biased bool)) -> any
+    (lw/ln-warp-fwd-ast-for biased 'f32 1))
+
+  ;; Rows per block of the f32 kernel.
+  (def ln-rpb ((m LnMatch)) -> i64
+    (lw/ln-warp-fwd-rows-per-block-dt 'f32 (lnmatch-rows m) (lnmatch-cols m)))
+
+  ;; Lanes per row of the f32 kernel.
+  (def ln-lanes ((m LnMatch)) -> i64
+    (lw/ln-warp-fwd-lanes-dt 'f32 (lnmatch-cols m)))
+
+  ;; KERNEL_LAUNCH arguments of the f32 kernel (b-ref "" = no bias).
+  (def ln-args ((m LnMatch) (x-ref str) (w-ref str) (b-ref str) (y-ref str)) -> (list str)
+    (append (list (cat "r:f32:" x-ref) (cat "r:f32:" w-ref))
+            (append (if (equal b-ref "") nil (list (cat "r:f32:" b-ref)))
+                    (list (cat "w:f32:" y-ref) (cat "s:i32:" (str (lnmatch-cols m))) (cat "s:f64:" (ew/fmt-f64-hex (lnmatch-eps m)))
+                          (cat "s:i32:" (str (lnmatch-rows m))) (cat "s:i32:" (str (ln-rpb m))) (cat "s:i32:" (str (ln-lanes m)))))))
+
+  ;; Launch grid of the f32 kernel.
+  (def ln-grid ((m LnMatch)) -> (list i64)
+    (let ((rpb (ln-rpb m))) (list (fx/ (fx+ (lnmatch-rows m) (fx- rpb 1)) rpb) 1 1))))
