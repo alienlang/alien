@@ -1548,6 +1548,67 @@ static const uint8_t DESC_ADT_ST_B[] = {
     7, 0, 'O', 'f', 'f', 'l', 'i', 'n', 'e', 0, 0,
     8, 0, 0
 };
+/* Schema S{count: i59, items: vec i59} (type 0) */
+static const uint8_t DESC_REC_V1[] = {
+    1, 0,
+    6, 1, 0, 'S', 2, 0,
+    5, 0, 'c', 'o', 'u', 'n', 't', 2,
+    5, 0, 'i', 't', 'e', 'm', 's', 5, 2,
+    8, 0, 0
+};
+/* Schema Expr{Add(Expr, Expr), Lit(i59)} (type 0); S{count: i59, items: vec Expr} (type 1) */
+static const uint8_t DESC_REC_V2[] = {
+    2, 0,
+    7, 4, 0, 'E', 'x', 'p', 'r', 2, 0,
+    3, 0, 'A', 'd', 'd', 2, 0, 8, 0, 0, 8, 0, 0,
+    3, 0, 'L', 'i', 't', 1, 0, 2,
+    6, 1, 0, 'S', 2, 0,
+    5, 0, 'c', 'o', 'u', 'n', 't', 2,
+    5, 0, 'i', 't', 'e', 'm', 's', 5, 8, 0, 0,
+    8, 1, 0
+};
+/* Mutually recursive ADTs: A{A1(B), A2(i59)} (type 0), B{B1(A)} (type 1), S{count: i59, items: vec A} (type 2) */
+static const uint8_t DESC_MUT_ADT_V2[] = {
+    3, 0,
+    7, 1, 0, 'A', 2, 0,
+    2, 0, 'A', '1', 1, 0, 8, 1, 0,
+    2, 0, 'A', '2', 1, 0, 2,
+    7, 1, 0, 'B', 1, 0,
+    2, 0, 'B', '1', 1, 0, 8, 0, 0,
+    6, 1, 0, 'S', 2, 0,
+    5, 0, 'c', 'o', 'u', 'n', 't', 2,
+    5, 0, 'i', 't', 'e', 'm', 's', 5, 8, 0, 0,
+    8, 2, 0
+};
+/* Mutually recursive ADTs where recursive ctor has fewer fields than base case:
+ * A{A1(B), A2(i59, i59)} (type 0), B{B1(A)} (type 1), S{count: i59, items: vec A} (type 2) */
+static const uint8_t DESC_MUT_ADT_WIDE_V2[] = {
+    3, 0,
+    7, 1, 0, 'A', 2, 0,
+    2, 0, 'A', '1', 1, 0, 8, 1, 0,
+    2, 0, 'A', '2', 2, 0, 2, 2,
+    7, 1, 0, 'B', 1, 0,
+    2, 0, 'B', '1', 1, 0, 8, 0, 0,
+    6, 1, 0, 'S', 2, 0,
+    5, 0, 'c', 'o', 'u', 'n', 't', 2,
+    5, 0, 'i', 't', 'e', 'm', 's', 5, 8, 0, 0,
+    8, 2, 0
+};
+/* ADT-through-struct recursion: Node{Branch(Child), Leaf(i59, i59)} (type 0),
+ * Child{node: Node, w: i59} (type 1), S{count: i59, items: vec Node} (type 2) */
+static const uint8_t DESC_ADT_STRUCT_V2[] = {
+    3, 0,
+    7, 4, 0, 'N', 'o', 'd', 'e', 2, 0,
+    6, 0, 'B', 'r', 'a', 'n', 'c', 'h', 1, 0, 8, 1, 0,
+    4, 0, 'L', 'e', 'a', 'f', 2, 0, 2, 2,
+    6, 5, 0, 'C', 'h', 'i', 'l', 'd', 2, 0,
+    4, 0, 'n', 'o', 'd', 'e', 8, 0, 0,
+    1, 0, 'w', 2,
+    6, 1, 0, 'S', 2, 0,
+    5, 0, 'c', 'o', 'u', 'n', 't', 2,
+    5, 0, 'i', 't', 'e', 'm', 's', 5, 8, 0, 0,
+    8, 2, 0
+};
 
 /* Build a module whose init() returns a Theme2 struct literal, update() is
  * (state . nil), view() returns BOX(100). Caller supplies which Theme schema
@@ -2607,7 +2668,198 @@ static void test_dev_tape_replay(void) {
         free(w3);
     }
 
-    /* (h) Per-turn replay budget: 64 recorded taps that each run ~10k VM instructions (far below one
+    /* (h) Corrupt/truncated checkpoint AMST blob with AUTO_MIGRATE + schema change
+     * must fail closed with AM_ERR_INVALID (never silently fall back to init() reset). */
+    {
+        size_t l_w2 = 0, l_w3 = 0;
+        uint8_t *w2 = build_wrap_mod(&l_w2, false);
+        uint8_t *w3 = build_wrap_mod(&l_w3, true);
+        AmApp *at = am_app_create(0);
+        REQUIRE(at != NULL);
+        REQUIRE(am_app_load_bytecode(at, w2, l_w2) == AM_OK);
+        mount_viewport(at);
+        AmDevTape *tp_corrupt = (AmDevTape *)calloc(1, sizeof(AmDevTape));
+        REQUIRE(tp_corrupt != NULL);
+        am_dev_tape_init(tp_corrupt);
+        REQUIRE(am_dev_tape_checkpoint(tp_corrupt, at) == AM_OK);
+        tp_corrupt->ckpt_amst[0] ^= 0xFFU; /* corrupt AMST magic */
+
+        AmPatchEnvelope pe;
+        AmMeasureEnvelope me;
+        AmTapeReplayReport rep;
+        uint32_t flags = AM_RELOAD_FLAG_DIFF | AM_RELOAD_FLAG_AUTO_MIGRATE;
+        CHECK_EQ(am_dev_tape_replay_reload(at, tp_corrupt, w3, l_w3, flags, &pe, &me, &rep),
+                 AM_ERR_INVALID);
+        /* Also test truncated checkpoint blob (valid header magic, cut short). */
+        REQUIRE(am_dev_tape_checkpoint(tp_corrupt, at) == AM_OK);
+        tp_corrupt->ckpt_len = 8U;
+        CHECK_EQ(am_dev_tape_replay_reload(at, tp_corrupt, w3, l_w3, flags, &pe, &me, &rep),
+                 AM_ERR_INVALID);
+
+        free(tp_corrupt);
+        am_app_destroy(at);
+        free(w2);
+        free(w3);
+    }
+
+    /* (i) Recursive ADT with self-recursive ctor 0 (Add(Expr,Expr) vs Lit(i59)) synthesizes
+     * the terminating base-case ctor Lit(0) during AUTO_MIGRATE without blowing depth or
+     * discarding preserved sibling fields. */
+    {
+        size_t l_r1 = 0, l_r2 = 0;
+        Bc *b1 = bc_new();
+        bc_desc(b1, DESC_REC_V1, sizeof(DESC_REC_V1));
+        uint16_t fi1, fu1, fv1;
+        BFn *f1 = bc_fn(b1, 0, 12, &fi1);
+        ld(b1, f1, 4, 7);
+        ld(b1, f1, 5, 9);
+        mkvec(f1, 6, 4, 2);
+        ld(b1, f1, 1, (int64_t)am_struct_tag(1, 0));
+        ld(b1, f1, 2, 42);
+        mov(f1, 3, 6);
+        E(f1, ABC(AM_OP_MAKE_STRUCT, 0, 1, 2));
+        ret(f1, 0);
+        BFn *u1 = bc_fn(b1, 2, 4, &fu1);
+        mov(u1, 1, 0); nil(u1, 2); cons(u1, 3, 1); ret(u1, 3);
+        BFn *v1 = bc_fn(b1, 1, 16, &fv1);
+        ld(b1, v1, 10, AM_VIEW_BOX); ld(b1, v1, 11, 100); nil(v1, 12); nil(v1, 13); vnode(v1, 14, 10, 4); ret(v1, 14);
+        b1->e_init = fi1; b1->e_update = fu1; b1->e_view = fv1;
+        uint8_t *r1 = bc_build(b1, &l_r1);
+        bc_free(b1);
+
+        Bc *b2 = bc_new();
+        bc_desc(b2, DESC_REC_V2, sizeof(DESC_REC_V2));
+        uint16_t fi2, fu2, fv2;
+        BFn *f2 = bc_fn(b2, 0, 12, &fi2);
+        mkvec(f2, 6, 4, 0); /* empty vec -> forces mig_synth_default(Expr) */
+        ld(b2, f2, 1, (int64_t)am_struct_tag(2, 0));
+        ld(b2, f2, 2, 0);
+        mov(f2, 3, 6);
+        E(f2, ABC(AM_OP_MAKE_STRUCT, 0, 1, 2));
+        ret(f2, 0);
+        BFn *u2 = bc_fn(b2, 2, 4, &fu2);
+        mov(u2, 1, 0); nil(u2, 2); cons(u2, 3, 1); ret(u2, 3);
+        BFn *v2 = bc_fn(b2, 1, 16, &fv2);
+        ld(b2, v2, 10, AM_VIEW_BOX); ld(b2, v2, 11, 100); nil(v2, 12); nil(v2, 13); vnode(v2, 14, 10, 4); ret(v2, 14);
+        b2->e_init = fi2; b2->e_update = fu2; b2->e_view = fv2;
+        uint8_t *r2 = bc_build(b2, &l_r2);
+        bc_free(b2);
+
+        AmApp *ar = am_app_create(0);
+        REQUIRE(ar != NULL);
+        REQUIRE(am_app_load_bytecode(ar, r1, l_r1) == AM_OK);
+        mount_viewport(ar);
+        AmPatchEnvelope pe;
+        AmMeasureEnvelope me;
+        AmLiveReloadReport rep;
+        uint32_t flags = AM_RELOAD_FLAG_DIFF | AM_RELOAD_FLAG_AUTO_MIGRATE;
+        int rc = am_app_hot_reload_live(ar, r2, l_r2, NULL, 0, flags, &pe, &me, &rep);
+        if (rc == AM_STATUS_MEASURE_PENDING) rc = drive_measures(ar, rc, &pe, &me);
+        CHECK_EQ(rc, AM_STATUS_PATCH_PENDING);
+        CHECK_EQ(rep.mode, AM_RELOAD_MODE_AUTO_MIGRATED);
+        CHECK_EQ(rep.was_full_reset, 0);
+        REQUIRE(am_app_commit(ar, pe.pending_token) == AM_OK);
+        /* Verify sibling field count == 42 survived and items vec holds 2 Lit(0) nodes. */
+        AmStructObj *so = (AmStructObj *)am_val_obj(&ar->ctx, ar->committed_state, AM_TAG_STRUCT);
+        REQUIRE(so != NULL && so->field_count == 2U);
+        AmVal *sf = am_struct_fields(so);
+        CHECK_EQ(am_val_to_i59(sf[0]), 42);
+        AmVal *elems = NULL; uint32_t en = 0;
+        REQUIRE(am_val_get_vec(&ar->ctx, sf[1], &elems, &en) && en == 2U);
+        AmStructObj *e0 = (AmStructObj *)am_val_obj(&ar->ctx, elems[0], AM_TAG_STRUCT);
+        REQUIRE(e0 != NULL && e0->type_tag == am_struct_tag(1, 1) && e0->field_count == 1U);
+        CHECK_EQ(am_val_to_i59(am_struct_fields(e0)[0]), 0);
+
+        am_app_destroy(ar);
+        free(r1);
+        free(r2);
+    }
+
+    /* (j) Indirect recursion: mutually recursive ADTs (including recursive ctor with fewer
+     * fields than the base case) AND ADT-through-struct recursion must pick the terminating
+     * minimal-height base-case ctor via fixed-point min_h, preserving sibling state. */
+    {
+        const struct {
+            const uint8_t *desc;
+            uint32_t       desc_len;
+            uint32_t       want_fc;
+        } cases[3] = {
+            { DESC_MUT_ADT_V2,      (uint32_t)sizeof(DESC_MUT_ADT_V2),      1U },
+            { DESC_MUT_ADT_WIDE_V2, (uint32_t)sizeof(DESC_MUT_ADT_WIDE_V2), 2U },
+            { DESC_ADT_STRUCT_V2,   (uint32_t)sizeof(DESC_ADT_STRUCT_V2),   2U },
+        };
+        for (size_t ci = 0; ci < 3; ++ci) {
+            size_t l_r1 = 0, l_r2 = 0;
+            Bc *b1 = bc_new();
+            bc_desc(b1, DESC_REC_V1, sizeof(DESC_REC_V1));
+            uint16_t fi1, fu1, fv1;
+            BFn *f1 = bc_fn(b1, 0, 12, &fi1);
+            ld(b1, f1, 4, 7);
+            ld(b1, f1, 5, 9);
+            mkvec(f1, 6, 4, 2);
+            ld(b1, f1, 1, (int64_t)am_struct_tag(1, 0));
+            ld(b1, f1, 2, 42);
+            mov(f1, 3, 6);
+            E(f1, ABC(AM_OP_MAKE_STRUCT, 0, 1, 2));
+            ret(f1, 0);
+            BFn *u1 = bc_fn(b1, 2, 4, &fu1);
+            mov(u1, 1, 0); nil(u1, 2); cons(u1, 3, 1); ret(u1, 3);
+            BFn *v1 = bc_fn(b1, 1, 16, &fv1);
+            ld(b1, v1, 10, AM_VIEW_BOX); ld(b1, v1, 11, 100); nil(v1, 12); nil(v1, 13); vnode(v1, 14, 10, 4); ret(v1, 14);
+            b1->e_init = fi1; b1->e_update = fu1; b1->e_view = fv1;
+            uint8_t *r1 = bc_build(b1, &l_r1);
+            bc_free(b1);
+
+            Bc *b2 = bc_new();
+            bc_desc(b2, cases[ci].desc, cases[ci].desc_len);
+            uint16_t fi2, fu2, fv2;
+            BFn *f2 = bc_fn(b2, 0, 12, &fi2);
+            mkvec(f2, 6, 4, 0);
+            ld(b2, f2, 1, (int64_t)am_struct_tag(3, 0));
+            ld(b2, f2, 2, 0);
+            mov(f2, 3, 6);
+            E(f2, ABC(AM_OP_MAKE_STRUCT, 0, 1, 2));
+            ret(f2, 0);
+            BFn *u2 = bc_fn(b2, 2, 4, &fu2);
+            mov(u2, 1, 0); nil(u2, 2); cons(u2, 3, 1); ret(u2, 3);
+            BFn *v2 = bc_fn(b2, 1, 16, &fv2);
+            ld(b2, v2, 10, AM_VIEW_BOX); ld(b2, v2, 11, 100); nil(v2, 12); nil(v2, 13); vnode(v2, 14, 10, 4); ret(v2, 14);
+            b2->e_init = fi2; b2->e_update = fu2; b2->e_view = fv2;
+            uint8_t *r2 = bc_build(b2, &l_r2);
+            bc_free(b2);
+
+            AmApp *ar = am_app_create(0);
+            REQUIRE(ar != NULL);
+            REQUIRE(am_app_load_bytecode(ar, r1, l_r1) == AM_OK);
+            mount_viewport(ar);
+            AmPatchEnvelope pe;
+            AmMeasureEnvelope me;
+            AmLiveReloadReport rep;
+            uint32_t flags = AM_RELOAD_FLAG_DIFF | AM_RELOAD_FLAG_AUTO_MIGRATE;
+            int rc = am_app_hot_reload_live(ar, r2, l_r2, NULL, 0, flags, &pe, &me, &rep);
+            if (rc == AM_STATUS_MEASURE_PENDING) rc = drive_measures(ar, rc, &pe, &me);
+            CHECK_EQ(rc, AM_STATUS_PATCH_PENDING);
+            CHECK_EQ(rep.mode, AM_RELOAD_MODE_AUTO_MIGRATED);
+            CHECK_EQ(rep.was_full_reset, 0);
+            REQUIRE(am_app_commit(ar, pe.pending_token) == AM_OK);
+            AmStructObj *so = (AmStructObj *)am_val_obj(&ar->ctx, ar->committed_state, AM_TAG_STRUCT);
+            REQUIRE(so != NULL && so->field_count == 2U);
+            AmVal *sf = am_struct_fields(so);
+            CHECK_EQ(am_val_to_i59(sf[0]), 42);
+            AmVal *elems = NULL; uint32_t en = 0;
+            REQUIRE(am_val_get_vec(&ar->ctx, sf[1], &elems, &en) && en == 2U);
+            AmStructObj *e0 = (AmStructObj *)am_val_obj(&ar->ctx, elems[0], AM_TAG_STRUCT);
+            REQUIRE(e0 != NULL && e0->type_tag == am_struct_tag(1, 1) && e0->field_count == cases[ci].want_fc);
+            for (uint32_t fi = 0; fi < cases[ci].want_fc; ++fi) {
+                CHECK_EQ(am_val_to_i59(am_struct_fields(e0)[fi]), 0);
+            }
+            am_app_destroy(ar);
+            free(r1);
+            free(r2);
+        }
+    }
+
+    /* (k) Per-turn replay budget: 64 recorded taps that each run ~10k VM instructions (far below one
      * turn's fuel, together above it) replay cleanly, exactly as the 64 live turns ran; a tap that
      * alone exceeds one turn's fuel still fails at turn 0 and leaves the live app untouched. */
     {
