@@ -251,13 +251,17 @@
          (rc-ios (aa/aot-arm64-compile-src src-c "counter_app" (aa/TgtIosArm64) 0))
          (rc-and (aa/aot-arm64-compile-src src-c "counter_app" (aa/TgtAndroidArm64) 0))
          (src-ap (read-file "examples/alienpic/alienpic.aln"))
-         (rap-ios (aa/aot-arm64-compile-src src-ap "alienpic_app" (aa/TgtIosArm64) 1))
-         (rap-and (aa/aot-arm64-compile-src src-ap "alienpic_app" (aa/TgtAndroidArm64) 1)))
+         ;; Use the production benchmark prefix so local symbol strings use the same budget.
+         (rap-ios (aa/aot-arm64-compile-src src-ap "am_aot" (aa/TgtIosArm64) 1))
+         (rap-and (aa/aot-arm64-compile-src src-ap "am_aot" (aa/TgtAndroidArm64) 1))
+         (macho-size (len (aa/aot-arm64-ok-bytes rap-ios))))
     (cond
       ((or (aa/aot-arm64-err? r1) (aa/aot-arm64-err? r2)
            (aa/aot-arm64-err? rc-ios) (aa/aot-arm64-err? rc-and)
            (aa/aot-arm64-err? rap-ios) (aa/aot-arm64-err? rap-and))
        (progn (print "[FAIL] Milestone 2 full MIR lowering returned error") 1))
+      ((> macho-size 63000)
+       (progn (print (cat "[FAIL] AlienPic Mach-O exceeds 63000 B: " (str macho-size))) 1))
       (t
        (let ((f1 (assert-u32 "counter ios Mach-O magic" (aa/aot-arm64-ok-bytes rc-ios) 0 4277009103))
              (f2 (assert-u16 "counter android ELF EM_AARCH64" (aa/aot-arm64-ok-bytes rc-and) 18 183))
@@ -265,7 +269,7 @@
              (f4 (assert-u16 "alienpic android ELF EM_AARCH64" (aa/aot-arm64-ok-bytes rap-and) 18 183)))
          (if (= (+ f1 (+ f2 (+ f3 f4))) 0)
            (progn (print (cat "[PASS] Milestone 2 full MIR lowering (counter + 3-screen alienpic: ios="
-                              (cat (str (len (aa/aot-arm64-ok-bytes rap-ios)))
+                              (cat (str macho-size)
                                    (cat "B, android="
                                         (cat (str (len (aa/aot-arm64-ok-bytes rap-and))) "B)")))))
                   0)

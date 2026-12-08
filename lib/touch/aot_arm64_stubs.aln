@@ -69,7 +69,8 @@
     (FKB)
     (FKBCond (cc i64))
     (FKCbz (reg i64) (is64 bool))
-    (FKCbnz (reg i64) (is64 bool)))
+    (FKCbnz (reg i64) (is64 bool))
+    (FKTbz (reg i64) (bit i64)))
 
   (struct StubFix
     (widx i64)
@@ -104,6 +105,9 @@
   (def- sb-b ((s StubB) (l i64)) -> StubB (sb-fix s l (FKB)))
   (def- sb-bcond ((s StubB) (cc i64) (l i64)) -> StubB (sb-fix s l (FKBCond cc)))
   (def- sb-cbz ((s StubB) (reg i64) (is64 bool) (l i64)) -> StubB (sb-fix s l (FKCbz reg is64)))
+  ;; Skip a residual copy when its count bit is clear.
+  (def- sb-tbz ((s StubB) (reg i64) (bit i64) (l i64)) -> StubB (sb-fix s l (FKTbz reg bit)))
+
   ;; Branch on a nonzero 32-bit status word.
   (def- sb-cbnz ((s StubB) (reg i64) (l i64)) -> StubB (sb-fix s l (FKCbnz reg nil)))
 
@@ -124,7 +128,8 @@
                   ((FKB) (enc/ins-b d))
                   ((FKBCond cc) (enc/ins-bcond cc d))
                   ((FKCbz r is64) (enc/ins-cbz r is64 d))
-                  ((FKCbnz r is64) (enc/ins-cbnz r is64 d)))))
+                  ((FKCbnz r is64) (enc/ins-cbnz r is64 d))
+                  ((FKTbz r b) (enc/ins-tbz r b d)))))
         (build-patch-map (cdr fs) ls (put acc wi w)))))
 
   (def- patch-words ((ws (list i64)) (i i64) (pm (map i64 i64)) (acc (list i64))) -> (list i64)
@@ -210,6 +215,31 @@
            (s30 (sb-ext s29 "am_rt_mk_pair" t)))
       (sb-finish (STUB-MK-PAIR) s30)))
 
+  ;; Emit a fixed number of post-indexed pair copies without duplicating the emitter source.
+  (def- emit-copy-pairs ((s StubB) (src i64) (dst i64) (pairs i64)) -> StubB
+    (if (= pairs 0)
+      s
+      (let* ((s1 (sb-w s (enc/ins-ldp-post 13 14 src 2)))
+             (s2 (sb-w s1 (enc/ins-stp-post 13 14 dst 2))))
+        (emit-copy-pairs s2 src dst (- pairs 1)))))
+
+  ;; Copy x2 validated elements in 64B blocks, then at most three pairs and one scalar.
+  ;; Advances src/dst even for the final scalar so vec-push can append at dst.
+  (def- emit-vec-copy ((s StubB) (src i64) (dst i64)) -> StubB
+    (let* ((s1 (sb-w s (enc/ins-lsr3 15 2)))
+           (s2 (sb-cbz s1 15 t 6))
+           (s3 (emit-copy-pairs (sb-lbl s2 5) src dst 4))
+           (s4 (sb-w s3 (enc/ins-subs-imm 15 15 1)))
+           (s5 (sb-bcond s4 (enc/cc-ne) 5))
+           ;; The original count's low three bits give the exact residual size.
+           (s6 (sb-tbz (sb-lbl s5 6) 2 2 7))
+           (s7 (emit-copy-pairs s6 src dst 2))
+           (s8 (sb-tbz (sb-lbl s7 7) 2 1 8))
+           (s9 (emit-copy-pairs s8 src dst 1))
+           (s10 (sb-tbz (sb-lbl s9 8) 2 0 9))
+           (s11 (sb-w s10 (enc/ins-ldr-x-post8 13 src))))
+      (sb-lbl (sb-w s11 (enc/ins-str-x-post8 13 dst)) 9)))
+
   ;; -2: __a64_mk_vec(x1=elems_ptr, x2=count) -> x0=AM_TAG_VEC (or AM_NIL on err)
   (def- build-mk-vec () -> StubChunk
     (let* ((s0 (sb-new))
@@ -244,20 +274,8 @@
            (s29 (sb-w s28 (enc/ins-orr-lsl 13 13 9 32)))
            (s30 (sb-w s29 (enc/ins-str-x 13 0 0))) ; AmObjHdr
            (s31 (sb-w s30 (enc/ins-add-imm 12 0 8))) ; dst = h + 8
-           ;; 16-byte LDP/STP pair copy loop while count >= 2, plus optional odd tail.
-           (s32 (sb-lbl s31 3))
-           (s33 (sb-w s32 (enc/ins-cmp-imm 2 2)))
-           (s34 (sb-bcond s33 (enc/cc-lo) 4))
-           (s35 (sb-w s34 (enc/ins-ldp-post 13 14 1 2)))
-           (s36 (sb-w s35 (enc/ins-stp-post 13 14 12 2)))
-           (s37 (sb-w s36 (enc/ins-sub-imm 2 2 2)))
-           (s37b (sb-b s37 3))
-           (s38 (sb-lbl s37b 4))
-           (s38b (sb-cbz s38 2 t 5))
-           (s38c (sb-w s38b (enc/ins-ldr-x 13 1 0)))
-           (s38d (sb-w s38c (enc/ins-str-x 13 12 0)))
-           (s38e (sb-lbl s38d 5))
-           (s39 (sb-w s38e (enc/ins-add-imm 0 0 3))) ; AM_TAG_VEC
+           (s32 (emit-vec-copy s31 1 12))
+           (s39 (sb-w s32 (enc/ins-add-imm 0 0 3))) ; AM_TAG_VEC
            (s40 (sb-w s39 (enc/ins-ret 30)))
            (s41 (sb-lbl s40 1))
            (s42 (sb-w s41 (enc/ins-mov 0 19)))
@@ -266,7 +284,7 @@
       (sb-finish (STUB-MK-VEC) s44)))
 
   ;; -18: __a64_vec_push(x1=vec_val, x0=elem_val) -> x0=AM_TAG_VEC (or AM_NIL on err).
-  ;; Fast nursery inline bump-alloc + 16B LDP/STP copy loop; tail-calls am_rt_vec_push on
+  ;; Fast nursery inline bump-alloc + 64B LDP/STP copy loop; tail-calls am_rt_vec_push on
   ;; cross-arena old_gen vectors, OOM, fuel, or provenance miss (100% bit-exact parity).
   (def- build-vec-push () -> StubChunk
     (let* ((s0 (sb-new))
@@ -330,22 +348,9 @@
            ;; src_elems = x9 + 8, dst_elems = x11 + 8 (x12)
            (s52 (sb-w s51 (enc/ins-add-imm 9 9 8)))
            (s53 (sb-w s52 (enc/ins-add-imm 12 11 8)))
-           ;; 16-byte LDP/STP copy loop while count >= 2
-           (s54 (sb-lbl s53 2))
-           (s55 (sb-w s54 (enc/ins-cmp-imm 2 2)))
-           (s56 (sb-bcond s55 (enc/cc-lo) 3))
-           (s57 (sb-w s56 (enc/ins-ldp-post 13 14 9 2)))
-           (s58 (sb-w s57 (enc/ins-stp-post 13 14 12 2)))
-           (s59 (sb-w s58 (enc/ins-sub-imm 2 2 2)))
-           (s60 (sb-b s59 2))
-           ;; Optional odd element
-           (s61 (sb-lbl s60 3))
-           (s62 (sb-cbz s61 2 t 4))
-           (s63 (sb-w s62 (enc/ins-ldr-x-post8 13 9)))
-           (s64 (sb-w s63 (enc/ins-str-x-post8 13 12)))
+           (s54 (emit-vec-copy s53 9 12))
            ;; Append new elem (x0) at dst_elems[n]
-           (s65 (sb-lbl s64 4))
-           (s66 (sb-w s65 (enc/ins-str-x 0 12 0)))
+           (s66 (sb-w s54 (enc/ins-str-x 0 12 0)))
            (s67 (sb-w s66 (enc/ins-add-imm 0 11 3))) ; return new_h | AM_TAG_VEC
            (s68 (sb-w s67 (enc/ins-ret 30)))
            ;; Slow path: tail-call am_rt_vec_push(ctx=x19, vec=x1, elem=x0, err=x20)

@@ -6,6 +6,8 @@
 
 (module touch.aot_arm64_emit
   (import touch.proto_ids :as p)
+  (import touch.fe :as fe)
+  (import touch.aot_arm64_opt :as opt)
   (import touch.aot_arm64_enc :as enc)
   (import touch.aot_arm64_stubs :as stubs)
   (export TextReloc TRCallExt TRJumpExt TRAdrpCstr TRAddCstr TRAdrpKvec TRAddKvec CstrEntry
@@ -17,7 +19,7 @@
          VarLoc LocReg LocStack LocalFixup FixB FixBCond FixCbz FixCbnz FixTbz FnCallFixup
          make-fncallfixup fncallfixup-widx fncallfixup-fn-idx ModPool make-modpool
          modpool-cstr-map modpool-cstr-rev modpool-cstr-n modpool-kvec-map modpool-kvec-rev
-         modpool-kvec-n modpool-ext-map modpool-ext-rev modpool-ext-n FnEmit make-fnemit
+         modpool-kvec-n modpool-ext-map modpool-ext-rev modpool-ext-n modpool-inline-leaves FnEmit make-fnemit
          fnemit-words-rev fnemit-wlen fnemit-base-widx fnemit-next-lbl fnemit-labels fnemit-lfix
          fnemit-fcalls fnemit-trelocs fnemit-cur-slot fnemit-max-slot fnemit-reg-mask
          fnemit-used-regs fnemit-cold-flags fnemit-nparams fnemit-pool LowRes LowOk LowErr
@@ -33,7 +35,8 @@
          emit-save-regs emit-restore-regs emit-ctx-trap-w emit-err-stub emit-cold-stubs
          build-lfix-map apply-patches shift-trelocs shift-fcalls merge-shifted-labels
          merge-lbl-keys shift-lfix pool-arena-bytes emit-vtable-wrapper build-fcall-map
-         collect-used-stubs intern-stub-relocs append-stubs)
+         collect-used-stubs intern-stub-relocs append-stubs emit-signed-const-divmod emit-inline-entry
+         has-inline-entry?)
 
   ;; Public compiled-module artifacts consumed by Mach-O & ELF64 writers
   ;; ---------------------------------------------------------------------------
@@ -94,7 +97,8 @@
     (kvec-n i64)
     (ext-map (map str i64))
     (ext-rev (list str))
-    (ext-n i64))
+    (ext-n i64)
+    (inline-leaves (map i64 fe/MirFn)))
 
   ;; Reserved per-function label IDs:
   ;;   0 = body entry (self-tail target)
@@ -103,8 +107,8 @@
   ;;   3 = cold stub: *err != 0 -> x0 = AM_NIL; B .epi
   ;;   4 = cold stub: *err = AM_ERR_INVALID; x0 = AM_NIL; B .epi
   ;;   5 = cold stub: *err = AM_ERR_OVERFLOW; x0 = AM_NIL; B .epi
-  ;;   6..9 = fuel/stack stubs and body entry; 10 = cold stub: *err = AM_ERR_DIV_ZERO
-  ;; cold-flags bitmask: bit 0 = err_ret, bit 1 = trap_inv, bit 2 = trap_ovf, bit 3 = trap_div0.
+  ;;   6..9 = fuel/stack stubs and body entry; 10 = div-zero stub; 11 = inlined-entry stack stub.
+  ;; cold-flags: bits 0..3 = err_ret, invalid, overflow, div0; bit 4 = no TBZ; bit 5 = inline entry.
   (struct FnEmit
     (words-rev (list i64))
     (wlen i64)
@@ -287,7 +291,8 @@
                               (cons (make-cstrentry idx s) (modpool-cstr-rev mp))
                               (+ idx 1)
                               (modpool-kvec-map mp) (modpool-kvec-rev mp) (modpool-kvec-n mp)
-                              (modpool-ext-map mp) (modpool-ext-rev mp) (modpool-ext-n mp))
+                              (modpool-ext-map mp) (modpool-ext-rev mp) (modpool-ext-n mp)
+                              (modpool-inline-leaves mp))
                 idx)))))
 
   (def pool-intern-kvec ((mp ModPool) (bs str)) -> (pair ModPool i64)
@@ -299,7 +304,8 @@
                               (put (modpool-kvec-map mp) bs idx)
                               (cons (make-cstrentry idx bs) (modpool-kvec-rev mp))
                               (+ idx 1)
-                              (modpool-ext-map mp) (modpool-ext-rev mp) (modpool-ext-n mp))
+                              (modpool-ext-map mp) (modpool-ext-rev mp) (modpool-ext-n mp)
+                              (modpool-inline-leaves mp))
                 idx)))))
 
   (def pool-intern-ext ((mp ModPool) (name str)) -> (pair ModPool i64)
@@ -311,7 +317,7 @@
                               (modpool-kvec-map mp) (modpool-kvec-rev mp) (modpool-kvec-n mp)
                               (put (modpool-ext-map mp) name idx)
                               (cons name (modpool-ext-rev mp))
-                              (+ idx 1))
+                              (+ idx 1) (modpool-inline-leaves mp))
                 idx)))))
 
   (def with-pool ((st FnEmit) (mp ModPool)) -> FnEmit
@@ -385,6 +391,40 @@
   (def emit-br-trap-ovf ((st FnEmit) (cc i64)) -> FnEmit
     (emit-bcond (mark-cold st 4) cc 5))
 
+  ;; Granlund-Montgomery signed reciprocal on a tagged dividend x0 = 8*n.
+  ;; SMULH then ASR k computes floor(n*m / 2^(61+k)). The rounding error has
+  ;; magnitude < 1/d over i59 (2^58*d < 2^(61+k)), so it cannot cross any
+  ;; non-integral quotient's integer boundary. At a negative exact multiple
+  ;; the rounded-up reciprocal gives floor(n/d)-1. Adding the sign bit gives
+  ;; truncation in both negative cases. MSUB uses tagged d and n directly.
+  (def emit-signed-const-divmod ((st FnEmit) (d i64) (is-mod bool)) -> FnEmit
+    (let* ((magic (opt/signed-div-magic d))
+           (shift (cdr magic))
+           (s1 (emit-br-trap-inv (emit-w st (enc/ins-tst-7 0)) (enc/cc-ne)))
+           (s2 (emit-imm64 s1 10 (car magic)))
+           (s3 (emit-w s2 (enc/ins-smulh 11 0 10)))
+           (s4 (if (= shift 0) s3 (emit-w s3 (enc/ins-asr-imm 11 11 shift))))
+           (s5 (emit-w s4 (enc/ins-sub-asr63 11 11 0))))
+      (if is-mod
+        (emit-w (emit-fixnum s5 10 d) (enc/ins-msub 0 11 10 0))
+        (emit-w s5 (enc/ins-lsl3 0 11)))))
+
+  ;; A virtual callee entry needs the caller's depth snapshot in x22.
+  (def has-inline-entry? ((st FnEmit)) -> bool
+    (not (= (fxand (fnemit-cold-flags st) 32) 0)))
+
+  ;; Charge the virtual callee *after* its arguments. An entry-time depth
+  ;; reservation would incorrectly trap on untaken calls or before argument traps.
+  ;; The leaf has no MIR calls, so the callee's increment need not be stored.
+  (def emit-inline-entry ((st FnEmit)) -> FnEmit
+    (let* ((s0 (mark-cold st 32))
+           (s1 (emit-w s0 (enc/ins-ldr-x 9 19 11)))
+           (s2 (emit-w s1 (enc/ins-subs-imm 9 9 1)))
+           (s3 (emit-bcond s2 (enc/cc-le) 6))
+           (s4 (emit-w s3 (enc/ins-str-x 9 19 11))))
+      ;; w22 is the admitted caller depth minus 256, so zero means no room.
+      (emit-cbz s4 22 nil 11)))
+
   ;; Unconditional trap to code (uses shared stubs for INVALID/OVERFLOW/DIV_ZERO).
   (def emit-trap ((st FnEmit) (code i64)) -> FnEmit
     (cond
@@ -427,12 +467,13 @@
        (let ((t0 (emit-imm64 st 9 slots-bytes)))
          (emit-w t0 (enc/ins-add-ext 9 31 9))))))
 
-  (def emit-save-regs ((st FnEmit) (slots-bytes i64) (used-regs i64)) -> FnEmit
+  ;; Preserve x21/x22 whenever the frame uses stack homes or virtual callee entries.
+  (def emit-save-regs ((st FnEmit) (slots-bytes i64) (used-regs i64) (save-locals bool)) -> FnEmit
     (let* ((base (if (= slots-bytes 0) 31 9))
            (s1 (emit-save-base st slots-bytes))
            (s2 (emit-w s1 (enc/ins-stp 29 30 base 0)))
-           (s4 (if (= slots-bytes 0) s2 (emit-w s2 (enc/ins-stp 21 22 base 2))))
-           (off0 (if (= slots-bytes 0) 2 4))
+           (s4 (if save-locals (emit-w s2 (enc/ins-stp 21 22 base 2)) s2))
+           (off0 (if save-locals 4 2))
            (p1 (= (fxand used-regs 3) 0))
            (off1 (if p1 off0 (+ off0 2)))
            (s5 (if p1 s4 (emit-w s4 (enc/ins-stp 23 24 base off0))))
@@ -443,12 +484,13 @@
            (s7 (if p3 s6 (emit-w s6 (enc/ins-stp 27 28 base off2)))))
       (emit-w s7 (enc/ins-add-imm 29 base 0))))
 
-  (def emit-restore-regs ((st FnEmit) (slots-bytes i64) (used-regs i64)) -> FnEmit
+  ;; Restore exactly the register pairs preserved by the prologue.
+  (def emit-restore-regs ((st FnEmit) (slots-bytes i64) (used-regs i64) (save-locals bool)) -> FnEmit
     (let* ((base (if (= slots-bytes 0) 31 9))
            (s1 (emit-save-base st slots-bytes))
            (s2 (emit-w s1 (enc/ins-ldp 29 30 base 0)))
-           (s4 (if (= slots-bytes 0) s2 (emit-w s2 (enc/ins-ldp 21 22 base 2))))
-           (off0 (if (= slots-bytes 0) 2 4))
+           (s4 (if save-locals (emit-w s2 (enc/ins-ldp 21 22 base 2)) s2))
+           (off0 (if save-locals 4 2))
            (p1 (= (fxand used-regs 3) 0))
            (off1 (if p1 off0 (+ off0 2)))
            (s5 (if p1 s4 (emit-w s4 (enc/ins-ldp 23 24 base off0))))
@@ -477,8 +519,9 @@
            (s2 (if (= (fxand flags 2) 0) s1 (emit-err-stub s1 4 (p/AM-ERR-INVALID))))
            (s3 (if (= (fxand flags 4) 0) s2 (emit-err-stub s2 5 (p/AM-ERR-OVERFLOW))))
            (s3b (if (= (fxand flags 8) 0) s3 (emit-err-stub s3 10 (p/AM-ERR-DIV-ZERO))))
-           ;; Fuel exhausted on self-tail backedge (needs depth decrement via .epi).
-           (s4 (if (not has-tail)
+           (has-inline (not (= (fxand flags 32) 0)))
+           ;; Fuel exhausted on a self-tail backedge or inlined entry: leave the caller.
+           (s4 (if (not (or has-tail has-inline))
                  s3b
                  (let* ((t0 (bind-lbl s3b 6))
                         (t1 (emit-w t0 (enc/ins-str-x 31 19 11)))
@@ -491,8 +534,9 @@
                  (emit-b t2 2)))
            ;; Stack depth > 256 on fn entry (depth not yet stored -> jump to .epi_noleave).
            (t0 (bind-lbl s5 8))
-           (t1 (emit-ctx-trap-w t0 (p/AM-ERR-STACK))))
-      (emit-b t1 2)))
+           (t1 (emit-ctx-trap-w t0 (p/AM-ERR-STACK)))
+           (t2 (emit-b t1 2)))
+      (if has-inline (emit-err-stub t2 11 (p/AM-ERR-STACK)) t2)))
 
   (def build-lfix-map ((fxs (list LocalFixup)) (lbls (map i64 i64))
                         (acc (map i64 i64))) -> (map i64 i64)

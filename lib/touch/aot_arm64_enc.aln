@@ -12,6 +12,7 @@
           ins-and-reg ins-orr-reg ins-orr-lsl ins-eor-reg
           ins-and-7 ins-and-1 ins-and-not7 ins-and-lowbits ins-tst-7 ins-tst-w-7
           ins-lsl3 ins-asr3 ins-lsr3 ins-lsl5 ins-asr5 ins-lsl-imm ins-asr61
+          ins-asr-imm ins-sub-asr63
           ins-mul ins-smulh ins-sdiv ins-msub ins-negs
           ins-cmp-reg ins-cmp-imm ins-cmp-asr63 ins-ccmp-imm ins-cset ins-csel ins-cneg
           ins-ldr-x ins-str-x ins-ldr-w ins-str-w ins-ldrsw ins-ldrb
@@ -166,6 +167,14 @@
           (fxor (fxshl (fxand (- 64 sh) 63) 16)
                 (fxor (fxshl (fxand (- 63 sh) 63) 10)
                       (fxor (fxshl rn 5) rd)))))
+
+  ;; ASR Xd, Xn, #sh extracts the signed quotient from a high product.
+  (def ins-asr-imm ((rd i64) (rn i64) (sh i64)) -> i64
+    (fxor 2470509568 (fxor (fxshl (fxand sh 63) 16) (fxor (fxshl rn 5) rd))))
+
+  ;; SUB Xd, Xn, Xm, ASR #63 adds one iff Xm is negative.
+  (def ins-sub-asr63 ((rd i64) (rn i64) (rm i64)) -> i64
+    (fxor 3414227968 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
 
   ;; ASR Xd, Xn, #61 (SBFM Xd, Xn, #61, #63) for exact 59-bit overflow check.
   (def ins-asr61 ((rd i64) (rn i64)) -> i64
