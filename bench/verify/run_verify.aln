@@ -8628,7 +8628,7 @@
 
 ;; Prepares the isolated LEAN_PATH for one --verify-acr-file run: a file named after an 'extracted crypto module
 ;; must itself be a fresh extraction, and every crypto module the file imports is built into snap-dir. Returns
-;; ('ok . env-pairs) with LEAN_PATH pinned to snap-dir, ('ok . nil) when nothing is imported, or ('err . msg).
+;; ('ok . env-pairs) with LEAN_PATH pinned to snap-dir even when nothing is imported (no ambient path) or ('err . msg).
 (def rv-crypto-prepare (root path raw snap-dir lean-bin) (!fs !exec !try)
   (let* ((base (sh/basename path))
          (self-entry (if (s/ends-with base ".lean") (rv-crypto-module-entry (sub base 0 (fx- (len base) 5))) nil))
