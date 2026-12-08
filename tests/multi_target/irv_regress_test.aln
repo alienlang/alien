@@ -64,6 +64,13 @@
 ;;;      a secret stack slot nor rewrites a field or stack slot unseen; a runtime helper reads through a TCB pointer as
 ;;;      secret and writes through it as an unattributed store. An unrelated field pointer after a consumption and an
 ;;;      exact x28 load after a public indexed store keep their precision.
+;;;  12. Frame links under --strict-unpriv (x86-64 and AArch64 MIR): a word loaded from the saved rbp / x29, the caller's
+;;;      frame or through a frame address of unknown offset is itself such an address, so writing the caller's return
+;;;      address (saved x30) through it is refused, an XMM / FP load of it is refused, and an AArch64 function may not
+;;;      return a frame, stack or TC pointer in x0; the return-address load and the multi-value marker publication of
+;;;      the caller's frame pointer still verify. On AArch64 a reload of that marker [x28 + 224] (or of the sandbox
+;;;      unwind record) through an FP/SIMD, acquire or register-offset load is refused or such an address too, while
+;;;      plain-data TC words still load.
 ;;; Usage: ./tests/multi_target/irv_regress_test.aln (from the repository root, after make)
 
 (import sh :as sh)
@@ -603,6 +610,59 @@
                   (append (irvr-mem-cases)
                           (append (irvr-gs-cases) (append (irvr-gs0-cases) (append (irvr-tcw-cases) (irvr-fld-tcb-cases))))))))
 
+;; Frame-link cases under --strict-unpriv: (label dump arch expected-substring-or-empty-for-PASS), `arch` "x86-64" or
+;; "aarch64".
+(def- irvr-frame-cases () -> (list (list str))
+  (let ((gc (lambda ((b str)) -> str
+              (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 1 80 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 1) (20 7) " b
+                   " (4 7 7) (4 6 7) (9 \"rt_b_cons\") (1 4 5) (19 5) (21)))))")))
+        (fr (lambda ((b str)) -> str
+              (irvr-a64 (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) " b
+                             " (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)")))))
+    (list
+      (list "x86-64 saved rbp writes the caller's return address" (funcall gc "(2 9 5 0) (4 0 4096) (3 9 8 0)") "x86-64"
+            "store through frame-derived address of unknown offset")
+      (list "x86-64 saved rbp loaded into xmm0" (funcall gc "(95 0 5 0) (80 9 0)") "x86-64"
+            "saved frame link escapes into an XMM register")
+      (list "x86-64 return address load" (funcall gc "(2 9 5 8) (10 9 0)") "x86-64" "")
+      (list "AArch64 saved x29 writes the caller's saved x30" (funcall fr "(ldr-x 9 29 0) (movz 0 4096 0) (str-x 0 9 8)")
+            "aarch64" "store through unknown-offset frame/TC pointer x9")
+      (list "AArch64 saved x29 loaded into d0" (funcall fr "(ldr-d 0 29 0)") "aarch64"
+            "saved frame link escapes into an FP/SIMD register")
+      (list "AArch64 returns its caller's x29" (irvr-a64 "(mov-rr 0 29) (ret)") "aarch64"
+            "ret returns a frame/stack/TC pointer in x0")
+      (list "AArch64 multi-value marker of the caller's frame pointer"
+            (funcall fr "(movz 16 2 0) (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224)") "aarch64" "")
+      (list "AArch64 multi-value marker reloaded into d0"
+            (funcall fr "(ldr-x 16 29 0) (str-x 16 28 224) (ldr-d 0 28 224) (fmov-xd 9 0) (movz 0 4096 0) (str-x 0 9 8)")
+            "aarch64" "private thread-context word escapes into an FP/SIMD register")
+      (list "AArch64 acquire reload of the multi-value marker writes the caller's saved x30"
+            (funcall fr "(ldr-x 16 29 0) (str-x 16 28 224) (add-i 10 28 224) (ldar-x 9 10) (movz 0 4096 0) (str-x 0 9 8)")
+            "aarch64" "store through unknown-offset frame/TC pointer x9")
+      (list "AArch64 register-offset reload of the multi-value marker returned"
+            (funcall fr "(ldr-x 16 29 0) (str-x 16 28 224) (movz 10 224 0) (ldr-rx 0 28 10 0)") "aarch64"
+            "ret returns a frame/stack/TC pointer in x0")
+      (list "AArch64 sandbox unwind record host x29 written through"
+            (funcall fr "(ldr-x 9 28 344) (movz 0 4096 0) (str-x 0 9 8)") "aarch64"
+            "store through unknown-offset frame/TC pointer x9")
+      (list "AArch64 plain-data TC words load into GPR and FP/SIMD registers"
+            (funcall fr "(ldr-d 0 28 232) (add-i 10 28 512) (ldar-x 9 10) (str-x 9 0 0)") "aarch64" ""))))
+
+;; Run every frame-link case through `--air-file --strict-unpriv` in `tmp`; true when each verdict and reason matches.
+(def- irvr-frame-lane ((cases (list (list str))) (tmp str) (i i64)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null cases)
+    t
+    (let* ((cs (car cases))
+           (f (cat tmp "/fl" (str i) ".dump"))
+           (_w (write-file f (nth 1 cs)))
+           (r (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" (nth 2 cs) "--air-file" f "--strict-unpriv") ""))
+           (out (cat (at r 1) (at r 2)))
+           (want (nth 3 cs))
+           (ok (if (equal want "") (s/contains out "IR-VERIFY PASS")
+                 (and (s/contains out "IR-VERIFY FAIL") (s/contains out want))))
+           (here (irvr-check (cat "frame link: " (nth 0 cs)) ok)))
+      (and (irvr-frame-lane (cdr cases) tmp (fx+ i 1)) here))))
+
 ;; Run every CT case through `--air-file` in `tmp`; true when each verdict and reason matches.
 (def- irvr-ct-lane ((cases (list (list str))) (tmp str) (i i64)) -> bool (!io !fs !fs-ro !exec !try)
   (if (null cases)
@@ -721,6 +781,7 @@
            (r3 (irvr-check (cat "h.clo.new list covers every xa-air-rt-bclo-table builtin closure"
                                 (if (null miss) "" (cat " (missing: " (string-join miss " ") ")")))
                            (null miss)))
-           (r4 (irvr-src-lane (irvr-src-cases) tmp 0)))
+           (r4 (irvr-src-lane (irvr-src-cases) tmp 0))
+           (r5 (irvr-frame-lane (irvr-frame-cases) tmp 0)))
       (sh/rm-rf tmp)
-      (if (and r1 r2 r3 r4) (progn (print "IRV_REGRESS_TESTS_PASSED") 0) 1))))
+      (if (and r1 r2 r3 r4 r5) (progn (print "IRV_REGRESS_TESTS_PASSED") 0) 1))))
