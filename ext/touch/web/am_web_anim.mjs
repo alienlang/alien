@@ -100,3 +100,64 @@ export class AlienWebPhysics {
     }
   }
 }
+
+/* Wave 13B: Opt-in universal monotonic AMBS v2 chunk + gated direct AMBP transport. */
+export class AlienWebAmbsTransport {
+  constructor(wasmInstance, applyBufferFn) {
+    this._e = wasmInstance.exports;
+    this._apply = applyBufferFn;
+  }
+
+  _readOut() {
+    const dv = new DataView(this._e.memory.buffer, this._e.am_wasm_out_ptr(), 32);
+    return {
+      status: dv.getInt32(0, true),
+      ptr: dv.getUint32(16, true),
+      len: dv.getUint32(20, true),
+      meta0: dv.getUint32(24, true),
+      meta1: dv.getUint32(28, true),
+    };
+  }
+
+  _stage(bytes) {
+    const cap = this._e.am_wasm_buf_cap(1);
+    if (!(bytes instanceof Uint8Array) || bytes.length === 0 || bytes.length > cap) return -1;
+    new Uint8Array(this._e.memory.buffer, this._e.am_wasm_buf_ptr(1), bytes.length).set(bytes);
+    return bytes.length;
+  }
+
+  applyDirectGated(ambpBytes) {
+    const len = this._stage(ambpBytes);
+    if (len < 0) return -1;
+    const rc = this._e.am_wasm_ambs_admit_direct(len);
+    if (rc !== 0) return rc;
+    const o = this._readOut();
+    try {
+      const ok = this._apply(ambpBytes);
+      if (ok !== true && ok !== 0) return -1;
+    } catch {
+      return -1;
+    }
+    return this._e.am_wasm_ambs_commit_direct(o.meta0, o.meta1);
+  }
+
+  applyChunk(chunkBytes) {
+    const len = this._stage(chunkBytes);
+    if (len < 0) return -1;
+    const rc = this._e.am_wasm_ambs_feed(len);
+    if (rc !== 0) return rc;
+    const o = this._readOut();
+    const bp = new Uint8Array(this._e.memory.buffer, o.ptr, o.len).slice();
+    try {
+      const ok = this._apply(bp);
+      if (ok !== true && ok !== 0) {
+        this._e.am_wasm_ambs_abort();
+        return -1;
+      }
+    } catch {
+      this._e.am_wasm_ambs_abort();
+      return -1;
+    }
+    return this._e.am_wasm_ambs_commit(o.meta0, o.meta1);
+  }
+}

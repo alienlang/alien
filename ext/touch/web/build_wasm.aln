@@ -115,7 +115,9 @@
                     "read_effects" "ack_effects" "committed_view_epoch" "committed_code_epoch"
                     "committed_frame_seq"
                     "anim_start_spring" "anim_retarget_spring" "anim_cancel"
-                    "anim_active_count" "anim_tick" "anim_out_ptr")))
+                    "anim_active_count" "anim_tick" "anim_out_ptr"
+                    "ambs_admit_direct" "ambs_commit_direct"
+                    "ambs_feed" "ambs_commit" "ambs_abort")))
     (prefix-names "am_wasm_"
       (if dev
         (append (list "hot_reload" "hot_reload_live" "apply_delta" "tape_start" "tape_stop" "tape_count"
@@ -128,12 +130,14 @@
           (cond
             ((equal name "am_wasm_init") "7f7f7f")
             ((includes name '("am_wasm_buf_ptr" "am_wasm_buf_cap" "am_wasm_load_bytecode" "am_wasm_step"
-                              "am_wasm_anim_cancel" "am_wasm_anim_tick")) "7f")
+                              "am_wasm_anim_cancel" "am_wasm_anim_tick"
+                              "am_wasm_ambs_admit_direct" "am_wasm_ambs_feed")) "7f")
             ((equal name "am_wasm_anim_start_spring") "7f7f7f7c7c7c7c7c")
             ((equal name "am_wasm_anim_retarget_spring") "7f7c")
             ((includes name '("am_wasm_provide_measures" "am_wasm_abort")) "7e7f")
             ((equal name "am_wasm_commit") "7e")
-            ((includes name '("am_wasm_hot_reload" "am_wasm_apply_delta" "am_wasm_tape_replay_reload")) "7f7f")
+            ((includes name '("am_wasm_hot_reload" "am_wasm_apply_delta" "am_wasm_tape_replay_reload"
+                              "am_wasm_ambs_commit_direct" "am_wasm_ambs_commit")) "7f7f")
             ((equal name "am_wasm_hot_reload_live") "7f7f7f")
             (t ""))))
     (tuple args (if (equal name "am_wasm_destroy") "" "7f"))))
@@ -319,12 +323,12 @@
   (let ((base
           (map "am_layout_run" "976157821c1900f4f9534a438ef043fbdf9d86303a8258942a34caa43c038733"
                "conf_val" "7e8b6e0196419b490e619e90d897b44cbfb780a9bcc9583f10db4448aaff0d06"
-               "lay_assign_h" "1d28a5382304d797c58b4bb1be66b43a0c6a28ad8a4943486f0f43c2ca116f5c"
-               "lay_assign_w" "1b9595715da91adc6ba8016c988150345e7e62396abf432ac8b21012bf9f29a3"
+               "lay_assign_h" "1e12c0cfd0504707896adb91ae812654bcc36489f9da6de835ca6f1319dd0b15"
+               "lay_assign_w" "969509e3d5eddcd0d9b6c0b3f616820444cd1f6ea1019de783d8db537c042fd2"
                "lay_build_roots" "bc5f83200b07eb0a93ed479435b4406ac696291ce2235aa0c52653e6fae2d99a"
                "lay_fill" "e27f15f1a39eaf0b791b17775ceb793b2334df01488b42dae295378a2fc066ec"
                "lay_fill_children" "21822f337f602985e61de3592b586914c387f8d0d2c89b252e9f13cda63ccd09"
-               "lay_intrinsic_h" "20f822ebe9f67998845940355749b18a59dde65b8072276591f5112d6a97b56f"
+               "lay_intrinsic_h" "06d6b76d709d88dfa631abc303559cb0bff2b5bea5890f3150ce008c3052241f"
                "lay_intrinsic_w" "ed40fa5f9002e2bad0cc99859a2532f901e0252441d3a869ee52851fc214cf69"
                "lay_lists" "266b5043d249de5db6306584e1fd91d7f5267520ef66c5a433eba33a0df6aa11"
                "lay_round1" "c4399b0363146cb425c397628c1c01c5cddd4baf4c3f46284652d8f3a5ff8a22"
@@ -380,9 +384,9 @@
 ;; am_reload.c carries the depth-guarded mig_val / mig_synth_default recursion
 ;; linked into the Dev engine.
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "e2019cbb3aaec39c88b71d87ea4079c773a899abc9fccae7238adba8d13fea59")
+  (list (tuple "am_layout.c" "e4603976fe1d8376d1196777ecaddb12e78e1ff4161e11522a9092854f2ac046")
         (tuple "am_reconcile.c" "b814f647b673eec6ce26bf5574c05df7d1223847853c8d1050cf1126c8c53f12")
-        (tuple "am_vm.c" "f305e20b1583b5a7d5b934ee892e7310f08fa0c1f6ea148cd780e41e2d481c13")
+        (tuple "am_vm.c" "cd78d924178e6802b4619f55bcfd5756c003f8b0876414fa5be51dcb9b286bd5")
         (tuple "am_codec.c" "f9d005c4c2dadfd45a595126a9984e61412a8ea2dcfe64e532d3a1062221fab1")
         (tuple "am_reload.c" "7f74d80a9f5780dc540a1dbe0df7cbfab105c5668c509bb3e316074d6ef5e629")))
 
@@ -522,8 +526,8 @@
 ;; Stage the build privately and publish only after all gates pass.
 (def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool)) -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
-         (engine (if dev (list "am_anim.c" "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c" "am_reload.c")
-                    (list "am_anim.c" "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c")))
+         (engine (if dev (list "am_ambp_stream.c" "am_anim.c" "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c" "am_reload.c")
+                    (list "am_ambp_stream.c" "am_anim.c" "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c")))
          (src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") engine)))
          (flags (append (list cc "--target=wasm32" "-std=c11" "-Os" "-ffreestanding" "-fno-builtin"
                               "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
@@ -543,8 +547,8 @@
            (_ (need (sh/write-atomic stripped bytes 420) "could not stage stripped Wasm"))
            (raw (len bytes))
            (gz (len (command (list gzip "-6nc" stripped)))))
-      (need (<= raw (* 1024 (if dev 135 115))) "raw size budget exceeded")
-      (need (<= gz (* 1024 (if dev 56 48))) "gzip size budget exceeded")
+      (need (<= raw (* 1024 (if dev 145 115))) "raw size budget exceeded")
+      (need (<= gz (* 1024 (if dev 60 48))) "gzip size budget exceeded")
       (need (sh/mkdir-p out-dir) "cannot create output directory")
       (need (sh/write-atomic (cat out-dir "/" file) bytes 420) "could not publish Wasm")
       (print (cat file ": raw=" (str raw) " gzip=" (str gz) " stack=" (str stack) " bytes"))
@@ -555,7 +559,7 @@
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
          (engine (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c"))
          (src (cons (cat web "/am_wasm_aot_exports.c") (prefix-names (cat core "/") engine)))
-         (flags (list cc "--target=wasm32" "-std=c11" "-Os" "-flto" "-ffreestanding" "-fno-builtin"
+         (flags (list cc "--target=wasm32" "-std=c11" "-Oz" "-flto" "-ffreestanding" "-fno-builtin"
                       "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
                       "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DALIEN_TOUCH_RELEASE"
                       "-DAM_WASM_AOT_ONLY" (cat "-I" core)))

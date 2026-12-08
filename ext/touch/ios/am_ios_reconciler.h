@@ -216,6 +216,11 @@ bool am_ios_valid_deep_link_route(const uint8_t *route, size_t len);
 int am_ios_host_step_raw(AmIosHost *host, const uint8_t *amev, size_t amev_len);
 int am_ios_host_apply_patch(AmIosHost *host, const AmPatchEnvelope *env,
                             bool *out_need_host_reset);
+/* Wave 13B: universal monotonic AMBS v2 chunk + gated direct AMBP transport. */
+int am_ios_host_apply_patch_gated(AmIosHost *host, const AmPatchEnvelope *env,
+                                  bool *out_need_host_reset);
+int am_ios_host_apply_ambs_chunk(AmIosHost *host, const uint8_t *chunk, size_t len,
+                                 bool *out_need_host_reset);
 int am_ios_host_read_effects(AmIosHost *host, const uint8_t **out_buf, uint32_t *out_len);
 int am_ios_host_ack_effects(AmIosHost *host);
 
