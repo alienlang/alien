@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 112 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -87,7 +87,7 @@ function xavFpBaseEa(base, rsp, framed, fpm) {
  */
 /** @param {XaiFpMap} fpm @returns {bigint} */
 function xavFpMask(fpm) {
-  if ((al_len(fpm) === 0n)) {
+  if (al_truthy(xavFpmBareP(fpm))) {
     return 48n;
   } else {
     return xavFpMaskLoop(fpm, 0n, 48n);
@@ -107,7 +107,7 @@ function xavFpMaskLoop(fpm, r, acc) {
 /** Delete a single register `r`'s frame (`r`) and TC (`r+16`) provenance from `fpm` in O(1) without looping. */
 /** @param {XaiFpMap} fpm @param {bigint} r @returns {XaiFpMap} */
 function xavFpmDelReg(fpm, r) {
-  if ((al_len(fpm) === 0n)) {
+  if (al_truthy(xavFpmBareP(fpm))) {
     return fpm;
   } else {
     const f1 = (fpm.has(r) ? mapDel(fpm, r) : fpm);
@@ -142,7 +142,7 @@ function xavFpmDelMaskLoop(fpm, mask, r) {
  */
 /** @param {XaiFpMap} fpm @param {bigint} mask @returns {XaiFpMap} */
 function xavFpmDelMask(fpm, mask) {
-  if (((mask === 0n) || (al_len(fpm) === 0n))) {
+  if (((mask === 0n) || al_truthy(xavFpmBareP(fpm)))) {
     return fpm;
   } else {
     const retRdiFp = al_bool((!((mask & 65536n) === 0n)));
@@ -179,7 +179,7 @@ function xavFpmTaintMask(fpm, mask, r) {
  */
 /** @param {XaiFpMap} fpm @param {bigint} r */
 function xavFpmTcProv(fpm, r) {
-  if ((al_len(fpm) === 0n)) {
+  if (al_truthy(xavFpmBareP(fpm))) {
     return null;
   } else {
     return al_map_get_or(fpm, al_wrap((r + 16n)), null);
@@ -193,7 +193,7 @@ function xavFpmTcProv(fpm, r) {
  */
 /** @param {XaiFpMap} fpm @param {bigint} r */
 function xavFpmTcKind(fpm, r) {
-  if ((al_len(fpm) === 0n)) {
+  if (al_truthy(xavFpmBareP(fpm))) {
     return null;
   } else {
     const p = al_map_get_or(fpm, al_wrap((r + 16n)), null);
@@ -293,7 +293,7 @@ function xavTcJoin(a, b) {
 /** True when some GPR of bitmask `mask`, from `r` up, carries TC provenance (keys 16..31 of `fpm`). */
 /** @param {XaiFpMap} fpm @param {bigint} mask @param {bigint} r @returns {boolean} */
 function xavTcAnyP(fpm, mask, r) {
-  if (((r >= 16n) || ((mask >> (r & 63n)) === 0n) || (al_len(fpm) === 0n))) {
+  if (((r >= 16n) || ((mask >> (r & 63n)) === 0n) || al_truthy(xavFpmBareP(fpm)))) {
     return null;
   } else if (((!((mask & xavBit(r)) === 0n)) && fpm.has(al_wrap((r + 16n))))) {
     return true;
@@ -764,7 +764,7 @@ function xavStepFpm(ins, rsp, framed, fpm, rmask, wmask) {
  */
 /** @param {XaiFpMap} fpm @returns {XaiFpMap} */
 function xavFpmCatchChanged(fpm) {
-  if ((al_len(fpm) === 0n)) {
+  if (al_truthy(xavFpmBareP(fpm))) {
     return fpm;
   } else {
     return xavFpmCatchChangedLoop(xavFpmDropCatchFacts(fpm), 0n);
@@ -786,6 +786,158 @@ function xavFpmCatchChangedLoop(fpm, r) {
   }
 }
 
+/**
+ * Allocated but unwritten stack bytes of a function (fpm key 40, xav-amir-us-step): an ascending list of disjoint,
+ * non-adjacent entry_rsp-relative byte ranges `(lo . hi)`, nil when empty, so equal sets are `equal` lists.
+ */
+/** @param {XaiFpMap} fpm */
+function xavFpmUs(fpm) {
+  if ((al_len(fpm) === 0n)) {
+    return null;
+  } else {
+    return al_map_get_or(fpm, 40n, null);
+  }
+}
+
+/** `fpm` with its uninitialized stack byte set (key 40) replaced by `u`; the key is absent when `u` is empty. */
+/** @param {XaiFpMap} fpm @returns {XaiFpMap} */
+function xavFpmUsPut(fpm, u) {
+  if ((!(u === null))) {
+    return mapPut(fpm, 40n, u);
+  } else if (fpm.has(40n)) {
+    return mapDel(fpm, 40n);
+  } else {
+    return fpm;
+  }
+}
+
+/**
+ * True when `fpm` holds at most the unwritten stack byte set (key 40), which no provenance, label, catch or
+ * no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact for it.
+ */
+/** @param {XaiFpMap} fpm @returns {boolean} */
+function xavFpmBareP(fpm) {
+  const n = al_len(fpm);
+  return (al_bool((n === 0n)) || (al_bool((n === 1n)) && al_bool(fpm.has(40n))));
+}
+
+/** The reversed range list `acc` prepended onto `tail`. */
+// local
+function xavUsRevapp(acc, tail_2) {
+  if ((acc === null)) {
+    return tail_2;
+  } else {
+    return xavUsRevapp(tail(acc), cons(head(acc), tail_2));
+  }
+}
+
+/**
+ * Byte range set `u` with `[a, b)` added, overlapping and adjacent ranges coalesced; `acc` holds the kept ranges
+ * below `a`, reversed.
+ */
+/** @param {bigint} a @param {bigint} b */
+function xavUsAdd(u, a, b, acc) {
+  if ((a >= b)) {
+    return xavUsRevapp(acc, u);
+  } else if ((u === null)) {
+    return xavUsRevapp(acc, [cons(a, b)]);
+  } else if ((tail(head(u)) < a)) {
+    return xavUsAdd(tail(u), a, b, cons(head(u), acc));
+  } else if ((b < head(head(u)))) {
+    return xavUsRevapp(acc, cons(cons(a, b), u));
+  } else {
+    return xavUsAdd(tail(u), ((head(head(u)) < a) ? head(head(u)) : a), ((tail(head(u)) > b) ? tail(head(u)) : b), acc);
+  }
+}
+
+/** Byte range set `u` with `[a, b)` removed; `acc` holds the kept ranges below `a`, reversed. */
+/** @param {bigint} a @param {bigint} b */
+function xavUsSub(u, a, b, acc) {
+  if (((u === null) || (a >= b))) {
+    return xavUsRevapp(acc, u);
+  } else if ((tail(head(u)) <= a)) {
+    return xavUsSub(tail(u), a, b, cons(head(u), acc));
+  } else if ((b <= head(head(u)))) {
+    return xavUsRevapp(acc, u);
+  } else {
+    const lo = head(head(u));
+    const hi = tail(head(u));
+    const acc1 = ((lo < a) ? cons(cons(lo, a), acc) : acc);
+    if ((b < hi)) {
+      return xavUsRevapp(acc1, cons(cons(b, hi), tail(u)));
+    } else {
+      return xavUsSub(tail(u), a, b, acc1);
+    }
+  }
+}
+
+/** Byte range set `u` without `[a, b)`, `u` itself (no allocation) when the two do not meet. */
+/** @param {bigint} a @param {bigint} b */
+function xavUsCut(u, a, b) {
+  if (al_truthy(xavUsHitP(u, a, b))) {
+    return xavUsSub(u, a, b, null);
+  } else {
+    return u;
+  }
+}
+
+/** True when byte range set `u` meets the non-empty byte range `[a, b)`. */
+/** @param {bigint} a @param {bigint} b @returns {boolean} */
+function xavUsHitP(u, a, b) {
+  return al_bool((xavUsFirstHit(u, a, b) >= 0n));
+}
+
+/** Offset from `a` of the first byte of `[a, b)` in byte range set `u`, or -1 when none is. */
+/** @param {bigint} a @param {bigint} b @returns {bigint} */
+function xavUsFirstHit(u, a, b) {
+  if (((u === null) || (a >= b) || (b <= head(head(u))))) {
+    return -1n;
+  } else if ((a < tail(head(u)))) {
+    if ((head(head(u)) > a)) {
+      return al_wrap((head(head(u)) - a));
+    } else {
+      return 0n;
+    }
+  } else {
+    return xavUsFirstHit(tail(u), a, b);
+  }
+}
+
+/** Byte range set `u` without its bytes below `r`: the bytes an rsp increase to `r` frees. */
+/** @param {bigint} r */
+function xavUsDropBelow(u, r) {
+  if ((u === null)) {
+    return null;
+  } else if ((tail(head(u)) <= r)) {
+    return xavUsDropBelow(tail(u), r);
+  } else if ((head(head(u)) < r)) {
+    return cons(cons(r, tail(head(u))), tail(u));
+  } else {
+    return u;
+  }
+}
+
+/** Union of byte range sets `u` and `v`, the CFG join of fpm key 40: a byte left unwritten on some path stays so. */
+function xavUsUnion(u, v) {
+  if ((v === null)) {
+    return u;
+  } else if (((u === null) || al_equal(u, v))) {
+    return v;
+  } else {
+    return xavUsUnionLoop(u, v);
+  }
+}
+
+/** Loop of xav-us-union adding the ranges of `v` one by one. */
+// local
+function xavUsUnionLoop(u, v) {
+  if ((v === null)) {
+    return u;
+  } else {
+    return xavUsUnionLoop(xavUsAdd(u, head(head(v)), tail(head(v)), null), tail(v));
+  }
+}
+
 /** Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged. */
 // local
 /** @param {XaiIntList} ks @param {XaiFpMap} a @param {XaiFpMap} b @returns {XaiFpMap} */
@@ -804,7 +956,14 @@ function xavFpmMergeLeft(ks, a, b) {
       } else {
         return mapPut(a, k, m);
       }
-    })() : ((b.has(k) && al_equal(va, (b.get(k) ?? null))) ? a : ((k >= 32n) ? mapDel(a, k) : (al_eq(va, sym("raw")) ? a : mapPut(a, k, sym("raw"))))));
+    })() : ((k === 40n) ? (() => {
+      const m = xavUsUnion(va, al_map_get_or(b, k, null));
+      if (al_equal(m, va)) {
+        return a;
+      } else {
+        return mapPut(a, k, m);
+      }
+    })() : ((b.has(k) && al_equal(va, (b.get(k) ?? null))) ? a : ((k >= 32n) ? mapDel(a, k) : (al_eq(va, sym("raw")) ? a : mapPut(a, k, sym("raw")))))));
     return xavFpmMergeLeft(tail(ks), a1, b);
   }
 }
@@ -827,7 +986,7 @@ function xavFpmMergeRight(ks, origA, b, acc) {
         } else {
           return mapPut(acc, k, vb);
         }
-      })() : ((k >= 32n) ? acc : mapPut(acc, k, sym("raw"))));
+      })() : ((k === 40n) ? mapPut(acc, k, (b.get(k) ?? null)) : ((k >= 32n) ? acc : mapPut(acc, k, sym("raw")))));
       return xavFpmMergeRight(tail(ks), origA, b, acc1);
     }
   }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 153 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1348,7 +1348,8 @@ func xavAmirMemInfo(ins any) any {
 //                     keys 16..31 hold the catch-record provenance of GPR key-16, see xav-fpm-tc-kind; keys 32..34
 //                     the catch-chain facts, xav-fpm-drop-catch-facts; key 35 the catch stack, xav-amir-cstack-step;
 //                     keys 36 and 37 the local-code-label and exact-label-address GPR masks, xav-amir-llbl-step;
-//                     keys 38 and 39 no-heap-regs metadata/state; never holds ubnds or slot-13 `cd`/R2-03 fields)
+//                     keys 38 and 39 no-heap-regs metadata/state, key 40 the function's allocated but unwritten stack
+//                     bytes, xav-fpm-us; never holds ubnds or slot-13 `cd`/R2-03 fields)
 //  11: ubnds         (HAMT map of GPR 0..15 -> exclusive unsigned upper bound u > 0)
 //  12: um            (16-bit bitmask of GPRs present in ubnds)
 //  13: cd            (57-bit packed call-clobber & R2-03 word, kept out of fp-map so P3's empty-fpm fast paths survive:
@@ -1713,8 +1714,10 @@ func xavAmirNhrRegDirtyP(fpm XaiFpMap, r int64) bool {
 		(!((alMapGetOr(fpm, 39, 0) & func() any { if (r == 12) { return 4 }; return 8 }()) == 0)))
 }
 
-// True when `r` (`12` or `13`) only received a partial 8-bit `setcc` write before full initialization (bits 8..63
-// may still hold the caller's raw nursery heap pointer; cleared by full 64-bit write, `(141 r)` zext, or restore).
+// True when `r` (`12` or `13`) may still hold bits of the caller's heap register on some path: set by its save and by
+// a reload from its save slot, kept by a partial 8-bit `setcc` write (bits 8..63 stay the caller's), cleared by a full
+// 64-bit write (`(141 r)` zext included) and unioned at joins (xav-fpm-merge ORs key 39), so a branch that skips the
+// write still blocks the read after the join.
 func xavAmirNhrRegPartialP(fpm XaiFpMap, r int64) bool {
 	return ((alLen(fpm) > 0) &&
 		(!((alMapGetOr(fpm, 39, 0) & func() any { if (r == 12) { return 16 }; return 32 }()) == 0)))
@@ -1849,9 +1852,7 @@ func xavAmirJtblMetaLocalP(jtbls any, tlbl any, l2b any) bool {
 	}
 }
 
-// Skip leading `(0 lbl)` label directives and decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue
-// position `push rbp; mov rbp, rsp; push-i imm` (never mid-stream). Back-edges to leading entry labels with a live
-// frame are rejected by `xav-amir-st-merge` and `xav-amir-step-push-pop`. Returns `0` when absent or non-canonical.
+// Exact 2-element instruction predicate `(op a1)` for frame prologue matching.
 // local
 func xavAmirIns2P(ins any, op int64, a1 any) bool {
 	return (pairp(ins) &&
@@ -1861,7 +1862,7 @@ func xavAmirIns2P(ins any, op int64, a1 any) bool {
 		(alTail(alTail(ins)) == nil))
 }
 
-// Exact 3-element instruction predicate `(op a1 a2)` for canonical prologue guard matching.
+// Exact 3-element instruction predicate `(op a1 a2)` for frame prologue matching.
 // local
 func xavAmirIns3P(ins any, op int64, a1 any, a2 any) bool {
 	return (pairp(ins) &&
@@ -1873,162 +1874,40 @@ func xavAmirIns3P(ins any, op int64, a1 any, a2 any) bool {
 		(alTail(alTail(alTail(ins))) == nil))
 }
 
-// Drop leading `(0 lbl)` entry labels before inspecting the canonical entry guard and frame header.
-// local
-func xavAmirNhrSkipLbls(insts []any) []any {
-	if (pairp(insts) && pairp(alHead(insts)) && (alHead(alHead(insts)) == 0)) {
-		return xavAmirNhrSkipLbls(alTail(insts))
-	} else {
-		return insts
-	}
-}
-
-// Skip at most one canonical `xa-be-x64-emit-stack-guard` sequence (fast <=4 KiB, large i32, or huge) at entry.
-// local
-func xavAmirNhrSkipStackGuard(insts []any) []any {
-	n := xavListLen(insts)
-	if ((n >= 3) &&
-		alTruthy(xavAmirIns3P(nth(0, insts), 70, 11, 504)) &&
-		alTruthy(xavAmirIns3P(nth(1, insts), 22, 4, 11)) &&
-		alTruthy(xavAmirIns3P(nth(2, insts), 5, "be", "rt_sb_stack_err"))) {
-		return alTail(alTail(alTail(insts)))
-	} else if ((n >= 8) &&
-		alTruthy(xavAmirIns3P(nth(0, insts), 70, 11, 504)) &&
-		alTruthy(xavAmirIns3P(nth(1, insts), 28, 11, 11)) &&
-		pairp(nth(2, insts)) &&
-		(alHead(nth(2, insts)) == 5) &&
-		pairp(alTail(nth(2, insts))) &&
-		pairp(alTail(alTail(nth(2, insts)))) &&
-		alEqual(nth(1, nth(2, insts)), "e") &&
-		stringp(nth(2, nth(2, insts))) &&
-		(alTail(alTail(alTail(nth(2, insts)))) == nil) &&
-		pairp(nth(3, insts)) &&
-		(alHead(nth(3, insts)) == 11) &&
-		pairp(alTail(nth(3, insts))) &&
-		pairp(alTail(alTail(nth(3, insts)))) &&
-		alEqual(nth(1, nth(3, insts)), 11) &&
-		alTruthy(fixnump(nth(2, nth(3, insts)))) &&
-		(nth(2, nth(3, insts)) > 4096) &&
-		(alTail(alTail(alTail(nth(3, insts)))) == nil) &&
-		alTruthy(xavAmirIns3P(nth(4, insts), 5, "b", "rt_sb_stack_err")) &&
-		alTruthy(xavAmirIns3P(nth(5, insts), 22, 4, 11)) &&
-		alTruthy(xavAmirIns3P(nth(6, insts), 5, "be", "rt_sb_stack_err")) &&
-		alTruthy(xavAmirIns2P(nth(7, insts), 0, nth(2, nth(2, insts))))) {
-		return alTail(alTail(alTail(alTail(alTail(alTail(alTail(alTail(insts))))))))
-	} else if ((n >= 5) &&
-		alTruthy(xavAmirIns3P(nth(0, insts), 70, 11, 504)) &&
-		alTruthy(xavAmirIns3P(nth(1, insts), 28, 11, 11)) &&
-		pairp(nth(2, insts)) &&
-		(alHead(nth(2, insts)) == 5) &&
-		pairp(alTail(nth(2, insts))) &&
-		pairp(alTail(alTail(nth(2, insts)))) &&
-		alEqual(nth(1, nth(2, insts)), "e") &&
-		stringp(nth(2, nth(2, insts))) &&
-		(alTail(alTail(alTail(nth(2, insts)))) == nil) &&
-		alTruthy(xavAmirIns2P(nth(3, insts), 7, "rt_sb_stack_err")) &&
-		alTruthy(xavAmirIns2P(nth(4, insts), 0, nth(2, nth(2, insts))))) {
-		return alTail(alTail(alTail(alTail(alTail(insts)))))
-	} else {
-		return insts
-	}
-}
-
-// Skip at most one canonical `xa-be-x64-emit-sb-fuel` entry fuel tick sequence before `push rbp`.
-// local
-func xavAmirNhrSkipSbFuel(insts []any) []any {
-	if ((xavListLen(insts) >= 4) &&
-		alTruthy(xavAmirIns3P(nth(0, insts), 70, 11, 328)) &&
-		alTruthy(xavAmirIns3P(nth(1, insts), 12, 11, 1)) &&
-		alTruthy(xavAmirIns3P(nth(2, insts), 71, 328, 11)) &&
-		alTruthy(xavAmirIns3P(nth(3, insts), 5, "l", "rt_sandbox_fuel_err"))) {
-		return alTail(alTail(alTail(alTail(insts))))
-	} else {
-		return insts
-	}
-}
-
-// Skip at most `fuel` frameless prefix instructions (xav-amir-nhr-pre-ok-p) and labels before the entry guard or
-// frame push: the argument checks and early-exit branches that -O2 shrink-wrapping places before the frame.
-// local
-func xavAmirNhrSkipPrefix(insts []any, fuel int64) []any {
-	if (!pairp(insts)) {
-		return insts
-	} else if (pairp(alHead(insts)) && (alHead(alHead(insts)) == 0)) {
-		return xavAmirNhrSkipPrefix(alTail(insts), fuel)
-	} else if ((fuel > 0) && alTruthy(xavAmirNhrPreOkP(alHead(insts)))) {
-		return xavAmirNhrSkipPrefix(alTail(insts), alWrap((fuel - 1)))
-	} else {
-		return insts
-	}
-}
-
-// True when `ins` may precede a no-heap-regs frame setup: a conditional jump, or a non-stack instruction (no call,
-// jump, return, push, pop, jump table, string, system or `gs:` op) that touches none of rsp, rbp, r12 and r13. It
-// runs before the header and the borrow, so a trap there unwinds with the caller's heap registers, and the
-// path-sensitive step checks still reject any heap-register use outside the frame.
-// local
-func xavAmirNhrPreOkP(ins any) bool {
-	return (pairp(ins) &&
-		alTruthy(fixnump(alHead(ins))) &&
-		alTruthy(func() any {
-			op := alHead(ins)
-			if (op == 5) {
-				return true
-			} else if ((op == 6) ||
-				(op == 7) ||
-				(op == 8) ||
-				(op == 9) ||
-				(op == 18) ||
-				(op == 19) ||
-				(op == 20) ||
-				(op == 21) ||
-				(op == 53) ||
-				(op == 54) ||
-				(op == 55) ||
-				(op == 59) ||
-				(op == 60) ||
-				(op == 70) ||
-				(op == 71) ||
-				(op == 75) ||
-				(op == 150)) {
-				return nil
-			} else {
-				rm, wm, _, _ := xavAmirRwMasks(ins)
-				return ((((rm | wm) & 12336) == 0) && (!((rm | wm) == 0)))
-			}
-		}()))
-}
-
-// Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, an optional
-// shrink-wrapped frameless prefix (xav-amir-nhr-skip-prefix), optional canonical entry stack/fuel guard, then
-// `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
+// Payload bits (OR of every `(q12<<4)|q13`) of the valid framed `0x5A5A5A__` NHR headers that the frame prologues
+// `push rbp; mov rbp, rsp; push-i imm` of `insts` push, wherever they sit: at entry, behind the entry stack and fuel
+// guards, after a shrink-wrapped prefix of argument checks and early exits (xa-be-x64-shrink-wrap-ex) or on a cold-call
+// bridge (xa-be-x64-cold-call-wrap); 0 when there is none. Each header still binds only its own frame on its own paths:
+// fpm key 38 is set only by a header pushed in prologue position (xav-amir-step-pushi-pro), and the path-sensitive
+// step checks refuse every heap-register use outside such a frame.
 // local
 func xavAmirNhrProHdr(insts []any) int64 {
-	body := xavAmirNhrSkipSbFuel(xavAmirNhrSkipStackGuard(xavAmirNhrSkipPrefix(xavAmirNhrSkipLbls(insts), 24)))
-	if (pairp(body) && pairp(alTail(body)) && pairp(alTail(alTail(body)))) {
-		i0 := alHead(body)
-		i1 := alHead(alTail(body))
-		i2 := alHead(alTail(alTail(body)))
-		if (pairp(i0) &&
-			(alHead(i0) == 18) &&
-			pairp(alTail(i0)) &&
-			alEqual(nth(1, i0), 5) &&
-			pairp(i1) &&
-			(alHead(i1) == 1) &&
-			pairp(alTail(i1)) &&
-			pairp(alTail(alTail(i1))) &&
-			alEqual(nth(1, i1), 5) &&
-			alEqual(nth(2, i1), 4) &&
-			pairp(i2) &&
-			(alHead(i2) == 20) &&
-			pairp(alTail(i2)) &&
-			numberp(nth(1, i2))) {
-			return xavAmirNhrHdrMeta(nth(1, i2))
-		} else {
-			return 0
-		}
+	return xavAmirNhrProHdrLoop(insts, 0)
+}
+
+// Loop of xav-amir-nhr-pro-hdr over every 3-instruction window of `insts`, OR-ing header payloads into `acc`.
+// local
+func xavAmirNhrProHdrLoop(insts []any, acc int64) int64 {
+	if (!(pairp(insts) && pairp(alTail(insts)) && pairp(alTail(alTail(insts))))) {
+		return acc
 	} else {
-		return 0
+		i2 := alHead(alTail(alTail(insts)))
+		return xavAmirNhrProHdrLoop(
+			alTail(insts),
+			func() any {
+				if (alTruthy(xavAmirIns2P(alHead(insts), 18, 5)) &&
+					alTruthy(xavAmirIns3P(alHead(alTail(insts)), 1, 5, 4)) &&
+					pairp(i2) &&
+					(alHead(i2) == 20) &&
+					pairp(alTail(i2)) &&
+					alTruthy(fixnump(nth(1, i2))) &&
+					(alTail(alTail(i2)) == nil)) {
+					return (acc | xavAmirNhrHdrMeta(nth(1, i2)))
+				} else {
+					return acc
+				}
+			}(),
+		)
 	}
 }
 
@@ -2071,8 +1950,8 @@ func xavAmirNhrCompactMask(insts []any, p12 int64, p13 int64) int64 {
 	}
 }
 
-// Determine which heap registers (`r12`=4096, `r13`=8192) a function is eligible to borrow for `mir-nhr`:
-// canonical prologue `0x5A5A5A__` header bits `q12`/`q13`, or ordered unframed compact `push`/`pop` pairs.
+// Determine which heap registers (`r12`=4096, `r13`=8192) a function is eligible to borrow for `mir-nhr`: the
+// framed `0x5A5A5A__` header bits `q12`/`q13` (xav-amir-nhr-pro-hdr), or ordered unframed compact `push`/`pop` pairs.
 // local
 func xavAmirNhrAllowedMask(insts []any) int64 {
 	hm := xavAmirNhrProHdr(insts)
@@ -2088,7 +1967,7 @@ func xavAmirNhrAllowedMask(insts []any) int64 {
 // and `trap-kind` is `0` (trap-free), `1` (pure IPRA-noreturn fatal traps only), or `2` (framed-NHR fatal traps).
 // Rejects out-of-range/reserved opcodes, syscall/`rep`/indirect-call/FSGSBASE ops, cross-block `op 60` jump tables
 // (`icache` `imap` uses 0-based `insts` indexing and `xav-amir-jtbl-find-mov` aborts on `op 9` or any dst write),
-// and `tk=2` header-dependent traps in functions lacking a canonical framed `0x5A5A5A__` header (`has-framed-hdr`).
+// and `tk=2` header-dependent traps in functions lacking a framed `0x5A5A5A__` header (`has-framed-hdr`).
 // local
 func xavAmirNhrScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b XaiStrSet, strictNoalloc XaiStrSet, allowR1213 int64, hasFramedHdr bool, jtbls any, deps any, tk int64) any {
 	if ((deps == nil) || (insts == nil)) {
@@ -2676,7 +2555,8 @@ func xavAmirStEqP(s1 XaiAmirSt, s2 XaiAmirSt) bool {
 }
 
 // Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots and the catch
-// records this function installed (fpm key 35) MUST match!
+// records this function installed (fpm key 35) MUST match! The dirty bits (448) and the freed-header flag (32768, set
+// by `mov rsp, rbp`) join by union.
 func xavAmirStMerge(old XaiAmirSt, new_2 XaiAmirSt, fnName string, blk int64) (bool, any) {
 	rsp1 := alAt(old, 0)
 	rsp2 := alAt(new_2, 0)
@@ -2708,7 +2588,7 @@ func xavAmirStMerge(old XaiAmirSt, new_2 XaiAmirSt, fnName string, blk int64) (b
 		return nil, alCat(fnName, " blk#", alStr(blk), ": MIR no-heap-regs saved-reg state mismatch at merge")
 	} else {
 		structFl := (fl1 & 1087)
-		dirtyFl := ((fl1 | fl2) & 448)
+		dirtyFl := ((fl1 | fl2) & 33216)
 		proFl := ((fl1 & fl2) & 31232)
 		mfl := ((structFl | (dirtyFl | proFl)) | alWrap(alShl(func() any { if (xavHi(fl1) > xavHi(fl2)) { return xavHi(fl1) }; return xavHi(fl2) }(), 16)))
 		mns := func() any { if (ns2 < ns1) { return ns2 }; return ns1 }()
@@ -3406,7 +3286,7 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 		}
 	case 3:
 		b := xavI1(ins)
-		if ((alLen(fpm) == 0) && (!(b == 4)) && (!(b == 5))) {
+		if (alTruthy(xavFpmBareP(fpm)) && (!(b == 4)) && (!(b == 5))) {
 			return alValues(vk, rslots, nfx)
 		} else {
 			return xavAmirVkMovMr(ins, rsp, framed, amask, aux, vk, rslots, nfx, fpm, cd)
@@ -3612,7 +3492,7 @@ func xavAmirEscapeErr(ins []any, rsp int64, framed bool, fpm XaiFpMap) string {
 // (an exact 'ctop stored at `[cslot+0]`) and gs:[208] (xav-amir-implicit-mem-err admits only an exact 'cslot or
 // 'cprev there).
 func xavAmirTcEscapeErr(ins []any, fpm XaiFpMap) string {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return ""
 	} else {
 		src := xavAmirEscapeSrc(ins)
@@ -4015,7 +3895,7 @@ func xavAmirUncountedGcAddrOff(ins []any, rsp int64, framed bool, fpm XaiFpMap, 
 // uncounted GC slots exist (`nslots < meta-ngc`), blocking ALU/`lea-sib` bypasses of the uncounted GC-slot check.
 // local
 func xavAmirFpmUncountedGcErr(fpm XaiFpMap, r int64, nslots int64, metaNgc int64, gcLo int64) string {
-	if ((r >= 16) || (alLen(fpm) == 0)) {
+	if ((r >= 16) || alTruthy(xavFpmBareP(fpm))) {
 		return ""
 	} else if alHas(fpm, r) {
 		v := alGet(fpm, r)
@@ -4084,7 +3964,7 @@ func xavAmirPairFpm(ins []any, prevIns any, fpm XaiFpMap) XaiFpMap {
 // a pointer of that kind and unknown offset ('raw) rather than untracked (a handler must not receive an rbp copy or the
 // TC base laundered), and an untracked one stays untracked.
 func xavFpmCallClobber(fpm XaiFpMap, mask int64, r int64) XaiFpMap {
-	if ((r >= 16) || (alLen(fpm) == 0)) {
+	if ((r >= 16) || alTruthy(xavFpmBareP(fpm))) {
 		return fpm
 	} else if ((mask & xavBit(r)) == 0) {
 		return xavFpmCallClobber(fpm, mask, alWrap((r + 1)))
@@ -4105,7 +3985,7 @@ func xavAmirDeliverOkP(st XaiAmirSt, r int64) bool {
 	cd := alAt(st, 13)
 	b := xavBitm(r)
 	k := xavVkGet(alAt(st, 5), r)
-	return (((alLen(fpm) == 0) ||
+	return ((alTruthy(xavFpmBareP(fpm)) ||
 			((!(alHas(fpm, r))) &&
 				(!(alHas(fpm, alWrap((r + 16))))) &&
 				(((alMapGetOr(fpm, 36, 0) | alMapGetOr(fpm, 37, 0)) & b) == 0))) &&
@@ -4146,7 +4026,7 @@ func xavAmirDeliverErr(st XaiAmirSt, k int64) string {
 // removing a key when it becomes zero.
 // local
 func xavAmirLlblClr(fpm XaiFpMap, mask int64) XaiFpMap {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return fpm
 	} else {
 		keep := ((mask ^ 65535) & 65535)
@@ -4522,7 +4402,7 @@ func xavAmirElblStep(ins []any, prevIns any, e0 int64, rmask int64, wmask int64,
 // outside the h.catch.enter handler slot `[cslot+24]`, preventing spill-and-reload indirect jumps to local labels.
 // local
 func xavAmirLlblEscapeErr(ins []any, prevIns any, fpm XaiFpMap, l2b XaiStrIntMap) string {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return ""
 	} else {
 		src := xavAmirEscapeSrc(ins)
@@ -4550,7 +4430,7 @@ func xavAmirLlblEscapeErr(ins []any, prevIns any, fpm XaiFpMap, l2b XaiStrIntMap
 // (docs/internals.md).
 // local
 func xavAmirElblEscapeErr(ins []any, be any, tcbp any, fpm XaiFpMap) string {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return ""
 	} else {
 		src := xavAmirEscapeSrc(ins)

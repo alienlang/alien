@@ -2203,7 +2203,7 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
 /// (local code labels in `treg` are already rejected by xav-amir-step-call / xav-amir-step-ctl).
 // local
 fn xav_amir_check_ind_tgt(treg: i64, fpm: XaiFpMap, dm: i64, fn_name: String, idx: i64) -> String {
-    if ((fpm.len() == 0) && (dm == 0)) {
+    if (al_truthy(&(xav_fpm_bare_p(fpm))) && (dm == 0)) {
         ""
     } else if fpm.contains_key(al_wrap((treg + 16))) {
         concat(fn_name, "@", idx.to_string(), ": forbidden indirect transfer to thread-context pointer in ", xav_reg_name(treg))
@@ -2354,7 +2354,7 @@ pub fn xav_amir_vec_scratch_err(st: XaiAmirSt, sz: i64, tgt: String, fn_name: St
 pub fn xav_amir_call_prov_err(op: i64, tgt: Val, st: XaiAmirSt, rt_tbls: Vec<Val>, fn_name: String, idx: i64) -> String {
     let fpm = al_at(st, 10);
     let dm = xav_cd_dead(al_at(st, 13));
-    let clean = ((fpm.len() == 0) && (dm == 0));
+    let clean = (if al_truthy(&(xav_fpm_bare_p(fpm))) { (dm == 0) } else { None });
     if ((op == 59) || (op == 60)) {
         if al_truthy(&(clean)) {
             ""
@@ -2426,7 +2426,7 @@ pub fn xav_amir_ret_prov_err(st: XaiAmirSt, fn_name: String, idx: i64) -> String
     let fpm = al_at(st, 10);
     let cd = al_at(st, 13);
     let dm = xav_cd_dead(cd);
-    if ((fpm.len() == 0) && (cd == 0)) {
+    if (al_truthy(&(xav_fpm_bare_p(fpm))) && (cd == 0)) {
         ""
     } else {
         let mvraw = xav_cd_mv(cd);

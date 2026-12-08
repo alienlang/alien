@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 112 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -190,7 +190,7 @@ func xavFpBaseEa(base int64, rsp int64, framed bool, fpm XaiFpMap) any {
 // 16-bit mask of the GPRs holding a frame address: rsp and rbp (this frame's or, unframed, the caller's) always, plus
 // every register `fpm` tracks as rbp/rsp-derived (keys 0..15; keys 16..31 carry catch-record provenance instead).
 func xavFpMask(fpm XaiFpMap) int64 {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return 48
 	} else {
 		return xavFpMaskLoop(fpm, 0, 48)
@@ -212,7 +212,7 @@ func xavFpMaskLoop(fpm XaiFpMap, r int64, acc int64) int64 {
 
 // Delete a single register `r`'s frame (`r`) and TC (`r+16`) provenance from `fpm` in O(1) without looping.
 func xavFpmDelReg(fpm XaiFpMap, r int64) XaiFpMap {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return fpm
 	} else {
 		f1 := func() any { if alHas(fpm, r) { return alDel(fpm, r) }; return fpm }()
@@ -241,7 +241,7 @@ func xavFpmDelMaskLoop(fpm XaiFpMap, mask int64, r int64) XaiFpMap {
 // Clear every GPR in bitmask `mask` (bits 0..15) from the rbp/rsp-derived pointer map `fpm`. When bit 16 (`65536`) is
 // set (vector scratch helpers that return their `rdi` buffer pointer in `rax`), copy `fpm[7]` onto `fpm[0]`.
 func xavFpmDelMask(fpm XaiFpMap, mask int64) XaiFpMap {
-	if ((mask == 0) || (alLen(fpm) == 0)) {
+	if ((mask == 0) || alTruthy(xavFpmBareP(fpm))) {
 		return fpm
 	} else {
 		retRdiFp := (!((mask & 65536) == 0))
@@ -276,7 +276,7 @@ func xavFpmTaintMask(fpm XaiFpMap, mask int64, r int64) XaiFpMap {
 // offset, or nil. Kinds: 'tcb (the TC base, gs:[0]), 'ctop (the innermost catch record, gs:[208]), 'cslot (the free
 // record slot h.catch.enter fills: gs:[208] + 32 or gs:[0] + 8704) and 'cprev (the previous record, `[ctop+0]`).
 func xavFpmTcProv(fpm XaiFpMap, r int64) any {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return nil
 	} else {
 		return alMapGetOr(fpm, alWrap((r + 16)), nil)
@@ -287,7 +287,7 @@ func xavFpmTcProv(fpm XaiFpMap, r int64) any {
 // offset pointers included). Only an exact 'cslot base may receive rbp and rsp (xav-amir-escape-allowed-p), and only an
 // exact 'cslot or 'cprev value may become gs:[208] (xav-amir-implicit-mem-err).
 func xavFpmTcKind(fpm XaiFpMap, r int64) any {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return nil
 	} else {
 		p := alMapGetOr(fpm, alWrap((r + 16)), nil)
@@ -374,7 +374,7 @@ func xavTcJoin(a any, b any) any {
 
 // True when some GPR of bitmask `mask`, from `r` up, carries TC provenance (keys 16..31 of `fpm`).
 func xavTcAnyP(fpm XaiFpMap, mask int64, r int64) bool {
-	if ((r >= 16) || (alShr(mask, r) == 0) || (alLen(fpm) == 0)) {
+	if ((r >= 16) || (alShr(mask, r) == 0) || alTruthy(xavFpmBareP(fpm))) {
 		return nil
 	} else if ((!((mask & xavBit(r)) == 0)) && alHas(fpm, alWrap((r + 16)))) {
 		return true
@@ -763,7 +763,7 @@ func xavStepFpm(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64, wm
 // still holding a pointer relative to the old chain top ('ctop, 'cslot or 'cprev, any offset) becomes a TC pointer of
 // unknown offset, so no stale record pointer proves the chain empty, fills a record or becomes gs:[208] again.
 func xavFpmCatchChanged(fpm XaiFpMap) XaiFpMap {
-	if (alLen(fpm) == 0) {
+	if alTruthy(xavFpmBareP(fpm)) {
 		return fpm
 	} else {
 		return xavFpmCatchChangedLoop(xavFpmDropCatchFacts(fpm), 0)
@@ -783,6 +783,148 @@ func xavFpmCatchChangedLoop(fpm XaiFpMap, r int64) XaiFpMap {
 	}
 }
 
+// Allocated but unwritten stack bytes of a function (fpm key 40, xav-amir-us-step): an ascending list of disjoint,
+// non-adjacent entry_rsp-relative byte ranges `(lo . hi)`, nil when empty, so equal sets are `equal` lists.
+func xavFpmUs(fpm XaiFpMap) any {
+	if (alLen(fpm) == 0) {
+		return nil
+	} else {
+		return alMapGetOr(fpm, 40, nil)
+	}
+}
+
+// `fpm` with its uninitialized stack byte set (key 40) replaced by `u`; the key is absent when `u` is empty.
+func xavFpmUsPut(fpm XaiFpMap, u any) XaiFpMap {
+	if (!(u == nil)) {
+		return alNarrow[XaiFpMap](alPut(fpm, 40, u))
+	} else if alHas(fpm, 40) {
+		return alNarrow[XaiFpMap](alDel(fpm, 40))
+	} else {
+		return fpm
+	}
+}
+
+// True when `fpm` holds at most the unwritten stack byte set (key 40), which no provenance, label, catch or
+// no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact for it.
+func xavFpmBareP(fpm XaiFpMap) bool {
+	n := alLen(fpm)
+	return ((n == 0) || ((n == 1) && alHas(fpm, 40)))
+}
+
+// The reversed range list `acc` prepended onto `tail`.
+// local
+func xavUsRevapp(acc any, tail any) any {
+	if (acc == nil) {
+		return tail
+	} else {
+		return xavUsRevapp(alTail(acc), alCons(alHead(acc), tail))
+	}
+}
+
+// Byte range set `u` with `[a, b)` added, overlapping and adjacent ranges coalesced; `acc` holds the kept ranges
+// below `a`, reversed.
+func xavUsAdd(u any, a int64, b int64, acc any) any {
+	if (a >= b) {
+		return xavUsRevapp(acc, u)
+	} else if (u == nil) {
+		return xavUsRevapp(acc, []any{alCons(a, b)})
+	} else if (alTail(alHead(u)) < a) {
+		return xavUsAdd(alTail(u), a, b, alCons(alHead(u), acc))
+	} else if (b < alHead(alHead(u))) {
+		return xavUsRevapp(acc, alCons(alCons(a, b), u))
+	} else {
+		return xavUsAdd(
+			alTail(u),
+			func() any { if (alHead(alHead(u)) < a) { return alHead(alHead(u)) }; return a }(),
+			func() any { if (alTail(alHead(u)) > b) { return alTail(alHead(u)) }; return b }(),
+			acc,
+		)
+	}
+}
+
+// Byte range set `u` with `[a, b)` removed; `acc` holds the kept ranges below `a`, reversed.
+func xavUsSub(u any, a int64, b int64, acc any) any {
+	if ((u == nil) || (a >= b)) {
+		return xavUsRevapp(acc, u)
+	} else if (alTail(alHead(u)) <= a) {
+		return xavUsSub(alTail(u), a, b, alCons(alHead(u), acc))
+	} else if (b <= alHead(alHead(u))) {
+		return xavUsRevapp(acc, u)
+	} else {
+		lo := alHead(alHead(u))
+		hi := alTail(alHead(u))
+		acc1 := func() any { if (lo < a) { return alCons(alCons(lo, a), acc) }; return acc }()
+		if (b < hi) {
+			return xavUsRevapp(acc1, alCons(alCons(b, hi), alTail(u)))
+		} else {
+			return xavUsSub(alTail(u), a, b, acc1)
+		}
+	}
+}
+
+// Byte range set `u` without `[a, b)`, `u` itself (no allocation) when the two do not meet.
+func xavUsCut(u any, a int64, b int64) any {
+	if alTruthy(xavUsHitP(u, a, b)) {
+		return xavUsSub(u, a, b, nil)
+	} else {
+		return u
+	}
+}
+
+// True when byte range set `u` meets the non-empty byte range `[a, b)`.
+func xavUsHitP(u any, a int64, b int64) bool {
+	return (xavUsFirstHit(u, a, b) >= 0)
+}
+
+// Offset from `a` of the first byte of `[a, b)` in byte range set `u`, or -1 when none is.
+func xavUsFirstHit(u any, a int64, b int64) int64 {
+	if ((u == nil) || (a >= b) || (b <= alHead(alHead(u)))) {
+		return -1
+	} else if (a < alTail(alHead(u))) {
+		if (alHead(alHead(u)) > a) {
+			return alWrap((alHead(alHead(u)) - a))
+		} else {
+			return 0
+		}
+	} else {
+		return xavUsFirstHit(alTail(u), a, b)
+	}
+}
+
+// Byte range set `u` without its bytes below `r`: the bytes an rsp increase to `r` frees.
+func xavUsDropBelow(u any, r int64) any {
+	if (u == nil) {
+		return nil
+	} else if (alTail(alHead(u)) <= r) {
+		return xavUsDropBelow(alTail(u), r)
+	} else if (alHead(alHead(u)) < r) {
+		return alCons(alCons(r, alTail(alHead(u))), alTail(u))
+	} else {
+		return u
+	}
+}
+
+// Union of byte range sets `u` and `v`, the CFG join of fpm key 40: a byte left unwritten on some path stays so.
+func xavUsUnion(u any, v any) any {
+	if (v == nil) {
+		return u
+	} else if ((u == nil) || alEqual(u, v)) {
+		return v
+	} else {
+		return xavUsUnionLoop(u, v)
+	}
+}
+
+// Loop of xav-us-union adding the ranges of `v` one by one.
+// local
+func xavUsUnionLoop(u any, v any) any {
+	if (v == nil) {
+		return u
+	} else {
+		return xavUsUnionLoop(xavUsAdd(u, alHead(alHead(v)), alTail(alHead(v)), nil), alTail(v))
+	}
+}
+
 // Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
 // local
 func xavFpmMergeLeft(ks XaiIntList, a XaiFpMap, b XaiFpMap) XaiFpMap {
@@ -798,6 +940,13 @@ func xavFpmMergeLeft(ks XaiIntList, a XaiFpMap, b XaiFpMap) XaiFpMap {
 					return a
 				} else if (m == 0) {
 					return alDel(a, k)
+				} else {
+					return alPut(a, k, m)
+				}
+			} else if (k == 40) {
+				m := xavUsUnion(va, alMapGetOr(b, k, nil))
+				if alEqual(m, va) {
+					return a
 				} else {
 					return alPut(a, k, m)
 				}
@@ -833,6 +982,8 @@ func xavFpmMergeRight(ks XaiIntList, origA XaiFpMap, b XaiFpMap, acc XaiFpMap) X
 					} else {
 						return alPut(acc, k, vb)
 					}
+				} else if (k == 40) {
+					return alPut(acc, k, alGet(b, k))
 				} else if (k >= 32) {
 					return acc
 				} else {

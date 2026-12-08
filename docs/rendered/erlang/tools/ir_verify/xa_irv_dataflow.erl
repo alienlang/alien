@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 100 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 112 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_fp_base_ea/4, xav_fp_mask/1, xav_fp_mask_loop/3, xav_fpm_del_reg/2, xav_fpm_del_mask_loop/3, xav_fpm_del_mask/2, xav_fpm_taint_mask/3, xav_fpm_tc_prov/2, xav_fpm_tc_kind/2, xav_tc_canon/1, xav_tc_canon_fpm/2, xav_fpm_drop_catch_facts/1, xav_tc_prov_add/2, xav_tc_join/2, xav_tc_any_p/3, xav_fpm_tc_taint_mask/3, xav_tc_clean_p/2, xav_tc_load_taint/3, xav_tc_gs_load_prov/2, xav_tc_gs_stack_load_p/2, xav_fpm_add_off/2, xav_step_fpm_core/6, xav_step_fpm/6, xav_fpm_catch_changed/1, xav_fpm_catch_changed_loop/2, xav_fpm_merge/2, xav_fpm_eq_p/2, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_store_loop/5, xav_taint_store_range/3, xav_uninit_range_loop/4, xav_frame_load_kind/4, xav_hi/1, xav_hi_set/2, xav_vsib_width/1, xav_mem_access_info/1, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/13, xav_imm_mov_p/3, xav_imul_imm_kind/1, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_eq_identity/0, xav_eq_to_vids/3, xav_eq_canon/4, xav_eq_meet_loop/5, xav_eq_meet/2, xav_impl_kill/3, xav_impl_add/4, xav_impl_get/2, xav_impl_meet/3, xav_impl_idiom_w/4, xav_slot_eq_match_list/2, xav_eqi_sim_loop/8, xav_slot_eq_sim/5, xav_eqi_identity/0, xav_eqi_meet/2, xav_eqi_transfer/4, xav_impl_guard_edge/6, xav_eq_addr_blks/5, xav_eq_has_fx_test_p/3, xav_eq_prop/5, xav_eq_wl/12, xav_eq_seed_roots/2, xav_amir_copy_eq/9, xav_fx_guard_slot/3, xav_fx_guard_edge/6, xav_zero_guard_edge/6, xav_nonnil_guard_edge/5]).
+-export([xav_fp_base_ea/4, xav_fp_mask/1, xav_fp_mask_loop/3, xav_fpm_del_reg/2, xav_fpm_del_mask_loop/3, xav_fpm_del_mask/2, xav_fpm_taint_mask/3, xav_fpm_tc_prov/2, xav_fpm_tc_kind/2, xav_tc_canon/1, xav_tc_canon_fpm/2, xav_fpm_drop_catch_facts/1, xav_tc_prov_add/2, xav_tc_join/2, xav_tc_any_p/3, xav_fpm_tc_taint_mask/3, xav_tc_clean_p/2, xav_tc_load_taint/3, xav_tc_gs_load_prov/2, xav_tc_gs_stack_load_p/2, xav_fpm_add_off/2, xav_step_fpm_core/6, xav_step_fpm/6, xav_fpm_catch_changed/1, xav_fpm_catch_changed_loop/2, xav_fpm_us/1, xav_fpm_us_put/2, xav_fpm_bare_p/1, xav_us_add/4, xav_us_sub/4, xav_us_cut/3, xav_us_hit_p/3, xav_us_first_hit/3, xav_us_drop_below/2, xav_us_union/2, xav_fpm_merge/2, xav_fpm_eq_p/2, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_store_loop/5, xav_taint_store_range/3, xav_uninit_range_loop/4, xav_frame_load_kind/4, xav_hi/1, xav_hi_set/2, xav_vsib_width/1, xav_mem_access_info/1, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/13, xav_imm_mov_p/3, xav_imul_imm_kind/1, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_eq_identity/0, xav_eq_to_vids/3, xav_eq_canon/4, xav_eq_meet_loop/5, xav_eq_meet/2, xav_impl_kill/3, xav_impl_add/4, xav_impl_get/2, xav_impl_meet/3, xav_impl_idiom_w/4, xav_slot_eq_match_list/2, xav_eqi_sim_loop/8, xav_slot_eq_sim/5, xav_eqi_identity/0, xav_eqi_meet/2, xav_eqi_transfer/4, xav_impl_guard_edge/6, xav_eq_addr_blks/5, xav_eq_has_fx_test_p/3, xav_eq_prop/5, xav_eq_wl/12, xav_eq_seed_roots/2, xav_amir_copy_eq/9, xav_fx_guard_slot/3, xav_fx_guard_edge/6, xav_zero_guard_edge/6, xav_nonnil_guard_edge/5]).
 
 %% Resolve a memory-access base register to its entry_rsp-relative offset (`i64`), `'raw` (unframed rbp or
 %% unknown stack offset), or `nil` when the register is not known to be rbp/rsp-derived (R2-03).
@@ -24,7 +24,7 @@ xav_fp_base_ea(Base, Rsp, Framed, Fpm) ->
 %% every register `fpm` tracks as rbp/rsp-derived (keys 0..15; keys 16..31 carry catch-record provenance instead).
 % -spec xav_fp_mask(xai_fp_map()) -> integer().
 xav_fp_mask(Fpm) ->
-    case (al_len(Fpm) =:= 0) of
+    case al_truthy(xav_fpm_bare_p(Fpm)) of
         true -> 48;
         false -> xav_fp_mask_loop(Fpm, 0, 48)
     end.
@@ -48,7 +48,7 @@ xav_fp_mask_loop(Fpm, R, Acc) ->
 %% Delete a single register `r`'s frame (`r`) and TC (`r+16`) provenance from `fpm` in O(1) without looping.
 % -spec xav_fpm_del_reg(xai_fp_map(), integer()) -> xai_fp_map().
 xav_fpm_del_reg(Fpm, R) ->
-    case (al_len(Fpm) =:= 0) of
+    case al_truthy(xav_fpm_bare_p(Fpm)) of
         true -> Fpm;
         false ->
             F1 = case maps:is_key(R, Fpm) of
@@ -85,7 +85,7 @@ xav_fpm_del_mask_loop(Fpm, Mask, R) ->
 %% set (vector scratch helpers that return their `rdi` buffer pointer in `rax`), copy `fpm[7]` onto `fpm[0]`.
 % -spec xav_fpm_del_mask(xai_fp_map(), integer()) -> xai_fp_map().
 xav_fpm_del_mask(Fpm, Mask) ->
-    case ((Mask =:= 0) orelse (al_len(Fpm) =:= 0)) of
+    case ((Mask =:= 0) orelse al_truthy(xav_fpm_bare_p(Fpm))) of
         true -> Fpm;
         false ->
             RetRdiFp = (not ((Mask band 65536) =:= 0)),
@@ -125,7 +125,7 @@ xav_fpm_taint_mask(Fpm, Mask, R) ->
 %% record slot h.catch.enter fills: gs:[208] + 32 or gs:[0] + 8704) and 'cprev (the previous record, `[ctop+0]`).
 % -spec xav_fpm_tc_prov(xai_fp_map(), integer()) -> any().
 xav_fpm_tc_prov(Fpm, R) ->
-    case (al_len(Fpm) =:= 0) of
+    case al_truthy(xav_fpm_bare_p(Fpm)) of
         true -> nil;
         false -> al_map_get_or(Fpm, al_wrap((R + 16)), nil)
     end.
@@ -135,7 +135,7 @@ xav_fpm_tc_prov(Fpm, R) ->
 %% exact 'cslot or 'cprev value may become gs:[208] (xav-amir-implicit-mem-err).
 % -spec xav_fpm_tc_kind(xai_fp_map(), integer()) -> any().
 xav_fpm_tc_kind(Fpm, R) ->
-    case (al_len(Fpm) =:= 0) of
+    case al_truthy(xav_fpm_bare_p(Fpm)) of
         true -> nil;
         false ->
             P = al_map_get_or(Fpm, al_wrap((R + 16)), nil),
@@ -222,7 +222,7 @@ xav_tc_join(A, B) ->
 %% True when some GPR of bitmask `mask`, from `r` up, carries TC provenance (keys 16..31 of `fpm`).
 % -spec xav_tc_any_p(xai_fp_map(), integer(), integer()) -> boolean().
 xav_tc_any_p(Fpm, Mask, R) ->
-    case ((R >= 16) orelse ((Mask bsr (R band 63)) =:= 0) orelse (al_len(Fpm) =:= 0)) of
+    case ((R >= 16) orelse ((Mask bsr (R band 63)) =:= 0) orelse al_truthy(xav_fpm_bare_p(Fpm))) of
         true -> nil;
         false -> case ((not ((Mask band xav_bit(R)) =:= 0)) andalso maps:is_key(al_wrap((R + 16)), Fpm)) of
             true -> true;
@@ -598,7 +598,7 @@ xav_step_fpm(Ins, Rsp, Framed, Fpm, Rmask, Wmask) ->
 %% unknown offset, so no stale record pointer proves the chain empty, fills a record or becomes gs:[208] again.
 % -spec xav_fpm_catch_changed(xai_fp_map()) -> xai_fp_map().
 xav_fpm_catch_changed(Fpm) ->
-    case (al_len(Fpm) =:= 0) of
+    case al_truthy(xav_fpm_bare_p(Fpm)) of
         true -> Fpm;
         false -> xav_fpm_catch_changed_loop(xav_fpm_drop_catch_facts(Fpm), 0)
     end.
@@ -619,6 +619,152 @@ xav_fpm_catch_changed_loop(Fpm, R) ->
             )
     end.
 
+%% Allocated but unwritten stack bytes of a function (fpm key 40, xav-amir-us-step): an ascending list of disjoint,
+%% non-adjacent entry_rsp-relative byte ranges `(lo . hi)`, nil when empty, so equal sets are `equal` lists.
+% -spec xav_fpm_us(xai_fp_map()) -> any().
+xav_fpm_us(Fpm) ->
+    case (al_len(Fpm) =:= 0) of
+        true -> nil;
+        false -> al_map_get_or(Fpm, 40, nil)
+    end.
+
+%% `fpm` with its uninitialized stack byte set (key 40) replaced by `u`; the key is absent when `u` is empty.
+% -spec xav_fpm_us_put(xai_fp_map(), any()) -> xai_fp_map().
+xav_fpm_us_put(Fpm, U) ->
+    case (not (U =:= nil orelse U =:= [])) of
+        true -> al_put(Fpm, 40, U);
+        false -> case maps:is_key(40, Fpm) of
+            true -> maps:remove(40, Fpm);
+            false -> Fpm
+        end
+    end.
+
+%% True when `fpm` holds at most the unwritten stack byte set (key 40), which no provenance, label, catch or
+%% no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact for it.
+% -spec xav_fpm_bare_p(xai_fp_map()) -> boolean().
+xav_fpm_bare_p(Fpm) ->
+    N = al_len(Fpm),
+    ((N =:= 0) orelse ((N =:= 1) andalso maps:is_key(40, Fpm))).
+
+%% The reversed range list `acc` prepended onto `tail`.
+% local
+xav_us_revapp(Acc, Tail) ->
+    case (Acc =:= nil orelse Acc =:= []) of
+        true -> Tail;
+        false -> xav_us_revapp(al_cdr(Acc), al_cons(al_car(Acc), Tail))
+    end.
+
+%% Byte range set `u` with `[a, b)` added, overlapping and adjacent ranges coalesced; `acc` holds the kept ranges
+%% below `a`, reversed.
+% -spec xav_us_add(any(), integer(), integer(), any()) -> any().
+xav_us_add(U, A, B, Acc) ->
+    case (A >= B) of
+        true -> xav_us_revapp(Acc, U);
+        false -> case (U =:= nil orelse U =:= []) of
+            true -> xav_us_revapp(Acc, [al_cons(A, B)]);
+            false -> case (al_cdr(al_car(U)) < A) of
+                true -> xav_us_add(al_cdr(U), A, B, al_cons(al_car(U), Acc));
+                false -> case (B < al_car(al_car(U))) of
+                    true -> xav_us_revapp(Acc, al_cons(al_cons(A, B), U));
+                    false -> xav_us_add(
+                        al_cdr(U),
+                        case (al_car(al_car(U)) < A) of
+                            true -> al_car(al_car(U));
+                            false -> A
+                        end,
+                        case (al_cdr(al_car(U)) > B) of
+                            true -> al_cdr(al_car(U));
+                            false -> B
+                        end,
+                        Acc
+                    )
+                end
+            end
+        end
+    end.
+
+%% Byte range set `u` with `[a, b)` removed; `acc` holds the kept ranges below `a`, reversed.
+% -spec xav_us_sub(any(), integer(), integer(), any()) -> any().
+xav_us_sub(U, A, B, Acc) ->
+    case ((U =:= nil orelse U =:= []) orelse (A >= B)) of
+        true -> xav_us_revapp(Acc, U);
+        false -> case (al_cdr(al_car(U)) =< A) of
+            true -> xav_us_sub(al_cdr(U), A, B, al_cons(al_car(U), Acc));
+            false -> case (B =< al_car(al_car(U))) of
+                true -> xav_us_revapp(Acc, U);
+                false -> Lo = al_car(al_car(U)),
+                Hi = al_cdr(al_car(U)),
+                Acc1 = case (Lo < A) of
+                    true -> al_cons(al_cons(Lo, A), Acc);
+                    false -> Acc
+                end,
+                case (B < Hi) of
+                    true -> xav_us_revapp(Acc1, al_cons(al_cons(B, Hi), al_cdr(U)));
+                    false -> xav_us_sub(al_cdr(U), A, B, Acc1)
+                end
+            end
+        end
+    end.
+
+%% Byte range set `u` without `[a, b)`, `u` itself (no allocation) when the two do not meet.
+% -spec xav_us_cut(any(), integer(), integer()) -> any().
+xav_us_cut(U, A, B) ->
+    case al_truthy(xav_us_hit_p(U, A, B)) of
+        true -> xav_us_sub(U, A, B, nil);
+        false -> U
+    end.
+
+%% True when byte range set `u` meets the non-empty byte range `[a, b)`.
+% -spec xav_us_hit_p(any(), integer(), integer()) -> boolean().
+xav_us_hit_p(U, A, B) ->
+    (xav_us_first_hit(U, A, B) >= 0).
+
+%% Offset from `a` of the first byte of `[a, b)` in byte range set `u`, or -1 when none is.
+% -spec xav_us_first_hit(any(), integer(), integer()) -> integer().
+xav_us_first_hit(U, A, B) ->
+    case ((U =:= nil orelse U =:= []) orelse (A >= B) orelse (B =< al_car(al_car(U)))) of
+        true -> -1;
+        false -> case (A < al_cdr(al_car(U))) of
+            true -> case (al_car(al_car(U)) > A) of
+                true -> al_wrap((al_car(al_car(U)) - A));
+                false -> 0
+            end;
+            false -> xav_us_first_hit(al_cdr(U), A, B)
+        end
+    end.
+
+%% Byte range set `u` without its bytes below `r`: the bytes an rsp increase to `r` frees.
+% -spec xav_us_drop_below(any(), integer()) -> any().
+xav_us_drop_below(U, R) ->
+    case (U =:= nil orelse U =:= []) of
+        true -> nil;
+        false -> case (al_cdr(al_car(U)) =< R) of
+            true -> xav_us_drop_below(al_cdr(U), R);
+            false -> case (al_car(al_car(U)) < R) of
+                true -> al_cons(al_cons(R, al_cdr(al_car(U))), al_cdr(U));
+                false -> U
+            end
+        end
+    end.
+
+%% Union of byte range sets `u` and `v`, the CFG join of fpm key 40: a byte left unwritten on some path stays so.
+xav_us_union(U, V) ->
+    case (V =:= nil orelse V =:= []) of
+        true -> U;
+        false -> case ((U =:= nil orelse U =:= []) orelse (U =:= V)) of
+            true -> V;
+            false -> xav_us_union_loop(U, V)
+        end
+    end.
+
+%% Loop of xav-us-union adding the ranges of `v` one by one.
+% local
+xav_us_union_loop(U, V) ->
+    case (V =:= nil orelse V =:= []) of
+        true -> U;
+        false -> xav_us_union_loop(xav_us_add(U, al_car(al_car(V)), al_cdr(al_car(V)), nil), al_cdr(V))
+    end.
+
 %% Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
 % local
 % -spec xav_fpm_merge_left(xai_int_list(), xai_fp_map(), xai_fp_map()) -> xai_fp_map().
@@ -637,13 +783,20 @@ xav_fpm_merge_left(Ks, A, B) ->
                         false -> al_put(A, K, M)
                     end
                 end;
-                false -> case (maps:is_key(K, B) andalso (Va =:= maps:get(K, B, nil))) of
-                    true -> A;
-                    false -> case (K >= 32) of
-                        true -> maps:remove(K, A);
-                        false -> case (Va =:= raw) of
-                            true -> A;
-                            false -> al_put(A, K, raw)
+                false -> case (K =:= 40) of
+                    true -> M_1 = xav_us_union(Va, al_map_get_or(B, K, nil)),
+                    case (M_1 =:= Va) of
+                        true -> A;
+                        false -> al_put(A, K, M_1)
+                    end;
+                    false -> case (maps:is_key(K, B) andalso (Va =:= maps:get(K, B, nil))) of
+                        true -> A;
+                        false -> case (K >= 32) of
+                            true -> maps:remove(K, A);
+                            false -> case (Va =:= raw) of
+                                true -> A;
+                                false -> al_put(A, K, raw)
+                            end
                         end
                     end
                 end
@@ -668,9 +821,12 @@ xav_fpm_merge_right(Ks, OrigA, B, Acc) ->
                             true -> Acc;
                             false -> al_put(Acc, K, Vb)
                         end;
-                        false -> case (K >= 32) of
-                            true -> Acc;
-                            false -> al_put(Acc, K, raw)
+                        false -> case (K =:= 40) of
+                            true -> al_put(Acc, K, maps:get(K, B, nil));
+                            false -> case (K >= 32) of
+                                true -> Acc;
+                                false -> al_put(Acc, K, raw)
+                            end
                         end
                     end,
                     xav_fpm_merge_right(al_cdr(Ks), OrigA, B, Acc1)

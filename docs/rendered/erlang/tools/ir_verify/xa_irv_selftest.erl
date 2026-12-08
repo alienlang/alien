@@ -969,28 +969,28 @@ xav_air_mir_pos_group_04() ->
             "xfn_n3r69_pos_2",
             0,
             true,
-            [[0, "xfn_n3r69_pos_2"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [35, 12, 3], [34, 12, 3], [1, 7, 12], [7, "rt_unwind_return"]]
+            [[0, "xfn_n3r69_pos_2"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [35, 12, 3], [34, 12, 3], [1, 7, 12], [1, 0, 7], [2, 12, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_pos(
             "air-mir-pos-r69-nhr-r13-deliver-after-overwrite",
             "xfn_n3r69_pos_3",
             0,
             true,
-            [[0, "xfn_n3r69_pos_3"], [18, 5], [1, 5, 4], [20, 1515870722], [12, 4, 24], [3, 5, -16, 13], [4, 13, 40], [35, 13, 3], [34, 13, 3], [1, 7, 13], [7, "rt_unwind_return"]]
+            [[0, "xfn_n3r69_pos_3"], [18, 5], [1, 5, 4], [20, 1515870722], [12, 4, 24], [3, 5, -16, 13], [4, 13, 40], [35, 13, 3], [34, 13, 3], [1, 7, 13], [1, 0, 7], [2, 13, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_pos(
             "air-mir-pos-r69-nhr-r12-deliver-after-call",
             "xfn_n3r69_pos_4",
             0,
             true,
-            [[0, "xfn_n3r69_pos_4"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [4, 7, 8], [4, 6, 16], [9, "rt_b_fxand"], [35, 12, 3], [34, 12, 3], [1, 7, 12], [7, "rt_unwind_return"]]
+            [[0, "xfn_n3r69_pos_4"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [4, 7, 8], [4, 6, 16], [9, "rt_b_fxand"], [35, 12, 3], [34, 12, 3], [1, 7, 12], [1, 0, 7], [2, 12, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_pos(
             "air-mir-pos-r82-nhr-r12-generic-compares",
             "xfn_r82_pos_1",
             0,
             true,
-            [[0, "xfn_r82_pos_1"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [4, 7, 8], [4, 6, 16], [9, "rt_b_ge"], [4, 7, 8], [4, 6, 16], [9, "rt_b_lt"], [4, 7, 8], [4, 6, 16], [9, "rt_b_le"], [4, 7, 8], [4, 6, 16], [9, "rt_b_gt"], [4, 7, 8], [4, 6, 16], [9, "rt_b_num_eq"], [35, 12, 3], [34, 12, 3], [1, 7, 12], [7, "rt_unwind_return"]]
+            [[0, "xfn_r82_pos_1"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [4, 7, 8], [4, 6, 16], [9, "rt_b_ge"], [4, 7, 8], [4, 6, 16], [9, "rt_b_lt"], [4, 7, 8], [4, 6, 16], [9, "rt_b_le"], [4, 7, 8], [4, 6, 16], [9, "rt_b_gt"], [4, 7, 8], [4, 6, 16], [9, "rt_b_num_eq"], [35, 12, 3], [34, 12, 3], [1, 7, 12], [1, 0, 7], [2, 12, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_pos(
             "air-mir-pos-r71-ctl-fixnum-xchg",
@@ -1004,7 +1004,7 @@ xav_air_mir_pos_group_04() ->
             "xfn_n3r71_pos_2",
             0,
             true,
-            [[0, "xfn_n3r71_pos_2"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [14, 7, 12, 0], [7, "rt_unwind_return"]]
+            [[0, "xfn_n3r71_pos_2"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [14, 7, 12, 0], [1, 0, 7], [2, 12, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_pos(
             "air-mir-pos-r73-a5-push-add-push-fx",
@@ -2243,7 +2243,7 @@ xav_air_neg_expected_group_04() ->
         al_cons("air-mir-neg-r34-h1-acr-dirty-io-job", "xfn_r34_383@5: store through frame-derived address of unknown offset"),
         al_cons("air-mir-neg-r34-h1-jit-root-range", "xfn_r34_384@5: store through frame-derived address of unknown offset"),
         al_cons("air-mir-neg-r34-h1-ffi-host-gs", "xfn_r34_385@5: store through frame-derived address of unknown offset"),
-        al_cons("air-mir-neg-r34-h1-acr-actor-two-hop", "xfn_r34_386@6: store through frame-derived address of unknown offset"),
+        al_cons("air-mir-neg-r34-h1-acr-actor-two-hop", "xfn_r34_386@5: R4 violation: load through a frame address of unknown offset in no-heap-regs function"),
         al_cons("air-mir-neg-r34-h1-unaligned-past-clean", "xfn_r34_387@5: store through frame-derived address of unknown offset"),
         al_cons("air-mir-neg-r34-h2-tail-rbp", "xfn_r34_388@26: catch-return value rdi is a frame or thread-context pointer or a raw word"),
         al_cons("air-mir-neg-r34-h2-tail-tcb", "xfn_r34_389@26: catch-return value rdi is a frame or thread-context pointer or a raw word"),
@@ -2552,8 +2552,8 @@ xav_air_neg_expected_group_06() ->
         al_cons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
         al_cons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
         al_cons("air-mir-neg-w10-nhr-dirty-r13-ret", "xfn_w10_680@9: R3 violation: ret with unrestored callee-saved reg"),
-        al_cons("air-mir-neg-w10-nhr-alloc-call", "xfn_w10_681@8: R4 violation: heap-register-clobbering call rt_alloc while r12/r13 borrowed"),
-        al_cons("air-mir-neg-w10-nhr-user-call", "xfn_w10_682@8: R4 violation: heap-register-clobbering call xfn_w10_alloc while r12/r13 borrowed"),
+        al_cons("air-mir-neg-w10-nhr-alloc-call", "xfn_w10_681@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"),
+        al_cons("air-mir-neg-w10-nhr-user-call", "xfn_w10_682@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"),
         al_cons("air-mir-neg-w10-nhr-trap-before-save", "xfn_w10_683@5: R4 violation: call/trap rt_err_type before declared r12/r13 save"),
         al_cons("air-mir-neg-s2-fence-kind-3", "xfn_s2_684@2: fence kind out of 0..2 in op 186"),
         al_cons("air-mir-neg-s2-fence-kind-float", "xfn_s2_685@2: fence kind out of 0..2 in op 186"),
@@ -2748,11 +2748,11 @@ xav_air_neg_expected_group_09() ->
         al_cons("air-mir-neg-r67-xmm-st98-tcb-mvcnt-reload", "xfn_n3r67_762@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
         al_cons("air-mir-neg-r67-xmm-st151-tcb-mvcnt-reload", "xfn_n3r67_763@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
         al_cons("air-mir-neg-r69-adr-ror183-shl3-rbp", "xfn_n3r69_764@11: R1 violation: raw unboxed value in callee-saved GC root reg"),
-        al_cons("air-mir-neg-r69-nhr-r12-before-overwrite", "xfn_n3r69_765@9: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-        al_cons("air-mir-neg-r69-nhr-r13-before-overwrite", "xfn_n3r69_766@8: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-        al_cons("air-mir-neg-r69-nhr-r12-one-arm-launder", "xfn_n3r69_767@15: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-        al_cons("air-mir-neg-r69-nhr-r12-saved-slot-reload", "xfn_n3r69_768@10: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-        al_cons("air-mir-neg-r69-nhr-r12-after-restore", "xfn_n3r69_769@11: catch-return value rdi is a frame or thread-context pointer or a raw word"),
+        al_cons("air-mir-neg-r69-nhr-r12-before-overwrite", "xfn_n3r69_765@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+        al_cons("air-mir-neg-r69-nhr-r13-before-overwrite", "xfn_n3r69_766@3: R4 violation: no-heap-regs frame header push-i 1515870722 outside no-heap-regs function"),
+        al_cons("air-mir-neg-r69-nhr-r12-one-arm-launder", "xfn_n3r69_767@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+        al_cons("air-mir-neg-r69-nhr-r12-saved-slot-reload", "xfn_n3r69_768@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+        al_cons("air-mir-neg-r69-nhr-r12-after-restore", "xfn_n3r69_769@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
         al_cons("air-mir-neg-r69-adr-retaddr-fxguard", "xfn_n3r69_770@11: R1 violation: raw unboxed value in callee-saved GC root reg"),
         al_cons("air-mir-neg-r71-rmw-xchg-retaddr", "xfn_n3r71_771@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
         al_cons("air-mir-neg-r71-rmw-xadd-retaddr", "xfn_n3r71_772@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
@@ -2766,15 +2766,15 @@ xav_air_neg_expected_group_09() ->
         al_cons("air-mir-neg-r71-partial32hi-over-adr", "xfn_n3r71_780@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
         al_cons("air-mir-neg-r71-partial32hi-over-adr-r12", "xfn_n3r71_781@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
         al_cons("air-mir-neg-r71-xmm-movss-over-adr", "xfn_n3r71_782@16: R1 violation: raw unboxed value in callee-saved GC root reg"),
-        al_cons("air-mir-neg-r71-nhr-xchg-hp", "xfn_n3r71_783@12: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-        al_cons("air-mir-neg-r71-nhr-xadd-hp", "xfn_n3r71_784@12: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-        al_cons("air-mir-neg-r71-nhr-cmpxchg-hpcopy", "xfn_n3r71_785@13: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-        al_cons("air-mir-neg-r71-nhr-partial32hi-hp", "xfn_n3r71_786@12: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-        al_cons("air-mir-neg-r71-nhr-xchg-unsaved-r13", "xfn_n3r71_787@13: catch-return value rdi is a frame or thread-context pointer or a raw word"),
+        al_cons("air-mir-neg-r71-nhr-xchg-hp", "xfn_n3r71_783@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+        al_cons("air-mir-neg-r71-nhr-xadd-hp", "xfn_n3r71_784@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+        al_cons("air-mir-neg-r71-nhr-cmpxchg-hpcopy", "xfn_n3r71_785@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+        al_cons("air-mir-neg-r71-nhr-partial32hi-hp", "xfn_n3r71_786@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+        al_cons("air-mir-neg-r71-nhr-xchg-unsaved-r13", "xfn_n3r71_787@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
         al_cons("air-mir-neg-r71-unaligned-movmr-r12", "xfn_n3r71_788@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
         al_cons("air-mir-neg-r71-partial32-store-r12", "xfn_n3r71_789@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
-        al_cons("air-mir-neg-r71-nhr-r12-lea0-ptr60-andri", "xfn_n3r71_790@9: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-        al_cons("air-mir-neg-r71-nhr-r12-lea1-forge", "xfn_n3r71_791@8: catch-return value rdi is a frame or thread-context pointer or a raw word"),
+        al_cons("air-mir-neg-r71-nhr-r12-lea0-ptr60-andri", "xfn_n3r71_790@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+        al_cons("air-mir-neg-r71-nhr-r12-lea1-forge", "xfn_n3r71_791@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
         al_cons("air-mir-neg-r71-rc-k57-uninit-root", "xfn_n3r71_792@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
         al_cons("air-mir-neg-r71-frameless-key56-right-merge", "xfn_n3r71_793@11: catch-return value rdi is a frame or thread-context pointer or a raw word"),
         al_cons("air-mir-neg-r73-a1-push-add-sub-reload", "xfn_n3r73_794@16: R1 violation: raw unboxed value in callee-saved GC root reg"),

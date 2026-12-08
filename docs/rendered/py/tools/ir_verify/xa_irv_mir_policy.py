@@ -1921,7 +1921,7 @@ def xav_amir_rt_arity(tgt: str) -> int:
 # (local code labels in `treg` are already rejected by xav-amir-step-call / xav-amir-step-ctl).
 # local
 def xav_amir_check_ind_tgt(treg: int, fpm: XaiFpMap, dm: int, fn_name: str, idx: int) -> str:
-    if (al_num_eq(al_len(fpm), 0) and al_num_eq(dm, 0)):
+    if (al_truthy(xav_fpm_bare_p(fpm)) and al_num_eq(dm, 0)):
         return ""
     elif (al_wrap((treg + 16)) in fpm):
         return (fn_name + "@" + str(idx) + ": forbidden indirect transfer to thread-context pointer in " + xav_reg_name(treg))
@@ -2057,7 +2057,7 @@ def xav_amir_vec_scratch_err(st: XaiAmirSt, sz: int, tgt: str, fn_name: str, idx
 def xav_amir_call_prov_err(op: int, tgt, st: XaiAmirSt, rt_tbls: list[Any], fn_name: str, idx: int) -> str:
     fpm = al_at(st, 10)
     dm = xav_cd_dead(al_at(st, 13))
-    clean = (al_bool(al_num_eq(al_len(fpm), 0)) and al_bool(al_num_eq(dm, 0)))
+    clean = (al_bool(al_num_eq(dm, 0)) if al_truthy(xav_fpm_bare_p(fpm)) else None)
     if (al_num_eq(op, 59) or al_num_eq(op, 60)):
         if al_truthy(clean):
             return ""
@@ -2121,7 +2121,7 @@ def xav_amir_ret_prov_err(st: XaiAmirSt, fn_name: str, idx: int) -> str:
     fpm = al_at(st, 10)
     cd = al_at(st, 13)
     dm = xav_cd_dead(cd)
-    if (al_num_eq(al_len(fpm), 0) and al_num_eq(cd, 0)):
+    if (al_truthy(xav_fpm_bare_p(fpm)) and al_num_eq(cd, 0)):
         return ""
     else:
         mvraw = xav_cd_mv(cd)
