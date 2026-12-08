@@ -1854,7 +1854,7 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                 )
                                                 if al_num_eq(xal_list_len(f), 6)
                                                 else None
-                                            ) if al_equal(h, "__xa_mod_meta") else (xal_xif_valid_meta2_p(h, m, f) if al_truthy(xal_t15_member_p(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat", "__xa_newtype_meta"])) else (xal_xu_valid_p(h, m, f) if al_truthy(xal_xu_head_p(h)) else None)))))))))))))
+                                            ) if al_equal(h, "__xa_mod_meta") else (xal_xif_valid_meta2_p(h, m, f) if al_truthy(xal_t15_member_p(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat", "__xa_newtype_meta"])) else (xal_xu_valid_p(h, m, f) if al_truthy(xal_xu_head_p(h)) else (xa_xao_abi_entry_form_ok_p(f) if al_equal(h, "abi-entry") else None))))))))))))))
                                     )(string_downcase(str(head(f))))
                                     if symbolp(head(f))
                                     else None

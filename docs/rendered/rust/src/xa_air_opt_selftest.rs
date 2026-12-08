@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 121 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1901,7 +1901,8 @@ fn xa_air_opt_st_ffi_mv_checks() -> Val {
         xa_air_opt_st_check(xa_air_opt_st_w10b_join_diamond_p(), "w10b-join-diamond-fix"),
         xa_air_opt_st_check(xa_air_opt_st_w10b_join_loop_p(), "w10b-join-loop-fix"),
         xa_air_opt_st_check(xa_air_opt_st_w10b_bad_backedge_p(), "w10b-bad-backedge-kept"),
-        xa_air_opt_st_check(xa_air_opt_st_w10b_swap_params_p(), "w10b-swap-params-kept")
+        xa_air_opt_st_check(xa_air_opt_st_w10b_swap_params_p(), "w10b-swap-params-kept"),
+        xa_air_opt_st_check(xa_air_wproof_selftest().is_none(), "w13c-wproof")
     ]
 }
 
@@ -2793,6 +2794,149 @@ pub fn xa_air_opt_st_scan_iv_selftest() -> Val {
             ),
             xa_air_opt_su_selftest()
         )
+    }
+}
+
+/// W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
+/// its twin, and every weakening (another compared value, opposite polarity, another constant or peer, operand
+/// substitution, a kill or a hoist above the guard, a W3 clause outside a twin or with a wrong fact, a clause-less or
+/// address-taken worker) is demoted to the checked same-rep partner and rejected by the strict backstop; the AIR-L
+/// peer drop removes stale `len-of` facts. Returns the failing labels (nil when all pass).
+pub fn xa_air_wproof_selftest() -> Val {
+    let site = "      (tailcall (sym __air_u_f) a b d))";
+    let w1 = vec![vec![0, "w12", cons(1, vec![cons(1, 1)])]];
+    let w2 = vec![vec![0, "w12", cons(2, vec![cons(1, 1)])]];
+    let tw = vec![cons(0, cons(1, vec![cons(1, 1)]))];
+    let f_ok = xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "ok bad", "", site));
+    let f3 = xa_air_wproof_st_fn(xa_air_wproof_st_src("r1", "ok bad", "", site));
+    let w3 = vec![vec![0, "w3", cons(1, vec![cons(1, 1)])]];
+    let cs = vec![
+        cons("pos", xa_air_wproof_st_case_p(f_ok, w1, None, true, None)),
+        cons(
+            "other-value",
+            xa_air_wproof_st_case_p(
+                xa_air_wproof_st_fn(xa_air_wproof_st_src("r1", "ok bad", "", site)),
+                w1,
+                None,
+                None,
+                "f"
+            )
+        ),
+        cons(
+            "polarity",
+            xa_air_wproof_st_case_p(
+                xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "bad ok", "", site)),
+                w1,
+                None,
+                None,
+                "f"
+            )
+        ),
+        cons("constant", xa_air_wproof_st_case_p(f_ok, w2, None, None, "f")),
+        cons(
+            "substitution",
+            xa_air_wproof_st_case_p(
+                xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "ok bad", "", "      (tailcall (sym __air_u_f) b a d))")),
+                w1,
+                None,
+                None,
+                "f"
+            )
+        ),
+        cons(
+            "kill",
+            xa_air_wproof_st_case_p(
+                xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "ok bad", "      (= (k val) (call (sym g) a))\n", site)),
+                w1,
+                None,
+                None,
+                "f"
+            )
+        ),
+        cons(
+            "no-clause",
+            xa_air_wproof_st_case_p(
+                xa_air_wproof_st_strip(xa_air_wproof_st_attach(f_ok, w1)),
+                None,
+                true,
+                None,
+                "f"
+            )
+        ),
+        cons(
+            "user-name",
+            {
+                let l = xa_air_wproof_l_check(f_ok);
+                (
+                    (xa_air_wproof_st_callee(l, "ok") == "__air_u_f") &&
+                    (xa_air_wproof_verify_mod(vec![f_ok], None)).is_none()
+                )
+            }
+        ),
+        cons("w3-twin", xa_air_wproof_st_case_p(xa_air_wproof_st_twin(f3, tw), w3, None, true, None)),
+        cons("w3-checked", xa_air_wproof_st_case_p(f3, w3, None, None, "f")),
+        cons("w3-constant", xa_air_wproof_st_case_p(xa_air_wproof_st_twin(f3, tw), w2, None, None, "f")),
+        cons(
+            "w3-peer",
+            xa_air_wproof_st_case_p(
+                xa_air_wproof_st_twin(f3, vec![cons(0, cons(1, vec![cons(2, 1)]))]),
+                w3,
+                None,
+                None,
+                "f"
+            )
+        ),
+        cons(
+            "partners",
+            (
+                (xa_air_wproof_partner("__air_u_f") == "f") &&
+                (xa_air_wproof_partner("__air_lamu_f_f64") == "__air_lam_f_f64")
+            )
+        ),
+        cons(
+            "u2",
+            pairp(
+                xa_air_wproof_verify_mod(
+                    vec![
+                        xa_air_wproof_st_fn(
+                            xa_air_wproof_st_src(
+                                "s",
+                                "ok bad",
+                                "      (= (k val) (l.sym.addr (sym __air_u_f)))\n",
+                                "      (ret k))"
+                            )
+                        ),
+                        xa_air_wproof_st_callee_twin()
+                    ],
+                    None
+                )
+            )
+        ),
+        cons(
+            "cert-parse",
+            (head(xa_air_parse_str(
+                xa_air_wproof_st_src(
+                    "s",
+                    "ok bad",
+                    "      (= (k val) (h.const (i 0)) (facts (cert (len-lin 1))))\n",
+                    "      (ret k))"
+                )
+            ))).is_none()
+        ),
+        cons("bounds", xa_air_wproof_st_bounds_p()),
+        cons("peer-drop", xa_air_wproof_st_peer_drop_p())
+    ];
+    xa_air_wproof_st_fails(cs, None)
+}
+
+/// Labels of the failing `(label . ok)` cases of `cs`.
+pub fn xa_air_wproof_st_fails(cs: Val, acc: Val) -> Val {
+    if cs.is_none() {
+        reverse(acc)
+    } else if al_truthy(&(tail(head(cs)))) {
+        xa_air_wproof_st_fails(tail(cs), acc)
+    } else {
+        xa_air_wproof_st_fails(tail(cs), cons(head(head(cs)), acc))
     }
 }
 

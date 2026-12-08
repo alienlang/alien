@@ -5405,7 +5405,8 @@ func xaAirVerifyModOpts(mod any, allowPrivP any) any {
 	return xaAirVerifyModExtOpts(mod, allowPrivP, nil)
 }
 
-// Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys.
+// Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys. The W13-C
+// backstop (xa-air-wproof-verify-mod) rejects unproven worker calls and leaked claim facts.
 func xaAirVerifyModExtOpts(mod any, allowPrivP any, extSigs any) any {
 	funcs := xaAirModFuncs(mod)
 	modAttrs := xaAirModAttrs(mod)
@@ -5420,7 +5421,10 @@ func xaAirVerifyModExtOpts(mod any, allowPrivP any, extSigs any) any {
 	fnMap := xaAirVAttachEffCaps(funcs, fnMap0, modPrivP)
 	e1 := alTail(fmRes)
 	e1b := xaAirVCheckAllEntryAliases(funcs, fnMap, map[any]any{}, e1)
-	e2 := xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b)
+	e2 := xaAirWproofVerifyMod(
+		funcs,
+		xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b),
+	)
 	errs := reverse(e2)
 	return []any{(errs == nil), errs}
 }
