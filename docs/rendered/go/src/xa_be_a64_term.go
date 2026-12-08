@@ -2257,9 +2257,7 @@ func xaBeA64LowerTermG2(st any, opstr any, args any, dataMap any, locMap any, vm
 			__th_2 := xaBeA64StageArgvLoop(targs, 0, argc, fr, locMap, vmap, dataMap, __th_1)
 			__th_3 := xaBeA64EmitImm64(0, argc, __th_2)
 			__th_4 := xaBeA64EmitArgvPtr(1, argc, fr, __th_3)
-			__th_5 := xaBeA64Emit([]any{alSym("bl"), "rt_b_error"}, __th_4)
-			__th_6 := xaBeA64ScrubStageSlots(argc, fr, __th_5)
-			return xaBeA64EmitMvFwdEpilogue(fr, __th_6)
+			return xaBeA64EmitTrapCall("rt_b_error", fr, __th_4)
 		} else if (alEqual(kind, "i64") && pairp(alTail(args))) {
 			__th_1 := st
 			__th_2 := xaBeA64LoadOpGpr(nth(1, args), 0, locMap, vmap, fr, nil, dataMap, __th_1)

@@ -3887,28 +3887,34 @@ def xa_air_opt_h_known_clo_local(funcs):
     else:
         return xa_air_opt_h_known_clo_fns(funcs, targets, None)
 
-# Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
-# M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
+# Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
+# This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 def xa_air_opt_h_inline_m4b_fns(funcs, data_kinds):
-    return xa_air_ipa_ret_sroa(
-        xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
-            xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+    return xa_air_w13b_promote_mod(
+        xa_air_ipa_ret_sroa(
+            xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
+                xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+                data_kinds
+            ), data_kinds),
             data_kinds
-        ), data_kinds),
+        ),
         data_kinds
     )
 
-# Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
-# Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
-# non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
+# Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
+# sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
+# inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
 def xa_air_opt_h_inline_mod(hmod):
     if (not (pairp(hmod) and al_eq(head(hmod), sym("air-mod")))):
         return hmod
     else:
         funcs = xa_air_mod_funcs(hmod)
         data_kinds = map_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), {}), sym("keep-frames"), True)
-        nfuns = xa_air_ipa_ret_sroa(
-            xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+        nfuns = xa_air_w13b_promote_mod(
+            xa_air_ipa_ret_sroa(
+                xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+                data_kinds
+            ),
             data_kinds
         )
         if al_eq(nfuns, funcs):
