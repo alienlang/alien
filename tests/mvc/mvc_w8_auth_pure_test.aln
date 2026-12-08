@@ -455,6 +455,28 @@
       (chk "logout with a slot pins and bumps it" (and (has-pre (mf/plan-pre rs) st 101 4) (fx= (count-ops (mf/plan-ops rs) 'del 0) 1) (fx= (delta rs (ac/auth-shard 149)) -1)))
       (chk "a full anonymous band plans no batch" (match (mf/plan-finish rv 900 (list (mf/make-ctr (fx+ 32 (ac/auth-shard 101)) 2 5)) caps) ((res/Err _) t) (_ nil))))))
 
+;; An auth_session row (pk 101, ver 3) whose login record has first-class cls and first-uv t.
+(def- slot-row ((cls str)) -> dbt/DbRow
+  (dbt/make-dbrow 101 (vec (dbt/DbInt 101) (dbt/DbText "own") (dbt/DbText cls) (dbt/DbText "") (dbt/DbBool t) (dbt/DbBool nil)
+                           (dbt/DbBool nil) (dbt/DbBool nil) (dbt/DbInt 5000) (dbt/DbInt 3))))
+
+;; first-class of the first planned auth_session (tid 905) write, or "?" when the plan writes none.
+(def- put-class ((ops (list mf/POp))) -> str
+  (if (null ops) "?"
+    (match (car ops)
+      ((mf/PPut tid row _) (if (fx= tid 905) (mf/dv-str row (mf/SC-CLASS)) (put-class (cdr ops))))
+      (_ (put-class (cdr ops))))))
+
+;; Login records (row 4, section 5.7): an empty or unknown first-class decodes to no record, never to a fabricated
+;; password record (which pairs with every second factor), and a slotless revocation writes no record.
+(def- test-login-record () -> bool
+  (let ((pk (mf/slotobs-first (mf/slot-obs-of (slot-row "passkey")))))
+    (chk "an empty first-class is no login record" (null (mf/slotobs-first (mf/slot-obs-of (slot-row "")))))
+    (chk "an unknown first-class is no login record (never password)" (null (mf/slotobs-first (mf/slot-obs-of (slot-row "bogus")))))
+    (chk "a known first-class decodes" (and (not (null pk)) (eq (ac/factor-class pk) 'passkey) (ac/factor-uv pk)))
+    (chk "a slotless revocation writes no login record"
+      (equal (put-class (mf/plan-ops (must "slotless logout" (mf/plan-revocation 900 "sid-r" 101 "own" nil 7 5000 nil)))) ""))))
+
 ;; ---------------------------------------------------------------------------
 ;; 6. OIDC pure core
 ;; ---------------------------------------------------------------------------
@@ -514,5 +536,6 @@
     (test-table)
     (test-gcra)
     (test-plans)
+    (test-login-record)
     (test-oidc)
     42))
