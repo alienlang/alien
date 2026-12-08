@@ -4313,8 +4313,8 @@ func xaBeA64LowerIsa(ins any, dsts any, args any, locMap any, vmap any, fr any, 
 		__th_1 := st
 		__th_2 := xaBeA64Emit([]any{alSym("mrs-sysreg"), 16, enc}, __th_1)
 		__th_3 := xaBeA64Emit([]any{alSym("cset"), 17, "ne"}, __th_2)
-		__th_4 := xaBeA64StoreGpr(d0, 16, __th_3)
-		return xaBeA64StoreGpr(d1, 17, __th_4)
+		__th_4 := xaBeA64StoreGpr(d1, 17, __th_3)
+		return xaBeA64StoreGpr(d0, 16, __th_4)
 	} else if alEqual(kind, "a64-hvc0") {
 		return xaBeA64LowerIsaSmccc(alSym("hvc"), dsts, args, locMap, vmap, fr, dataMap, st)
 	} else if alEqual(kind, "a64-smc0") {

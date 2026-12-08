@@ -4240,7 +4240,12 @@ private fun xaAirOptKdStepInst(ins: Any?, valtbl: Any?, st: Any?): Any? {
                 opstr == "l.gt" ||
                 opstr == "l.ge" ||
                 opstr == "l.eq" ||
-                opstr == "l.ne")) -> {
+                opstr == "l.ne") &&
+            run {
+                val t0 = (xaAirVOpType(nth(0L, args), valtbl)).toString()
+                val t1 = (xaAirVOpType(nth(1L, args), valtbl)).toString()
+                ((t0 == "i64" || t0 == "val") && (t1 == "i64" || t1 == "val"))
+            }) -> {
             val a0 = nth(0L, args)
             val a1 = nth(1L, args)
             val ra = xaAirOptKdOpnd(a0, locRng)
@@ -5318,8 +5323,11 @@ private fun xaAirOptLhCountInsts(insts: List<Any?>, i: Long, n: Long, cntM: Any?
     } else {
         val ins = insts[i.toInt()]
         val op = xaAirInstOp(ins).toString()
+        val dsts = xaAirInstDsts(ins)
         val args = xaAirInstArgs(ins)
         if (xaAirOptLhOpOkP(op) != null &&
+            pairp(dsts) &&
+            xaAirVDstType(dsts.first).toString() == "i64" &&
             pairp(args) &&
             pairp(args.second) &&
             !(op == "l.add" && nth(1L, args) == listOf("imm-i", 0L)) &&
@@ -5396,8 +5404,11 @@ private fun xaAirOptLhRwInsts(insts: List<Any?>, i: Long, n: Long, km: Any?, acc
     } else {
         val ins = insts[i.toInt()]
         val op = xaAirInstOp(ins).toString()
+        val dsts = xaAirInstDsts(ins)
         val args = xaAirInstArgs(ins)
         val hit = (xaAirOptLhOpOkP(op) != null &&
+            pairp(dsts) &&
+            xaAirVDstType(dsts.first).toString() == "i64" &&
             pairp(args) &&
             pairp(args.second) &&
             !(op == "l.add" && nth(1L, args) == listOf("imm-i", 0L)) &&

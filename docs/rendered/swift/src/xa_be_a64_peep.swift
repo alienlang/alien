@@ -1010,7 +1010,9 @@ private func xaBeA64HcCountInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtb
             (String(xaAirVDstType(dsts.0)) == "i64" ||
                 (String(xaAirVDstType(dsts.0)) == "b1" &&
                     pairp(args) &&
-                    String(xaAirVOpType(nth(0, args), valtbl)) == "i64")))
+                    pairp(args.1) &&
+                    String(xaAirVOpType(nth(0, args), valtbl)) == "i64" &&
+                    String(xaAirVOpType(nth(1, args), valtbl)) == "i64")))
         if (!(i64Ok != nil) ||
             !pairp(args) ||
             !pairp(args.1) ||
@@ -1090,7 +1092,9 @@ private func xaBeA64HcRwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: 
             (String(xaAirVDstType(dsts.0)) == "i64" ||
                 (String(xaAirVDstType(dsts.0)) == "b1" &&
                     pairp(args) &&
-                    String(xaAirVOpType(nth(0, args), valtbl)) == "i64")))
+                    pairp(args.1) &&
+                    String(xaAirVOpType(nth(0, args), valtbl)) == "i64" &&
+                    String(xaAirVOpType(nth(1, args), valtbl)) == "i64")))
         if (!(i64Ok != nil) ||
             !pairp(args) ||
             !pairp(args.1) ||

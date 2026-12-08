@@ -837,12 +837,12 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
         alen = xav_list_len(ins)
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 237) or
+            (op > 238) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..237: " + str(op))
+            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..238: " + str(op))
         else:
             __xar_case_k = op
             if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 180):
@@ -1101,11 +1101,11 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                     return None
                 else:
                     return (fn_name + "@" + str(idx) + ": invalid tzcnt-rr operands")
-            elif al_equal(__xar_case_k, 207):
+            elif al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 238):
                 if (al_num_eq(alen, 2) and al_truthy(xav_reg_ok_p(xav_i1(ins)))):
                     return None
                 else:
-                    return (fn_name + "@" + str(idx) + ": invalid bswap64 operand")
+                    return (fn_name + "@" + str(idx) + ": invalid unary reg operand in op " + str(op))
             else:
                 return xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)
 
@@ -1990,7 +1990,7 @@ def xav_amir_nhr_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2
         )
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 237) or
+            (op > 238) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
