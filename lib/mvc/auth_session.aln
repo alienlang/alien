@@ -242,17 +242,34 @@
   ;; 3. Sid fence, markers and commit-time authorization (section 5.7)
   ;; ---------------------------------------------------------------------------
 
-  ;; The auth_session slot of sid (nil when absent); a slot of another owner tag reads as revoked.
+  ;; True iff sid has a revoked auth_session slot under the previous master key (rotation-window revocation fence).
+  (def- prev-slot-revoked-p ((s AuthStore) (sid str)) -> (res/Result bool str) (!io !actors)
+    (let ((prev (ac/authkeys-prev (authstore-keys s))))
+      (if (null prev) (res/Ok nil)
+        (match (st-get s (fx+ (authstore-base s) (mf/T-SESS)) (ac/auth-chal-pk-for prev "sess" sid))
+          ((res/Err e) (res/Err e))
+          ((res/Ok r)
+           (if (null r) (res/Ok nil)
+             (let ((o (mf/slot-obs-of r)))
+               (res/Ok (and (crypto/ct-eq (mf/slotobs-owner o) (ac/auth-chal-owner-for prev "sess" sid))
+                            (mf/slotobs-revoked o))))))))))
+
+  ;; The auth_session slot of sid (nil when absent); a slot of another owner tag or a slot revoked under prev reads as revoked.
   (def st-slot ((s AuthStore) (sid str)) -> (res/Result (? mf/SlotObs) str) (!io !actors)
     (let ((ks (authstore-keys s)))
       (match (st-get s (fx+ (authstore-base s) (mf/T-SESS)) (ac/auth-chal-pk ks "sess" sid))
         ((res/Err e) (res/Err e))
         ((res/Ok r)
-         (if (null r) (res/Ok nil)
-           (let ((o (mf/slot-obs-of r)))
-             (res/Ok (if (crypto/ct-eq (mf/slotobs-owner o) (ac/auth-chal-owner ks "sess" sid)) o
-                       (mf/make-slotobs (mf/slotobs-ver o) (mf/slotobs-owner o) t (mf/slotobs-anon o) (mf/slotobs-first o)
-                         (mf/slotobs-exp o))))))))))
+         (let ((cur (if (null r) nil
+                      (let ((o (mf/slot-obs-of r)))
+                        (if (crypto/ct-eq (mf/slotobs-owner o) (ac/auth-chal-owner ks "sess" sid)) o
+                          (mf/make-slotobs (mf/slotobs-ver o) (mf/slotobs-owner o) t (mf/slotobs-anon o) (mf/slotobs-first o)
+                            (mf/slotobs-exp o)))))))
+           (if (and (not (null cur)) (mf/slotobs-revoked cur))
+             (res/Ok cur)
+             (match (prev-slot-revoked-p s sid)
+               ((res/Err e) (res/Err e))
+               ((res/Ok rev) (res/Ok (if rev (mf/make-slotobs 0 "" t nil nil 0) cur))))))))))
 
   ;; Owned challenge row of (purpose, sid) whose binding tag verifies, or nil.
   (def st-marker-ok ((s AuthStore) (p str) (sid str)) -> (? mf/ChalObs) (!io !actors)
