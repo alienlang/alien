@@ -123,8 +123,18 @@ typedef struct {
 
 static volatile sig_atomic_t g_stop_signal = 0;
 static const char *g_kvm_dev = "/dev/kvm"; /* --kvm-dev: lets tests prove validation precedes KVM */
+/* kvm_run of the live vCPU (single-threaded VMM). A stop signal (the --script SIGALRM watchdog, or SIGINT/SIGTERM
+ * interactively) that lands after vm_run_until's g_stop_signal check but before the KVM_RUN syscall is consumed by
+ * this handler first, so KVM_RUN would otherwise enter the guest with no signal pending and a guest that never
+ * exits again (the watchdog's spinning fixture) would run unbounded. immediate_exit makes that KVM_RUN return
+ * EINTR at once, as kvm_smp_net's vm_finish does for its vCPUs. */
+static struct kvm_run *volatile g_stop_run = NULL;
 
-static void on_stop_signal(int sig) { g_stop_signal = sig; }
+static void on_stop_signal(int sig) {
+    g_stop_signal = sig;
+    struct kvm_run *run = g_stop_run;
+    if (run != NULL) run->immediate_exit = 1;
+}
 
 static uint64_t monotonic_ns(void) {
     struct timespec ts;
@@ -602,6 +612,7 @@ static int kvm_open_checked(void) {
 }
 
 static void vm_destroy(Vm *vm) {
+    if (g_stop_run == vm->run) g_stop_run = NULL; /* before munmap: the stop handler must never touch it */
     if (vm->run != NULL && vm->run != MAP_FAILED) munmap(vm->run, vm->vcpu_mmap_size);
     if (vm->vcpu_fd >= 0) close(vm->vcpu_fd);
     if (vm->ram != NULL && vm->ram != MAP_FAILED) munmap(vm->ram, (size_t)GUEST_RAM_SIZE);
@@ -839,6 +850,7 @@ static int vm_create_validated(Vm *vm, const ElfImage *image, const char *disk_p
         vm_destroy(vm);
         return 1;
     }
+    g_stop_run = vm->run;
 
     if (warm) {
 #ifdef KVM_CAP_ENFORCE_PV_FEATURE_CPUID
