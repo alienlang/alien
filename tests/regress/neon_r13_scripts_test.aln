@@ -343,7 +343,8 @@
                      "Flat: `lib/exp/db/store.aln` and `./lib/exp/dw/a.aln`.\n"
                      "Both: `lib/exp/mobile/a.aln` and `lib/exp/ml/b.aln`.\n"
                      "lib/exp/web/c.aln\n"
-                     "Safe: `mylib/exp/ok.aln`, `my-lib/exp/ok.aln`, `vendor/lib/exp/ok.aln`, `https://example.com/lib/exp/ok`.\n")))
+                     "Safe: `mylib/exp/ok.aln`, `my-lib/exp/ok.aln`, `vendor/lib/exp/ok.aln`, `https://example.com/lib/exp/ok`.\n"
+                     "Retired: `docs/ALIEN-CRYPTO-DESIGN.md`, `audit-all-ptx-sass.py`, `verify-ptx-repro.py`.\n")))
          (r-sp (r13-exec (list runner script "--root" repo "--check")))
          (sp-err (nth 2 r-sp))
          (_7 (r13-assert (and (fx= (nth 0 r-sp) 1)
@@ -362,8 +363,11 @@
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:8: pre-rename path 'lib/exp/mobile/'")
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:8: pre-flattening path 'lib/exp/'")
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:9: pre-flattening path 'lib/exp/'")
-                              (not (r13-contains sp-err "[STALE-PATH] docs/orphan.md:10:")))
-               "sync-doc-hygiene catches all 11 stale pre-migration, pre-rename and pre-flattening paths"
+                              (not (r13-contains sp-err "[STALE-PATH] docs/orphan.md:10:"))
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:11: retired doc 'ALIEN-CRYPTO-DESIGN.md'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:11: retired script 'audit-all-ptx-sass.py'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:11: retired script 'verify-ptx-repro.py'"))
+               "sync-doc-hygiene catches all 14 stale pre-migration, pre-rename, pre-flattening and retired paths"
                (cat (nth 1 r-sp) sp-err)))
          (_wc (write-file (cat repo "/docs/orphan.md")
                 "# Orphan\n\nClean: `next/mobile/app.ts` and `context/mobile/view.ts` stay allowed.\n"))
