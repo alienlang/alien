@@ -76,10 +76,14 @@
     ((not (f64= (at a i) (at b i))) nil)
     (t (exact-f32-eq a b (fx+ i 1) n))))
 
-;; Finds ptxas binary via PATH or standard CUDA toolkit directories.
+;; Finds ptxas binary via ALIEN_ML_PTXAS, PTXAS, PATH, or standard CUDA toolkit directories.
 (def- find-ptxas () -> (? str) (!io !fs-ro !exec !try)
-  (let ((p (sh/which "ptxas")))
+  (let ((env1 (sh/getenv "ALIEN_ML_PTXAS"))
+        (env2 (sh/getenv "PTXAS"))
+        (p (sh/which "ptxas")))
     (cond
+      ((and (stringp env1) (fx> (len env1) 0) (sh/exec-p env1)) env1)
+      ((and (stringp env2) (fx> (len env2) 0) (sh/exec-p env2)) env2)
       ((not (null p)) p)
       ((sh/file-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
       ((sh/file-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
@@ -144,7 +148,9 @@
     (check "3 dc launch specs" (fx= (length s-dc) 3))
     (check "wire launch line" (s/contains line "KERNEL_LAUNCH 42"))
     (cert-all-kernels! ptxas dir ks)
-    (print "[PASS] Gate 1: all 29 fused backward kernels verified + 0-stack/0-spill/0-warn across sm_80/86/90/100")
+    (if (null ptxas)
+      (print "[SKIP] Gate 1 ptxas certification: ptxas not found (29 fused backward kernels verified without ptxas)")
+      (print "[PASS] Gate 1: all 29 fused backward kernels verified + 0-stack/0-spill/0-warn across sm_80/86/90/100"))
     t))
 
 ;; ---------------------------------------------------------------------------
