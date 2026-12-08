@@ -92,11 +92,13 @@
     (if (and (sys/os-err-known-p code) (equal (sys/os-err-code code) code)) code "ERR_STATE"))
 
   ;; True iff v is the typed success value of service kind: 1 a non-empty mapping handle (dev_mmio_map),
-  ;; 2 exactly the requested, page-aligned IOVA iova (dev_dma_map, dev_dma_lend), 0 none (dev_dma_unmap, dev_reset).
+  ;; 2 exactly the requested, page-aligned IOVA iova within ACC_MAX_ID (dev_dma_map, dev_dma_lend),
+  ;; 0 none (dev_dma_unmap, dev_reset). Any unknown kind fails closed.
   (def- service-value-ok ((kind i64) (v any) (iova i64)) -> bool
-    (cond ((fx= kind 1) (and (stringp v) (fx> (len v) 0)))
-          ((fx= kind 2) (and (fixnump v) (fx= v iova) (fx>= v 0) (fx= (fxand v 4095) 0)))
-          (t (null v))))
+    (cond ((fx= kind 0) (null v))
+          ((fx= kind 1) (and (stringp v) (fx> (len v) 0)))
+          ((fx= kind 2) (and (sys/os-ctr-p v) (fx= v iova) (fx= (fxand v 4095) 0)))
+          (t nil)))
 
   ;; The trusted adapter over one os-trap result (kst ok payload-or-error) of a service whose success value
   ;; has kind vkind (iova is the requested IOVA for kind 2): a failed trap was a pure, state-free pre-validation failure and becomes DevErrClean with
@@ -106,7 +108,7 @@
   (def os-dev-adapt ((r (vec any)) (vkind i64) (iova i64)) -> (vec any)
     (let ((kst (at r 0)) (o (at r 2)))
       (cond ((null (at r 1))
-             (let ((code (sys/os-err-code o)))
+             (let ((code (if (stringp o) (sys/os-err-code o) "")))
                (vec kst (os-dev-err 1 (if (sys/os-err-known-p code) code "ERR_STATE") 0))))
             ((and (os-dev-outcome-valid-p o) (or (not (fx= (at o 0) 0)) (service-value-ok vkind (at o 2) iova))) (vec kst o))
             (t (vec kst (os-dev-err 3 "ERR_STATE" 0))))))
