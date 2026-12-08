@@ -1461,7 +1461,7 @@ func xaAirWproofHEval(fi any, op any) any {
 	)
 }
 
-// True for a runtime routine that writes no heap memory a length relation could depend on.
+// True for a runtime routine that writes no heap memory a witness depends on (the ACR poll `rt_acr_poll` only yields).
 func xaAirWproofSafeRtP(cn any) any {
 	return alOr(
 		alEqual(cn, "rt_b_len"),
@@ -1509,7 +1509,8 @@ func xaAirWproofSafeRtP(cn any) any {
 																												alEqual(cn, "rt_b_f64_add") ||
 																												alEqual(cn, "rt_b_f64_sub") ||
 																												alEqual(cn, "rt_b_f64_mul") ||
-																												alEqual(cn, "rt_b_f64_div"))
+																												alEqual(cn, "rt_b_f64_div") ||
+																												alEqual(cn, "rt_acr_poll"))
 																										},
 																									)
 																								},
@@ -3034,14 +3035,14 @@ func xaAirWproofVecWithLoop(v any, k any, i any, x any, acc any) any {
 	}
 }
 
-// True when a call or tailcall of `fn` names a twin or a function the table gave a twin (`tbl`).
-func xaAirWproofRefsCertP(fn any, tbl any) any {
+// True when a call or tailcall of `fn` names a twin of `tbl` or, with `bases`, a function the table gave a twin.
+func xaAirWproofRefsCertP(fn any, tbl any, bases any) any {
 	blocks := xaAirFnBlocks(fn)
-	return xaAirWproofRefsBlks(blocks, 0, alLen(blocks), tbl)
+	return xaAirWproofRefsBlks(blocks, 0, alLen(blocks), tbl, bases)
 }
 
 // Scan of blocks `b..nb-1` for `xa-air-wproof-refs-cert-p`.
-func xaAirWproofRefsBlks(blocks any, b any, nb any, tbl any) any {
+func xaAirWproofRefsBlks(blocks any, b any, nb any, tbl any, bases any) any {
 	if (b >= nb) {
 		return nil
 	} else {
@@ -3052,14 +3053,14 @@ func xaAirWproofRefsBlks(blocks any, b any, nb any, tbl any) any {
 			alAnd(
 				(!(term == nil)),
 				func() any {
-					return xaAirWproofCertCalleeP(xaAirVCalleeName(xaAirTermArgs(term)), tbl)
+					return xaAirWproofCertCalleeP(xaAirVCalleeName(xaAirTermArgs(term)), tbl, bases)
 				},
 			),
 			func() any {
 				return alOr(
-					xaAirWproofRefsInsts(insts, 0, alLen(insts), tbl),
+					xaAirWproofRefsInsts(insts, 0, alLen(insts), tbl, bases),
 					func() any {
-						return xaAirWproofRefsBlks(blocks, alWrap((b + 1)), nb, tbl)
+						return xaAirWproofRefsBlks(blocks, alWrap((b + 1)), nb, tbl, bases)
 					},
 				)
 			},
@@ -3068,7 +3069,7 @@ func xaAirWproofRefsBlks(blocks any, b any, nb any, tbl any) any {
 }
 
 // Scan of instructions `i..n-1` for `xa-air-wproof-refs-cert-p`.
-func xaAirWproofRefsInsts(insts any, i any, n any, tbl any) any {
+func xaAirWproofRefsInsts(insts any, i any, n any, tbl any, bases any) any {
 	if (i >= n) {
 		return nil
 	} else if alTruthy(func() any {
@@ -3079,28 +3080,32 @@ func xaAirWproofRefsInsts(insts any, i any, n any, tbl any) any {
 				return (alEqual(o, "call") || alEqual(o, "call.u"))
 			}(),
 			func() any {
-				return xaAirWproofCertCalleeP(xaAirVCalleeName(xaAirInstArgs(ins)), tbl)
+				return xaAirWproofCertCalleeP(xaAirVCalleeName(xaAirInstArgs(ins)), tbl, bases)
 			},
 		)
 	}()) {
 		return true
 	} else {
-		return xaAirWproofRefsInsts(insts, alWrap((i + 1)), n, tbl)
+		return xaAirWproofRefsInsts(insts, alWrap((i + 1)), n, tbl, bases)
 	}
 }
 
-// True when callee name `cn` is a twin, or has one in `tbl` (an empty `tbl` asks about twins only).
-func xaAirWproofCertCalleeP(cn any, tbl any) any {
+// True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
+// function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
+func xaAirWproofCertCalleeP(cn any, tbl any, bases any) any {
+	e := func() any { if stringp(cn) { return xaSbGetVal(cn, tbl) }; return nil }()
 	return alAnd(
-		stringp(cn),
+		(!(e == nil)),
 		func() any {
 			return alOr(
-				xaAirWproofWorkerSymP(cn),
+				alEq(alVecRef(e, 0), alSym("twin")),
 				func() any {
-					return func() any {
-						e := xaSbGetVal(cn, tbl)
-						return ((!(e == nil)) && stringp(alVecRef(e, 4)) && alEq(alVecRef(e, 0), alSym("base")))
-					}()
+					return alAnd(
+						bases,
+						func() any {
+							return (alEq(alVecRef(e, 0), alSym("base")) && stringp(alVecRef(e, 4)))
+						},
+					)
 				},
 			)
 		},
@@ -3119,11 +3124,11 @@ func xaAirWproofGate(fn any, dataMap any) any {
 	} else {
 		nm := xaAirFnName(fn)
 		e := xaSbGetVal(nm, tbl)
-		if (((e == nil) && alTruthy(xaAirWproofRefsCertP(fn, tbl))) ||
+		if (((e == nil) && alTruthy(xaAirWproofRefsCertP(fn, tbl, true))) ||
 			((!(e == nil)) && stringp(alVecRef(e, 1)) && (!(alEqual(alVecRef(e, 1), xaAirPrintFn(fn))))) ||
 			((!(e == nil)) &&
 				alEq(alVecRef(e, 0), alSym("seen")) &&
-				alTruthy(xaAirWproofRefsCertP(fn, map[any]any{})))) {
+				alTruthy(xaAirWproofRefsCertP(fn, tbl, nil)))) {
 			panic(alCat("wproof: ", alCat(nm, " changed after certification")))
 		} else if (e == nil) {
 			return xaAirWproofReshape(fn, nil)
@@ -5334,10 +5339,10 @@ func xaAirWproofAtomsUnion(acc any, as any) any {
 	}
 }
 
-// Atoms the branch condition `c-op` establishes on root `r` when true (AIR-H and AIR-L guard patterns): `h.is (kind
-// vec|raw-f64-struct)`, the tag test `l.and (l.val.bits X) 7 = 5`, the header subtag and size tests, the vector count
-// (`h.vec.len`, or the scaled count word on AIR-L) and a slot word compared with a struct symbol; nil otherwise.
-func xaAirWproofCondAtoms(fi any, cOp any, r any) any {
+// Atoms of branch condition `c-op` on root `r` when true (AIR-H and AIR-L guards: `h.is` kinds, the tag, header subtag
+// and size tests, the vector count, a slot word against a struct symbol); nil otherwise. `h.is (kind vec)` also admits
+// raw structs (subtags 120, 152), so as a witness (`wit`) it gives only `tag5`; to fold or as a need it adds `sub:104`.
+func xaAirWproofCondAtoms(fi any, cOp any, r any, wit any) any {
 	ins := xaAirWproofLDef(fi, cOp)
 	o := func() any { if (ins == nil) { return "" }; return alStr(xaAirInstOp(ins)) }()
 	args := func() any { if (ins == nil) { return nil }; return xaAirInstArgs(ins) }()
@@ -5348,7 +5353,11 @@ func xaAirWproofCondAtoms(fi any, cOp any, r any) any {
 		if (!(alEqual(xaAirH2lVsRoot(nth(1, args), alVecRef(fi, 3)), r))) {
 			return nil
 		} else if alEqual(k, "vec") {
-			return []any{"tag5", "sub:104"}
+			if alTruthy(wit) {
+				return []any{"tag5"}
+			} else {
+				return []any{"tag5", "sub:104"}
+			}
 		} else if alEqual(k, "raw-f64-struct") {
 			return []any{"tag5", "sub:120"}
 		} else {
@@ -5468,7 +5477,7 @@ func xaAirWproofGuardAtoms(fi any, lvl any, r any, c any, b any, i any, steps an
 		term := func() any { if (p < 0) { return nil }; return xaAirBlkTerm(alVecRef(alVecRef(fi, 1), p)) }()
 		targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
 		tr := func() any { if ((!(term == nil)) && alEqual(alStr(xaAirTermOp(term)), "br")) { return xaAirWproofEdgeTruth(targs, xaAirBlkName(alVecRef(alVecRef(fi, 1), c))) }; return nil }()
-		as := func() any { if alEq(tr, true) { return xaAirWproofCondAtoms(fi, nth(0, targs), r) }; return nil }()
+		as := func() any { if alEq(tr, true) { return xaAirWproofCondAtoms(fi, nth(0, targs), r, true) }; return nil }()
 		ok := alAnd(pairp(as), func() any { return xaAirWproofOpsKfP(fi, lvl, []any{nth(0, targs)}, b, i) })
 		d := alGet(alVecRef(fi, 7), c)
 		return xaAirWproofGuardAtoms(
@@ -5627,7 +5636,7 @@ func xaAirWproofTestedAtoms(fi any, r any, c any, nb any, acc any) any {
 	} else {
 		term := xaAirBlkTerm(alVecRef(alVecRef(fi, 1), c))
 		targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
-		as := func() any { if ((!(term == nil)) && alEqual(alStr(xaAirTermOp(term)), "br")) { return xaAirWproofCondAtoms(fi, nth(0, targs), r) }; return nil }()
+		as := func() any { if ((!(term == nil)) && alEqual(alStr(xaAirTermOp(term)), "br")) { return xaAirWproofCondAtoms(fi, nth(0, targs), r, nil) }; return nil }()
 		return xaAirWproofTestedAtoms(
 			fi,
 			r,
@@ -5805,7 +5814,7 @@ func xaAirWproofFoldP(fi any, ps any, efs any, cOp any) any {
 		return nil
 	} else if alTruthy(func() any {
 		j := alHead(alHead(efs))
-		as := func() any { if (j < xaListLen(ps)) { return xaAirWproofCondAtoms(fi, cOp, xaAirVParamName(nth(j, ps))) }; return nil }()
+		as := func() any { if (j < xaListLen(ps)) { return xaAirWproofCondAtoms(fi, cOp, xaAirVParamName(nth(j, ps)), nil) }; return nil }()
 		return alAnd(
 			pairp(as),
 			func() any {

@@ -1263,7 +1263,7 @@ pub fn xa_air_wproof_h_eval(fi: Val, op: Val) -> Val {
     xa_air_lin_eval_stk(vec![vec![1, op, 0]], 0, None, 0, fi[3], fi[2], fi[1], fi[4])
 }
 
-/// True for a runtime routine that writes no heap memory a length relation could depend on.
+/// True for a runtime routine that writes no heap memory a witness depends on (the ACR poll `rt_acr_poll` only yields).
 pub fn xa_air_wproof_safe_rt_p(cn: Val) -> Val {
     if (cn == "rt_b_len") {
         true
@@ -1311,7 +1311,10 @@ pub fn xa_air_wproof_safe_rt_p(cn: Val) -> Val {
                                                                         (cn == "rt_b_vec_ref") ||
                                                                         (
                                                                             (cn == "rt_b_f64_add") ||
-                                                                            ((cn == "rt_b_f64_sub") || ((cn == "rt_b_f64_mul") || (cn == "rt_b_f64_div")))
+                                                                            (
+                                                                                (cn == "rt_b_f64_sub") ||
+                                                                                ((cn == "rt_b_f64_mul") || ((cn == "rt_b_f64_div") || (cn == "rt_acr_poll")))
+                                                                            )
                                                                         )
                                                                     )
                                                                 )
@@ -2673,14 +2676,14 @@ pub fn xa_air_wproof_vec_with_loop(v: Val, k: Val, i: Val, x: Val, acc: Val) -> 
     }
 }
 
-/// True when a call or tailcall of `fn` names a twin or a function the table gave a twin (`tbl`).
-pub fn xa_air_wproof_refs_cert_p(fn_: Val, tbl: Val) -> Val {
+/// True when a call or tailcall of `fn` names a twin of `tbl` or, with `bases`, a function the table gave a twin.
+pub fn xa_air_wproof_refs_cert_p(fn_: Val, tbl: Val, bases: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
-    xa_air_wproof_refs_blks(blocks, 0, blocks.len(), tbl)
+    xa_air_wproof_refs_blks(blocks, 0, blocks.len(), tbl, bases)
 }
 
 /// Scan of blocks `b..nb-1` for `xa-air-wproof-refs-cert-p`.
-pub fn xa_air_wproof_refs_blks(blocks: Val, b: Val, nb: Val, tbl: Val) -> Val {
+pub fn xa_air_wproof_refs_blks(blocks: Val, b: Val, nb: Val, tbl: Val, bases: Val) -> Val {
     if (b >= nb) {
         None
     } else {
@@ -2689,20 +2692,20 @@ pub fn xa_air_wproof_refs_blks(blocks: Val, b: Val, nb: Val, tbl: Val) -> Val {
         let insts = xa_air_blk_insts(blk);
         al_or(
             if (!term.is_none()) {
-                xa_air_wproof_cert_callee_p(xa_air_v_callee_name(xa_air_term_args(term)), tbl)
+                xa_air_wproof_cert_callee_p(xa_air_v_callee_name(xa_air_term_args(term)), tbl, bases)
             } else {
                 None
             },
             || al_or(
-                xa_air_wproof_refs_insts(insts, 0, insts.len(), tbl),
-                || xa_air_wproof_refs_blks(blocks, al_wrap((b + 1)), nb, tbl)
+                xa_air_wproof_refs_insts(insts, 0, insts.len(), tbl, bases),
+                || xa_air_wproof_refs_blks(blocks, al_wrap((b + 1)), nb, tbl, bases)
             )
         )
     }
 }
 
 /// Scan of instructions `i..n-1` for `xa-air-wproof-refs-cert-p`.
-pub fn xa_air_wproof_refs_insts(insts: Val, i: Val, n: Val, tbl: Val) -> Val {
+pub fn xa_air_wproof_refs_insts(insts: Val, i: Val, n: Val, tbl: Val, bases: Val) -> Val {
     if (i >= n) {
         None
     } else if al_truthy(&({
@@ -2711,27 +2714,27 @@ pub fn xa_air_wproof_refs_insts(insts: Val, i: Val, n: Val, tbl: Val) -> Val {
                 let o = xa_air_inst_op(ins).to_string();
                 ((o == "call") || (o == "call.u"))
             })) {
-            xa_air_wproof_cert_callee_p(xa_air_v_callee_name(xa_air_inst_args(ins)), tbl)
+            xa_air_wproof_cert_callee_p(xa_air_v_callee_name(xa_air_inst_args(ins)), tbl, bases)
         } else {
             None
         }
     })) {
         true
     } else {
-        xa_air_wproof_refs_insts(insts, al_wrap((i + 1)), n, tbl)
+        xa_air_wproof_refs_insts(insts, al_wrap((i + 1)), n, tbl, bases)
     }
 }
 
-/// True when callee name `cn` is a twin, or has one in `tbl` (an empty `tbl` asks about twins only).
-pub fn xa_air_wproof_cert_callee_p(cn: Val, tbl: Val) -> Val {
-    if stringp(cn) {
-        al_or(
-            xa_air_wproof_worker_sym_p(cn),
-            || {
-                let e = xa_sb_get_val(cn, tbl);
-                ((!e.is_none()) && (stringp(e[4]) && al_eq(e[0], sym("base"))))
-            }
-        )
+/// True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
+/// function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
+pub fn xa_air_wproof_cert_callee_p(cn: Val, tbl: Val, bases: Val) -> Val {
+    let e = (if stringp(cn) { xa_sb_get_val(cn, tbl) } else { None });
+    if (!e.is_none()) {
+        if al_eq(e[0], sym("twin")) {
+            true
+        } else {
+            (if al_truthy(&(bases)) { (al_eq(e[0], sym("base")) && stringp(e[4])) } else { None })
+        }
     } else {
         None
     }
@@ -2749,11 +2752,11 @@ pub fn xa_air_wproof_gate(fn_: Val, data_map: Val) -> Val {
     } else {
         let nm = xa_air_fn_name(fn_);
         let e = xa_sb_get_val(nm, tbl);
-        if ((e.is_none() && al_truthy(&(xa_air_wproof_refs_cert_p(fn_, tbl)))) ||
+        if ((e.is_none() && al_truthy(&(xa_air_wproof_refs_cert_p(fn_, tbl, true)))) ||
             ((!e.is_none()) && stringp(e[1]) && (!(e[1] == xa_air_print_fn(fn_)))) ||
             ((!e.is_none()) &&
                 al_eq(e[0], sym("seen")) &&
-                al_truthy(&(xa_air_wproof_refs_cert_p(fn_, HashMap::new()))))) {
+                al_truthy(&(xa_air_wproof_refs_cert_p(fn_, tbl, None))))) {
             panic!("{}", concat("wproof: ", concat(nm, " changed after certification")));
         } else if e.is_none() {
             xa_air_wproof_reshape(fn_, None)
@@ -4807,10 +4810,10 @@ pub fn xa_air_wproof_atoms_union(acc: Val, as_: Val) -> Val {
     }
 }
 
-/// Atoms the branch condition `c-op` establishes on root `r` when true (AIR-H and AIR-L guard patterns): `h.is (kind
-/// vec|raw-f64-struct)`, the tag test `l.and (l.val.bits X) 7 = 5`, the header subtag and size tests, the vector count
-/// (`h.vec.len`, or the scaled count word on AIR-L) and a slot word compared with a struct symbol; nil otherwise.
-pub fn xa_air_wproof_cond_atoms(fi: Val, c_op: Val, r: Val) -> Val {
+/// Atoms of branch condition `c-op` on root `r` when true (AIR-H and AIR-L guards: `h.is` kinds, the tag, header subtag
+/// and size tests, the vector count, a slot word against a struct symbol); nil otherwise. `h.is (kind vec)` also admits
+/// raw structs (subtags 120, 152), so as a witness (`wit`) it gives only `tag5`; to fold or as a need it adds `sub:104`.
+pub fn xa_air_wproof_cond_atoms(fi: Val, c_op: Val, r: Val, wit: Val) -> Val {
     let ins = xa_air_wproof_l_def(fi, c_op);
     let o = (if ins.is_none() { "" } else { xa_air_inst_op(ins).to_string() });
     let args = (if ins.is_none() { None } else { xa_air_inst_args(ins) });
@@ -4825,7 +4828,11 @@ pub fn xa_air_wproof_cond_atoms(fi: Val, c_op: Val, r: Val) -> Val {
         if (!(xa_air_h2l_vs_root(nth(1, args), fi[3]) == r)) {
             None
         } else if (k == "vec") {
-            vec!["tag5", "sub:104"]
+            if al_truthy(&(wit)) {
+                vec!["tag5"]
+            } else {
+                vec!["tag5", "sub:104"]
+            }
         } else if (k == "raw-f64-struct") {
             vec!["tag5", "sub:120"]
         } else {
@@ -4955,7 +4962,7 @@ pub fn xa_air_wproof_guard_atoms(fi: Val, lvl: Val, r: Val, c: Val, b: Val, i: V
         } else {
             None
         };
-        let as_ = (if al_eq(tr, true) { xa_air_wproof_cond_atoms(fi, nth(0, targs), r) } else { None });
+        let as_ = (if al_eq(tr, true) { xa_air_wproof_cond_atoms(fi, nth(0, targs), r, true) } else { None });
         let ok = (if pairp(as_) { xa_air_wproof_ops_kf_p(fi, lvl, vec![nth(0, targs)], b, i) } else { None });
         let d = fi[7].get(c);
         xa_air_wproof_guard_atoms(fi, lvl, r, (if ((c == 0) || d.is_none() || (d == c)) { -1 } else { d }), b, i, al_wrap((steps - 1)), (if al_truthy(&(ok)) { xa_air_wproof_atoms_union(acc, as_) } else { acc }))
@@ -5101,7 +5108,7 @@ pub fn xa_air_wproof_tested_atoms(fi: Val, r: Val, c: Val, nb: Val, acc: Val) ->
         let term = xa_air_blk_term(al_vec_ref(fi[1], c));
         let targs = (if term.is_none() { None } else { xa_air_term_args(term) });
         let as_ = if ((!term.is_none()) && (xa_air_term_op(term).to_string() == "br")) {
-            xa_air_wproof_cond_atoms(fi, nth(0, targs), r)
+            xa_air_wproof_cond_atoms(fi, nth(0, targs), r, None)
         } else {
             None
         };
@@ -5260,7 +5267,7 @@ pub fn xa_air_wproof_fold_p(fi: Val, ps: Val, efs: Val, c_op: Val) -> Val {
     } else if al_truthy(&({
         let j = head(head(efs));
         let as_ = if (j < xa_list_len(ps)) {
-            xa_air_wproof_cond_atoms(fi, c_op, xa_air_v_param_name(nth(j, ps)))
+            xa_air_wproof_cond_atoms(fi, c_op, xa_air_v_param_name(nth(j, ps)), None)
         } else {
             None
         };

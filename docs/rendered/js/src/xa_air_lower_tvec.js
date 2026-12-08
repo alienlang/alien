@@ -1094,7 +1094,7 @@ function xaAirWproofHEval(fi, op) {
   );
 }
 
-/** True for a runtime routine that writes no heap memory a length relation could depend on. */
+/** True for a runtime routine that writes no heap memory a witness depends on (the ACR poll `rt_acr_poll` only yields). */
 function xaAirWproofSafeRtP(cn) {
   return (
     al_equal(cn, "rt_b_len")
@@ -1142,7 +1142,10 @@ function xaAirWproofSafeRtP(cn) {
                                                         al_equal(cn, "rt_b_vec_ref") ||
                                                         (
                                                           al_equal(cn, "rt_b_f64_add") ||
-                                                          (al_equal(cn, "rt_b_f64_sub") || (al_equal(cn, "rt_b_f64_mul") || al_equal(cn, "rt_b_f64_div")))
+                                                          (
+                                                            al_equal(cn, "rt_b_f64_sub") ||
+                                                            (al_equal(cn, "rt_b_f64_mul") || (al_equal(cn, "rt_b_f64_div") || al_equal(cn, "rt_acr_poll")))
+                                                          )
                                                         )
                                                       )
                                                     )
@@ -2522,14 +2525,14 @@ function xaAirWproofVecWithLoop(v, k, i, x, acc) {
   }
 }
 
-/** True when a call or tailcall of `fn` names a twin or a function the table gave a twin (`tbl`). */
-function xaAirWproofRefsCertP(fn, tbl) {
+/** True when a call or tailcall of `fn` names a twin of `tbl` or, with `bases`, a function the table gave a twin. */
+function xaAirWproofRefsCertP(fn, tbl, bases) {
   const blocks = xaAirFnBlocks(fn);
-  return xaAirWproofRefsBlks(blocks, 0n, al_len(blocks), tbl);
+  return xaAirWproofRefsBlks(blocks, 0n, al_len(blocks), tbl, bases);
 }
 
 /** Scan of blocks `b..nb-1` for `xa-air-wproof-refs-cert-p`. */
-function xaAirWproofRefsBlks(blocks, b, nb, tbl) {
+function xaAirWproofRefsBlks(blocks, b, nb, tbl, bases) {
   if ((b >= nb)) {
     return null;
   } else {
@@ -2537,17 +2540,21 @@ function xaAirWproofRefsBlks(blocks, b, nb, tbl) {
     const term = xaAirBlkTerm(blk);
     const insts = xaAirBlkInsts(blk);
     return al_or(
-      ((!(term === null)) ? xaAirWproofCertCalleeP(xaAirVCalleeName(xaAirTermArgs(term)), tbl) : null),
+      (
+        (!(term === null))
+          ? xaAirWproofCertCalleeP(xaAirVCalleeName(xaAirTermArgs(term)), tbl, bases)
+          : null
+      ),
       () => al_or(
-        xaAirWproofRefsInsts(insts, 0n, al_len(insts), tbl),
-        () => xaAirWproofRefsBlks(blocks, al_wrap((b + 1n)), nb, tbl)
+        xaAirWproofRefsInsts(insts, 0n, al_len(insts), tbl, bases),
+        () => xaAirWproofRefsBlks(blocks, al_wrap((b + 1n)), nb, tbl, bases)
       )
     );
   }
 }
 
 /** Scan of instructions `i..n-1` for `xa-air-wproof-refs-cert-p`. */
-function xaAirWproofRefsInsts(insts, i, n, tbl) {
+function xaAirWproofRefsInsts(insts, i, n, tbl, bases) {
   if ((i >= n)) {
     return null;
   } else if (al_truthy((() => {
@@ -2557,29 +2564,32 @@ function xaAirWproofRefsInsts(insts, i, n, tbl) {
         const o = al_str(xaAirInstOp(ins));
         return (al_equal(o, "call") || al_equal(o, "call.u"));
       })())
-        ? xaAirWproofCertCalleeP(xaAirVCalleeName(xaAirInstArgs(ins)), tbl)
+        ? xaAirWproofCertCalleeP(xaAirVCalleeName(xaAirInstArgs(ins)), tbl, bases)
         : null
     );
   })())) {
     return true;
   } else {
-    return xaAirWproofRefsInsts(insts, al_wrap((i + 1n)), n, tbl);
+    return xaAirWproofRefsInsts(insts, al_wrap((i + 1n)), n, tbl, bases);
   }
 }
 
-/** True when callee name `cn` is a twin, or has one in `tbl` (an empty `tbl` asks about twins only). */
-function xaAirWproofCertCalleeP(cn, tbl) {
+/**
+ * True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
+ * function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
+ */
+function xaAirWproofCertCalleeP(cn, tbl, bases) {
+  const e = (stringp(cn) ? xaSbGetVal(cn, tbl) : null);
   return (
-    stringp(cn)
-      ? al_or(
-        xaAirWproofWorkerSymP(cn),
-        () => (() => {
-          const e = xaSbGetVal(cn, tbl);
-          return (
-            al_bool((!(e === null))) &&
-            (stringp(al_vec_ref(e, 4n)) && al_eq(al_vec_ref(e, 0n), sym("base")))
-          );
-        })()
+    (!(e === null))
+      ? (
+        al_eq(al_vec_ref(e, 0n), sym("twin"))
+          ? true
+          : (
+            al_truthy(bases)
+              ? (al_eq(al_vec_ref(e, 0n), sym("base")) && stringp(al_vec_ref(e, 4n)))
+              : null
+          )
       )
       : null
   );
@@ -2599,13 +2609,13 @@ function xaAirWproofGate(fn, dataMap) {
   } else {
     const nm = xaAirFnName(fn);
     const e = xaSbGetVal(nm, tbl);
-    if ((((e === null) && al_truthy(xaAirWproofRefsCertP(fn, tbl))) ||
+    if ((((e === null) && al_truthy(xaAirWproofRefsCertP(fn, tbl, true))) ||
       ((!(e === null)) &&
         stringp(al_vec_ref(e, 1n)) &&
         (!(al_equal(al_vec_ref(e, 1n), xaAirPrintFn(fn))))) ||
       ((!(e === null)) &&
         al_eq(al_vec_ref(e, 0n), sym("seen")) &&
-        al_truthy(xaAirWproofRefsCertP(fn, new Map()))))) {
+        al_truthy(xaAirWproofRefsCertP(fn, tbl, null))))) {
       throw new Error(("wproof: " + (nm + " changed after certification")));
     } else if ((e === null)) {
       return xaAirWproofReshape(fn, null);
@@ -4681,11 +4691,11 @@ function xaAirWproofAtomsUnion(acc, as) {
 }
 
 /**
- * Atoms the branch condition `c-op` establishes on root `r` when true (AIR-H and AIR-L guard patterns): `h.is (kind
- * vec|raw-f64-struct)`, the tag test `l.and (l.val.bits X) 7 = 5`, the header subtag and size tests, the vector count
- * (`h.vec.len`, or the scaled count word on AIR-L) and a slot word compared with a struct symbol; nil otherwise.
+ * Atoms of branch condition `c-op` on root `r` when true (AIR-H and AIR-L guards: `h.is` kinds, the tag, header subtag
+ * and size tests, the vector count, a slot word against a struct symbol); nil otherwise. `h.is (kind vec)` also admits
+ * raw structs (subtags 120, 152), so as a witness (`wit`) it gives only `tag5`; to fold or as a need it adds `sub:104`.
  */
-function xaAirWproofCondAtoms(fi, cOp, r) {
+function xaAirWproofCondAtoms(fi, cOp, r, wit) {
   const ins = xaAirWproofLDef(fi, cOp);
   const o = ((ins === null) ? "" : al_str(xaAirInstOp(ins)));
   const args = ((ins === null) ? null : xaAirInstArgs(ins));
@@ -4696,7 +4706,11 @@ function xaAirWproofCondAtoms(fi, cOp, r) {
     if ((!(al_equal(xaAirH2lVsRoot(nth(1n, args), al_vec_ref(fi, 3n)), r)))) {
       return null;
     } else if (al_equal(k, "vec")) {
-      return ["tag5", "sub:104"];
+      if (al_truthy(wit)) {
+        return ["tag5"];
+      } else {
+        return ["tag5", "sub:104"];
+      }
     } else if (al_equal(k, "raw-f64-struct")) {
       return ["tag5", "sub:120"];
     } else {
@@ -4828,7 +4842,7 @@ function xaAirWproofGuardAtoms(fi, lvl, r, c, b, i, steps, acc) {
         ? xaAirWproofEdgeTruth(targs, xaAirBlkName(al_vec_ref(al_vec_ref(fi, 1n), c)))
         : null
     );
-    const as = (al_eq(tr, true) ? xaAirWproofCondAtoms(fi, nth(0n, targs), r) : null);
+    const as = (al_eq(tr, true) ? xaAirWproofCondAtoms(fi, nth(0n, targs), r, true) : null);
     const ok = (pairp(as) ? xaAirWproofOpsKfP(fi, lvl, [nth(0n, targs)], b, i) : null);
     const d = ((al_vec_ref(fi, 7n)).get(c) ?? null);
     return xaAirWproofGuardAtoms(fi, lvl, r, (((c === 0n) || (d === null) || (d === c)) ? -1n : d), b, i, al_wrap((steps - 1n)), (al_truthy(ok) ? xaAirWproofAtomsUnion(acc, as) : acc));
@@ -4978,7 +4992,7 @@ function xaAirWproofTestedAtoms(fi, r, c, nb, acc) {
     const targs = ((term === null) ? null : xaAirTermArgs(term));
     const as = (
       ((!(term === null)) && al_equal(al_str(xaAirTermOp(term)), "br"))
-        ? xaAirWproofCondAtoms(fi, nth(0n, targs), r)
+        ? xaAirWproofCondAtoms(fi, nth(0n, targs), r, null)
         : null
     );
     return xaAirWproofTestedAtoms(fi, r, al_wrap((c + 1n)), nb, (
@@ -5139,7 +5153,7 @@ function xaAirWproofFoldP(fi, ps, efs, cOp) {
     return null;
   } else if (al_truthy((() => {
     const j = head(head(efs));
-    const as = ((j < xaListLen(ps)) ? xaAirWproofCondAtoms(fi, cOp, xaAirVParamName(nth(j, ps))) : null);
+    const as = ((j < xaListLen(ps)) ? xaAirWproofCondAtoms(fi, cOp, xaAirVParamName(nth(j, ps)), null) : null);
     return (pairp(as) ? xaAirWproofAtomsSubP(as, tail(tail(tail(head(efs))))) : null);
   })())) {
     return true;
