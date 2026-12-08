@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 257 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 258 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4203,8 +4203,22 @@ def xa_air_opt_kd_selftest():
                         else None
                     ),
                     "kd-mod-local-seed-umulh"
-                )
+                ),
+                xa_air_opt_licm_st_check(xa_air_opt_kd_st_hoist_sub64_ok(), "kd-hoist-sub64-width-sound")
             ],
             None
         )
+
+# Verifies loop-constant hoisting never substitutes an `i64` constant SSA var into `i32` `l.mul` or `i32` `l.lt`.
+# local
+def xa_air_opt_kd_st_hoist_sub64_ok():
+    s1 = ("(air-module lh_sub64 (func f ((n i64) (x i32)) -> (i32) (attrs (effects div) loop-opt)" + " (block e ((n i64) (x i32)) (jump lp (i 0) x))" + " (block lp ((i i64) (a i32)) (attrs loop-header) (= (c b1) (l.ge i n)) (br c done body))" + " (block body () (= (m i32) (l.mul a (i 4294967299))) (= (cm b1) (l.lt (i 100000) a))" + "  (= (m2 i32) (l.select cm m a)) (= (i2 i64) (l.add i (i 1))) (jump lp i2 m2))" + " (block done () (ret a))))")
+    p1 = xa_air_parse_str(s1)
+    if al_truthy(xa_air_err_p(p1)):
+        return None
+    else:
+        fn0 = head(xa_air_mod_funcs(tail(p1)))
+        fn1 = xa_air_opt_l_hoist_imm64_fn(fn0)
+        fn2 = xa_be_a64_hoist_loop_consts(fn0)
+        return (al_eq(fn1, fn0) and al_eq(fn2, fn0))
 

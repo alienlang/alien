@@ -1306,6 +1306,7 @@ function xavInstRwMasks(ins) {
     }
     case 65n:
     case 66n:
+    case 238n:
     {
       return [(5n | xavBitm(xavI1(ins))), 5n, 0n, 0n];
     }
@@ -2111,6 +2112,7 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
     case 66n:
     case 68n:
     case 233n:
+    case 238n:
     {
       return [xavVkSet(xavVkSet(vk, 0n, 2n), 2n, 2n), rslots, xavNfxClr(xavNfxClr(nfx, 0n), 2n)];
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 257 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 258 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -513,6 +513,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_pwf_gc_param_set(auto ps, auto acc);
 [[nodiscard]] AlVal xa_air_opt_l_dp_loop_insts_ok_p(std::vector<AlVal> insts, int64_t i, int64_t n);
 [[nodiscard]] AlVal xa_air_opt_l_dp_loop_srng_rec(auto from_b, auto tid, auto cfg, auto srng, auto cmp_m, int64_t depth);
+[[nodiscard]] AlVal xa_air_opt_kd_st_hoist_sub64_ok();
 
 /// Container kind of an inline FBIP slow-path routine (the cold callee of a fused update site), else nil.
 [[nodiscard]] AlVal xa_air_pwf_rt_kind(auto rtn) {
@@ -6541,10 +6542,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             }
           ),
           "kd-mod-local-seed-umulh"
+        ),
+        xa_air_opt_licm_st_check(
+          xa_air_opt_kd_st_hoist_sub64_ok(),
+          "kd-hoist-sub64-width-sound"
         )
       ),
       nullptr
     );
+  }
+}
+
+/// Verifies loop-constant hoisting never substitutes an `i64` constant SSA var into `i32` `l.mul` or `i32` `l.lt`.
+// local
+[[nodiscard]] AlVal xa_air_opt_kd_st_hoist_sub64_ok() {
+  const auto s1 = al_cat("(air-module lh_sub64 (func f ((n i64) (x i32)) -> (i32) (attrs (effects div) loop-opt)", " (block e ((n i64) (x i32)) (jump lp (i 0) x))", " (block lp ((i i64) (a i32)) (attrs loop-header) (= (c b1) (l.ge i n)) (br c done body))", " (block body () (= (m i32) (l.mul a (i 4294967299))) (= (cm b1) (l.lt (i 100000) a))", "  (= (m2 i32) (l.select cm m a)) (= (i2 i64) (l.add i (i 1))) (jump lp i2 m2))", " (block done () (ret a))))");
+  const auto p1 = xa_air_parse_str(s1);
+  if (al_truthy(xa_air_err_p(p1))) {
+    return nullptr;
+  } else {
+    const auto fn0 = al_head(xa_air_mod_funcs(al_tail(p1)));
+    const auto fn1 = xa_air_opt_l_hoist_imm64_fn(fn0);
+    const auto fn2 = xa_be_a64_hoist_loop_consts(fn0);
+    return (al_eq(fn1, fn0) && al_eq(fn2, fn0));
   }
 }
 

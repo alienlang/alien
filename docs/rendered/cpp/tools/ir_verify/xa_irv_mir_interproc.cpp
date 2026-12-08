@@ -535,7 +535,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] std::vector<AlVal> xav_a64_x9_succs(std::vector<AlVal> imap, std::vector<AlVal> bmap, int64_t b, int64_t nb, XaiStrIntMap l2b, std::vector<AlVal> addr, std::vector<AlVal> jt);
 [[nodiscard]] std::vector<AlVal> xav_a64_br_arms(std::vector<AlVal> imap, int64_t s, int64_t i0, std::vector<AlVal> jt);
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_a64_addr_tgts(std::vector<AlVal> imap, int64_t i, int64_t n, XaiStrIntMap l2b, std::string fn, std::vector<AlVal> addr, std::vector<AlVal> tgts, std::vector<AlVal> scl);
-[[nodiscard]] std::tuple<std::vector<AlVal>, XaiStrSet, XaiStrSet> xav_a64_env_cfgs_loop(std::vector<AlVal> fents, std::vector<AlVal> cfgs, XaiStrSet env, XaiStrSet added);
+[[nodiscard]] std::tuple<std::vector<AlVal>, XaiStrSet, XaiStrSet> xav_a64_env_cfgs_loop(std::vector<AlVal> fents, std::vector<AlVal> cfgs, XaiStrSet env, XaiStrSet added, bool strict_p);
 
 /// SysV GPR argument mask for a fixed arity `n` (rdi, rsi, rdx, rcx, r8, r9 in order; 6 or more means all six).
 // local
@@ -5208,7 +5208,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// and `scl` the static closure records its `adr-lbl`s name (xav-a64-addr-tgts), and the whole CFG is reused by
 /// xav-a64-verify-fn instead of indexing the function twice.
 // local
-[[nodiscard]] std::vector<AlVal> xav_a64_x9_cfg(auto fe) {
+[[nodiscard]] std::vector<AlVal> xav_a64_x9_cfg(auto fe, bool strict_p) {
   if (!(al_is_pair(fe) &&
     (xav_list_len(fe) >= int64_t{5}) &&
     al_is_str(al_nth(int64_t{0}, fe)) &&
@@ -5218,7 +5218,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto insts = al_nth(int64_t{4}, fe);
     const auto imap = al_vec_from_list(insts);
     const auto n = al_len(imap);
-    if (!(al_equal(xav_a64_precheck_loop(imap, int64_t{0}, n, nullptr, al_nth(int64_t{0}, fe)), ""))) {
+    if (!(al_equal(xav_a64_precheck_loop(imap, int64_t{0}, n, nullptr, al_nth(int64_t{0}, fe), strict_p), ""))) {
       return {};
     } else {
       const auto ix = xav_a64_index_loop(
@@ -5344,24 +5344,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// walked while it is still cache-hot: (values cfgs env added), `cfgs` the `(name . cfg)` pairs (xav-a64-x9-cfg) of the
 /// dump functions `fents`, `env` the function entries with every function found to read x9 on entry marked
 /// (xav-a64-env-fn-p, as in xav-a64-env-round), and `added` the functions this round marked.
-[[nodiscard]] std::tuple<std::vector<AlVal>, XaiStrSet, XaiStrSet> xav_a64_env_cfgs(auto fents, XaiStrSet env) {
+[[nodiscard]] std::tuple<std::vector<AlVal>, XaiStrSet, XaiStrSet> xav_a64_env_cfgs(auto fents, XaiStrSet env, bool strict_p) {
   return xav_a64_env_cfgs_loop(
     al_if(al_is_pair(fents), [&]() { return fents; }, [&]() { return nullptr; }),
     {},
     env,
-    AlMap{}
+    AlMap{},
+    strict_p
   );
 }
 
 /// Loop of xav-a64-env-cfgs over the remaining entries `fents`.
 // local
-[[nodiscard]] std::tuple<std::vector<AlVal>, XaiStrSet, XaiStrSet> xav_a64_env_cfgs_loop(std::vector<AlVal> fents, std::vector<AlVal> cfgs, XaiStrSet env, XaiStrSet added) {
+[[nodiscard]] std::tuple<std::vector<AlVal>, XaiStrSet, XaiStrSet> xav_a64_env_cfgs_loop(std::vector<AlVal> fents, std::vector<AlVal> cfgs, XaiStrSet env, XaiStrSet added, bool strict_p) {
   if (!al_is_pair(fents)) {
     return std::make_tuple(cfgs, env, added);
   } else {
     const auto fe = al_head(fents);
     const auto nm = al_if(al_is_pair(fe), [&]() { return al_head(fe); }, [&]() { return nullptr; });
-    const auto cfg = xav_a64_x9_cfg(fe);
+    const auto cfg = xav_a64_x9_cfg(fe, strict_p);
     if (al_is_pair(cfg) &&
       al_is_str(nm) &&
       (!(xav_a64_env_fn_p(nm, env))) &&
@@ -5370,10 +5371,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_tail(fents),
         al_cons(al_cons(nm, cfg), cfgs),
         al_put(env, al_cat("\n", nm), true),
-        al_put(added, nm, true)
+        al_put(added, nm, true),
+        strict_p
       );
     } else {
-      return xav_a64_env_cfgs_loop(al_tail(fents), al_cons(al_cons(nm, cfg), cfgs), env, added);
+      return xav_a64_env_cfgs_loop(
+        al_tail(fents),
+        al_cons(al_cons(nm, cfg), cfgs),
+        env,
+        added,
+        strict_p
+      );
     }
   }
 }
