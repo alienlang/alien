@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 57 fns, 0 structs | 13 effectful]
+// [Alien pure view (ts) | 58 fns, 0 structs | 13 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2323,6 +2323,21 @@ export function xaAcrLibShutdownGateX64(ir: unknown, acc: unknown): unknown {
   }
 }
 
+/** Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs. */
+// local
+function xaAcrX64ShaniTrampIr(t2: unknown, rtMod: unknown, optFns: unknown, userLfuncs: unknown): unknown {
+  const refs = xaAirRtShakeScanModFns(
+    xaAirModFuncs(rtMod),
+    xaAirRtShakeScanModFns(optFns, xaAirRtShakeScanModFns(userLfuncs, null))
+  );
+  const t2b = ((!(xaAirRtInListP("rt_crc32c_hw", refs) === null)) ? xaRtCrc32cHwOnto(t2) : t2);
+  if ((!(xaAirRtInListP("rt_sha256_blocks_shani", refs) === null))) {
+    return xaAirM4bTrampShaniOnlyIr(t2b);
+  } else {
+    return t2b;
+  }
+}
+
 /**
  * Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
  * TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
@@ -2444,8 +2459,9 @@ export function xaAcrCompileX64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       const t0 = xaAirM4bTrampCloIrOpts(null, true);
       const t1 = xaAirM4bTrampTryUnwindIrTd(t0, true, (al_truthy(libP) ? libP : hasFfi));
       const t2 = xaAirM4bTrampParSbIrTd(t1, true, true);
+      const t3 = xaAcrX64ShaniTrampIr(t2, rtMod, optFns, userLfuncs);
       const trampIr = xaRtFfiBmi2MaybeAppend(
-        xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), null, null), tail(pswap)),
+        xaAppendFast(xaAcrCGcRunGateX64(reverse(t3), null, null), tail(pswap)),
         rtMod
       );
       const expIr = xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs);

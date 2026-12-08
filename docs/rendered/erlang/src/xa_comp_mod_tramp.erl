@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 55 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 56 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_m4b_tramp_start_prefix_ir/1, xa_air_m4b_tramp_start_prefix_ir_a/1, xa_air_m4b_tramp_start_prefix_ir_b/1, xa_air_m4b_tramp_start_custom_ir/1, xa_air_m4b_tramp_start_generic_ir/1, xa_air_m4b_tramp_start_exit_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_helpers_ir_a/1, xa_air_m4b_tramp_cli_helpers_ir_b/1, xa_air_m4b_tramp_cli_helpers_ir_c/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_cli_call_ir_a/1, xa_air_m4b_tramp_cli_call_ir_b/1, xa_air_m4b_tramp_cli_call_ir_c/1, xa_air_m4b_tramp_cli_call_ir_d/1, xa_air_m4b_tramp_cli_call_ir_e/1, xa_air_m4b_tramp_cli_call_ir_f/1, xa_air_m4b_tramp_cli_call_ir_g/1, xa_air_m4b_tramp_clo_ir_opts/2, xa_air_m4b_tramp_clo_ir_opts_a/1, xa_air_m4b_tramp_clo_ir_opts_b/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_try_unwind_ir_opts_acc/2, xa_air_m4b_tramp_try_unwind_ir_opts/2, xa_air_m4b_tramp_try_ir_a/1, xa_air_m4b_tramp_try_ffi_save/2, xa_air_m4b_tramp_try_ir_b/1, xa_air_m4b_tramp_try_ffi_unwind/2, xa_air_m4b_tramp_try_ir_c/1, xa_air_m4b_drop_n/2, xa_air_m4b_patch_r15_try_loop/2, xa_air_m4b_tramp_try_unwind_ir_td/3, xa_air_m4b_tramp_par_sb_ir_td/3, xa_air_m4b_tramp_par_sb_ir_opts/2, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_par_sb_ir_a/1, xa_air_m4b_tramp_par_sb_ir_b/1, xa_air_m4b_tramp_par_sb_ir_c/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir_opts/1, xa_air_m4b_trampoline_ir/0, xa_rt_bmi2_env_key/0, xa_rt_ffi_bmi2_needed_p/1, xa_rt_ffi_bmi2_needed_p_fns/1, xa_rt_ffi_bmi2_maybe_append/2, xa_rt_ffi_bmi2_x64_ir/0, xa_rt_bmi2_probe_key/4]).
+-export([xa_air_m4b_tramp_start_prefix_ir/1, xa_air_m4b_tramp_start_prefix_ir_a/1, xa_air_m4b_tramp_start_prefix_ir_b/1, xa_air_m4b_tramp_start_custom_ir/1, xa_air_m4b_tramp_start_generic_ir/1, xa_air_m4b_tramp_start_exit_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_helpers_ir_a/1, xa_air_m4b_tramp_cli_helpers_ir_b/1, xa_air_m4b_tramp_cli_helpers_ir_c/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_cli_call_ir_a/1, xa_air_m4b_tramp_cli_call_ir_b/1, xa_air_m4b_tramp_cli_call_ir_c/1, xa_air_m4b_tramp_cli_call_ir_d/1, xa_air_m4b_tramp_cli_call_ir_e/1, xa_air_m4b_tramp_cli_call_ir_f/1, xa_air_m4b_tramp_cli_call_ir_g/1, xa_air_m4b_tramp_clo_ir_opts/2, xa_air_m4b_tramp_clo_ir_opts_a/1, xa_air_m4b_tramp_clo_ir_opts_b/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_try_unwind_ir_opts_acc/2, xa_air_m4b_tramp_try_unwind_ir_opts/2, xa_air_m4b_tramp_try_ir_a/1, xa_air_m4b_tramp_try_ffi_save/2, xa_air_m4b_tramp_try_ir_b/1, xa_air_m4b_tramp_try_ffi_unwind/2, xa_air_m4b_tramp_try_ir_c/1, xa_air_m4b_drop_n/2, xa_air_m4b_patch_r15_try_loop/2, xa_air_m4b_tramp_try_unwind_ir_td/3, xa_air_m4b_tramp_par_sb_ir_td/3, xa_air_m4b_tramp_par_sb_ir_opts/2, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_par_sb_ir_a/1, xa_air_m4b_tramp_par_sb_ir_b/1, xa_air_m4b_tramp_par_sb_ir_c/1, xa_air_m4b_tramp_shani_only_ir/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir_opts/1, xa_air_m4b_trampoline_ir/0, xa_rt_bmi2_env_key/0, xa_rt_ffi_bmi2_needed_p/1, xa_rt_ffi_bmi2_needed_p_fns/1, xa_rt_ffi_bmi2_maybe_append/2, xa_rt_ffi_bmi2_x64_ir/0, xa_rt_bmi2_probe_key/4]).
 
 %% Set up the native thread/heap and find xa-cli-main in the finished export table.
 xa_air_m4b_tramp_start_prefix_ir(Acc) ->
@@ -2208,12 +2208,12 @@ xa_air_m4b_tramp_par_sb_ir_c(Acc) ->
         ret()
     ).
 
-%% Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+%% Emit only the x86-64 SHA-NI multi-block SHA-256 compressor leaf `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
 %% Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10, which are zeroed
 %% before return so no hash state or message words survive.
-xa_air_m4b_tramp_shani_ir(Acc) ->
+xa_air_m4b_tramp_shani_only_ir(Acc) ->
     xa_asm(
-        xa_rt_crc32c_hw_onto(Acc),
+        Acc,
         label("rt_sha256_blocks_shani"),
         cmp_ri(2, 0),
         jcc("le", ".Lm4b_shani_ret"),
@@ -2256,6 +2256,10 @@ xa_air_m4b_tramp_shani_ir(Acc) ->
         ret()
     ).
 
+%% Emit M4b x86-64 CRC32C and SHA-NI trampolines together (kept for callers that need both).
+xa_air_m4b_tramp_shani_ir(Acc) ->
+    xa_air_m4b_tramp_shani_only_ir(xa_rt_crc32c_hw_onto(Acc)).
+
 %% Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 xa_air_m4b_trampoline_ir_opts(CliMainP) ->
     A0 = xa_air_m4b_tramp_start_prefix_ir(nil),
@@ -2284,7 +2288,7 @@ xa_air_m4b_trampoline_ir_opts(CliMainP) ->
     _Th2 = xa_air_m4b_tramp_clo_ir(_Th1),
     _Th3 = xa_air_m4b_tramp_try_unwind_ir(_Th2),
     _Th4 = xa_air_m4b_tramp_par_sb_ir(_Th3),
-    xa_air_m4b_tramp_shani_ir(_Th4)
+    xa_rt_crc32c_hw_onto(_Th4)
 end).
 
 %% General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 56 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -2221,12 +2221,12 @@ def xa_air_m4b_tramp_par_sb_ir_c(acc):
         ret()
     )
 
-# Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+# Emit only the x86-64 SHA-NI multi-block SHA-256 compressor leaf `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
 # Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10, which are zeroed
 # before return so no hash state or message words survive.
-def xa_air_m4b_tramp_shani_ir(acc):
+def xa_air_m4b_tramp_shani_only_ir(acc):
     return xa_asm(
-        xa_rt_crc32c_hw_onto(acc),
+        acc,
         label("rt_sha256_blocks_shani"),
         cmp_ri(2, 0),
         jcc("le", ".Lm4b_shani_ret"),
@@ -2269,6 +2269,10 @@ def xa_air_m4b_tramp_shani_ir(acc):
         ret()
     )
 
+# Emit M4b x86-64 CRC32C and SHA-NI trampolines together (kept for callers that need both).
+def xa_air_m4b_tramp_shani_ir(acc):
+    return xa_air_m4b_tramp_shani_only_ir(xa_rt_crc32c_hw_onto(acc))
+
 # Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 def xa_air_m4b_trampoline_ir_opts(cli_main_p):
     a0 = xa_air_m4b_tramp_start_prefix_ir(None)
@@ -2284,7 +2288,7 @@ def xa_air_m4b_trampoline_ir_opts(cli_main_p):
                     lambda __th_2:
                         (
                             lambda __th_3:
-                                (lambda __th_4: xa_air_m4b_tramp_shani_ir(__th_4))(xa_air_m4b_tramp_par_sb_ir(__th_3))
+                                (lambda __th_4: xa_rt_crc32c_hw_onto(__th_4))(xa_air_m4b_tramp_par_sb_ir(__th_3))
                         )(xa_air_m4b_tramp_try_unwind_ir(__th_2))
                 )(xa_air_m4b_tramp_clo_ir(__th_1))
         )(a5)

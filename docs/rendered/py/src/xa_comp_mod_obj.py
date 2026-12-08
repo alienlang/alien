@@ -728,16 +728,12 @@ def xa_obj_a64_irs_rt_refs(irs, seen, acc):
         r = xa_obj_a64_ir_rt_refs(head(irs), seen, acc)
         return xa_obj_a64_irs_rt_refs(tail(irs), head(r), tail(r))
 
-# True when any routine in `fns` references `rt_sha256_blocks_shani` or `rt_crc32c_hw`.
+# Collect external runtime references from user and runtime modules for conditional x86-64 leaf emission.
 # local
-def xa_obj_x64_shani_needed_p(lmod, rt_mod):
-    refs = xa_air_rt_shake_scan_mod_fns(
+def xa_obj_x64_rt_refs(lmod, rt_mod):
+    return xa_air_rt_shake_scan_mod_fns(
         xa_air_mod_funcs(rt_mod),
         xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None)
-    )
-    return (
-        al_bool((not (xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs) is None))) or
-        al_bool((not (xa_air_rt_in_list_p("rt_crc32c_hw", refs) is None)))
     )
 
 # Emit 1-instruction x86-64 jump stubs mapping canonical ABI names to any retained compact alternatives.
@@ -826,10 +822,16 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         tc_r15_p,
         (xa_tgt_android_p(tgt_desc) if (not (tgt_desc is None)) else None)
     )
-    t3 = (
-        xa_air_m4b_tramp_shani_ir(t2)
-        if (al_truthy(uses_jit_p) or al_truthy(xa_obj_x64_shani_needed_p(lmod, rt_mod)))
+    t_refs = (None if al_truthy(uses_jit_p) else xa_obj_x64_rt_refs(lmod, rt_mod))
+    t2b = (
+        xa_rt_crc32c_hw_onto(t2)
+        if (al_truthy(uses_jit_p) or (not (xa_air_rt_in_list_p("rt_crc32c_hw", t_refs) is None)))
         else t2
+    )
+    t3 = (
+        xa_air_m4b_tramp_shani_only_ir(t2b)
+        if (al_truthy(uses_jit_p) or (not (xa_air_rt_in_list_p("rt_sha256_blocks_shani", t_refs) is None)))
+        else t2b
     )
     cstubs = (
         None

@@ -313942,11 +313942,11 @@ NG U2 ^ !NG0 xA8w
     (pop 5)
     (ret)))
 
-;; Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+;; Emit only the x86-64 SHA-NI multi-block SHA-256 compressor leaf `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
 ;; Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10, which are zeroed
 ;; before return so no hash state or message words survive.
-(def xa-air-m4b-tramp-shani-ir (acc)
-  (xa-asm (xa-rt-crc32c-hw-onto acc)
+(def xa-air-m4b-tramp-shani-only-ir (acc)
+  (xa-asm acc
     (label "rt_sha256_blocks_shani")
     (cmp-ri 2 0)
     (jcc "le" ".Lm4b_shani_ret")
@@ -313979,6 +313979,10 @@ NG U2 ^ !NG0 xA8w
     (label ".Lm4b_shani_ret")
     (ret)))
 
+;; Emit M4b x86-64 CRC32C and SHA-NI trampolines together (kept for callers that need both).
+(def xa-air-m4b-tramp-shani-ir (acc)
+  (xa-air-m4b-tramp-shani-only-ir (xa-rt-crc32c-hw-onto acc)))
+
 ;; Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 (def xa-air-m4b-trampoline-ir-opts (cli-main-p)
   (let* ((a0 (xa-air-m4b-tramp-start-prefix-ir nil))
@@ -313992,7 +313996,7 @@ NG U2 ^ !NG0 xA8w
         xa-air-m4b-tramp-clo-ir
         xa-air-m4b-tramp-try-unwind-ir
         xa-air-m4b-tramp-par-sb-ir
-        xa-air-m4b-tramp-shani-ir))))
+        xa-rt-crc32c-hw-onto))))
 
 ;; General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
 (def xa-air-m4b-trampoline-ir ()
@@ -314850,6 +314854,13 @@ NG U2 ^ !NG0 xA8w
                (cons "rt_b_cons" (cons "rt_b_map_from_pairs" (cons "rt_b_f64" (cons "rt_cstr_to_num" r1)))))))
     (xa-air-m4b-bclo-target-fns bclo-refs bclo-tbl r2)))
 
+;; True when the shaken runtime retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
+(def- xa-rt-shani-needed-p (rt-names)
+  (or (not (null (xa-sb-has-p "rt_w1d_sha256_block" rt-names)))
+      (not (null (xa-sb-has-p "rt_w1d_sha_update" rt-names)))
+      (not (null (xa-sb-has-p "rt_sha256_raw" rt-names)))
+      (not (null (xa-sb-has-p "rt_hmac_sha256_raw" rt-names)))))
+
 ;; Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
 ;; `rt-names` is the name -> t membership map of the kept runtime routines.
 (def xa-air-m4b-nonjit-stubs-ir (rt-names)
@@ -314874,7 +314885,10 @@ NG U2 ^ !NG0 xA8w
                  (ret))
                a2))
          (base (reverse (xa-air-m4b-standalone-jit-stubs (xa-air-rt-standalone-jit-alts) rt-names a3)))
-         (with-aead (if (xa-rt-aead-needed-p rt-names) (xa-append-fast base (xa-rt-aead-x64-ir)) base))
+         (with-shani (if (xa-rt-shani-needed-p rt-names)
+                       (xa-append-fast base (reverse (xa-air-m4b-tramp-shani-only-ir nil)))
+                       base))
+         (with-aead (if (xa-rt-aead-needed-p rt-names) (xa-append-fast with-shani (xa-rt-aead-x64-ir)) with-shani))
          (with-ecc (if (xa-rt-ecc-needed-p rt-names) (xa-append-fast with-aead (xa-rt-ecc-x64-ir)) with-aead)))
     (if (xa-rt-ffi-bmi2-needed-p rt-names) (xa-append-fast with-ecc (xa-rt-ffi-bmi2-x64-ir)) with-ecc)))
 
@@ -314912,7 +314926,8 @@ NG U2 ^ !NG0 xA8w
           (cmp-rr 1 2)
           (jcc "ne" "rt_err_type")
           (jmp "rt_i64_to_val"))))
-    (xa-append-fast (xa-rt-aead-x64-ir) (xa-append-fast (xa-rt-ecc-x64-ir) (xa-rt-ffi-bmi2-x64-ir)))))
+    (xa-append-fast (reverse (xa-air-m4b-tramp-shani-only-ir nil))
+      (xa-append-fast (xa-rt-aead-x64-ir) (xa-append-fast (xa-rt-ecc-x64-ir) (xa-rt-ffi-bmi2-x64-ir))))))
 
 ;; Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`.
 (def xa-air-m4b-dedup-refs-loop (xs seen acc)
@@ -317448,12 +317463,10 @@ NG U2 ^ !NG0 xA8w
     (let ((r (xa-obj-a64-ir-rt-refs (car irs) seen acc)))
       (xa-obj-a64-irs-rt-refs (cdr irs) (car r) (cdr r)))))
 
-;; True when any routine in `fns` references `rt_sha256_blocks_shani` or `rt_crc32c_hw`.
-(def- xa-obj-x64-shani-needed-p (lmod rt-mod)
-  (let ((refs (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs rt-mod)
-                (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil))))
-    (or (not (null (xa-air-rt-in-list-p "rt_sha256_blocks_shani" refs)))
-        (not (null (xa-air-rt-in-list-p "rt_crc32c_hw" refs))))))
+;; Collect external runtime references from user and runtime modules for conditional x86-64 leaf emission.
+(def- xa-obj-x64-rt-refs (lmod rt-mod)
+  (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs rt-mod)
+    (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil)))
 
 ;; Emit 1-instruction x86-64 jump stubs mapping canonical ABI names to any retained compact alternatives.
 (def- xa-obj-x64-compact-stubs (alts rt-fns acc)
@@ -317523,9 +317536,13 @@ NG U2 ^ !NG0 xA8w
          (t0 (xa-air-m4b-tramp-clo-ir-opts nil tc-r15-p))
          (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 tc-r15-p (or lib-p has-ffi)))
          (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 tc-r15-p (and (not (null tgt-desc)) (xa-tgt-android-p tgt-desc))))
-         (t3 (if (or uses-jit-p (xa-obj-x64-shani-needed-p lmod rt-mod))
-               (xa-air-m4b-tramp-shani-ir t2)
-               t2))
+         (t-refs (if uses-jit-p nil (xa-obj-x64-rt-refs lmod rt-mod)))
+         (t2b (if (or uses-jit-p (not (null (xa-air-rt-in-list-p "rt_crc32c_hw" t-refs))))
+                (xa-rt-crc32c-hw-onto t2)
+                t2))
+         (t3 (if (or uses-jit-p (not (null (xa-air-rt-in-list-p "rt_sha256_blocks_shani" t-refs))))
+               (xa-air-m4b-tramp-shani-only-ir t2b)
+               t2b))
          (cstubs (if (null link-mode) nil (xa-obj-x64-compact-stubs (xa-air-rt-compact-all-alts) (xa-air-mod-funcs rt-mod) nil)))
          (tramp-ir0 (xa-append-fast (reverse t3) (xa-append-fast cstubs (cdr pswap))))
          (tramp-ir (if (and (not win64-p) (xa-rt-ffi-bmi2-needed-p-fns (xa-air-mod-funcs rt-mod)))
@@ -358167,6 +358184,14 @@ NG U2 ^ !NG0 xA8w
      (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (list 7 "rt_acr_lib_shutdown") acc)))
     (t (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (car ir) acc)))))
 
+;; Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+(def- xa-acr-x64-shani-tramp-ir (t2 rt-mod opt-fns user-lfuncs)
+  (let* ((refs (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs rt-mod)
+                 (xa-air-rt-shake-scan-mod-fns opt-fns
+                   (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))))
+         (t2b (if (not (null (xa-air-rt-in-list-p "rt_crc32c_hw" refs))) (xa-rt-crc32c-hw-onto t2) t2)))
+    (if (not (null (xa-air-rt-in-list-p "rt_sha256_blocks_shani" refs))) (xa-air-m4b-tramp-shani-only-ir t2b) t2b)))
+
 ;; Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
 ;; TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
 ;; reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
@@ -358270,7 +358295,8 @@ NG U2 ^ !NG0 xA8w
                   (t0 (xa-air-m4b-tramp-clo-ir-opts nil t))
                   (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 t (or lib-p has-ffi)))
                   (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 t t))
-                  (tramp-ir (xa-rt-ffi-bmi2-maybe-append (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse (xa-air-m4b-tramp-shani-ir t2)) nil nil) (cdr pswap)) rt-mod))
+                  (t3 (xa-acr-x64-shani-tramp-ir t2 rt-mod opt-fns user-lfuncs))
+                  (tramp-ir (xa-rt-ffi-bmi2-maybe-append (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse t3) nil nil) (cdr pswap)) rt-mod))
                   (exp-ir (xa-be-x64-emit-export-c-tramps-td exps pfx td1 fn-lbl-map lib-p user-lfuncs u-irs))
                   (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) td1 fn-lbl-map))
                   (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))

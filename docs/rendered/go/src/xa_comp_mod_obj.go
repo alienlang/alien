@@ -1035,12 +1035,10 @@ func xaObjA64IrsRtRefs(irs any, seen any, acc any) any {
 	}
 }
 
-// True when any routine in `fns` references `rt_sha256_blocks_shani` or `rt_crc32c_hw`.
+// Collect external runtime references from user and runtime modules for conditional x86-64 leaf emission.
 // local
-func xaObjX64ShaniNeededP(lmod any, rtMod any) any {
-	refs := xaAirRtShakeScanModFns(xaAirModFuncs(rtMod), xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil))
-	return ((!(xaAirRtInListP("rt_sha256_blocks_shani", refs) == nil)) ||
-		(!(xaAirRtInListP("rt_crc32c_hw", refs) == nil)))
+func xaObjX64RtRefs(lmod any, rtMod any) any {
+	return xaAirRtShakeScanModFns(xaAirModFuncs(rtMod), xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil))
 }
 
 // Emit 1-instruction x86-64 jump stubs mapping canonical ABI names to any retained compact alternatives.
@@ -1149,7 +1147,9 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		tcR15P,
 		alAnd((!(tgtDesc == nil)), func() any { return xaTgtAndroidP(tgtDesc) }),
 	)
-	t3 := func() any { if (alTruthy(usesJitP) || alTruthy(xaObjX64ShaniNeededP(lmod, rtMod))) { return xaAirM4bTrampShaniIr(t2) }; return t2 }()
+	tRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjX64RtRefs(lmod, rtMod) }()
+	t2b := func() any { if (alTruthy(usesJitP) || (!(xaAirRtInListP("rt_crc32c_hw", tRefs) == nil))) { return xaRtCrc32cHwOnto(t2) }; return t2 }()
+	t3 := func() any { if (alTruthy(usesJitP) || (!(xaAirRtInListP("rt_sha256_blocks_shani", tRefs) == nil))) { return xaAirM4bTrampShaniOnlyIr(t2b) }; return t2b }()
 	cstubs := func() any { if (linkMode == nil) { return nil }; return xaObjX64CompactStubs(xaAirRtCompactAllAlts(), xaAirModFuncs(rtMod), nil) }()
 	trampIr0 := xaAppendFast(reverse(t3), xaAppendFast(cstubs, alTail(pswap)))
 	trampIr := func() any { if ((!alTruthy(win64P)) && alTruthy(xaRtFfiBmi2NeededPFns(xaAirModFuncs(rtMod)))) { return xaAppendFast(trampIr0, xaRtFfiBmi2X64Ir()) }; return trampIr0 }()

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 183 fns, 0 structs | 18 effectful]
+// [Alien pure view (rust) | 184 fns, 0 structs | 18 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -716,6 +716,21 @@ pub fn xa_air_m4b_extra_roots_opts(cmod: Val, bclo_refs: Val, bclo_tbl: Val, use
     xa_air_m4b_bclo_target_fns(bclo_refs, bclo_tbl, r2)
 }
 
+/// True when the shaken runtime retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
+// local
+fn xa_rt_shani_needed_p(rt_names: Val) -> Val {
+    (
+        (!(xa_sb_has_p("rt_w1d_sha256_block", rt_names)).is_none()) ||
+        (
+            (!(xa_sb_has_p("rt_w1d_sha_update", rt_names)).is_none()) ||
+            (
+                (!(xa_sb_has_p("rt_sha256_raw", rt_names)).is_none()) ||
+                (!(xa_sb_has_p("rt_hmac_sha256_raw", rt_names)).is_none())
+            )
+        )
+    )
+}
+
 /// Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
 /// `rt-names` is the name -> t membership map of the kept runtime routines.
 pub fn xa_air_m4b_nonjit_stubs_ir(rt_names: Val) -> Val {
@@ -737,10 +752,15 @@ pub fn xa_air_m4b_nonjit_stubs_ir(rt_names: Val) -> Val {
         a2
     };
     let base = reverse(xa_air_m4b_standalone_jit_stubs(xa_air_rt_standalone_jit_alts(), rt_names, a3));
-    let with_aead = if al_truthy(&(xa_rt_aead_needed_p(rt_names))) {
-        xa_append_fast(base, xa_rt_aead_x64_ir())
+    let with_shani = if al_truthy(&(xa_rt_shani_needed_p(rt_names))) {
+        xa_append_fast(base, reverse(xa_air_m4b_tramp_shani_only_ir(None)))
     } else {
         base
+    };
+    let with_aead = if al_truthy(&(xa_rt_aead_needed_p(rt_names))) {
+        xa_append_fast(with_shani, xa_rt_aead_x64_ir())
+    } else {
+        with_shani
     };
     let with_ecc = if al_truthy(&(xa_rt_ecc_needed_p(rt_names))) {
         xa_append_fast(with_aead, xa_rt_ecc_x64_ir())
@@ -790,7 +810,10 @@ pub fn xa_air_m4b_jit_compat_ir() -> Val {
                 jmp("rt_i64_to_val")
             ))
         ),
-        xa_append_fast(xa_rt_aead_x64_ir(), xa_append_fast(xa_rt_ecc_x64_ir(), xa_rt_ffi_bmi2_x64_ir()))
+        xa_append_fast(
+            reverse(xa_air_m4b_tramp_shani_only_ir(None)),
+            xa_append_fast(xa_rt_aead_x64_ir(), xa_append_fast(xa_rt_ecc_x64_ir(), xa_rt_ffi_bmi2_x64_ir()))
+        )
     )
 }
 

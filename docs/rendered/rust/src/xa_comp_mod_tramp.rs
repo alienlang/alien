@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 56 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2260,12 +2260,12 @@ pub fn xa_air_m4b_tramp_par_sb_ir_c(acc: Val) -> Val {
     )
 }
 
-/// Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+/// Emit only the x86-64 SHA-NI multi-block SHA-256 compressor leaf `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
 /// Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10, which are zeroed
 /// before return so no hash state or message words survive.
-pub fn xa_air_m4b_tramp_shani_ir(acc: Val) -> Val {
+pub fn xa_air_m4b_tramp_shani_only_ir(acc: Val) -> Val {
     xa_asm(
-        xa_rt_crc32c_hw_onto(acc),
+        acc,
         label("rt_sha256_blocks_shani"),
         cmp_ri(2, 0),
         jcc("le", ".Lm4b_shani_ret"),
@@ -2309,6 +2309,11 @@ pub fn xa_air_m4b_tramp_shani_ir(acc: Val) -> Val {
     )
 }
 
+/// Emit M4b x86-64 CRC32C and SHA-NI trampolines together (kept for callers that need both).
+pub fn xa_air_m4b_tramp_shani_ir(acc: Val) -> Val {
+    xa_air_m4b_tramp_shani_only_ir(xa_rt_crc32c_hw_onto(acc))
+}
+
 /// Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 pub fn xa_air_m4b_trampoline_ir_opts(cli_main_p: Val) -> Val {
     let a0 = xa_air_m4b_tramp_start_prefix_ir(None);
@@ -2323,7 +2328,7 @@ pub fn xa_air_m4b_trampoline_ir_opts(cli_main_p: Val) -> Val {
             let __th_2 = xa_air_m4b_tramp_clo_ir(__th_1);
             let __th_3 = xa_air_m4b_tramp_try_unwind_ir(__th_2);
             let __th_4 = xa_air_m4b_tramp_par_sb_ir(__th_3);
-            xa_air_m4b_tramp_shani_ir(__th_4)
+            xa_rt_crc32c_hw_onto(__th_4)
         }
     )
 }

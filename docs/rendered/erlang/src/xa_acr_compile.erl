@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 57 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 58 fns, 0 structs | 13 effectful]
 -module(alien_mod).
 -export([xa_acr_c_par_compile_user_chunk/1, xa_acr_front_opts/7, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_rt_lbls/3, xa_acr_add_core_opt_roots/2, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_compile_elf_opts/7, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
 
@@ -1918,6 +1918,22 @@ xa_acr_lib_shutdown_gate_x64(Ir, Acc) ->
         end
     end.
 
+%% Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+% local
+xa_acr_x64_shani_tramp_ir(T2, RtMod, OptFns, UserLfuncs) ->
+    Refs = xa_air_rt_shake_scan_mod_fns(
+        xa_air_mod_funcs(RtMod),
+        xa_air_rt_shake_scan_mod_fns(OptFns, xa_air_rt_shake_scan_mod_fns(UserLfuncs, nil))
+    ),
+    T2b = case (not al_null(xa_air_rt_in_list_p("rt_crc32c_hw", Refs))) of
+        true -> xa_rt_crc32c_hw_onto(T2);
+        false -> T2
+    end,
+    case (not al_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", Refs))) of
+        true -> xa_air_m4b_tramp_shani_only_ir(T2b);
+        false -> T2b
+    end.
+
 %% Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
 %% TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
 %% reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
@@ -2063,11 +2079,9 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                         case LibP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> HasFfi end
                     ),
                     T2 = xa_air_m4b_tramp_par_sb_ir_td(T1, true, true),
+                    T3 = xa_acr_x64_shani_tramp_ir(T2, RtMod, OptFns, UserLfuncs),
                     TrampIr = xa_rt_ffi_bmi2_maybe_append(
-                        xa_append_fast(
-                            xa_acr_c_gc_run_gate_x64(lists:reverse(xa_air_m4b_tramp_shani_ir(T2)), nil, nil),
-                            al_cdr(Pswap)
-                        ),
+                        xa_append_fast(xa_acr_c_gc_run_gate_x64(lists:reverse(T3), nil, nil), al_cdr(Pswap)),
                         RtMod
                     ),
                     ExpIr = xa_be_x64_emit_export_c_tramps_td(Exps, Pfx, Td1, FnLblMap, LibP, UserLfuncs, UIrs),

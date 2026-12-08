@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 183 fns, 0 structs | 18 effectful]
+// [Alien pure view (js) | 184 fns, 0 structs | 18 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -778,6 +778,21 @@ function xaAirM4bExtraRootsOpts(cmod, bcloRefs, bcloTbl, usesJitP) {
   return xaAirM4bBcloTargetFns(bcloRefs, bcloTbl, r2);
 }
 
+/** True when the shaken runtime retains any SHA-256 routine that calls `rt_sha256_blocks_shani`. */
+// local
+function xaRtShaniNeededP(rtNames) {
+  return (
+    al_bool((!(xaSbHasP("rt_w1d_sha256_block", rtNames) === null))) ||
+    (
+      al_bool((!(xaSbHasP("rt_w1d_sha_update", rtNames) === null))) ||
+      (
+        al_bool((!(xaSbHasP("rt_sha256_raw", rtNames) === null))) ||
+        al_bool((!(xaSbHasP("rt_hmac_sha256_raw", rtNames) === null)))
+      )
+    )
+  );
+}
+
 /**
  * Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
  * `rt-names` is the name -> t membership map of the kept runtime routines.
@@ -801,7 +816,12 @@ function xaAirM4bNonjitStubsIr(rtNames) {
       : a2
   );
   const base = reverse(xaAirM4bStandaloneJitStubs(xaAirRtStandaloneJitAlts(), rtNames, a3));
-  const withAead = (al_truthy(xaRtAeadNeededP(rtNames)) ? xaAppendFast(base, xaRtAeadX64Ir()) : base);
+  const withShani = (
+    al_truthy(xaRtShaniNeededP(rtNames))
+      ? xaAppendFast(base, reverse(xaAirM4bTrampShaniOnlyIr(null)))
+      : base
+  );
+  const withAead = (al_truthy(xaRtAeadNeededP(rtNames)) ? xaAppendFast(withShani, xaRtAeadX64Ir()) : withShani);
   const withEcc = (al_truthy(xaRtEccNeededP(rtNames)) ? xaAppendFast(withAead, xaRtEccX64Ir()) : withAead);
   if (al_truthy(xaRtFfiBmi2NeededP(rtNames))) {
     return xaAppendFast(withEcc, xaRtFfiBmi2X64Ir());
@@ -846,7 +866,10 @@ function xaAirM4bJitCompatIr() {
         jmp("rt_i64_to_val")
       ))
     ),
-    xaAppendFast(xaRtAeadX64Ir(), xaAppendFast(xaRtEccX64Ir(), xaRtFfiBmi2X64Ir()))
+    xaAppendFast(
+      reverse(xaAirM4bTrampShaniOnlyIr(null)),
+      xaAppendFast(xaRtAeadX64Ir(), xaAppendFast(xaRtEccX64Ir(), xaRtFfiBmi2X64Ir()))
+    )
   );
 }
 

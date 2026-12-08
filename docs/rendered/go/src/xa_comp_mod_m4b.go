@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 183 fns, 0 structs | 18 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 18 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -844,6 +844,15 @@ func xaAirM4bExtraRootsOpts(cmod any, bcloRefs any, bcloTbl any, usesJitP any) a
 	return xaAirM4bBcloTargetFns(bcloRefs, bcloTbl, r2)
 }
 
+// True when the shaken runtime retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
+// local
+func xaRtShaniNeededP(rtNames any) any {
+	return ((!(xaSbHasP("rt_w1d_sha256_block", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_w1d_sha_update", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_sha256_raw", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_hmac_sha256_raw", rtNames) == nil)))
+}
+
 // Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
 // `rt-names` is the name -> t membership map of the kept runtime routines.
 func xaAirM4bNonjitStubsIr(rtNames any) any {
@@ -859,7 +868,8 @@ func xaAirM4bNonjitStubsIr(rtNames any) any {
 	}()
 	a3 := func() any { if (xaSbHasP("rt_w2s_jit_cli_cleanup", rtNames) == nil) { return xaAsm(a2, label("rt_w2s_jit_cli_cleanup"), ret()) }; return a2 }()
 	base := reverse(xaAirM4bStandaloneJitStubs(xaAirRtStandaloneJitAlts(), rtNames, a3))
-	withAead := func() any { if alTruthy(xaRtAeadNeededP(rtNames)) { return xaAppendFast(base, xaRtAeadX64Ir()) }; return base }()
+	withShani := func() any { if alTruthy(xaRtShaniNeededP(rtNames)) { return xaAppendFast(base, reverse(xaAirM4bTrampShaniOnlyIr(nil))) }; return base }()
+	withAead := func() any { if alTruthy(xaRtAeadNeededP(rtNames)) { return xaAppendFast(withShani, xaRtAeadX64Ir()) }; return withShani }()
 	withEcc := func() any { if alTruthy(xaRtEccNeededP(rtNames)) { return xaAppendFast(withAead, xaRtEccX64Ir()) }; return withAead }()
 	if alTruthy(xaRtFfiBmi2NeededP(rtNames)) {
 		return xaAppendFast(withEcc, xaRtFfiBmi2X64Ir())
@@ -910,7 +920,10 @@ func xaAirM4bJitCompatIr() any {
 				),
 			),
 		),
-		xaAppendFast(xaRtAeadX64Ir(), xaAppendFast(xaRtEccX64Ir(), xaRtFfiBmi2X64Ir())),
+		xaAppendFast(
+			reverse(xaAirM4bTrampShaniOnlyIr(nil)),
+			xaAppendFast(xaRtAeadX64Ir(), xaAppendFast(xaRtEccX64Ir(), xaRtFfiBmi2X64Ir())),
+		),
 	)
 }
 
