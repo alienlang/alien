@@ -677,12 +677,16 @@
 
 ;; Audited runtime helper call: (values c st-after-or-nil). Unaudited helpers fail closed (no blind whitelist).
 (def xca-rt-call ((c xai-cfg-map) st (name str) (idx i64))
-  (bind (c2 r handled) (xct-rt-apply c name (xca-arg-avs st) (cat (get c "fn") "@" (str idx)) (xcb-where c idx))
-    (cond
-      ((not handled) (values (xct-viol c2 (cat (xcb-where c idx) ": call to unaudited runtime helper " name " (fail closed)")) nil))
-      ((null r) (values c2 nil))
-      (t (bind (c3 st3) (xcb-rt-unk-write c2 (xca-clobber st 0) name (xca-arg-avs st))
-           (values c3 (xcb-drop-tc-words (xcb-set-flags (xcb-set (xcb-set st3 0 r) 30 (xct-pub)) t nil))))))))
+  (let ((where (xcb-where c idx))
+        (args (xca-arg-avs st))
+        (site (cat (get c "fn") "@" (str idx))))
+    (bind (c2 r handled) (xct-rt-apply c name args site where)
+      (cond
+        ((not handled) (values (xct-viol c2 (cat where ": call to unaudited runtime helper " name " (fail closed)")) nil))
+        ((null r) (values c2 nil))
+        (t (bind (c3 st3) (xcb-rt-unk-write c2 (xca-clobber st 0) name args where)
+             (bind (c4 st4 r4) (xcb-rt-consume c3 st3 name args r site where)
+               (values c4 (xcb-drop-tc-words (xcb-set-flags (xcb-set (xcb-set st4 0 r4) 30 (xct-pub)) t nil))))))))))
 
 ;; bl: module function (callee entry sp = caller sp, x30 = public return address), audited helper, or fail closed.
 (def xca-step-call ((c xai-cfg-map) st ins (idx i64))
@@ -880,11 +884,14 @@
         (else nil))))
 
 ;; Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
-;; parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public.
+;; parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public,
+;; "tcself" ([x28, #0] holds the TCB address, xcb-tc-self-av) and an empty "sbfree" set (xcb-rt-consume).
 (def xca-entry-state ((avs list) ps)
   (let* ((regs (xca-entry-pub-loop 0 (map)))
          (regs2 (xcb-bind-typed-args regs (list 0 1 2 3 4 5 6 7) (list 32 33 34 35 36 37 38 39) ps avs)))
-    (vec (put (put (put regs2 27 (xct-hp-entry-av)) 28 (xca-tc-av)) 31 (xct-mk nil 0 0 nil nil nil 0)) (vec nil nil nil) (map) (map))))
+    (vec (put (put (put (put (put regs2 27 (xct-hp-entry-av)) 28 (xca-tc-av)) 31 (xct-mk nil 0 0 nil nil nil 0)) "tcself" (xca-tc-av))
+              "sbfree" (xcb-sbfree0))
+         (vec nil nil nil) (map) (map))))
 
 ;; Public values for register keys k..63.
 (def xca-entry-pub-loop ((k i64) (m xct-amap)) -> xct-amap
