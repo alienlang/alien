@@ -378,6 +378,8 @@
          (ok (chk (corrupt-p p cs (with-owner rows 17 1)) "PHOTO-PICK owned by the decoder row refused" ok))
          (ok (chk (corrupt-p p cs (with-owner rows 6 1)) "a second APP PHOTO-PICK owner refused" ok))
          (ok (chk (corrupt-p p cs (with-owner rows 3 0)) "no PHOTO-PICK owner refused" ok))
+         (ok (chk (and (corrupt-p p cs (with-quota rows 17 1 0)) (corrupt-p p cs (with-quota rows 17 0 1)))
+                  "a surface or frame quota on the decoder row refused (Section 3.2 permanent confinement)" ok))
          (ok (chk (res/ok-p (prof/os-ui-prof-validate p (swap-row rows 5 (mk-row 5 "alien-browser" "AlienBrowser" 0 5 0 0 1)) cs
                                              (prof/os-ui-prof-demo-platform)))
                   "an unrequested camera permission without sinks validates" ok))
