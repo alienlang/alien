@@ -1,0 +1,340 @@
+#!/usr/bin/env alien-run
+;;; Container suite (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.1 to 4.3, 7.3 steps 2 and 6, 10.2 and Appendix A):
+;;; the Alien packer (lib/ml_mobile/ampk_format.aln) writes valid packages for every model kind, data type and
+;;; layout, with and without a TOKENIZER and with unknown optional sections on both sides of WEIGHTS; targeted
+;;; single-defect mutants carry the rule they must break, written out by hand; and deterministic random mutants
+;;; flip and truncate structural bytes. The C validator (ext/ml_mobile/ampk_validate.c, through
+;;; tests/ml_mobile/format_harness.c) and the Alien checker (lib/ml_mobile/ampk_check.aln) must give the same
+;;; verdict, rule and location for every package, natively, under trapping UBSan and on AArch64 under qemu.
+;;; Usage: test_format.aln [--fast|--full] SCRATCH_DIR
+
+(import sh :as sh)
+(import str :as s)
+(import ml_mobile.ampk_format :as af)
+(import ml_mobile.ampk_check :as ac)
+
+;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
+;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
+(def- suite-inputs () -> (list (pair str (list str)))
+  (list (cons "format-hosted" (list "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
+        (cons "format-nolibc" (list "tests/ml_mobile/format_harness.c" "tests/ml_mobile/nolibc_start.c"))))
+
+;; The files of one input group; an unknown group is an error.
+(def- inputs-of ((g str)) -> (list str)
+  (group-files g (suite-inputs)))
+
+;; Look a group up in the table.
+(def- group-files ((g str) (t0 (list (pair str (list str))))) -> (list str)
+  (cond
+    ((null t0) (error (cat "unknown input group " g)))
+    ((equal (car (car t0)) g) (cdr (car t0)))
+    (t (group-files g (cdr t0)))))
+
+;; Checks return their failure count plus one skip mark per [SKIP] line they print.
+(def- skip-mark () -> i64 1048576)
+
+;; Print one [SKIP] line and return one skip mark.
+(def- skip ((msg str)) -> i64 !io
+  (progn (print (cat "[SKIP] " msg)) (skip-mark)))
+
+;; The META fields every kind shares: counts (1 program, 1 op, 1 view, 1 buffer and r roles) and max_threads.
+(def- common-fields ((kind i64) (arch i64) (roles i64)) -> (list (pair i64 i64))
+  (list (cons 0 kind) (cons 4 arch) (cons 16 1) (cons 20 roles) (cons 24 1) (cons 28 1) (cons 32 1) (cons 172 4)))
+
+;; A text META (Llama shape): layers, sizes, heads, vocab, context, KV F16, normal RoPE base 10000, epsilon 1e-5;
+;; merges and special bytes when a TOKENIZER is present.
+(def- text-fields ((tok bool)) -> (list (pair i64 i64))
+  (append (common-fields 1 1 4)
+          (append (list (cons 36 1) (cons 44 64) (cons 48 128) (cons 52 2) (cons 56 1) (cons 60 32) (cons 64 256)
+                        (cons 68 16) (cons 72 4) (cons 76 1) (cons 80 1) (cons 84 1176256512) (cons 176 925353388))
+                  (if tok (list (cons 164 3) (cons 168 12)) nil))))
+
+;; A Whisper META: the text fields but RoPE, plus encoder layers, T_src, audio window, mel bins and FFT bins.
+(def- whisper-fields () -> (list (pair i64 i64))
+  (append (common-fields 2 5 6)
+          (list (cons 36 1) (cons 40 1) (cons 44 64) (cons 48 128) (cons 52 2) (cons 56 2) (cons 60 32) (cons 64 300)
+                (cons 68 16) (cons 72 4) (cons 76 8) (cons 88 1500) (cons 92 480000) (cons 148 80) (cons 152 201)
+                (cons 176 925353388))))
+
+;; A Silero VAD META: the 512-sample window, the VAD dimensions and the state size.
+(def- vad-fields () -> (list (pair i64 i64))
+  (append (common-fields 3 6 4)
+          (list (cons 92 512) (cons 104 258) (cons 108 128) (cons 112 64) (cons 116 64) (cons 120 128) (cons 124 3)
+                (cons 128 3) (cons 132 3) (cons 136 3) (cons 140 128) (cons 144 320))))
+
+;; A SigLIP META: tower sizes, heads equal to KV heads, patches, image size, channels and the output size.
+(def- vision-fields () -> (list (pair i64 i64))
+  (append (common-fields 4 7 2)
+          (list (cons 36 2) (cons 44 64) (cons 48 128) (cons 52 2) (cons 56 2) (cons 60 32) (cons 88 196) (cons 96 224)
+                (cons 100 64) (cons 156 16) (cons 160 3) (cons 176 925353388))))
+
+;; A tensor of the given type, layout and dimensions in a span, with patterned data of the exact sizes.
+(def- tensor ((dt i64) (layout i64) (dims (list i64)) (span i64)) -> af/AmpkTensor
+  (let ((sz (af/tensor-sizes dt layout dims)))
+    (af/make-ampktensor dt layout dims span (af/zeros (car sz)) (af/zeros (cdr sz)))))
+
+;; Tensors covering every data type and layout the format defines, over two spans.
+(def- all-tensors () -> (list af/AmpkTensor)
+  (list (tensor 0 0 (list 64) 0) (tensor 1 0 (list 64 3) 0) (tensor 2 0 (list 64 5) 0) (tensor 8 0 (list 64 2) 0)
+        (tensor 2 1 (list 64 6) 1) (tensor 8 1 (list 32 3) 1) (tensor 2 2 (list 64 9) 1) (tensor 8 2 (list 32 1 2) 1)
+        (tensor 12 0 (list 256 2) 1) (tensor 14 0 (list 256 1) 1) (tensor 12 3 (list 512 3) 1) (tensor 14 3 (list 256 2 2) 1)))
+
+;; A package from META fields, tensors, a TOKENIZER ("" for none) and unknown optional sections.
+(def- package ((fields (list (pair i64 i64))) (ts (list af/AmpkTensor)) (tok str) (extras (list af/AmpkExtra))) -> str
+  (af/pack-ampk (af/make-ampkspec "alien ampk packer" (af/meta-section fields 4096 "") ts (af/zeros 128)
+                                  (af/zeros (fx+ 16 (fx+ 32 (fx* 8 (meta-roles fields))))) tok extras)))
+
+;; The role count of a field list (offset 20).
+(def- meta-roles ((fields (list (pair i64 i64)))) -> i64
+  (cond ((null fields) 0) ((fx= (car (car fields)) 20) (cdr (car fields))) (t (meta-roles (cdr fields)))))
+
+;; The valid packages: every kind, every type and layout, a TOKENIZER, and unknown optional sections.
+(def- valid-packages () -> (list str)
+  (list (package (text-fields nil) (all-tensors) "" nil)
+        (package (text-fields t) (list (tensor 8 0 (list 64 2) 0)) (af/zeros 64) nil)
+        (package (whisper-fields) (list (tensor 8 1 (list 64 4) 0)) (af/zeros 48) nil)
+        (package (vad-fields) (list (tensor 0 0 (list 128 4) 0)) "" nil)
+        (package (vision-fields) (list (tensor 1 0 (list 64 8) 0) (tensor 8 0 (list 64 2) 1)) "" nil)
+        (package (text-fields nil) (list (tensor 2 0 (list 64 2) 0))
+                 "" (list (af/make-ampkextra 77 6 (af/zeros 100) nil) (af/make-ampkextra 78 12 (af/zeros 4096) t)))))
+
+;; The base package the targeted mutants start from: a text package with an unknown optional section after
+;; WEIGHTS (whose slot is the last one in use).
+(def- base-package () -> str
+  (package (text-fields nil) (list (tensor 0 0 (list 64) 0) (tensor 8 0 (list 64 2) 0) (tensor 2 1 (list 64 6) 1))
+           "" (list (af/make-ampkextra 77 6 (af/zeros 64) t))))
+
+;; A u32 patch.
+(def- p32 ((b str) (off i64) (v i64)) -> str (bytes-patch-u32 b off v))
+
+;; The byte offset of slot i's field at f.
+(def- slot ((i i64) (f i64)) -> i64 (fx+ 128 (fx+ (fx* 32 i) f)))
+
+;; Targeted header, table and META mutants of the base package with the rule each must break (by its
+;; AMPK_CHK_* number in ext/ml_mobile/ampk_format.h), written out by hand.
+(def- prefix-mutants ((b str)) -> (list (pair str i64))
+  (let ((m 640) (count (bytes-u32-at b 12)))
+    (list (cons (p32 b 0 0) 1) (cons (p32 b 4 2) 2) (cons (p32 b 8 64) 3) (cons (p32 b 12 17) 4) (cons (p32 b 16 9999) 5)
+          (cons (p32 b 24 1) 7) (cons (p32 b 40 1) 8) (cons (p32 b 28 5) 9) (cons (p32 b 100 1) 9)
+          (cons (p32 b (slot 15 0) 1) 20) (cons (p32 b (slot 0 28) 1) 21) (cons (p32 b (slot 0 4) 2) 22)
+          (cons (p32 b (slot 0 24) 9) 23) (cons (p32 b (slot (fx- count 1) 4) 0) 24) (cons (p32 b (slot 1 0) 1) 25)
+          (cons (p32 (p32 b (slot 3 0) 99) (slot 3 4) 1) 26) (cons (p32 b (slot 0 8) 704) 27) (cons (p32 b (slot 1 8) (fx+ (bytes-u32-at b (slot 1 8)) 64)) 28)
+          (cons (p32 (p32 b (slot (fx- count 1) 0) 6) (slot (fx- count 1) 4) 0) 29) (cons (p32 b (slot 1 20) 1) 30)
+          (cons (p32 b (slot (fx- count 1) 16) 32) 31) (cons (p32 b (slot 0 16) 511) 33)
+          (cons (p32 b (fx+ m 0) 0) 40) (cons (p32 b (fx+ m 4) 5) 41) (cons (p32 b (fx+ m 24) 0) 42)
+          (cons (p32 b (fx+ m 28) 2) 34) (cons (p32 b (fx+ m 20) 5) 35) (cons (p32 b (fx+ m 36) 0) 43)
+          (cons (p32 b (fx+ m 56) 3) 43) (cons (p32 b (fx+ m 60) 48) 43) (cons (p32 b (fx+ m 84) 2139095040) 43)
+          (cons (p32 b (fx+ m 176) 0) 43) (cons (p32 b (fx+ m 164) 5) 43) (cons (p32 b (fx+ m 88) 3) 44)
+          (cons (p32 b (fx+ m 200) 1) 45))))
+
+;; Targeted TENSORS mutants (the section is slot 1 of the base package) with their rules.
+(def- tensor-mutants ((b str)) -> (list (pair str i64))
+  (let* ((t0 (bytes-u32-at b (slot 1 8)))
+         (nt (bytes-u32-at b t0))
+         (e0 (fx+ t0 16))
+         (sp (fx+ t0 (fx+ 16 (fx* 64 nt)))))
+    (list (cons (p32 b t0 99) 60) (cons (p32 b (fx+ t0 8) 1) 68) (cons (p32 b sp 1) 67) (cons (p32 b e0 5) 61)
+          (cons (p32 b (fx+ e0 4) 3) 62) (cons (p32 b (fx+ e0 8) 0) 63) (cons (p32 b (fx+ e0 (fx+ 64 16)) 33) 63)
+          (cons (p32 b (fx+ e0 40) (fx+ (bytes-u32-at b (fx+ e0 40)) 1)) 64) (cons (p32 b (fx+ e0 32) 1) 65)
+          (cons (p32 b (fx+ e0 12) 7) 66))))
+
+;; One xorshift32 step.
+(def- xs ((s0 i64)) -> i64
+  (let* ((a (fxand (fxxor s0 (fxshl s0 13)) 4294967295)) (c (fxxor a (fxshr a 17)))) (fxand (fxxor c (fxshl c 5)) 4294967295)))
+
+;; b with byte pos replaced by v.
+(def- set-byte ((b str) (pos i64) (v i64)) -> str
+  (cat (sub b 0 pos) (cat (bytes-byte (fxand v 255)) (sub b (fx+ pos 1) (len b)))))
+
+;; One random mutant of b: one to three byte changes inside the first lim bytes, or (one in eight) a truncation
+;; or an extension of the file.
+(def- mutate ((b str) (s0 i64) (lim i64)) -> str
+  (let* ((s1 (xs s0)) (s2 (xs s1)) (s3 (xs s2)) (kind (fxand s1 7)))
+    (cond
+      ((fx= kind 0) (sub b 0 (fx- (len b) (fx+ 1 (fxmod s2 4096)))))
+      ((fx= kind 1) (cat b (af/zeros (fx+ 1 (fxmod s2 64)))))
+      (t (let ((b1 (set-byte b (fxmod s2 lim) (fxxor (byte b (fxmod s2 lim)) (fx+ 1 (fxmod (fxshr s3 8) 255))))))
+           (if (fx< kind 5) b1 (set-byte b1 (fxmod s3 lim) (fxshr s3 16))))))))
+
+;; n random mutants, cycling over the valid packages and mutating their structural bytes; each is judged by the
+;; Alien checker right away and kept only as its fixture record and verdict line: (records . lines), reversed.
+(def- random-mutants ((bases (list str)) (all-bases (list str)) (n i64) (s0 i64) (recs (list str)) (lines (list str)))
+  -> (pair (list str) (list str))
+  (cond
+    ((fx<= n 0) (cons recs lines))
+    ((null bases) (random-mutants all-bases all-bases n s0 recs lines))
+    (t (let* ((b (car bases))
+              (lim (struct-end b))
+              (m (mutate b s0 lim)))
+         (random-mutants (cdr bases) all-bases (fx- n 1) (xs (xs (xs s0))) (cons (record m lim) recs)
+                         (cons (vline (ac/check-package m nil)) lines))))))
+
+;; The fixture records of whole packages (each from its own structural end).
+(def- records-of ((ps (list str)) (keeps (list i64)) (acc (list str))) -> (list str)
+  (if (null ps) (reverse acc) (records-of (cdr ps) (cdr keeps) (cons (record (car ps) (car keeps)) acc))))
+
+;; The structural end of each package.
+(def- ends-of ((ps (list str))) -> (list i64)
+  (if (null ps) nil (cons (struct-end (car ps)) (ends-of (cdr ps)))))
+
+;; The same value n times.
+(def- rep-i ((n i64) (v i64)) -> (list i64)
+  (if (fx<= n 0) nil (cons v (rep-i (fx- n 1) v))))
+
+;; A verdict as a line: status, rule and location.
+(def- vline ((v ac/Verdict)) -> str
+  (cat (str (ac/verdict-status v)) (cat " " (cat (str (ac/verdict-check v)) (cat " " (str (ac/verdict-where v)))))))
+
+;; The Alien verdict lines of the packages.
+(def- alien-lines ((ps (list str)) (acc (list str))) -> (list str)
+  (if (null ps) (reverse acc) (alien-lines (cdr ps) (cons (vline (ac/check-package (car ps) nil)) acc))))
+
+;; The end of a package's structural sections: the largest end among META, TENSORS, PLAN, MEMPLAN and TOKENIZER
+;; (every byte after it is zero in these test packages, mutations included). Reads the unmutated source.
+(def- struct-end ((b str)) -> i64
+  (struct-end-loop b 0 (bytes-u32-at b 12) 1152))
+
+;; The largest end over the slots of known non-WEIGHTS kinds.
+(def- struct-end-loop ((b str) (i i64) (count i64) (acc i64)) -> i64
+  (if (fx>= i count)
+    acc
+    (let* ((k (bytes-u32-at b (slot i 0))) (e (fx+ (bytes-u32-at b (slot i 8)) (bytes-u32-at b (slot i 16)))))
+      (struct-end-loop b (fx+ i 1) count (if (and (fx>= k 1) (fx<= k 6) (not (fx= k 3)) (fx> e acc)) e acc)))))
+
+;; One fixture record: the total length, the stored length (the bytes before keep, or fewer for a shorter
+;; package) and those bytes; the harness zero-fills the rest.
+(def- record ((p str) (keep i64)) -> str
+  (let ((n (if (fx< (len p) keep) (len p) keep)))
+    (cat (af/le32 (len p)) (cat (af/le32 n) (sub p 0 n)))))
+
+;; The first elements of the pairs.
+(def- firsts ((ms (list (pair str i64)))) -> (list str) (if (null ms) nil (cons (car (car ms)) (firsts (cdr ms)))))
+
+;; The expected rules of the pairs.
+(def- seconds ((ms (list (pair str i64)))) -> (list i64) (if (null ms) nil (cons (cdr (car ms)) (seconds (cdr ms)))))
+
+;; Check that the first n Alien lines accept and the next ones report their expected rules; returns failures.
+(def- check-expectations ((lines (list str)) (nvalid i64) (rules (list i64)) (i i64)) -> i64 !io
+  (cond
+    ((null lines) 0)
+    ((fx< i nvalid)
+     (if (s/starts-with (car lines) "0 0 ")
+       (check-expectations (cdr lines) nvalid rules (fx+ i 1))
+       (progn (print-err (cat "[FAIL] format: valid package " (cat (str i) (cat " rejected: " (car lines)))))
+              (fx+ 1 (check-expectations (cdr lines) nvalid rules (fx+ i 1))))))
+    ((null rules) 0)
+    (t (let ((want (cat "2 " (cat (str (car rules)) " "))))
+         (if (s/starts-with (car lines) want)
+           (check-expectations (cdr lines) nvalid (cdr rules) (fx+ i 1))
+           (progn (print-err (cat "[FAIL] format: mutant " (cat (str i) (cat " gave " (cat (car lines) (cat ", want rule " (str (car rules))))))))
+                  (fx+ 1 (check-expectations (cdr lines) nvalid (cdr rules) (fx+ i 1)))))))))
+
+;; The production flags of the validator unit (the Makefile's MLM_CFLAGS minus -Werror ordering) and include.
+(def- base-flags () -> (list str)
+  (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Iext/ml_mobile"))
+
+;; Run a built harness over the fixtures and compare its lines with the Alien lines; returns failures.
+(def- compare-run ((label str) (c (vec any)) (argv (list str)) (want (list str))) -> i64 (!io !exec)
+  (if (not (fx= (at c 0) 0))
+    (progn (print-err (cat "[FAIL] format " (cat label (cat " compile: " (at c 2))))) 1)
+    (let* ((r (sh/exec-cmd argv ""))
+           (got (strip-index (s/split-lines (at r 1)) nil))
+           (diff (first-diff got want 0)))
+      (cond
+        ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] format " (cat label (cat " harness exit " (cat (str (at r 0)) (cat ": " (at r 2))))))) 1)
+        ((not (fx= (len got) (len want)))
+         (print-err (cat "[FAIL] format " (cat label (cat ": " (cat (str (len got)) (cat " verdicts for " (cat (str (len want)) " packages")))))))
+         1)
+        ((fx>= diff 0)
+         (print-err (cat "[FAIL] format " (cat label (cat ": package " (cat (str diff) (cat " C " (cat (at-list got diff) (cat " Alien " (at-list want diff)))))))))
+         1)
+        (t (print (cat "[PASS] format checkers agree " (cat label (cat ": " (cat (str (len want)) " packages, same verdict, rule and location"))))) 0)))))
+
+;; The verdict part of each harness line (dropping its index).
+(def- strip-index ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls)
+    (reverse acc)
+    (let ((sp (string-find (car ls) " " 0)))
+      (strip-index (cdr ls) (if (fx< sp 0) acc (cons (sub (car ls) (fx+ sp 1) (len (car ls))) acc))))))
+
+;; The index of the first differing line, or -1.
+(def- first-diff ((a (list str)) (b (list str)) (i i64)) -> i64
+  (cond ((or (null a) (null b)) -1) ((equal (car a) (car b)) (first-diff (cdr a) (cdr b) (fx+ i 1))) (t i)))
+
+;; Element i of a list.
+(def- at-list ((xs (list str)) (i i64)) -> str (if (fx= i 0) (car xs) (at-list (cdr xs) (fx- i 1))))
+
+;; The native harness with one compiler at each level, compared with the Alien lines.
+(def- run-native ((name str) (opts (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let ((cc (sh/sys-which name)))
+    (if (null cc)
+      (skip (cat "format checkers " (cat name (cat ": " (cat name " not found")))))
+      (native-opts cc name opts fix want dir))))
+
+;; One build and comparison per level.
+(def- native-opts ((cc str) (name str) (opts (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !exec)
+  (if (null opts)
+    0
+    (let* ((bin (cat dir (cat "/format-" (cat name (car opts)))))
+           (c (sh/exec-cmd (cons cc (append (base-flags) (cons (car opts) (cons "ext/ml_mobile/ampk_validate.c"
+                                                         (append (inputs-of "format-hosted") (list "-o" bin)))))) "")))
+      (fx+ (compare-run (cat name (car opts)) c (list bin fix) want) (native-opts cc name (cdr opts) fix want dir)))))
+
+;; The harness under trapping UBSan (no runtime needed), when clang is present.
+(def- run-ubsan ((fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let ((cl (sh/sys-which "clang")))
+    (if (null cl)
+      (skip "format checkers trapping UBSan: clang not found")
+      (let* ((bin (cat dir "/format-ubsan"))
+             (c (sh/exec-cmd (cons cl (append (base-flags) (append (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                                                         "ext/ml_mobile/ampk_validate.c")
+                                                                   (append (inputs-of "format-hosted") (list "-o" bin))))) "")))
+        (compare-run "trapping UBSan" c (list bin fix) want)))))
+
+;; The linker for freestanding AArch64 builds: $LLD, else ld.lld on PATH.
+(def- find-lld () -> (? str) (!fs-ro !exec)
+  (let ((env (sh/getenv "LLD"))) (if (and (stringp env) (sh/exec-p env)) env (sh/which "ld.lld"))))
+
+;; The harness built freestanding for AArch64 and run under qemu-aarch64.
+(def- run-aarch64 ((fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let ((cl (sh/sys-which "clang")) (lld (find-lld)) (qemu (sh/find-qemu-aarch64)))
+    (cond
+      ((or (null cl) (null lld) (null qemu)) (skip "format checkers AArch64: clang, ld.lld or qemu-aarch64 not found"))
+      (t (let* ((bin (cat dir "/format-a64"))
+                (c (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
+                                                                            "-fno-stack-protector" "-O2" "-nostdlib" "-static"
+                                                                            (cat "--ld-path=" lld) "ext/ml_mobile/ampk_validate.c")
+                                                                      (append (inputs-of "format-nolibc") (list "-o" bin))))) "")))
+           (compare-run "aarch64" c (list qemu "-cpu" "max" bin fix) want))))))
+
+;; Entry: build the packages and mutants, check the Alien expectations, then compare every C build with Alien.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+  (let* ((args (cdr (sys-argv)))
+         (full (and (pairp args) (equal (car args) "--full")))
+         (rest (if (and (pairp args) (or (equal (car args) "--full") (equal (car args) "--fast"))) (cdr args) args))
+         (dir0 (if (null rest) "/tmp/ampk-format" (car rest)))
+         (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
+         (_ (sh/mkdir-p dir))
+         (valid (valid-packages))
+         (b (base-package))
+         (targeted (append (prefix-mutants b) (tensor-mutants b)))
+         (nrand (if full 6000 1500))
+         (rnd (random-mutants valid valid nrand 88675123 nil nil))
+         (fixed (append valid (firsts targeted)))
+         (want (append (alien-lines fixed nil) (reverse (cdr rnd))))
+         (fix (cat dir "/format_fixtures.bin"))
+         (_ (write-file fix (bytes-concat (append (records-of fixed (append (ends-of valid) (rep-i (len targeted) (struct-end b))) nil)
+                                                  (reverse (car rnd))))))
+         (_ (print (cat "[INFO] " (cat (str (len valid)) (cat " valid packages, " (cat (str (len targeted)) (cat " targeted and "
+                         (cat (str nrand) " random mutants"))))))))
+         (expect-fails (check-expectations want (len valid) (seconds targeted) 0))
+         (total (fx+ (fx+ expect-fails (run-native "clang" (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")) fix want dir))
+                     (fx+ (run-native "gcc" (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")) fix want dir)
+                          (fx+ (run-ubsan fix want dir) (run-aarch64 fix want dir)))))
+         (fails (fxand total 1048575))
+         (skips (fxshr total 20)))
+    (if (fx= expect-fails 0) (print "[PASS] format expectations: every valid package accepted, every mutant breaks its rule (Alien checker)") nil)
+    (cond
+      ((not (fx= fails 0)) (print-err (cat "[FAIL] format: " (cat (str fails) " check(s) failed"))) 1)
+      ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] format: " (cat (str skips) " skipped checks above are NOT verified"))) 0)
+      (t (print "[PASS] format: both checkers agree on every package, 0 skipped") 0))))
