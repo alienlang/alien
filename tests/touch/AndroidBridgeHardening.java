@@ -226,6 +226,34 @@ public final class AndroidBridgeHardening {
         check(AlienJniBridge.nativeDestroy(handle) == AmProtocol.AM_OK, "owner can still destroy handle");
     }
 
+    private static void testPhysicsHandlesAndReentrancy(int tier) {
+        HeadlessAndroidBackend backend = new HeadlessAndroidBackend();
+        try (AlienTouchHost host = new AlienTouchHost(0, backend, tier)) {
+            long h = host.startSpringAnimation(1, 23, 1, 0.0, 0.0, 10.0, 300.0, 26.0);
+            check(h >= 0L && (h >>> 32) == 0L, "spring handle valid uint32");
+            check(host.activePhysicsAnimations() == 1, "one active spring");
+            check(!host.retargetSpringAnimation(h | (1L << 33), 5.0),
+                "forged high-bit (bit 33) handle rejected by retarget");
+            check(!host.cancelPhysicsAnimation(h | (1L << 40)),
+                "forged high-bit (bit 40) handle rejected by cancel");
+            check(!host.retargetSpringAnimation(h | (1L << 63), 5.0),
+                "negative forged handle rejected by retarget");
+            check(!host.cancelPhysicsAnimation(h | (1L << 63)),
+                "negative forged handle rejected by cancel");
+            check(host.activePhysicsAnimations() == 1,
+                "forged cancel leaves live spring untouched");
+            check(host.startSpringAnimation(3, 23, 7, 0.0, 0.0, 10.0, 300.0, 26.0) == -1L,
+                "invalid valueFormat rejected");
+            expect(IllegalStateException.class, () ->
+                host.tickPhysics(8333, (n, p, f, s, v) -> host.tickPhysics(8333, null)));
+            check(host.tickPhysics(8333, null) == 1,
+                "physics tick works again after re-entrancy exception");
+            check(host.retargetSpringAnimation(h, 5.0), "valid handle retarget succeeds");
+            check(host.cancelPhysicsAnimation(h), "valid handle cancel succeeds");
+            check(host.activePhysicsAnimations() == 0, "spring removed after cancel");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         AlienJniBridge.loadLibrary();
         testForeignFirstCall();
@@ -234,6 +262,7 @@ public final class AndroidBridgeHardening {
         for (int tier : new int[]{AlienJniBridge.SLAB_TIER_COMPACT, AlienJniBridge.SLAB_TIER_FEED}) {
             testJniSlices(bytecode, tier);
             testHostFailures(bytecode, tier);
+            testPhysicsHandlesAndReentrancy(tier);
         }
         System.out.println("[PASS] Android/JNI hardening, COMPACT and FEED tiers");
     }

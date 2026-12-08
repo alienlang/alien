@@ -1673,7 +1673,7 @@ static jlong jni_pack_anim_handle(AmAnimHandle h) {
 }
 
 static AmAnimHandle jni_unpack_anim_handle(jlong packed) {
-    if (packed < 0) return AM_ANIM_INVALID_HANDLE;
+    if (packed < 0 || ((uint64_t)packed >> 32U) != 0ULL) return AM_ANIM_INVALID_HANDLE;
     uint64_t u = (uint64_t)packed;
     AmAnimHandle h;
     h.slot = (uint16_t)(u & 0xFFFFU);
