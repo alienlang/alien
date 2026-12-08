@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 138 fns, 0 structs | 54 effectful]
+// [Alien pure view (rust) | 141 fns, 0 structs | 54 effectful]
 // effects: sys-exec=8, spawn=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2169,14 +2169,18 @@ pub fn xal_incr_pipeline(user_paths: Val, fstats: Val, src_map: Val, rt_x2: Val,
                     nw
                 )
             ),
+            sovr(xal_stdlib_overrides(sums, gmap0, HashMap::new())),
             ictx(
                 xal_xif_with_pins(
-                    xal_xif_context(imap, n_user, xal_stdlib_overrides(sums, gmap0, HashMap::new())),
+                    xal_xif_context(imap, n_user, xal_sig_stdlib_overrides(0, n_user, imap, gmap0, sovr)),
                     xal_dbase_pins(imap0, n_user)
                 )
             ),
-            gmap(xal_xif_seed_gmap(map_keys(al_at(ictx, 2)), al_at(ictx, 2), gmap1)),
-            cmap2(xal_xif_seed_impl_caps(map_keys(al_at(ictx, 2)), al_at(ictx, 2), cmap)),
+            {
+                let (gmap, umap2, cmap1) = xal_sig_override_sigs(map_keys(al_at(ictx, 2)), al_at(ictx, 2), al_at(ictx, 4), sovr, xal_xif_seed_gmap(map_keys(al_at(ictx, 2)), al_at(ictx, 2), gmap1), umap, cmap);
+                None
+            },
+            cmap2(xal_xif_seed_impl_caps(map_keys(al_at(ictx, 2)), al_at(ictx, 2), cmap1)),
             raws0(
                 {
                     let m0 = (if al_truthy(&(rt_raw)) { map_put(HashMap::new(), rt_x2, rt_raw) } else { HashMap::new() });
@@ -2188,7 +2192,7 @@ pub fn xal_incr_pipeline(user_paths: Val, fstats: Val, src_map: Val, rt_x2: Val,
                 }
             ),
             {
-                let (user_x2s, comp_jobs, uhits, umisses, raws_map) = xal_plan_all_objs(user_paths, eff_paths, hashes, sizes, sums, vec![compiler_bin, comp_key, cache_dir, gmap, umap, cmap2, secret, ictx, cons(target, tc_mode)], raws0);
+                let (user_x2s, comp_jobs, uhits, umisses, raws_map) = xal_plan_all_objs(user_paths, eff_paths, hashes, sizes, sums, vec![compiler_bin, comp_key, cache_dir, gmap, umap2, cmap2, secret, ictx, cons(target, tc_mode)], raws0);
                 None
             },
             fail_if(xal_run_compile_jobs(comp_jobs, nw)),
@@ -3102,6 +3106,44 @@ pub fn xal_xif_seed_impl_caps(names: XalStrlist, smap: XalVecmap, cmap: XalIntma
         } else {
             cmap
         })
+    }
+}
+
+/// Stdlib-override set `acc` plus every XIF1 signature name that user units `i..n-1` publish over a stdlib export. A
+/// generated struct, ADT or newtype helper (`get-or` of `(newtype Get i64 or)`) overrides the stdlib function at link
+/// time like a top-level `def`, but only the `def` reaches the source scan's override set.
+pub fn xal_sig_stdlib_overrides(i: i64, n: i64, imap: XalIdxvecmap, std: XalIntmap, acc: XalStrset) -> XalStrset {
+    if (i >= n) {
+        acc
+    } else {
+        xal_sig_stdlib_overrides(al_wrap((i + 1)), n, imap, std, xal_sig_overrides_of(al_at(imap.get(i), 2), std, acc))
+    }
+}
+
+/// One unit's signature loop of `xal-sig-stdlib-overrides`.
+pub fn xal_sig_overrides_of(sigs: XalVeclist, std: XalIntmap, acc: XalStrset) -> XalStrset {
+    if sigs.is_none() {
+        acc
+    } else {
+        let low = string_downcase(al_at(head(sigs), 0));
+        xal_sig_overrides_of(tail(sigs), std, (if std.contains_key(low) { map_put(acc, low, true) } else { acc }))
+    }
+}
+
+/// Gives each signature of `smap` that overrides a stdlib function without a scanned `def` (in `ovr`, not in `sovr`) its
+/// own arity and drops the stdlib's unique, capability and borrow masks, as `xal-merge-top-ord-bin` does for a `def`,
+/// so a caller's extern for such a helper is checked against the helper it links to, not the stdlib function.
+pub fn xal_sig_override_sigs(names: XalStrlist, smap: XalVecmap, ovr: XalStrset, sovr: XalStrset, gmap: XalIntmap, umap: XalIntmap, cmap: XalIntmap) -> Val {
+    if names.is_none() {
+        (gmap, umap, cmap)
+    } else {
+        let nm = head(names);
+        let low = string_downcase(nm);
+        if (ovr.contains_key(low) && (!sovr.contains_key(low))) {
+            xal_sig_override_sigs(tail(names), smap, ovr, sovr, map_put(gmap, nm, al_at(smap.get(nm), 1)), (if umap.contains_key(nm) { map_del(umap, nm) } else { umap }), xal_t18c_del_bor((if cmap.contains_key(nm) { map_del(cmap, nm) } else { cmap }), nm))
+        } else {
+            xal_sig_override_sigs(tail(names), smap, ovr, sovr, gmap, umap, cmap)
+        }
     }
 }
 
