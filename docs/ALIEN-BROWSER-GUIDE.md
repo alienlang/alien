@@ -27,7 +27,7 @@ It runs **two document tiers** over one shared, formally verified security core 
 | **Layout, Text, Paint, A11y & Media** | `layout.aln`, `text_engine.aln`, `paint.aln`, `paint_band.aln`, `glyph_atlas.aln`, `a11y.aln`, `reader.aln`, `widgets.aln`, `render_rich.aln`, `touch_bridge.aln`, `decode.aln`, `pdf_view.aln` | Deterministic Q4 Flexbox/Grid + O(1) incremental subtree relayout (`1 us`), UTF-8 TrueType AA `GlyphAtlas` + Unicode 16.0.0 UAX #14/#29/#9 BiDi (`text_engine.aln`), zero-overdraw L1 `PAT64` + 2D-blit (`u8-vec-copy-str-2d`/`u8-vec-blit-2d`) band compositor (`104 us`, `#1` 2.13x C11 / 2.68x Rust) + viewport-culled DL + `TileGrid` (`8 us`, `#1` 1.38x flat C11/Rust), ARIA A11y + WCAG 2.1, Find/Reader, PNG/JPEG/GIF/WebP/SVG/PDF + decompression-bomb-safe RFC 7932 `br` (Brotli)/`zstd`/`gzip`/`deflate` |
 | **Shell, Storage, Cache & Network** | `browser_shell.aln`, `storage.aln`, `session.aln`, `subresource.aln`, `net.aln`, `net_cache.aln`, `net_live.aln`, `bipc.aln`, `os_browser.aln` | Pure multi-tab `BrowserShell` with chrome/omnibox + isolated crash `DRAIN_SLOT`, strict `(top-site, origin)`-partitioned persistent `storage.aln` + `ALST1` CRC-32 snapshots over `os_vfs`, origin-partitioned HTTP Cache (`ETag`/`304`), 1P Cookie Jar, DNS-rebind IP-pinned TLS 1.3 pooled HTTPS/H2 (`acr_http_pool`), streaming-capped H3 QUIC (`acr-h3-request-cap`), SSE + WS, 20-domain AlienOS isolation |
 
-All 46 pure browser modules in `lib/browser/` (47 modules total) compile strictly under `--caps none` with zero `!dyn` dynamic closures. Only `net_live.aln` (and the `--acr` demos) opt into live network capabilities, consuming `acr_http`, `acr_h2`, `acr_h3`, `acr_http_pool`, `acr_ws`, and `acr_tls` strictly read-only.
+All 48 pure browser modules in `lib/browser/` (49 modules total) compile strictly under `--caps none` with zero `!dyn` dynamic closures. Only `net_live.aln` (and the `--acr` demos) opt into live network capabilities, consuming `acr_http`, `acr_h2`, `acr_h3`, `acr_http_pool`, `acr_ws`, and `acr_tls` strictly read-only.
 
 ---
 
@@ -86,7 +86,7 @@ build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_de
 ## Interactive Wasm32 Playground & CLI
 
 ### 1. Zero-Server `wasm32-web` Interactive Canvas Browser (3 Stripped Zero-Import Profiles)
-- **Full Playground (`examples/alien_browser/browser_wasm.aln`):** **`4.07 MiB` raw (`1.62 MiB` gz)** exporting **30 C-ABI functions** (16 core audit/render/shell/CORS/SRI exports + 8 stateful HiDPI TrueType exports + 6 V9 external CSS, decoded image, subresource planner, interactive form input, and Find-in-Page exports).
+- **Full Playground (`examples/alien_browser/browser_wasm.aln`):** **`4.18 MiB` raw (`1.67 MiB` gz)** exporting **35 C-ABI functions** (16 core audit/render/shell/CORS/SRI exports + 8 stateful HiDPI TrueType exports + 6 V9 external CSS/image/form/Find exports + 5 V10 PDF/WAV PCM/hover/selection exports).
 - **Slim AML+Paint (`examples/alien_browser/browser_wasm_slim.aln`):** **`1.04 MiB` raw (`420 KiB` gz)** shipping strictly pure AML + `.amlb` v2 + `AMLP1` + incremental layout + RGBA paint + A11y + Find + CSP3.
 - **Ultra-Slim Binary AML & Security Core (`examples/alien_browser/browser_wasm_core.aln`):** **`534 KiB` raw (`220 KiB` gz, `7.8x` smaller than Full)** shipping SSRF URL audit + fused `.amlb` v2 + `AMLP1` + CORS/CORP + W3C SRI `sha256` with zero raster/legacy bloat (stripped via `examples/alien_browser/strip_wasm.aln`). See [`examples/alien_browser/README.md`](../examples/alien_browser/README.md).
 
@@ -98,7 +98,7 @@ build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_de
 
 ## Verification & Quality Gates
 
-Run the complete **16-gate** AlienBrowser verification suite (**350** public Lean 4 `0 sorry` proofs: `34` extracted from `verify_sec.aln` + `316` in `verify_sec_theorems.lean`, **567/567** security assertions, **5,500,000**-trial differential fuzzing, **46-page** offline corpus, **3 stripped zero-import Wasm32 profiles** E2E, AlienTouch + AlienOS + Multi-Tab Shell/VFS E2E, and `--acr` live pinned TLS 1.3 + HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WS `AMLP1` E2E):
+Run the complete **16-gate** AlienBrowser verification suite (**386** public Lean 4 `0 sorry` proofs: `40` extracted from `verify_sec.aln` + `346` in `verify_sec_theorems.lean`, **603/603** security assertions, **6,000,000**-trial differential fuzzing, **52-page** offline corpus, **3 stripped zero-import Wasm32 profiles** E2E, AlienTouch + AlienOS + Multi-Tab Shell/VFS E2E, and `--acr` live pinned TLS 1.3 + HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WS `AMLP1` E2E):
 
 ```bash
 ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln

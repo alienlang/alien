@@ -3,6 +3,8 @@
 #include "am_runtime.h"
 #include "am_anim.h"
 #include "am_ambp_stream.h"
+#include "am_layout_v2.h"
+#include "am_primitives.h"
 
 #if !defined(__wasm32__)
 #error "The browser bridge requires wasm32"
@@ -74,8 +76,27 @@ static uint64_t tier_end;         /* First byte past the live tier's pages */
 static AmAmbsHostGate wasm_ambs_gate;
 static uint32_t wasm_ambs_region; /* Lazily grown 64 KiB page past tier_end */
 static bool wasm_ambs_inited;
+/* Wave 14C: Dedicated lazy 64 KiB page (heights[4096] + bit[4097] = 49,160 B <= 64 KiB)
+ * plus always-valid 8-byte-aligned .bss result block (48 B, 0 B in .wasm binary). */
+#define AM_WASM_VARLIST_MAX_ITEMS 4096U
+#define AM_WASM_VARLIST_PAGE_USED (AM_WASM_VARLIST_MAX_ITEMS * 4U + (AM_WASM_VARLIST_MAX_ITEMS + 1U) * 8U)
+static int64_t wasm_varlist_out[6];
+static AmVarList wasm_varlist;
+static uint32_t wasm_varlist_region;
+static bool wasm_varlist_inited;
 
 static uint32_t offset(const void *p) { return (uint32_t)(uintptr_t)p; }
+
+static uint8_t *varlist_region(void) {
+    if (wasm_varlist_region != 0U && (uint64_t)wasm_varlist_region >= tier_end) {
+        return (uint8_t *)(uintptr_t)wasm_varlist_region;
+    }
+    size_t have = __builtin_wasm_memory_size(0);
+    if ((uint64_t)have * AM_WASM_PAGE_BYTES < tier_end) return NULL;
+    if (have + 1U > 65536U || __builtin_wasm_memory_grow(0, 1U) == (size_t)-1) return NULL;
+    wasm_varlist_region = (uint32_t)(have * AM_WASM_PAGE_BYTES);
+    return (uint8_t *)(uintptr_t)wasm_varlist_region;
+}
 
 static uint8_t *ambs_region(void) {
     if (wasm_ambs_region != 0U && (uint64_t)wasm_ambs_region >= tier_end) {
@@ -248,6 +269,9 @@ int32_t am_wasm_init(uint32_t profile, uint32_t policy_mask, uint32_t tier) {
     tier_end = end;
     am_ambs_gate_init(&wasm_ambs_gate, NULL, 0U);
     wasm_ambs_inited = true;
+    wasm_varlist = (AmVarList){0};
+    wasm_varlist_inited = false;
+    am_memset(wasm_varlist_out, 0, sizeof(wasm_varlist_out));
     return AM_OK;
 }
 
@@ -262,6 +286,12 @@ void am_wasm_destroy(void) {
     am_memset(wasm_anim_out, 0, sizeof(wasm_anim_out));
     am_memset(&wasm_ambs_gate, 0, sizeof(wasm_ambs_gate));
     wasm_ambs_inited = false;
+    if (wasm_varlist_region != 0U && (uint64_t)wasm_varlist_region >= tier_end) {
+        am_memset((uint8_t *)(uintptr_t)wasm_varlist_region, 0, AM_WASM_VARLIST_PAGE_USED);
+    }
+    wasm_varlist = (AmVarList){0};
+    wasm_varlist_inited = false;
+    am_memset(wasm_varlist_out, 0, sizeof(wasm_varlist_out));
 #ifndef ALIEN_TOUCH_RELEASE
     dev_tape = NULL;
     tape_recording = false;
@@ -622,4 +652,139 @@ int32_t am_wasm_ambs_abort(void) {
     if (app == NULL || !wasm_ambs_inited) return AM_ERR_INVALID;
     am_ambs_gate_abort_inflight(&wasm_ambs_gate);
     return AM_OK;
+}
+
+/* ========================================================================= */
+/* Wave 14C: Variable-Height LazyList (AmVarList) & Native Primitives         */
+/* ========================================================================= */
+
+AM_WASM_EXPORT(am_wasm_varlist_out_ptr)
+uint32_t am_wasm_varlist_out_ptr(void) {
+    return offset(wasm_varlist_out);
+}
+
+AM_WASM_EXPORT(am_wasm_varlist_init)
+int32_t am_wasm_varlist_init(uint32_t count, int32_t default_h_q4) {
+    if (app == NULL || count == 0U || count > AM_WASM_VARLIST_MAX_ITEMS) {
+        return AM_ERR_INVALID;
+    }
+    uint8_t *pg = varlist_region();
+    if (pg == NULL) return AM_ERR_OOM;
+    int32_t *heights = (int32_t *)(void *)pg;
+    int64_t *bit = (int64_t *)(void *)(pg + AM_WASM_VARLIST_MAX_ITEMS * 4U);
+    AmVarList next = {0};
+    int rc = am_varlist_init(&next, heights, bit, AM_WASM_VARLIST_MAX_ITEMS, count, NULL, default_h_q4);
+    if (rc != AM_OK) return rc;
+    wasm_varlist = next;
+    wasm_varlist_inited = true;
+    return AM_OK;
+}
+
+AM_WASM_EXPORT(am_wasm_varlist_set_height_anchored)
+int32_t am_wasm_varlist_set_height_anchored(uint32_t idx, int32_t new_h_q4, uint32_t anchor_idx,
+                                            int64_t old_scroll_q4, int64_t viewport_h_q4) {
+    if (app == NULL || !wasm_varlist_inited) {
+        am_memset(wasm_varlist_out, 0, sizeof(wasm_varlist_out));
+        return AM_ERR_INVALID;
+    }
+    int64_t delta = 0, new_scroll = 0;
+    int rc = am_varlist_set_height_anchored(&wasm_varlist, idx, new_h_q4, anchor_idx,
+                                            old_scroll_q4, viewport_h_q4, &delta, &new_scroll);
+    if (rc != AM_OK) {
+        am_memset(wasm_varlist_out, 0, sizeof(wasm_varlist_out));
+        return rc;
+    }
+    am_memset(wasm_varlist_out, 0, sizeof(wasm_varlist_out));
+    wasm_varlist_out[0] = delta;
+    wasm_varlist_out[1] = new_scroll;
+    return AM_OK;
+}
+
+AM_WASM_EXPORT(am_wasm_varlist_window)
+int32_t am_wasm_varlist_window(int64_t scroll_y_q4, int64_t viewport_h_q4, uint32_t overscan) {
+    am_memset(wasm_varlist_out, 0, sizeof(wasm_varlist_out));
+    if (app == NULL || !wasm_varlist_inited) return AM_ERR_INVALID;
+    AmVarListWindow win = {0};
+    int rc = am_varlist_window_checked(&wasm_varlist, scroll_y_q4, viewport_h_q4, overscan, &win);
+    if (rc != AM_OK) return rc;
+    wasm_varlist_out[0] = (int64_t)win.first_idx;
+    wasm_varlist_out[1] = (int64_t)win.end_idx;
+    wasm_varlist_out[2] = win.window_origin_y_q4;
+    wasm_varlist_out[3] = win.content_h_q4;
+    wasm_varlist_out[4] = win.max_scroll_q4;
+    wasm_varlist_out[5] = win.clamped_scroll_q4;
+    return AM_OK;
+}
+
+static inline void read_prim_section_at(const uint8_t *buf, uint32_t i, AmPrimSection *out_s) {
+    const uint8_t *p = buf + (size_t)i * 24U;
+    am_memcpy(&out_s->id, p, 8U);
+    am_memcpy(&out_s->top, p + 8U, 8U);
+    am_memcpy(&out_s->height, p + 16U, 8U);
+}
+
+/* Streaming 0-stack binary search over AM_WASM_BUF_AMEV (<= 256 records x 24 B = 6,144 B). */
+AM_WASM_EXPORT(am_wasm_prim_sticky_header)
+int32_t am_wasm_prim_sticky_header(uint32_t section_count, int64_t scroll_y_q4) {
+    am_memset(wasm_varlist_out, 0, sizeof(wasm_varlist_out));
+    if (app == NULL) return AM_ERR_INVALID;
+    if (scroll_y_q4 < -AM_VARLIST_COORD_MAX || scroll_y_q4 > AM_VARLIST_COORD_MAX) {
+        return AM_ERR_INVALID;
+    }
+    if (section_count == 0U) return 0;
+    if (section_count > 256U || (uint64_t)section_count * 24U > buf_caps[AM_WASM_BUF_AMEV]) {
+        return AM_ERR_INVALID;
+    }
+    const uint8_t *buf = input(AM_WASM_BUF_AMEV);
+    int64_t prev_top = -AM_VARLIST_COORD_MAX;
+    for (uint32_t i = 0U; i < section_count; ++i) {
+        AmPrimSection s;
+        read_prim_section_at(buf, i, &s);
+        if (s.top < -AM_VARLIST_COORD_MAX || s.top > AM_VARLIST_COORD_MAX ||
+            s.height < 0 || s.height > AM_PRIM_MAX_EXTENT_Q4 ||
+            (i > 0U && s.top < prev_top)) {
+            return AM_ERR_INVALID;
+        }
+        prev_top = s.top;
+    }
+    uint32_t lo = 0U, hi = section_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2U;
+        AmPrimSection sm;
+        read_prim_section_at(buf, mid, &sm);
+        if (sm.top <= scroll_y_q4) lo = mid + 1U;
+        else hi = mid;
+    }
+    if (lo == 0U) return 0;
+    AmPrimSection cur;
+    read_prim_section_at(buf, lo - 1U, &cur);
+    int64_t push = 0;
+    if (lo < section_count) {
+        AmPrimSection nxt;
+        read_prim_section_at(buf, lo, &nxt);
+        uint64_t gap = (uint64_t)nxt.top - (uint64_t)scroll_y_q4;
+        if (gap < (uint64_t)cur.height) push = (int64_t)gap - cur.height;
+    }
+    wasm_varlist_out[0] = cur.id;
+    wasm_varlist_out[1] = push;
+    return 1;
+}
+
+AM_WASM_EXPORT(am_wasm_prim_pull_step)
+int64_t am_wasm_prim_pull_step(int64_t state, int32_t ev, int64_t drag_q4) {
+    return am_prim_pull_step(state, (AmPrimEvent)ev, drag_q4);
+}
+
+AM_WASM_EXPORT(am_wasm_prim_sheet_step)
+int64_t am_wasm_prim_sheet_step(int64_t state, int32_t ev, int64_t y_q4, int64_t vel_q4,
+                                int64_t vp_h_q4, int64_t kb_q4, int64_t peek_q4,
+                                int64_t top_q4, int32_t dismiss) {
+    return am_prim_sheet_step(state, (AmPrimEvent)ev, y_q4, vel_q4, vp_h_q4, kb_q4,
+                              peek_q4, top_q4, dismiss != 0);
+}
+
+AM_WASM_EXPORT(am_wasm_prim_swipe_step)
+int64_t am_wasm_prim_swipe_step(int64_t state, int32_t ev, int64_t travel_q4,
+                                int64_t row_w_q4, int64_t action_w_q4) {
+    return am_prim_swipe_step(state, (AmPrimEvent)ev, travel_q4, row_w_q4, action_w_q4);
 }
