@@ -4164,7 +4164,7 @@ private func xavAirNegExpectedGroup06() -> XaiStrPairList {
         ("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         ("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         ("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        ("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..237: 182"),
+        ("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..238: 182"),
         ("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         ("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
         ("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -4605,7 +4605,8 @@ private func xavAirNegExpectedGroup18() -> XaiStrPairList {
         ("air-mir-neg-r142-guard-spill-unscanned-gc", "xfn_r142_7@13: unverified call-r target r11"),
         ("air-mir-neg-d4a-in8-raw-root", "xfn_d4a_1@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         ("air-mir-neg-d4a-rdmsr-raw-root", "xfn_d4a_2@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
-        ("air-mir-neg-d4a-rdrand-raw-root", "xfn_d4a_3@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+        ("air-mir-neg-d4a-rdrand-raw-root", "xfn_d4a_3@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        ("air-mir-neg-div32-raw-root", "xfn_div32_1@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     ]
 }
 

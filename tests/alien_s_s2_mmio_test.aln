@@ -1429,7 +1429,46 @@
          (ir (car (xa-s2m-compile-irs m (map) "aarch64" nil))))
     (xa-s2m-assert (car (xa-air-verify-mod-opts m t)) "a64 flag-across-rndr AIR verify")
     (xa-s2m-assert (not (xa-s2m-a64-has-bcond-after-rndr-p ir nil))
-      "a64 b1 across a64-rndr must not branch directly on clobbered NZCV")))
+      "a64 b1 across a64-rndr must not branch directly on clobbered NZCV"))
+  ;; 5. AArch64: deep-frame a64-rndr must preserve cset x17, ne before storing x16 to a deep frame slot.
+  (xa-s2m-check-a64-rndr-deep-frame))
+
+;; Builds linear `(= (v_i i64) (l.add prev (i k)))` chains to force deep-frame spills (>256 B) on AArch64.
+(def- xa-s2m-a64-deep-defs (i n acc)
+  (if (fx>= i n) acc
+    (let ((prev (if (fx= i 0) "a" (cat "v" (str (fx- i 1))))))
+      (xa-s2m-a64-deep-defs (fx+ i 1) n (cat acc " (= (v" (str i) " i64) (l.add " prev " (i " (str (fx+ i 1)) ")))")))))
+
+;; Builds linear sum chain keeping `v0..v_{n-1}` live across `a64-rndr`.
+(def- xa-s2m-a64-deep-sums (i n acc)
+  (if (fx>= i n) acc
+    (let ((prev (if (fx= i 1) "v0" (cat "s" (str (fx- i 1))))))
+      (xa-s2m-a64-deep-sums (fx+ i 1) n (cat acc " (= (s" (str i) " i64) (l.add " prev " v" (str i) "))")))))
+
+;; True when `ir` contains `(cset 17 "ne")` immediately after `(mrs-sysreg 16 22816)`.
+(def- xa-s2m-a64-has-rndr-cset-p (ir)
+  (cond
+    ((or (null ir) (null (cdr ir))) nil)
+    ((and (equal (car ir) '(mrs-sysreg 16 22816)) (equal (cadr ir) '(cset 17 "ne"))) t)
+    (t (xa-s2m-a64-has-rndr-cset-p (cdr ir)))))
+
+;; Verifies deep-frame `a64-rndr` stores `x17` before `x16` so deep-frame address math never clobbers the validity flag.
+(def- xa-s2m-check-a64-rndr-deep-frame () !try
+  (let* ((n 60)
+         (src (cat "(air-module rndr_deep (attrs privileged)"
+                   " (func f_deep ((a i64)) -> (i64) (attrs (effects read write sync) noguard no-tc)"
+                   " (block entry ((a i64))"
+                   (xa-s2m-a64-deep-defs 0 n "")
+                   " (= ((rv i64) (ok i64)) (l.isa) (attr isa \"a64-rndr\"))"
+                   (xa-s2m-a64-deep-sums 1 n "")
+                   " (= (r1 i64) (l.add s" (str (fx- n 1)) " rv))"
+                   " (= (r2 i64) (l.add r1 ok)) (ret r2))))"))
+         (p (xa-air-parse-str src))
+         (m (if (car p) (cdr p) (error (str (cdr p)))))
+         (ir (car (xa-s2m-compile-irs m (map) "aarch64" nil))))
+    (xa-s2m-assert (car (xa-air-verify-mod-opts m t)) "a64 deep-frame rndr AIR verify")
+    (xa-s2m-assert (xa-s2m-a64-has-rndr-cset-p ir)
+      "a64 deep-frame a64-rndr must keep (cset 17 \"ne\") intact without x17 clobber")))
 
 ;; True when AArch64 MIR branches with `bcond` after `mrs-sysreg RNDR` without an intervening `cmp`/`tst`.
 (def- xa-s2m-a64-has-bcond-after-rndr-p (ir after-rndr)

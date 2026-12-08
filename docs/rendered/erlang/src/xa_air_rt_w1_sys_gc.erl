@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 19 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 21 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1s_gc_arena_routines/0, xa_air_rt_w1s_nursery_routines/0]).
 
@@ -7,7 +7,7 @@
 xa_air_rt_w1s_rt_w1s_gc_scan_major_loop_piece_1() ->
     [[attrs, noguard]].
 
-%% Piece 2 of the oversized `rt_w1s_gc_scan_major_loop` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-w1s-gc-scan-major-loop-form.
+%% Piece 2 of the oversized `rt_w1s_gc_scan_major_loop` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-w1s-gc-scan-major-loop-form; delegates pair and generic scanning to same-shard sub-helpers so each def- stays <= 100 LOC.
 % local
 xa_air_rt_w1s_rt_w1s_gc_scan_major_loop_piece_2() ->
     [
@@ -23,332 +23,336 @@ xa_air_rt_w1s_rt_w1s_gc_scan_major_loop_piece_2() ->
                     [
                         'if',
                         ['==', sub, 8],
+                        xa_air_rt_w1s_rt_w1s_gc_scan_major_loop_pair_scan(),
+                        xa_air_rt_w1s_rt_w1s_gc_scan_major_loop_generic_scan()
+                    ]
+                ]
+            ],
+            [ret, ['ptr->i64', to_p]]
+        ]
+    ].
+
+%% Pair (sub==8) branch of the major-loop scanner: copies ov0 then ov1 with forward 32-byte streaming for ctot >= 56.
+% local
+xa_air_rt_w1s_rt_w1s_gc_scan_major_loop_pair_scan() ->
+    [
+        'let',
+        [
+            [ps, i64, scan],
+            [ov0, i64, [load, i64, ['i64->ptr', scan], 8]],
+            [ov1, i64, [load, i64, ['i64->ptr', scan], 16]]
+        ],
+        ['set!', scan, ['+', scan, 24]],
+        [
+            'if',
+            ['or', ['u<', ['-', ov0, os], osz], ['u<', ['-', ov0, ns], nsz]],
+            [
+                'let',
+                [[tg, i64, ['and', ov0, 7]]],
+                [
+                    'if',
+                    ['u<', ['-', tg, 1], 6],
+                    [
+                        'let*',
+                        [[op, ptr, ['i64->ptr', ['-', ov0, tg]]], [chdr, i64, [load, i64, op, 0]]],
                         [
-                            'let',
+                            'if',
+                            ['!=', ['and', chdr, 1], 0],
+                            [store, i64, ['i64->ptr', ['+', ps, 8]], 0, ['or', ['-', chdr, 1], tg]],
                             [
-                                [ps, i64, scan],
-                                [ov0, i64, [load, i64, ['i64->ptr', scan], 8]],
-                                [ov1, i64, [load, i64, ['i64->ptr', scan], 16]]
-                            ],
-                            ['set!', scan, ['+', scan, 24]],
-                            [
-                                'if',
-                                ['or', ['u<', ['-', ov0, os], osz], ['u<', ['-', ov0, ns], nsz]],
+                                progn,
+                                [store, i64, to_p, 0, chdr],
                                 [
                                     'let',
-                                    [[tg, i64, ['and', ov0, 7]]],
+                                    [[ctot, i64, [shr, chdr, 8]]],
                                     [
                                         'if',
-                                        ['u<', ['-', tg, 1], 6],
-                                        [
-                                            'let*',
-                                            [[op, ptr, ['i64->ptr', ['-', ov0, tg]]], [chdr, i64, [load, i64, op, 0]]],
-                                            [
-                                                'if',
-                                                ['!=', ['and', chdr, 1], 0],
-                                                [store, i64, ['i64->ptr', ['+', ps, 8]], 0, ['or', ['-', chdr, 1], tg]],
-                                                [
-                                                    progn,
-                                                    [store, i64, to_p, 0, chdr],
-                                                    [
-                                                        'let',
-                                                        [[ctot, i64, [shr, chdr, 8]]],
-                                                        [
-                                                            'if',
-                                                            ['==', ctot, 24],
-                                                            [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                                            [
-                                                                'if',
-                                                                ['==', ctot, 16],
-                                                                [store, i64, to_p, 8, [load, i64, op, 8]],
-                                                                [
-                                                                    'if',
-                                                                    ['==', ctot, 32],
-                                                                    [
-                                                                        progn,
-                                                                        [store, i64, to_p, 8, [load, i64, op, 8]],
-                                                                        [vstore, [vec, i8, 16], to_p, 16, [vload, [vec, i8, 16], op, 16]]
-                                                                    ],
-                                                                    [
-                                                                        'if',
-                                                                        ['==', ctot, 40],
-                                                                        [
-                                                                            progn,
-                                                                            [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                                                            [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]]
-                                                                        ],
-                                                                        [
-                                                                            'if',
-                                                                            ['==', ctot, 48],
-                                                                            [
-                                                                                progn,
-                                                                                [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                                                                [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]],
-                                                                                [store, i64, to_p, 40, [load, i64, op, 40]]
-                                                                            ],
-                                                                            [
-                                                                                'if',
-                                                                                ['u>=', ctot, 56],
-                                                                                [
-                                                                                    'let',
-                                                                                    [[off, i64, ['-', ctot, 16]]],
-                                                                                    [
-                                                                                        while,
-                                                                                        ['>=', off, 8],
-                                                                                        [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], op, off]],
-                                                                                        ['set!', off, ['-', off, 16]]
-                                                                                    ],
-                                                                                    [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]]
-                                                                                ]
-                                                                            ]
-                                                                        ]
-                                                                    ]
-                                                                ]
-                                                            ]
-                                                        ],
-                                                        [store, i64, op, 0, ['or', ['ptr->i64', to_p], 1]],
-                                                        [store, i64, ['i64->ptr', ['+', ps, 8]], 0, ['or', ['ptr->i64', to_p], tg]],
-                                                        ['set!', to_p, ['ptr+', to_p, ctot]]
-                                                    ]
-                                                ]
-                                            ]
-                                        ]
-                                    ]
-                                ]
-                            ],
-                            [
-                                'if',
-                                ['or', ['u<', ['-', ov1, os], osz], ['u<', ['-', ov1, ns], nsz]],
-                                [
-                                    'let',
-                                    [[tg, i64, ['and', ov1, 7]]],
-                                    [
-                                        'if',
-                                        ['u<', ['-', tg, 1], 6],
-                                        [
-                                            'let*',
-                                            [[op, ptr, ['i64->ptr', ['-', ov1, tg]]], [chdr, i64, [load, i64, op, 0]]],
-                                            [
-                                                'if',
-                                                ['!=', ['and', chdr, 1], 0],
-                                                [store, i64, ['i64->ptr', ['+', ps, 16]], 0, ['or', ['-', chdr, 1], tg]],
-                                                [
-                                                    progn,
-                                                    [store, i64, to_p, 0, chdr],
-                                                    [
-                                                        'let',
-                                                        [[ctot, i64, [shr, chdr, 8]]],
-                                                        [
-                                                            'if',
-                                                            ['==', ctot, 24],
-                                                            [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                                            [
-                                                                'if',
-                                                                ['==', ctot, 16],
-                                                                [store, i64, to_p, 8, [load, i64, op, 8]],
-                                                                [
-                                                                    'if',
-                                                                    ['==', ctot, 32],
-                                                                    [
-                                                                        progn,
-                                                                        [store, i64, to_p, 8, [load, i64, op, 8]],
-                                                                        [vstore, [vec, i8, 16], to_p, 16, [vload, [vec, i8, 16], op, 16]]
-                                                                    ],
-                                                                    [
-                                                                        'if',
-                                                                        ['==', ctot, 40],
-                                                                        [
-                                                                            progn,
-                                                                            [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                                                            [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]]
-                                                                        ],
-                                                                        [
-                                                                            'if',
-                                                                            ['==', ctot, 48],
-                                                                            [
-                                                                                progn,
-                                                                                [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                                                                [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]],
-                                                                                [store, i64, to_p, 40, [load, i64, op, 40]]
-                                                                            ],
-                                                                            [
-                                                                                'if',
-                                                                                ['u>=', ctot, 56],
-                                                                                [
-                                                                                    'let',
-                                                                                    [[off, i64, ['-', ctot, 16]]],
-                                                                                    [
-                                                                                        while,
-                                                                                        ['>=', off, 8],
-                                                                                        [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], op, off]],
-                                                                                        ['set!', off, ['-', off, 16]]
-                                                                                    ],
-                                                                                    [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]]
-                                                                                ]
-                                                                            ]
-                                                                        ]
-                                                                    ]
-                                                                ]
-                                                            ]
-                                                        ],
-                                                        [store, i64, op, 0, ['or', ['ptr->i64', to_p], 1]],
-                                                        [store, i64, ['i64->ptr', ['+', ps, 16]], 0, ['or', ['ptr->i64', to_p], tg]],
-                                                        ['set!', to_p, ['ptr+', to_p, ctot]]
-                                                    ]
-                                                ]
-                                            ]
-                                        ]
-                                    ]
-                                ]
-                            ]
-                        ],
-                        [
-                            'let',
-                            [[totb, i64, [shr, hdr, 8]], [sb, i64, 0], [se, i64, 0]],
-                            [
-                                'if',
-                                ['==', sub, 232],
-                                [progn, ['set!', sb, ['+', scan, 16]], ['set!', se, ['+', scan, totb]]],
-                                [
-                                    'if',
-                                    ['==', sub, 16],
-                                    [progn, ['set!', scan, ['+', scan, totb]], [continue]],
-                                    [
-                                        'if',
-                                        ['==', sub, 104],
-                                        [
-                                            'let',
-                                            [[n, i64, [load, i64, ['i64->ptr', scan], 8]]],
-                                            ['set!', sb, ['+', scan, 16]],
-                                            ['set!', se, ['+', ['+', scan, 16], [shl, n, 3]]]
-                                        ],
+                                        ['==', ctot, 24],
+                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
                                         [
                                             'if',
-                                            ['==', sub, 168],
-                                            [progn, ['set!', sb, ['+', scan, 16]], ['set!', se, ['+', scan, 24]]],
+                                            ['==', ctot, 16],
+                                            [store, i64, to_p, 8, [load, i64, op, 8]],
                                             [
                                                 'if',
-                                                ['==', sub, 32],
-                                                [progn, ['set!', sb, ['+', scan, 32]], ['set!', se, ['+', scan, totb]]],
+                                                ['==', ctot, 32],
+                                                [
+                                                    progn,
+                                                    [store, i64, to_p, 8, [load, i64, op, 8]],
+                                                    [vstore, [vec, i8, 16], to_p, 16, [vload, [vec, i8, 16], op, 16]]
+                                                ],
                                                 [
                                                     'if',
+                                                    ['==', ctot, 40],
                                                     [
-                                                        'or',
-                                                        ['==', sub, 24],
-                                                        ['==', sub, 40],
-                                                        ['==', sub, 120],
-                                                        ['==', sub, 152],
-                                                        ['==', sub, 176],
-                                                        ['==', sub, 200]
+                                                        progn,
+                                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
+                                                        [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]]
                                                     ],
-                                                    [progn, ['set!', sb, ['+', scan, 8]], ['set!', se, ['+', scan, 16]]],
-                                                    [progn, ['set!', scan, ['+', scan, totb]], [continue]]
-                                                ]
-                                            ]
-                                        ]
-                                    ]
-                                ]
-                            ],
-                            ['set!', scan, ['+', scan, totb]],
-                            [
-                                while,
-                                ['u<', sb, se],
-                                [
-                                    'let',
-                                    [[ov, i64, [load, i64, ['i64->ptr', sb], 0]]],
-                                    [
-                                        'if',
-                                        ['or', ['u<', ['-', ov, os], osz], ['u<', ['-', ov, ns], nsz]],
-                                        [
-                                            'let',
-                                            [[tg, i64, ['and', ov, 7]]],
-                                            [
-                                                'if',
-                                                ['u<', ['-', tg, 1], 6],
-                                                [
-                                                    'let*',
-                                                    [[op, ptr, ['i64->ptr', ['-', ov, tg]]], [chdr, i64, [load, i64, op, 0]]],
                                                     [
                                                         'if',
-                                                        ['!=', ['and', chdr, 1], 0],
-                                                        [store, i64, ['i64->ptr', sb], 0, ['or', ['-', chdr, 1], tg]],
+                                                        ['==', ctot, 48],
                                                         [
                                                             progn,
-                                                            [store, i64, to_p, 0, chdr],
+                                                            [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
+                                                            [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]],
+                                                            [store, i64, to_p, 40, [load, i64, op, 40]]
+                                                        ],
+                                                        [
+                                                            'if',
+                                                            ['u>=', ctot, 56],
                                                             [
                                                                 'let',
-                                                                [[ctot, i64, [shr, chdr, 8]]],
+                                                                [['end', i64, ['-', ctot, 32]], [off, i64, 8]],
                                                                 [
-                                                                    'if',
-                                                                    ['==', ctot, 24],
-                                                                    [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                                                    [
-                                                                        'if',
-                                                                        ['==', ctot, 16],
-                                                                        [store, i64, to_p, 8, [load, i64, op, 8]],
-                                                                        [
-                                                                            'if',
-                                                                            ['==', ctot, 32],
-                                                                            [
-                                                                                progn,
-                                                                                [store, i64, to_p, 8, [load, i64, op, 8]],
-                                                                                [vstore, [vec, i8, 16], to_p, 16, [vload, [vec, i8, 16], op, 16]]
-                                                                            ],
-                                                                            [
-                                                                                'if',
-                                                                                ['==', ctot, 40],
-                                                                                [
-                                                                                    progn,
-                                                                                    [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                                                                    [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]]
-                                                                                ],
-                                                                                [
-                                                                                    'if',
-                                                                                    ['==', ctot, 48],
-                                                                                    [
-                                                                                        progn,
-                                                                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
-                                                                                        [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]],
-                                                                                        [store, i64, to_p, 40, [load, i64, op, 40]]
-                                                                                    ],
-                                                                                    [
-                                                                                        'if',
-                                                                                        ['u>=', ctot, 56],
-                                                                                        [
-                                                                                            'let',
-                                                                                            [[off, i64, ['-', ctot, 16]]],
-                                                                                            [
-                                                                                                while,
-                                                                                                ['>=', off, 8],
-                                                                                                [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], op, off]],
-                                                                                                ['set!', off, ['-', off, 16]]
-                                                                                            ],
-                                                                                            [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]]
-                                                                                        ]
-                                                                                    ]
-                                                                                ]
-                                                                            ]
-                                                                        ]
-                                                                    ]
+                                                                    while,
+                                                                    ['<', off, 'end'],
+                                                                    [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], op, off]],
+                                                                    [vstore, [vec, i8, 16], to_p, ['+', off, 16], [vload, [vec, i8, 16], op, ['+', off, 16]]],
+                                                                    ['set!', off, ['+', off, 32]]
                                                                 ],
-                                                                [store, i64, op, 0, ['or', ['ptr->i64', to_p], 1]],
-                                                                [store, i64, ['i64->ptr', sb], 0, ['or', ['ptr->i64', to_p], tg]],
-                                                                ['set!', to_p, ['ptr+', to_p, ctot]]
+                                                                [vstore, [vec, i8, 16], to_p, 'end', [vload, [vec, i8, 16], op, 'end']],
+                                                                [vstore, [vec, i8, 16], to_p, ['+', 'end', 16], [vload, [vec, i8, 16], op, ['+', 'end', 16]]]
                                                             ]
                                                         ]
                                                     ]
                                                 ]
                                             ]
                                         ]
+                                    ],
+                                    [store, i64, op, 0, ['or', ['ptr->i64', to_p], 1]],
+                                    [store, i64, ['i64->ptr', ['+', ps, 8]], 0, ['or', ['ptr->i64', to_p], tg]],
+                                    ['set!', to_p, ['ptr+', to_p, ctot]]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            'if',
+            ['or', ['u<', ['-', ov1, os], osz], ['u<', ['-', ov1, ns], nsz]],
+            [
+                'let',
+                [[tg, i64, ['and', ov1, 7]]],
+                [
+                    'if',
+                    ['u<', ['-', tg, 1], 6],
+                    [
+                        'let*',
+                        [[op, ptr, ['i64->ptr', ['-', ov1, tg]]], [chdr, i64, [load, i64, op, 0]]],
+                        [
+                            'if',
+                            ['!=', ['and', chdr, 1], 0],
+                            [store, i64, ['i64->ptr', ['+', ps, 16]], 0, ['or', ['-', chdr, 1], tg]],
+                            [
+                                progn,
+                                [store, i64, to_p, 0, chdr],
+                                [
+                                    'let',
+                                    [[ctot, i64, [shr, chdr, 8]]],
+                                    [
+                                        'if',
+                                        ['==', ctot, 24],
+                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
+                                        [
+                                            'if',
+                                            ['==', ctot, 16],
+                                            [store, i64, to_p, 8, [load, i64, op, 8]],
+                                            [
+                                                'if',
+                                                ['==', ctot, 32],
+                                                [
+                                                    progn,
+                                                    [store, i64, to_p, 8, [load, i64, op, 8]],
+                                                    [vstore, [vec, i8, 16], to_p, 16, [vload, [vec, i8, 16], op, 16]]
+                                                ],
+                                                [
+                                                    'if',
+                                                    ['==', ctot, 40],
+                                                    [
+                                                        progn,
+                                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
+                                                        [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]]
+                                                    ],
+                                                    [
+                                                        'if',
+                                                        ['==', ctot, 48],
+                                                        [
+                                                            progn,
+                                                            [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
+                                                            [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]],
+                                                            [store, i64, to_p, 40, [load, i64, op, 40]]
+                                                        ],
+                                                        [
+                                                            'if',
+                                                            ['u>=', ctot, 56],
+                                                            [
+                                                                'let',
+                                                                [['end', i64, ['-', ctot, 32]], [off, i64, 8]],
+                                                                [
+                                                                    while,
+                                                                    ['<', off, 'end'],
+                                                                    [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], op, off]],
+                                                                    [vstore, [vec, i8, 16], to_p, ['+', off, 16], [vload, [vec, i8, 16], op, ['+', off, 16]]],
+                                                                    ['set!', off, ['+', off, 32]]
+                                                                ],
+                                                                [vstore, [vec, i8, 16], to_p, 'end', [vload, [vec, i8, 16], op, 'end']],
+                                                                [vstore, [vec, i8, 16], to_p, ['+', 'end', 16], [vload, [vec, i8, 16], op, ['+', 'end', 16]]]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    [store, i64, op, 0, ['or', ['ptr->i64', to_p], 1]],
+                                    [store, i64, ['i64->ptr', ['+', ps, 16]], 0, ['or', ['ptr->i64', to_p], tg]],
+                                    ['set!', to_p, ['ptr+', to_p, ctot]]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Generic (sub!=8) branch of the major-loop scanner: skips all pointer-free leaves in one bitmask test (577282104 =
+%% union of non-pair pointer-bearing subtags 24,32,40,104,120,152,168,176,200,232), then scans container slots.
+% local
+xa_air_rt_w1s_rt_w1s_gc_scan_major_loop_generic_scan() ->
+    [
+        'let',
+        [[totb, i64, [shr, hdr, 8]], [sb, i64, 0], [se, i64, 0]],
+        [
+            'if',
+            ['==', ['and', [shr, 577282104, [shr, sub, 3]], 1], 0],
+            [progn, ['set!', scan, ['+', scan, totb]], [continue]]
+        ],
+        [
+            'if',
+            ['==', sub, 232],
+            [progn, ['set!', sb, ['+', scan, 16]], ['set!', se, ['+', scan, totb]]],
+            [
+                'if',
+                ['==', sub, 104],
+                [
+                    'let',
+                    [[n, i64, [load, i64, ['i64->ptr', scan], 8]]],
+                    ['set!', sb, ['+', scan, 16]],
+                    ['set!', se, ['+', ['+', scan, 16], [shl, n, 3]]]
+                ],
+                [
+                    'if',
+                    ['==', sub, 168],
+                    [progn, ['set!', sb, ['+', scan, 16]], ['set!', se, ['+', scan, 24]]],
+                    [
+                        'if',
+                        ['==', sub, 32],
+                        [progn, ['set!', sb, ['+', scan, 32]], ['set!', se, ['+', scan, totb]]],
+                        [progn, ['set!', sb, ['+', scan, 8]], ['set!', se, ['+', scan, 16]]]
+                    ]
+                ]
+            ]
+        ],
+        ['set!', scan, ['+', scan, totb]],
+        [
+            while,
+            ['u<', sb, se],
+            [
+                'let',
+                [[ov, i64, [load, i64, ['i64->ptr', sb], 0]]],
+                [
+                    'if',
+                    ['or', ['u<', ['-', ov, os], osz], ['u<', ['-', ov, ns], nsz]],
+                    [
+                        'let',
+                        [[tg, i64, ['and', ov, 7]]],
+                        [
+                            'if',
+                            ['u<', ['-', tg, 1], 6],
+                            [
+                                'let*',
+                                [[op, ptr, ['i64->ptr', ['-', ov, tg]]], [chdr, i64, [load, i64, op, 0]]],
+                                [
+                                    'if',
+                                    ['!=', ['and', chdr, 1], 0],
+                                    [store, i64, ['i64->ptr', sb], 0, ['or', ['-', chdr, 1], tg]],
+                                    [
+                                        progn,
+                                        [store, i64, to_p, 0, chdr],
+                                        [
+                                            'let',
+                                            [[ctot, i64, [shr, chdr, 8]]],
+                                            [
+                                                'if',
+                                                ['==', ctot, 24],
+                                                [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
+                                                [
+                                                    'if',
+                                                    ['==', ctot, 16],
+                                                    [store, i64, to_p, 8, [load, i64, op, 8]],
+                                                    [
+                                                        'if',
+                                                        ['==', ctot, 32],
+                                                        [
+                                                            progn,
+                                                            [store, i64, to_p, 8, [load, i64, op, 8]],
+                                                            [vstore, [vec, i8, 16], to_p, 16, [vload, [vec, i8, 16], op, 16]]
+                                                        ],
+                                                        [
+                                                            'if',
+                                                            ['==', ctot, 40],
+                                                            [
+                                                                progn,
+                                                                [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
+                                                                [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]]
+                                                            ],
+                                                            [
+                                                                'if',
+                                                                ['==', ctot, 48],
+                                                                [
+                                                                    progn,
+                                                                    [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
+                                                                    [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]],
+                                                                    [store, i64, to_p, 40, [load, i64, op, 40]]
+                                                                ],
+                                                                [
+                                                                    'if',
+                                                                    ['u>=', ctot, 56],
+                                                                    [
+                                                                        'let',
+                                                                        [['end', i64, ['-', ctot, 32]], [off, i64, 8]],
+                                                                        [
+                                                                            while,
+                                                                            ['<', off, 'end'],
+                                                                            [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], op, off]],
+                                                                            [vstore, [vec, i8, 16], to_p, ['+', off, 16], [vload, [vec, i8, 16], op, ['+', off, 16]]],
+                                                                            ['set!', off, ['+', off, 32]]
+                                                                        ],
+                                                                        [vstore, [vec, i8, 16], to_p, 'end', [vload, [vec, i8, 16], op, 'end']],
+                                                                        [vstore, [vec, i8, 16], to_p, ['+', 'end', 16], [vload, [vec, i8, 16], op, ['+', 'end', 16]]]
+                                                                    ]
+                                                                ]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ],
+                                            [store, i64, op, 0, ['or', ['ptr->i64', to_p], 1]],
+                                            [store, i64, ['i64->ptr', sb], 0, ['or', ['ptr->i64', to_p], tg]],
+                                            ['set!', to_p, ['ptr+', to_p, ctot]]
+                                        ]
                                     ]
-                                ],
-                                ['set!', sb, ['+', sb, 8]]
+                                ]
                             ]
                         ]
                     ]
                 ]
             ],
-            [ret, ['ptr->i64', to_p]]
+            ['set!', sb, ['+', sb, 8]]
         ]
     ].
 

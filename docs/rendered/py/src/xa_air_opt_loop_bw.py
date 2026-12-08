@@ -3442,7 +3442,11 @@ def xa_air_opt_kd_step_inst(ins, valtbl, st):
             al_equal(opstr, "l.gt") or
             al_equal(opstr, "l.ge") or
             al_equal(opstr, "l.eq") or
-            al_equal(opstr, "l.ne"))):
+            al_equal(opstr, "l.ne")) and
+        al_truthy((
+            lambda t0, t1:
+                ((al_equal(t0, "i64") or al_equal(t0, "val")) and (al_equal(t1, "i64") or al_equal(t1, "val")))
+        )(str(xa_air_v_op_type(nth(0, args), valtbl)), str(xa_air_v_op_type(nth(1, args), valtbl))))):
         a0 = nth(0, args)
         a1 = nth(1, args)
         ra = xa_air_opt_kd_opnd(a0, loc_rng)
@@ -4096,8 +4100,11 @@ def xa_air_opt_lh_count_insts(insts: list[Any], i: int, n: int, cnt_m, ks):
     else:
         ins = al_vec_ref(insts, i)
         op = str(xa_air_inst_op(ins))
+        dsts = xa_air_inst_dsts(ins)
         args = xa_air_inst_args(ins)
         if (al_truthy(xa_air_opt_lh_op_ok_p(op)) and
+            pairp(dsts) and
+            al_equal(str(xa_air_v_dst_type(head(dsts))), "i64") and
             pairp(args) and
             pairp(tail(args)) and
             (not (al_equal(op, "l.add") and al_equal(nth(1, args), [sym("imm-i"), 0]))) and
@@ -4158,17 +4165,24 @@ def xa_air_opt_lh_rw_insts(insts: list[Any], i: int, n: int, km, acc, chg):
     else:
         ins = al_vec_ref(insts, i)
         op = str(xa_air_inst_op(ins))
+        dsts = xa_air_inst_dsts(ins)
         args = xa_air_inst_args(ins)
         hit = (
             (
-                pairp(args) and
+                pairp(dsts) and
                 (
-                    pairp(tail(args)) and
+                    al_equal(str(xa_air_v_dst_type(head(dsts))), "i64") and
                     (
-                        al_bool((not (al_equal(op, "l.add") and al_equal(nth(1, args), [sym("imm-i"), 0])))) and
+                        pairp(args) and
                         (
-                            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
-                            al_bool((xa_air_v_op_arg1(nth(1, args)) in km))
+                            pairp(tail(args)) and
+                            (
+                                al_bool((not (al_equal(op, "l.add") and al_equal(nth(1, args), [sym("imm-i"), 0])))) and
+                                (
+                                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
+                                    al_bool((xa_air_v_op_arg1(nth(1, args)) in km))
+                                )
+                            )
                         )
                     )
                 )

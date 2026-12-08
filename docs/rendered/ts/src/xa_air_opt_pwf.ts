@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 257 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 258 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4880,10 +4880,26 @@ export function xaAirOptKdSelftest(): unknown {
               : null
           ),
           "kd-mod-local-seed-umulh"
-        )
+        ),
+        xaAirOptLicmStCheck(xaAirOptKdStHoistSub64Ok(), "kd-hoist-sub64-width-sound")
       ],
       null
     );
+  }
+}
+
+/** Verifies loop-constant hoisting never substitutes an `i64` constant SSA var into `i32` `l.mul` or `i32` `l.lt`. */
+// local
+function xaAirOptKdStHoistSub64Ok(): unknown {
+  const s1 = ("(air-module lh_sub64 (func f ((n i64) (x i32)) -> (i32) (attrs (effects div) loop-opt)" + " (block e ((n i64) (x i32)) (jump lp (i 0) x))" + " (block lp ((i i64) (a i32)) (attrs loop-header) (= (c b1) (l.ge i n)) (br c done body))" + " (block body () (= (m i32) (l.mul a (i 4294967299))) (= (cm b1) (l.lt (i 100000) a))" + "  (= (m2 i32) (l.select cm m a)) (= (i2 i64) (l.add i (i 1))) (jump lp i2 m2))" + " (block done () (ret a))))");
+  const p1 = xaAirParseStr(s1);
+  if (al_truthy(xaAirErrP(p1))) {
+    return null;
+  } else {
+    const fn0 = head(xaAirModFuncs(tail(p1)));
+    const fn1 = xaAirOptLHoistImm64Fn(fn0);
+    const fn2 = xaBeA64HoistLoopConsts(fn0);
+    return (al_eq(fn1, fn0) && al_eq(fn2, fn0));
   }
 }
 
