@@ -677,9 +677,9 @@
   "formal_verification_lean4": {
     "lean_version": "4.36.0",
     "sorry_count": 0,
-    "theorems_verified": 135,
+    "theorems_verified": 157,
     "file": "lib/touch/verify_touch_theorems.lean",
-    "axiom_audit": "135/135 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
+    "axiom_audit": "157/157 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
   },
   "memory_slab_tiers_aot_only_release_bytes": {
     "AM_SLAB_WIDGET": 629056,
@@ -910,6 +910,46 @@
         "sorry_count": 0,
         "init_only": true
       }
+    }
+  },
+  "wave13_production_and_comparators": {
+    "ios_26_2_live_60fps_capture": {
+      "device": "Apple Silicon M1 iPhone 17 Pro (iOS 26.2)",
+      "touch_p50_ms": 0.15,
+      "touch_max_ms": 0.6,
+      "scroll_p50_ms": 0.29,
+      "scroll_max_ms": 6.33,
+      "live_104b_amdp_reload_ms": 9.07,
+      "swiftui_warm_rebuild_relaunch_ms": 3017.8,
+      "speedup_vs_swiftui": 333.0,
+      "state_preserved": true
+    },
+    "native_aot_vs_js_bridge_shootout": {
+      "workload": "AlienPic 10K interactive pinch turn (update + layout + diff + wire apply) & 64 simultaneous 120 Hz springs",
+      "alien_zero_vm_aot_pinch_p50_us": 34.14,
+      "alien_zero_vm_aot_pinch_p99_us": 51.43,
+      "rn_v8_json_bridge_pinch_p50_us": 22.49,
+      "rn_v8_json_bridge_pinch_p99_us": 132.0,
+      "p99_tail_speedup_vs_js_bridge": 2.57,
+      "alien_anim_64_springs_p50_us": 5.91,
+      "alien_anim_64_springs_p99_us": 6.93,
+      "alien_anim_64_springs_pct_120hz": 0.071
+    },
+    "matched_comparators": {
+      "android_jetpack_compose": "bench/touch/comparators/android-compose/AlienPicComposeActivity.kt",
+      "react_native_hermes": "bench/touch/comparators/react-native/AlienPicRNApp.js",
+      "ios_swiftui": "bench/touch/comparators/ios-swiftui/PulseFeedApp.swift",
+      "android_views": "bench/touch/comparators/android-native/PulseFeedActivity.kt"
+    },
+    "wave13_subsystems": {
+      "design_doc": "docs/TOUCH-PROTOCOL-V2-DESIGN.md (unanimous 3-way review approved)",
+      "layout_v2_and_ambs_v2_e2e": "AmLayoutStyle.layout_flags (0 B growth) + Pass-1 persisted wrap_line + single-pass RTL mirror + shared AmAmbsHostGate across iOS/Android/Web",
+      "wasm32_aot_core_gz_bytes": 32917,
+      "wasm32_release_gz_bytes": 46168,
+      "wasm32_release_stack_bytes": 12704,
+      "live_devtools_and_aot_cli": "devtools-http loopback HUD (--live) + touch_cli build --release --aot-only + O(log N) touch_cli symbolicate",
+      "companion_pillar_studio": "examples/alienpic/studio/ (touch.bridges + live ext/ml_mobile AMPK A8_32/Q8_0 kernels, 0 B core bloat)",
+      "lean4_theorems_verified": 157
     }
   }
 }
