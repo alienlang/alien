@@ -3532,6 +3532,7 @@
     (vec "ChaChaGhashExtracted" 'extracted "bench/verify/crypto/ChaChaGhashExtracted.lean"
          "lib/crypto.aln,lib/crypto_hpke.aln" (rv-chacha-ghash-roots) (rv-chacha-ghash-heads))
     (rv-tls-quic-extraction)
+    (rv-db-extraction)
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -3598,6 +3599,35 @@
              "  (def ranges-has " "  (def pn-window-dup " "  (def reserved-set " "  (struct QKeyUp"
              "  (struct KuOpenRes" "  (def ku-empty " "  (def ku-inc-tx-pkts " "  (def- ku-fail "
              "  (def close-space-idx ")))
+
+;; Extract pure AlienDB safety predicates, bounds, layout words, vacuum error codes, and shard-disjointness
+;; checks directly from six shipped lib/db/*.aln modules.
+(def rv-db-extraction ()
+  (vec "AlienDbExtracted" 'extracted "bench/verify/db/AlienDbExtracted.lean"
+       (cat "lib/db/backup_enc.aln,lib/db/embed_wasm_wal.aln,lib/db/types.aln,"
+            "lib/db/pager_wb.aln,lib/db/pager_vacuum.aln,lib/db/dw_dist_htap.aln")
+       (cat "backup-version,backup-cipher-chacha20-poly1305,backup-cipher-aes256-gcm-siv,"
+            "backup-default-chunk-size,backup-max-chunk-size,backup-header-len,backup-tag-len,"
+            "u32-valid-p,suite-valid-p,compute-chunk-count,"
+            "wal-max-bytes,u32?,valid-length?,"
+            "db-u60-max,db-i61-max,db-i61-min,db-max-row-bytes,db-max-str-bytes,"
+            "db-u60-valid-p,db-i61-valid-p,"
+            "fixp,layout-word,"
+            "pv-err-read,pv-err-count,pv-err-write,pv-err-swap,pv-err-inject,"
+            "pk-in-range-p,ranges-overlap-p,check-disjoint-against")
+       (list "  (def BACKUP-VERSION " "  (def BACKUP-CIPHER-CHACHA20-POLY1305 "
+             "  (def BACKUP-CIPHER-AES256-GCM-SIV " "  (def BACKUP-DEFAULT-CHUNK-SIZE "
+             "  (def BACKUP-MAX-CHUNK-SIZE " "  (def BACKUP-HEADER-LEN " "  (def BACKUP-TAG-LEN "
+             "  (def- u32-valid-p " "  (def- suite-valid-p " "  (def- compute-chunk-count "
+             "  (def WAL-MAX-BYTES " "  (def- u32? " "  (def- valid-length? "
+             "  (def DB-U60-MAX " "  (def DB-I61-MAX " "  (def DB-I61-MIN "
+             "  (def DB-MAX-ROW-BYTES " "  (def DB-MAX-STR-BYTES "
+             "  (def db-u60-valid-p " "  (def db-i61-valid-p "
+             "  (def fixp " "  (def layout-word "
+             "  (def PV-ERR-READ " "  (def PV-ERR-COUNT " "  (def PV-ERR-WRITE "
+             "  (def PV-ERR-SWAP " "  (def PV-ERR-INJECT "
+             "  (struct ShardRange" "  (def- pk-in-range-p " "  (def- ranges-overlap-p "
+             "  (def- check-disjoint-against ")))
 
 ;; True when line starts with one of the declaration heads.
 (def rv-crypto-head-p (line heads)

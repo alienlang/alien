@@ -991,12 +991,16 @@ verify-web-core: build/alien-compiler build/alien build/alien-run
 	[ -f bench/verify/web/AlienWebSafety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebSafety.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebSafety.lean
 
-# Verify AlienDB safety proofs (bench/verify/db/AlienDbSafety.lean).
-verify-db: build/alien-compiler build/alien build/alien-run
+# Verify AlienDB safety proofs (model proofs + live alien-lean extracted-code proofs).
+verify-db: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/db/AlienDbSafety.lean ] || { echo "ERROR: missing bench/verify/db/AlienDbSafety.lean" >&2; exit 1; }; \
-	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbSafety.lean
+	[ -f bench/verify/db/AlienDbExtracted.lean ] || { echo "ERROR: missing bench/verify/db/AlienDbExtracted.lean" >&2; exit 1; }; \
+	[ -f bench/verify/db/AlienDbExtractedProof.lean ] || { echo "ERROR: missing bench/verify/db/AlienDbExtractedProof.lean" >&2; exit 1; }; \
+	./bench/verify/db/check-db-extraction.aln --check; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbSafety.lean; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbExtractedProof.lean
 
 # Verify AlienDW optimizer & storage proofs (bench/verify/dw/DwOptProofs.lean).
 verify-dw: build/alien-compiler build/alien build/alien-run
@@ -1039,7 +1043,8 @@ verify-contracts: build/alien-compiler build/alien build/alien-lean build/alien-
 # Single-file domain proof gates that verify-domains runs in parallel (each also has its own standalone target:
 # verify-web-core, verify-wave6, verify-wave7, verify-db, verify-dw, verify-browser, verify-touch, verify-contracts).
 VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/AlienWebWave6Safety.lean \
-	bench/verify/web/AlienWebWave7Safety.lean bench/verify/db/AlienDbSafety.lean bench/verify/dw/DwOptProofs.lean \
+	bench/verify/web/AlienWebWave7Safety.lean bench/verify/db/AlienDbSafety.lean \
+	bench/verify/db/AlienDbExtractedProof.lean bench/verify/dw/DwOptProofs.lean \
 	lib/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean bench/verify/contracts_demo.lean
 
 # Run every single-file domain proof gate concurrently (VERIFY_JOBS workers) after one run_verify pre-build and the
@@ -1070,8 +1075,9 @@ verify-os-extract: build/alien-compiler build/alien build/alien-run
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_extract_lean_test.aln --require-lean
 
-# Regenerate the checked-in extracted crypto bridge modules (bench/verify/crypto/*Extracted.lean) from shipped
-# sources with alien --expand-macros + alien-lean --roots (the module/source/roots table lives in run_verify.aln).
+# Regenerate the checked-in extracted bridge modules (bench/verify/crypto/*Extracted.lean and shared extracted
+# modules such as bench/verify/db/AlienDbExtracted.lean) from shipped sources with alien --expand-macros +
+# alien-lean --roots (the module/source/roots table lives in run_verify.aln).
 crypto-extract: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); export PATH="$(TOOL_PATH)"; \
 		./bench/verify/run_verify.aln --crypto-extract; \
