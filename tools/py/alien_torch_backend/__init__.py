@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from .compiler import AlienBackendConfig, alien_backend, get_stats, reset_stats
+from .compiler import AlienBackendConfig, alien_backend, compile_static, get_stats, reset_stats
 from .runtime import AlienDeviceSession, get_session
 
 _REGISTERED = False
@@ -30,6 +30,7 @@ __all__ = [
     "AlienBackendConfig",
     "AlienDeviceSession",
     "alien_backend",
+    "compile_static",
     "get_session",
     "get_stats",
     "register_backend",
