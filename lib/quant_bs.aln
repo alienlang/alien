@@ -565,7 +565,8 @@
     (if (and (fin-v la) (fin-v lb) (fin-v lnfk)) (black-log call la lb lnfk sd) fallback))
 
   ;; Cold arm of bs-value-raw (recomputed here so the hot path stays small): T = 0 intrinsic, the sigma = 0 flat
-  ;; limit of finite legs, then finite logs through black-log and logs that are not finite through black-legs.
+  ;; limit of finite legs, then finite logs through black-log, sign-determined OTM 0.0 when rate*maturity overflows,
+  ;; and remaining non-finite logs through black-legs.
   (def- bs-value-cold ((call bool) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64)) -> f64
     (let* ((tab (bs-tab))
            (a (f64* s (bs-exp-inline-t tab (f64- 0.0 (f64* q tau)))))
@@ -575,8 +576,22 @@
         ((not (f64> tau 0.0)) (let ((d (if call (f64- s k) (f64- k s)))) (fmax-v d 0.0)))
         ((and (not (f64> sd 0.0)) (f64> (fmin-v a b) 0.0) (not (f64> (fmax-v a b) 1.7976931348623157e+308)))
          (let ((d (if call (f64- a b) (f64- b a)))) (fmax-v d 0.0)))
-        (t (log-legs-value call (f64- (bs-log s) (f64* q tau)) (f64- (bs-log k) (f64* r tau))
-             (f64+ (log-ratio-acc s k) (f64* (f64- r q) tau)) sd (black-legs call a b sd))))))
+        (t
+         (let* ((rt (f64* r tau))
+                (qt (f64* q tau))
+                (la (f64- (bs-log s) qt))
+                (lb (f64- (bs-log k) rt))
+                (rq (f64- r q))
+                (drt (if (fin-v rq) (f64* rq tau) (f64- rt qt)))
+                (lnfk (f64+ (log-ratio-acc s k) drt))
+                (otm-inf (if call (and (fin-v la) (not (fin-v lnfk)) (f64< lnfk 0.0))
+                           (and (fin-v lb) (not (fin-v lnfk)) (f64> lnfk 0.0))))
+                (flat-otm (and (f64= sd 0.0) (f64= la la) (f64= lb lb)
+                               (if call (f64< lnfk 0.0) (f64> lnfk 0.0)))))
+           (cond
+             ((and (fin-v la) (fin-v lb) (fin-v lnfk)) (black-log call la lb lnfk sd))
+             ((or (and otm-inf (not (f64< sd 0.0)) (f64< sd 1.0e153)) flat-otm) 0.0)
+             (t (black-legs call a b sd))))))))
 
   ;; Unboxed private BS pricer shared by bs-price, bs-value and barrier pricing (shared bs-tab for both discount exps).
   ;; T > 0 with both legs and sd in (0, inf) (one min and one max test) prices here, everything else in bs-value-cold.
@@ -1040,7 +1055,10 @@
            (v2cv (f64* (f64* st cv) st))
            (la (f64- (bs-log s) (f64+ dr v2cv)))
            (lb (f64- (bs-log k) (f64* r tau)))
-           (lnfk (f64+ (log-ratio-acc s k) (f64- (f64* (f64* tau c1) (f64- r q)) v2cv)))
+           (rq (f64- r q))
+           (tc1 (f64* tau c1))
+           (drq (if (fin-v rq) (f64* tc1 rq) (f64- (f64* tc1 r) (f64* tc1 q))))
+           (lnfk (f64+ (log-ratio-acc s k) (f64- drq v2cv)))
            (sd (f64* st (f64sqrt (f64/ (f64* (f64+ n 1.0) (f64+ (f64* 2.0 n) 1.0)) (f64* 6.0 (f64* n n))))))
            (collapsed
              (cond
