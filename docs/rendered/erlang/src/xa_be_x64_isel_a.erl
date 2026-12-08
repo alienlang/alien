@@ -565,22 +565,26 @@ xa_be_x64_clo_self_pairs(Vids, LocMap, LiveM, Acc) ->
 
 %% Resolve and emit cycle-free entry parameter and r10 closure-self copies plus overflow arg loads.
 xa_be_x64_emit_entry_params(AirFn, RaRes, LocMap, Vmap, Fr, Target, CloSelfVids, St) ->
-    Params = xa_air_fn_params(AirFn),
-    LiveM = xa_be_x64_fr_live_m(Fr),
-    Sp = xa_be_x64_entry_param_split(Params, 0, 0, 0, LocMap, Vmap, LiveM, Target, nil, nil),
-    CloPairs = xa_be_x64_clo_self_pairs(CloSelfVids, LocMap, LiveM, nil),
-    RegPairs = xa_append_fast(al_nth(0, Sp), CloPairs),
-    Extras = al_nth(1, Sp),
-    HasExtraP = al_nth(2, Sp),
-    Movs = case (RegPairs =:= nil orelse RegPairs =:= []) of
-        true -> nil;
-        false -> xa_be_x64_resolve_parcopy_fr(RegPairs, Fr)
-    end,
-    case ((is_list(Movs) andalso Movs =/= []) andalso (al_car(Movs) =:= err)) of
-        true -> error(("Entry parcopy error: " ++ al_nth(1, Movs)));
+    case al_truthy(xa_air_int_fn_v2_p(AirFn)) of
+        true -> xa_be_x64_emit_entry_params_v2(AirFn, RaRes, LocMap, Vmap, Fr, Target, CloSelfVids, St);
         false ->
-            St1 = xa_be_x64_emit_parcopy_movs(Movs, Fr, St),
-            xa_be_x64_load_extra_params(HasExtraP, Extras, Fr, St1)
+            Params = xa_air_fn_params(AirFn),
+            LiveM = xa_be_x64_fr_live_m(Fr),
+            Sp = xa_be_x64_entry_param_split(Params, 0, 0, 0, LocMap, Vmap, LiveM, Target, nil, nil),
+            CloPairs = xa_be_x64_clo_self_pairs(CloSelfVids, LocMap, LiveM, nil),
+            RegPairs = xa_append_fast(al_nth(0, Sp), CloPairs),
+            Extras = al_nth(1, Sp),
+            HasExtraP = al_nth(2, Sp),
+            Movs = case (RegPairs =:= nil orelse RegPairs =:= []) of
+                true -> nil;
+                false -> xa_be_x64_resolve_parcopy_fr(RegPairs, Fr)
+            end,
+            case ((is_list(Movs) andalso Movs =/= []) andalso (al_car(Movs) =:= err)) of
+                true -> error(("Entry parcopy error: " ++ al_nth(1, Movs)));
+                false ->
+                    St1 = xa_be_x64_emit_parcopy_movs(Movs, Fr, St),
+                    xa_be_x64_load_extra_params(HasExtraP, Extras, Fr, St1)
+            end
     end.
 
 %% Map immediate multipliers 3, 5, and 9 to LEA SIB scale shifts (1, 2, 3) for single-cycle multiply.
@@ -2882,23 +2886,16 @@ xa_be_x64_emit_csp_restores_in(ColdP, Saves, Fr, St) ->
 %% (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
 xa_be_x64_lower_inst_op_c(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts, DataMap, LocMap, Vmap, Fr, Valtbl, HasD0, D0, D0Ty, D0Xloc) ->
     Saves = xa_be_x64_csp_saves(Ctx, Ipos),
+    St0 = xa_be_x64_emit_csp_saves_in(nil, Saves, Fr, St),
     xa_be_x64_emit_csp_restores_in(
         nil,
         Saves,
         Fr,
-        xa_be_x64_lower_call_op(
-            Ins,
-            Ctx,
-            xa_be_x64_emit_csp_saves_in(nil, Saves, Fr, St),
-            Opstr,
-            Args,
-            Dsts,
-            DataMap,
-            LocMap,
-            Vmap,
-            Fr,
-            Valtbl
-        )
+        case (((Opstr =:= "call") orelse (Opstr =:= "call.u")) andalso
+            (not al_null(xa_air_int_abi_attr(Ins)))) of
+            true -> xa_be_x64_lower_abi_call(Ins, Ctx, St0, Args, Dsts, DataMap, LocMap, Vmap, Fr, Valtbl);
+            false -> xa_be_x64_lower_call_op(Ins, Ctx, St0, Opstr, Args, Dsts, DataMap, LocMap, Vmap, Fr, Valtbl)
+        end
     ).
 
 %% Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.

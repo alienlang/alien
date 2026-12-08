@@ -206,7 +206,8 @@ func xaAirIpaOriginName(fn any) any {
 	}
 }
 
-// Strips `entry`, `ffi-export`, and `ipa-owner` attributes from `attrs` for a specialized clone.
+// Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+// for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 func xaAirIpaStripCloneAttrs(attrs any, acc any) any {
 	if (attrs == nil) {
 		return reverse(acc)
@@ -218,13 +219,46 @@ func xaAirIpaStripCloneAttrs(attrs any, acc any) any {
 				return alOr(
 					alEqual(a, "ffi-export"),
 					func() any {
-						return alAnd(
-							pairp(a),
+						return alOr(
+							alEqual(a, "raw-mv"),
 							func() any {
-								return func() any {
-									k := alStr(alHead(a))
-									return (alEqual(k, "entry") || alEqual(k, "ffi-export") || alEqual(k, "ipa-owner"))
-								}()
+								return alOr(
+									alEqual(a, "raw-f64-v2"),
+									func() any {
+										return alOr(
+											alEqual(a, "closed-world"),
+											func() any {
+												return alOr(
+													alAnd(
+														symbolp(a),
+														func() any {
+															return func() any {
+																s := alStr(a)
+																return (alEqual(s, "raw-mv") || alEqual(s, "raw-f64-v2") || alEqual(s, "closed-world"))
+															}()
+														},
+													),
+													func() any {
+														return alAnd(
+															pairp(a),
+															func() any {
+																return func() any {
+																	k := alStr(alHead(a))
+																	return (alEqual(k, "entry") ||
+																		alEqual(k, "ffi-export") ||
+																		alEqual(k, "ipa-owner") ||
+																		alEqual(k, "raw-mv") ||
+																		alEqual(k, "raw-f64-v2") ||
+																		alEqual(k, "closed-world"))
+																}()
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
 							},
 						)
 					},
@@ -1516,20 +1550,24 @@ func xaAirIpaSpecHofLoop(fs any, orig any, st any, acc any, chg any) any {
 	}
 }
 
-// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
+// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total),
+// then runs W13-B closed-world `raw-f64-v2` / `raw-mv` ABI promotion.
 func xaAirIpaSpecHof(funcs any, dataKinds any) any {
 	fm := xaAirSroaFnMap(funcs, map[any]any{})
 	st := []any{fm, map[any]any{}, map[any]any{}, map[any]any{}, 0, 0, nil}
 	p1 := xaAirIpaSpecHofLoop(funcs, funcs, st, nil, nil)
 	r1 := alHead(p1)
 	st1 := alTail(p1)
-	if alEq(r1, funcs) {
-		return funcs
-	} else {
-		fm2 := xaAirSroaFnMap(r1, map[any]any{})
-		st2 := []any{fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), nil}
-		return alHead(xaAirIpaSpecHofLoop(r1, r1, st2, nil, nil))
-	}
+	r2 := func() any {
+		if alEq(r1, funcs) {
+			return funcs
+		} else {
+			fm2 := xaAirSroaFnMap(r1, map[any]any{})
+			st2 := []any{fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), nil}
+			return alHead(xaAirIpaSpecHofLoop(r1, r1, st2, nil, nil))
+		}
+	}()
+	return xaAirW13bPromoteMod(r2, dataKinds)
 }
 
 // The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,

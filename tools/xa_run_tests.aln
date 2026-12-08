@@ -1876,6 +1876,10 @@
       (vec repo need-cd "w13dfpc" (xrt-aln-script repo "tests/compiler/w13d_contract_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "w13d-fpre-verify" ""
       (vec repo need-cd "w13dfpre" (xrt-aln-script repo "tests/compiler/w13d_fpre_verify_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13b-layout-sites" ""
+      (vec repo need-cd "w13bsite" (xrt-aln-script repo "tests/compiler/w13b_layout_sites_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13b-mv-f64-abi" ""
+      (vec repo need-cd "w13bmv" (xrt-aln-script repo "tests/multi_target/w13b_mv_f64_abi_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p12-typefacts" ""
       (vec repo need-cd "p12tf" (xrt-aln-script repo "tests/compiler/p12_typefacts_debug_compat_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p12-scalar-fp-los" ""

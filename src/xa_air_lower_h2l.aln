@@ -500,13 +500,20 @@
 (def xa-air-h2l-emit-inst (ins st)
   (xa-air-h2l-st-push-inst st ins))
 
-;; Record a raw block in lowering order, unpacking the shared header only once.
+;; Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
+;; carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
 (def xa-air-h2l-close-blk (term st)
   (let* ((hdr (vec-ref st 4))
-         (insts (reverse (xa-air-h2l-st-insts st)))
+         (insts0 (reverse (xa-air-h2l-st-insts st)))
+         (battrs (if (null hdr) nil (vec-ref hdr 2)))
+         (f64m (xa-air-h2l-st-f64map st))
+         (b3-p (and (not (null f64m)) (fx> (map-len f64m) 0)
+                    (xa-air-v-has-attr-p battrs "cold")
+                    (xa-air-h2l-b3-sink-term-p term)))
+         (rw (if b3-p (xa-air-h2l-b3-box-at-sink-l insts0 term f64m) (cons insts0 term)))
          (fblk (if (null hdr)
-                 (list nil nil insts term nil)
-                 (list (vec-ref hdr 0) (vec-ref hdr 1) insts term (vec-ref hdr 2)))))
+                 (list nil nil (car rw) (cdr rw) nil)
+                 (list (vec-ref hdr 0) (vec-ref hdr 1) (car rw) (cdr rw) battrs))))
     (xa-air-h2l-st-add-fblk st fblk)))
 
 ;; Emit an AIR-L instruction carrying the current source location and empty fact list.
@@ -1534,3 +1541,123 @@
                   (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rt-lbl) a-op b-op) st5))
                   (st6 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))
              (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st6))))))))
+
+;;; ============================================================================
+;;; W13-B (B3): Box-at-Sink for Audited Cold Error Sinks
+;;; ============================================================================
+
+;; True when terminator `tm` is a B3 cold-sink terminator (`trap`, `unreachable`, or audited `tailcall.rt`).
+(def xa-air-h2l-b3-sink-term-p (tm)
+  (let* ((top (str (xa-air-term-op tm)))
+         (targs (xa-air-term-args tm)))
+    (cond
+      ((or (equal top "trap") (equal top "unreachable")) t)
+      ((and (equal top "tailcall.rt") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+       (xa-air-dual-b3-sink-p (str (xa-air-v-op-arg1 (car targs)))))
+      (t nil))))
+
+;; Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`.
+(def xa-air-h2l-b3-box-args-l (args f64map uid pre acc)
+  (if (null args)
+    (list pre (reverse acc) uid)
+    (let ((op (car args)))
+      (if (and (eq (xa-air-v-op-tag op) 'var) (has f64map (xa-air-v-op-arg1 op)))
+        (let* ((rawv (get f64map (xa-air-v-op-arg1 op)))
+               (bnm (cat "__b3_lbox_" (str uid)))
+               (bins (xa-air-mk-inst (list (list bnm "val")) "call.rt"
+                       (list (list 'imm-sym "rt_f64_box") (list 'var rawv)) nil nil nil)))
+          (xa-air-h2l-b3-box-args-l (cdr args) f64map (fx+ uid 1) (cons bins pre) (cons (list 'var bnm) acc)))
+        (xa-air-h2l-b3-box-args-l (cdr args) f64map uid pre (cons op acc))))))
+
+;; Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks.
+(def xa-air-h2l-b3-rw-insts-l (insts f64map uid acc)
+  (if (null insts)
+    (cons (reverse acc) uid)
+    (let* ((ins (car insts))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (is-sink (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                         (xa-air-dual-b3-sink-p (str (xa-air-v-op-arg1 (car args)))))))
+      (if (not is-sink)
+        (xa-air-h2l-b3-rw-insts-l (cdr insts) f64map uid (cons ins acc))
+        (let* ((br (xa-air-h2l-b3-box-args-l (cdr args) f64map uid nil nil))
+               (nins (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins)
+                       (cons (car args) (nth 1 br)) (xa-air-inst-facts ins) (xa-air-inst-src ins)
+                       (xa-air-inst-attrs ins)))
+               (acc1 (if (null (nth 0 br)) acc (xa-append-fast (nth 0 br) acc))))
+          (xa-air-h2l-b3-rw-insts-l (cdr insts) f64map (nth 2 br) (cons nins acc1)))))))
+
+;; Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block.
+(def xa-air-h2l-b3-box-at-sink-l (insts tm f64map)
+  (let* ((ir (xa-air-h2l-b3-rw-insts-l insts f64map 0 nil))
+         (top (str (xa-air-term-op tm)))
+         (targs (xa-air-term-args tm))
+         (is-tsink (or (and (equal top "tailcall.rt") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+                            (xa-air-dual-b3-sink-p (str (xa-air-v-op-arg1 (car targs)))))
+                       (and (equal top "trap") (pairp targs) (pairp (cdr targs))))))
+    (if (not is-tsink)
+      (cons (car ir) tm)
+      (let* ((br (xa-air-h2l-b3-box-args-l (cdr targs) f64map (cdr ir) nil nil))
+             (ntm (xa-air-mk-term (xa-air-term-op tm) (cons (car targs) (nth 1 br))
+                    (xa-air-term-src tm) (xa-air-term-attrs tm)))
+             (ninsts (if (null (nth 0 br)) (car ir) (xa-append-fast (car ir) (reverse (nth 0 br))))))
+        (cons ninsts ntm)))))
+
+;; True when block `blk` is a cold block ending in `trap`, `unreachable`, or a `tailcall.rt` to an audited B3 sink.
+(def xa-air-h2l-b3-sink-blk-p (blk)
+  (and (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold")
+       (xa-air-h2l-b3-sink-term-p (xa-air-blk-term blk))))
+
+;; Emit `h.f64.box` immediately before each audited B3 sink operand in `args` whose var is in `f64-set`.
+(def xa-air-h2l-b3-box-args (args f64-set uid pre acc)
+  (if (null args)
+    (list pre (reverse acc) uid)
+    (let ((op (car args)))
+      (if (and (eq (xa-air-v-op-tag op) 'var) (has f64-set (xa-air-v-op-arg1 op)))
+        (let* ((bnm (cat "__b3_box_" (str uid)))
+               (bins (xa-air-mk-inst (list (list bnm "val")) "h.f64.box" (list op) nil nil nil)))
+          (xa-air-h2l-b3-box-args (cdr args) f64-set (fx+ uid 1) (cons bins pre) (cons (list 'var bnm) acc)))
+        (xa-air-h2l-b3-box-args (cdr args) f64-set uid pre (cons op acc))))))
+
+;; Rewrite instructions of cold sink block `insts` to materialize `h.f64.box` directly before audited `call.rt` sinks.
+(def xa-air-h2l-b3-rw-insts (insts i n f64-set uid acc)
+  (if (fx>= i n)
+    (cons (xa-air-list-to-vec (reverse acc)) uid)
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (is-sink (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                         (xa-air-dual-b3-sink-p (str (xa-air-v-op-arg1 (car args)))))))
+      (if (not is-sink)
+        (xa-air-h2l-b3-rw-insts insts (fx+ i 1) n f64-set uid (cons ins acc))
+        (let* ((br (xa-air-h2l-b3-box-args (cdr args) f64-set uid nil nil))
+               (nins (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins)
+                       (cons (car args) (nth 1 br)) (xa-air-inst-facts ins) (xa-air-inst-src ins)
+                       (xa-air-inst-attrs ins)))
+               (acc1 (if (null (nth 0 br)) acc (xa-append-fast (nth 0 br) acc))))
+          (xa-air-h2l-b3-rw-insts insts (fx+ i 1) n f64-set (nth 2 br) (cons nins acc1)))))))
+
+;; Materialize `h.f64.box` immediately before each audited B3 sink use in cold block `blk` (never lifted to block entry).
+(def xa-air-h2l-b3-box-at-sink (blk f64-set)
+  (if (not (xa-air-h2l-b3-sink-blk-p blk))
+    blk
+    (let* ((insts (xa-air-blk-insts blk))
+           (ir (xa-air-h2l-b3-rw-insts insts 0 (vec-len insts) f64-set 0 nil))
+           (tm (xa-air-blk-term blk))
+           (top (str (xa-air-term-op tm)))
+           (targs (xa-air-term-args tm))
+           (is-tsink (and (equal top "tailcall.rt") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+                          (xa-air-dual-b3-sink-p (str (xa-air-v-op-arg1 (car targs)))))))
+      (if (not is-tsink)
+        (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+          (car ir) tm (xa-air-blk-attrs blk))
+        (let* ((br (xa-air-h2l-b3-box-args (cdr targs) f64-set (cdr ir) nil nil))
+               (ntm (xa-air-mk-term (xa-air-term-op tm) (cons (car targs) (nth 1 br))
+                      (xa-air-term-src tm) (xa-air-term-attrs tm)))
+               (ninsts (if (null (nth 0 br))
+                         (car ir)
+                         (xa-air-list-to-vec
+                           (xa-append-fast (xa-air-w13b-vec-to-list (car ir) 0 (vec-len (car ir)) nil)
+                             (reverse (nth 0 br)))))))
+          (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+            ninsts ntm (xa-air-blk-attrs blk)))))))

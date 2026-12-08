@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3794,15 +3794,87 @@ pub fn xa_be_a64_mir_dump_root() -> Val {
     "xa-air-a64-mir-dump"
 }
 
-/// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
-/// ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
-pub fn xa_be_a64_mir_dump_ev(afn: Val, ir_list: Val) -> Val {
+/// Collect all rodata pool labels referenced by `adr-lbl`/`adrp`/`add-lo12` in AArch64 MIR `insts`.
+pub fn xa_be_a64_t2_collect_ro_lbls(insts: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        acc
+    } else {
+        let ins = head(insts);
+        let op = (if pairp(ins) { head(ins) } else { None });
+        let lbl = (if ((al_eq(op, sym("adr-lbl")) || al_eq(op, sym("adrp"))) &&
+            (xa_list_len(ins) >= 3) &&
+            stringp(nth(2, ins))) { nth(2, ins) } else { (if (al_eq(op, sym("add-lo12")) && (xa_list_len(ins) >= 4) && stringp(nth(3, ins))) { nth(3, ins) } else { None }) });
+        xa_be_a64_t2_collect_ro_lbls(tail(insts), (if stringp(lbl) { map_put(acc, lbl, true) } else { acc }))
+    }
+}
+
+/// Scan reversed `xcmdata` for immutable 8B AArch64 pool entries `(50) (0 lbl) (46 bits)` whose `lbl` is in `want`.
+pub fn xa_be_a64_t2_rodata_scan(xs: Val, want: Val, seen: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        let d0 = head(xs);
+        let r1 = tail(xs);
+        if (pairp(d0) &&
+            al_eq(head(d0), 46) &&
+            numberp(head(tail(d0))) &&
+            pairp(r1) &&
+            pairp(head(r1)) &&
+            al_eq(head(head(r1)), 0) &&
+            stringp(head(tail(head(r1)))) &&
+            want.contains_key(head(tail(head(r1)))) &&
+            (!seen.contains_key(head(tail(head(r1))))) &&
+            pairp(tail(r1)) &&
+            (head(tail(r1)) == vec![50])) {
+            let lbl = head(tail(head(r1)));
+            let bits = head(tail(d0));
+            let row = concat(" (", concat(xa_ir_sexp_esc(lbl), concat(" ", concat(bits.to_string(), ")"))));
+            xa_be_a64_t2_rodata_scan(tail(r1), want, map_put(seen, lbl, true), concat(row, acc))
+        } else {
+            xa_be_a64_t2_rodata_scan(r1, want, seen, acc)
+        }
+    }
+}
+
+/// Format optional ` (rodata (LBL BITS) ...)` evidence section for AArch64 rodata constants referenced in `ir-list`.
+pub fn xa_be_a64_t2_fmt_rodata(ir_list: Val, xcmdata: Val) -> Val {
+    if xcmdata.is_none() {
+        ""
+    } else {
+        let want = xa_be_a64_t2_collect_ro_lbls(ir_list, HashMap::new());
+        if (want.len() == 0) {
+            ""
+        } else {
+            let rows = xa_be_a64_t2_rodata_scan(xcmdata, want, HashMap::new(), "");
+            if (rows == "") {
+                ""
+            } else {
+                concat(" (rodata", concat(rows, ")"))
+            }
+        }
+    }
+}
+
+/// Text appended to one AArch64 dump entry for AIR function `afn`, MIR `ir-list` and `xcmdata`: includes `(rodata ...)`
+/// when `ir-list` loads rodata pool constants for Tier-2 out-slot calls.
+pub fn xa_be_a64_mir_dump_ev_data(afn: Val, ir_list: Val, xcmdata: Val) -> Val {
     let t2 = xa_be_a64_tier2_dump_ev(afn, ir_list);
     if (t2 == "") {
         ""
     } else {
-        concat(" (ev 1 ", concat(t2, ")"))
+        let ro = if (xa_be_a64_tier2_out_bytes(afn) > 0) {
+            xa_be_a64_t2_fmt_rodata(ir_list, xcmdata)
+        } else {
+            ""
+        };
+        concat(" (ev 1 ", concat(t2, concat(ro, ")")))
     }
+}
+
+/// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
+/// ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
+pub fn xa_be_a64_mir_dump_ev(afn: Val, ir_list: Val) -> Val {
+    xa_be_a64_mir_dump_ev_data(afn, ir_list, None)
 }
 
 /// Header of a Typed Alien-S AArch64 MIR dump in `mode`: today's `-v1` root with no AIR-H and no AIR-L (W13-A prints

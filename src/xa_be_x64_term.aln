@@ -240,12 +240,19 @@
          (data-map (at ctx 1))
          (valtbl (xa-air-fn-valtbl air-fn))
          (no-tc-p (xa-be-x64-fn-no-tc-p air-fn))
+         (raw-mv-p (xa-air-int-fn-raw-mv-p air-fn))
+         (win64-p (and (fx> (vec-len ctx) 13) (not (null (at ctx 13))) (xa-tgt-win64-abi-p (at ctx 13))))
          (part (xa-be-x64-partition-ret-args args (xa-air-fn-rets air-fn) valtbl nil nil))
          (gpr-items (car part))
          (fp-items (cdr part))
-         (_fp-chk (if (xa-be-x64-fp-ret-count-ok-p (xa-list-len fp-items))
-                    nil
-                    (error (cat "x64 ret FP overflow: max 8 FP/SIMD return regs, got " (str (xa-list-len fp-items))))))
+         (nf (xa-list-len fp-items))
+         (ng (xa-list-len gpr-items))
+         (_fp-chk (cond
+                    ((and raw-mv-p (or (fx> nf (xa-be-x64-raw-mv-fp-limit win64-p)) (fx> ng 4) (fx> (fx+ ng nf) 8)))
+                     (error (cat "x64 raw-mv ret overflow: ng=" (cat (str ng) (cat " nf=" (str nf))))))
+                    ((not (xa-be-x64-fp-ret-count-ok-p nf))
+                     (error (cat "x64 ret FP overflow: max 8 FP/SIMD return regs, got " (str nf))))
+                    (t nil)))
          ;; Emit FP/SIMD return lanes xmm0..xmm7 first (uses only XMM + r11 + tmp*, leaves GPRs intact)
          (tfp '("xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7"))
          (fp-sp (if (null fp-items)
@@ -256,12 +263,11 @@
                   (error (cat "Ret FP parcopy error: " (nth 1 fp-movs)))
                   (->> st
                     (xa-be-x64-emit-parcopy-movs fp-movs fr)
-                    (xa-be-x64-load-imm-typed-args (cdr fp-sp) loc-map vmap fr data-map))))
-         (ng (xa-list-len gpr-items)))
+                    (xa-be-x64-load-imm-typed-args (cdr fp-sp) loc-map vmap fr data-map)))))
     (cond
       ((fx= ng 0)
        (let ((st1 (xa-be-x64-emit (list 4 0 7) st-fp)))
-         (->> (if no-tc-p st1 (xa-be-x64-emit (list 150 224 0) st1))
+         (->> (if (or no-tc-p raw-mv-p) st1 (xa-be-x64-emit (list 150 224 0) st1))
            (xa-be-x64-emit-prof-exit fr)
            (xa-be-x64-emit-epilogue fr)
            (xa-be-x64-emit (list 21)))))
@@ -270,13 +276,13 @@
               (a0 (car it0))
               (box0 (equal (str (cdr it0)) "val"))
               (st1 (xa-be-x64-load-op-gpr a0 0 loc-map vmap fr box0 data-map st-fp)))
-         (->> (if no-tc-p st1 (xa-be-x64-emit (list 150 224 0) st1))
+         (->> (if (or no-tc-p raw-mv-p) st1 (xa-be-x64-emit (list 150 224 0) st1))
            (xa-be-x64-emit-prof-exit fr)
            (xa-be-x64-emit-epilogue fr)
            (xa-be-x64-emit (list 21)))))
       (t
-       ;; Multi-value GPR return: v4..v7 -> gs:[232..256], v0..v3 -> rax, rdx, rcx, r8 via parcopy!
-       (let* ((st1 (xa-be-x64-store-mv-extra-typed gpr-items 0 loc-map vmap fr data-map st-fp))
+       ;; Multi-value GPR return: v4..v7 -> gs:[232..256] (dynamic only), v0..v3 -> rax, rdx, rcx, r8 via parcopy!
+       (let* ((st1 (if raw-mv-p st-fp (xa-be-x64-store-mv-extra-typed gpr-items 0 loc-map vmap fr data-map st-fp)))
               (mv-pairs (xa-be-x64-typed-reg-pairs gpr-items '("rax" "rdx" "rcx" "r8") nil vmap loc-map nil nil))
               (reg-pairs (car mv-pairs))
               (imm-items (cdr mv-pairs))
@@ -286,14 +292,20 @@
                      (xa-be-x64-emit-parcopy-movs movs fr st1)))
               (st3 (xa-be-x64-load-imm-typed-args imm-items loc-map vmap fr data-map st2))
               (frameless-p (xa-be-x64-fr-frameless-p fr))
-              (st4 (->> st3
-                     (xa-be-x64-emit (list 4 11 ng))
-                     (xa-be-x64-emit (list 71 216 11))
-                     (xa-be-x64-emit
-                       (if frameless-p
-                         (list 14 11 4 8)
-                         (list 14 11 5 16)))
-                     (xa-be-x64-emit (list 71 224 11)))))
+              ;; For `raw-mv` with ng >= 2, emit a read-only scratch load `(70 11 224)` (`mov r11, gs:[224]`) so
+              ;; `xa-be-x64-lv-split` marks `mv-p = t` and peephole DCE preserves `rdx`/`rcx`/`r8` at `ret` with zero TC writes.
+              (st4 (cond
+                     (no-tc-p st3)
+                     (raw-mv-p (xa-be-x64-emit (list 70 11 224) st3))
+                     (t
+                      (->> st3
+                        (xa-be-x64-emit (list 4 11 ng))
+                        (xa-be-x64-emit (list 71 216 11))
+                        (xa-be-x64-emit
+                          (if frameless-p
+                            (list 14 11 4 8)
+                            (list 14 11 5 16)))
+                        (xa-be-x64-emit (list 71 224 11)))))))
          (->> st4
            (xa-be-x64-emit-prof-exit fr)
            (xa-be-x64-emit-epilogue fr)
@@ -1519,8 +1531,11 @@
          (let* ((cname (xa-air-v-callee-name args))
                 (flbl (xa-be-x64-fn-lbl cname fn-lbl-map))
                 (tg (xa-be-x64-retguard-code (xa-air-term-attrs term)))
-                (st1 (->> st
-                       (xa-be-x64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map)
+                (td (if (fx> (vec-len ctx) 13) (vec-ref ctx 13) nil))
+                (st0 (if (not (null (xa-air-int-abi-attr term)))
+                       (xa-be-x64-emit-abi-args-setup term (cdr args) nil valtbl loc-map vmap fr data-map td t st)
+                       (xa-be-x64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map st)))
+                (st1 (->> st0
                        (xa-be-x64-emit-prof-exit fr)
                        (xa-be-x64-emit-epilogue fr))))
            (if (null tg)

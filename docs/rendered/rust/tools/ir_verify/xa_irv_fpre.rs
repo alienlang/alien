@@ -3450,30 +3450,27 @@ fn xav_fp_mir_max_ngc(insts: Vec<Val>, mx: i64) -> i64 {
     }
 }
 
-/// Normalize `-O2` `meta-ngc` on USER-MIR entries when omitted (`0`) in older dumps.
+/// Normalize `-O2` `meta-ngc` on USER-MIR entries when omitted (`0`) in older dumps, preserving optional `(ev 1 ...)` evidence.
 // local
 fn xav_fp_norm_mir_fns(fns: Vec<Val>, o2_p: bool, acc: Vec<Val>) -> Vec<Val> {
     if fns.is_none() {
         reverse(acc)
     } else {
         let fe = head(fns);
+        let flen = xav_list_len(fe);
         let ngc0 = nth(1, fe);
         let ngc = if (al_truthy(&(o2_p)) && al_truthy(&(fixnump(ngc0))) && (ngc0 == 0)) {
             xav_fp_mir_max_ngc(nth(4, fe), 0)
         } else {
             ngc0
         };
-        xav_fp_norm_mir_fns(tail(fns), o2_p, cons(
-            vec![
-                nth(0, fe),
-                ngc,
-                nth(2, fe),
-                nth(3, fe),
-                nth(4, fe),
-                (if (xav_list_len(fe) >= 6) { nth(5, fe) } else { None })
-            ],
-            acc
-        ))
+        let jts = (if (flen >= 6) { nth(5, fe) } else { None });
+        let nfe = if (flen >= 7) {
+            vec![nth(0, fe), ngc, nth(2, fe), nth(3, fe), nth(4, fe), jts, nth(6, fe)]
+        } else {
+            vec![nth(0, fe), ngc, nth(2, fe), nth(3, fe), nth(4, fe), jts]
+        };
+        xav_fp_norm_mir_fns(tail(fns), o2_p, cons(nfe, acc))
     }
 }
 
@@ -3482,7 +3479,7 @@ fn xav_fp_norm_mir_fns(fns: Vec<Val>, o2_p: bool, acc: Vec<Val>) -> Vec<Val> {
 fn xav_fp_verify_user_ir(form0: Val) -> String {
     let o2_p = (nth(1, form0) == "air-m4b-o2");
     let mir_fns = xav_fp_norm_mir_fns(nth(4, form0), o2_p, None);
-    let form5 = vec![sym("xa-air-mir-dump"), nth(1, form0), nth(2, form0), nth(3, form0), mir_fns];
+    let form5 = vec![head(form0), nth(1, form0), nth(2, form0), nth(3, form0), mir_fns];
     let (ok, msg, _af, _mf, _mi) = xav_verify_air_form_rt(form5, xav_make_rt_tables_image());
     if al_truthy(&(ok)) {
         ""

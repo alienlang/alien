@@ -437,14 +437,16 @@ func xaBeA64EmitRet(bid any, args any, airFn any, ctx any, st any) any {
 	}()
 	ng := xaListLen(gprItems)
 	noTcP := alAnd((alLen(ctx) > 14), func() any { return alAt(ctx, 14) })
-	epiInfo := func() any { if ((fpItems == nil) && (ng <= 1) && (alLen(ctx) > 12)) { return alAt(ctx, 12) }; return nil }()
+	rawMvP := xaAirIntFnRawMvP(airFn)
+	_rmvChk := func() any { if (alTruthy(rawMvP) && ((ng > 8) || (alWrap((ng + xaListLen(fpItems))) > 8))) { return func() any { panic(alCat("A64 raw-mv ret overflow: ng=", alStr(ng))) }() }; return nil }()
+	epiInfo := func() any { if ((!alTruthy(rawMvP)) && (fpItems == nil) && (ng <= 1) && (alLen(ctx) > 12)) { return alAt(ctx, 12) }; return nil }()
 	if (ng == 0) {
 		s0 := xaBeA64Emit([]any{alSym("movz"), 0, 7, 0}, stFp)
 		if ((!(epiInfo == nil)) && (!(bid == nth(0, epiInfo))) && alHas(nth(2, epiInfo), bid)) {
 			return xaBeA64Emit([]any{alSym("b"), nth(1, epiInfo)}, s0)
 		} else {
 			s1 := func() any { if ((!(epiInfo == nil)) && (bid == nth(0, epiInfo))) { return xaBeA64Emit([]any{alSym("lbl"), nth(1, epiInfo)}, s0) }; return s0 }()
-			s2 := func() any { if alTruthy(noTcP) { return s1 }; return xaBeA64Emit([]any{alSym("str-x"), 31, 28, 224}, s1) }()
+			s2 := func() any { if (alTruthy(noTcP) || alTruthy(rawMvP)) { return s1 }; return xaBeA64Emit([]any{alSym("str-x"), 31, 28, 224}, s1) }()
 			__th_1 := s2
 			__th_2 := xaBeA64EmitProfExit(fr, __th_1)
 			__th_3 := xaBeA64EmitEpilogue(fr, __th_2)
@@ -459,14 +461,14 @@ func xaBeA64EmitRet(bid any, args any, airFn any, ctx any, st any) any {
 			return xaBeA64Emit([]any{alSym("b"), nth(1, epiInfo)}, s0)
 		} else {
 			s1 := func() any { if ((!(epiInfo == nil)) && (bid == nth(0, epiInfo))) { return xaBeA64Emit([]any{alSym("lbl"), nth(1, epiInfo)}, s0) }; return s0 }()
-			s2 := func() any { if alTruthy(noTcP) { return s1 }; return xaBeA64Emit([]any{alSym("str-x"), 31, 28, 224}, s1) }()
+			s2 := func() any { if (alTruthy(noTcP) || alTruthy(rawMvP)) { return s1 }; return xaBeA64Emit([]any{alSym("str-x"), 31, 28, 224}, s1) }()
 			__th_1 := s2
 			__th_2 := xaBeA64EmitProfExit(fr, __th_1)
 			__th_3 := xaBeA64EmitEpilogue(fr, __th_2)
 			return xaBeA64Emit([]any{alSym("ret")}, __th_3)
 		}
 	} else {
-		st1 := xaBeA64StoreMvExtraTyped(gprItems, 0, locMap, vmap, fr, dataMap, stFp)
+		st1 := func() any { if alTruthy(rawMvP) { return stFp }; return xaBeA64StoreMvExtraTyped(gprItems, 0, locMap, vmap, fr, dataMap, stFp) }()
 		tret := []any{"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"}
 		mvPairs := xaBeA64TypedRegPairs(gprItems, tret, nil, vmap, locMap, nil, nil)
 		regPairs := alHead(mvPairs)
@@ -476,14 +478,18 @@ func xaBeA64EmitRet(bid any, args any, airFn any, ctx any, st any) any {
 		st3 := xaBeA64LoadImmTypedArgs(immItems, locMap, vmap, fr, dataMap, st2)
 		framelessP := xaBeA64FrFramelessP(fr)
 		st4 := func() any {
-			__th_1 := st3
-			__th_2 := xaBeA64EmitImm64(16, ng, __th_1)
-			__th_3 := xaBeA64Emit([]any{alSym("str-x"), 16, 28, 216}, __th_2)
-			__th_4 := xaBeA64Emit(
-				func() any { if alTruthy(framelessP) { return []any{alSym("mov-rr"), 16, 29} }; return []any{alSym("ldr-x"), 16, 29, 0} }(),
-				__th_3,
-			)
-			return xaBeA64Emit([]any{alSym("str-x"), 16, 28, 224}, __th_4)
+			if (alTruthy(noTcP) || alTruthy(rawMvP)) {
+				return st3
+			} else {
+				__th_1 := st3
+				__th_2 := xaBeA64EmitImm64(16, ng, __th_1)
+				__th_3 := xaBeA64Emit([]any{alSym("str-x"), 16, 28, 216}, __th_2)
+				__th_4 := xaBeA64Emit(
+					func() any { if alTruthy(framelessP) { return []any{alSym("mov-rr"), 16, 29} }; return []any{alSym("ldr-x"), 16, 29, 0} }(),
+					__th_3,
+				)
+				return xaBeA64Emit([]any{alSym("str-x"), 16, 28, 224}, __th_4)
+			}
 		}()
 		__th_1 := st4
 		__th_2 := xaBeA64EmitProfExit(fr, __th_1)
@@ -2109,11 +2115,12 @@ func xaBeA64LowerTerm(bid any, term any, nextBid any, airFn any, ctx any, st any
 			cname := xaAirVCalleeName(args)
 			flbl := xaBeA64FnLbl(cname, fnLblMap)
 			tg := xaBeA64RetguardCode(xaAirTermAttrs(term))
+			lay := xaAirIntCallLayout(term, xaAirRaTargetA64())
+			st0 := func() any { if (lay == nil) { return xaBeA64EmitFixedArgsSetup(alTail(args), nil, valtbl, locMap, vmap, fr, dataMap, st) }; return xaBeA64EmitAbiArgsSetup(lay, alTail(args), nil, valtbl, locMap, vmap, fr, dataMap, true, st) }()
 			st1 := func() any {
-				__th_1 := st
-				__th_2 := xaBeA64EmitFixedArgsSetup(alTail(args), nil, valtbl, locMap, vmap, fr, dataMap, __th_1)
-				__th_3 := xaBeA64EmitProfExit(fr, __th_2)
-				return xaBeA64EmitEpilogue(fr, __th_3)
+				__th_1 := st0
+				__th_2 := xaBeA64EmitProfExit(fr, __th_1)
+				return xaBeA64EmitEpilogue(fr, __th_2)
 			}()
 			if (tg == nil) {
 				return xaBeA64Emit([]any{alSym("b"), flbl}, st1)

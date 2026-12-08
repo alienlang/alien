@@ -3294,6 +3294,30 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "w13b-layout-sites",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "w13bsite",
+                xrt_aln_script(Repo, "tests/compiler/w13b_layout_sites_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "w13b-mv-f64-abi",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "w13bmv",
+                xrt_aln_script(Repo, "tests/multi_target/w13b_mv_f64_abi_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "p12-typefacts",
             "",
             al_vec([

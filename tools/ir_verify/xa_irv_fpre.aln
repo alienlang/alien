@@ -1742,21 +1742,25 @@
         (xav-fp-mir-max-ngc (cdr insts) (if (fx> (nth 3 ins) mx) (nth 3 ins) mx))
         (xav-fp-mir-max-ngc (cdr insts) mx)))))
 
-;; Normalize `-O2` `meta-ngc` on USER-MIR entries when omitted (`0`) in older dumps.
+;; Normalize `-O2` `meta-ngc` on USER-MIR entries when omitted (`0`) in older dumps, preserving optional `(ev 1 ...)` evidence.
 (def- xav-fp-norm-mir-fns ((fns list) (o2-p bool) (acc list)) -> list
   (if (null fns)
     (reverse acc)
     (let* ((fe (car fns))
+           (flen (xav-list-len fe))
            (ngc0 (nth 1 fe))
-           (ngc (if (and o2-p (fixnump ngc0) (fx= ngc0 0)) (xav-fp-mir-max-ngc (nth 4 fe) 0) ngc0)))
-      (xav-fp-norm-mir-fns (cdr fns) o2-p
-        (cons (list (nth 0 fe) ngc (nth 2 fe) (nth 3 fe) (nth 4 fe) (if (fx>= (xav-list-len fe) 6) (nth 5 fe) nil)) acc)))))
+           (ngc (if (and o2-p (fixnump ngc0) (fx= ngc0 0)) (xav-fp-mir-max-ngc (nth 4 fe) 0) ngc0))
+           (jts (if (fx>= flen 6) (nth 5 fe) nil))
+           (nfe (if (fx>= flen 7)
+                  (list (nth 0 fe) ngc (nth 2 fe) (nth 3 fe) (nth 4 fe) jts (nth 6 fe))
+                  (list (nth 0 fe) ngc (nth 2 fe) (nth 3 fe) (nth 4 fe) jts))))
+      (xav-fp-norm-mir-fns (cdr fns) o2-p (cons nfe acc)))))
 
 ;; Verify AIR-H, AIR-L (unprivileged), and post-RA USER-MIR before byte binding.
 (def- xav-fp-verify-user-ir (form0) -> str
   (let* ((o2-p (equal (nth 1 form0) "air-m4b-o2"))
          (mir-fns (xav-fp-norm-mir-fns (nth 4 form0) o2-p nil))
-         (form5 (list 'xa-air-mir-dump (nth 1 form0) (nth 2 form0) (nth 3 form0) mir-fns)))
+         (form5 (list (car form0) (nth 1 form0) (nth 2 form0) (nth 3 form0) mir-fns)))
     (bind (ok msg _af _mf _mi) (xav-verify-air-form-rt form5 (xav-make-rt-tables-image))
       (if ok "" (cat "USER AIR/MIR verification failed: " msg)))))
 

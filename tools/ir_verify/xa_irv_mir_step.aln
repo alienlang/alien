@@ -85,12 +85,18 @@
       (not (null (xav-fpm-tc-prov fpm b))) (not (null (xav-fpm-tc-prov fpm i)))
       (xav-amir-llbl-reg-p fpm b) (xav-amir-llbl-reg-p fpm i)))
 
+;; Return incoming Tier-2 stack-argument byte count for `fn-name` from `rt-tbls` slot 15 (0 when absent).
+(def- xav-amir-fn-t2-in-b ((rt-tbls list) (fn-name str)) -> i64
+  (let ((m (xav-rt-tbl rt-tbls 15 nil)))
+    (if (and (not (null m)) (has m fn-name)) (get m fn-name) 0)))
+
 ;; True when load `ins` (GPR, XMM or SIB; `mkind`, `base`, `disp`, `width` from xav-amir-mem-info) may read a saved
 ;; frame link, a stack address that no frame map follows: the own saved rbp `[entry-8, entry)` while rbp is saved, any
-;; word of the caller's frame above the return address (it holds the caller's saved rbp, and a runtime caller's frame
-;; may hold any stack address), or either through a frame address of unknown offset or a SIB frame base or index.
+;; word of the caller's frame above the return address outside the verified `[8, 8 + t2-in-b)` Tier-2 incoming
+;; stack-argument window (it holds the caller's saved rbp, and a runtime caller's frame may hold any stack address), or
+;; either through a frame address of unknown offset or a SIB frame base or index.
 (def- xav-amir-link-load-p ((ins list) (mkind i64) (base i64) (disp i64) (width i64) (rsp i64) (framed bool)
-                            (rbp-saved bool) (fpm xai-fp-map)) -> bool
+                            (rbp-saved bool) (fpm xai-fp-map) (t2-in-b i64)) -> bool
   (cond
     ((fx= mkind 6)
      (or (not (null (xav-fp-base-ea base rsp framed fpm))) (not (null (xav-fp-base-ea (xav-i3 ins) rsp framed fpm)))))
@@ -101,17 +107,19 @@
          ((null be) nil)
          ((not (numberp be)) t)
          (t
-          (let ((lo (fx+ be disp)))
-            (or (fx> (fx+ lo width) 8) (and rbp-saved (fx< lo 0) (fx> (fx+ lo width) -8))))))))))
+          (let* ((lo (fx+ be disp))
+                 (hi (fx+ lo width)))
+            (or (and (fx> hi 8) (or (fx< lo 8) (fx> hi (fx+ 8 t2-in-b))))
+                (and rbp-saved (fx< lo 0) (fx> hi -8))))))))))
 
 ;; Frame map after `ins` (`f`, from xav-amir-step-fpm-inline) with the frame-link taint: a GPR load or GPR SIB load that
 ;; may read a saved frame link (xav-amir-link-load-p) makes its destination a frame address of unknown offset, so the
 ;; loaded word can be neither written through, stored, pushed, passed, returned nor moved into an XMM register.
 (def- xav-amir-link-taint-fpm ((f xai-fp-map) (ins list) (op i64) (mkind i64) (base i64) (disp i64) (width i64)
-                               (rsp i64) (framed bool) (rbp-saved bool) (fpm xai-fp-map)) -> xai-fp-map
+                               (rsp i64) (framed bool) (rbp-saved bool) (fpm xai-fp-map) (t2-in-b i64)) -> xai-fp-map
   (if (and (or (fx= mkind 1) (and (fx= mkind 6) (not (or (fx= op 196) (fx= op 197) (fx= op 210)))))
            (not (fx= (xav-i1 ins) 4)) (not (fx= (xav-i1 ins) 5))
-           (xav-amir-link-load-p ins mkind base disp width rsp framed rbp-saved fpm))
+           (xav-amir-link-load-p ins mkind base disp width rsp framed rbp-saved fpm t2-in-b))
     (put f (xav-i1 ins) 'raw)
     f))
 
@@ -211,7 +219,7 @@
              (values nil st (cat fn-name "@" (str idx) ": R3/R4 write overwrites saved callee-saved register slot")))
             ((and is-bd framed has-pushi is-flt fb (fx> nhi 0) (fx< rbp-off -8) (fx> rbp-end gc-hi))
              (values nil st (cat fn-name "@" (str idx) ": R2 violation: unboxed float/SIMD write overlaps GC-root slots")))
-            ((and (fx= mkind 2) (xav-amir-link-load-p ins mkind base disp width rsp framed rbp-saved fpm))
+            ((and (fx= mkind 2) (xav-amir-link-load-p ins mkind base disp width rsp framed rbp-saved fpm (xav-amir-fn-t2-in-b rt-tbls fn-name)))
              (values nil st (cat fn-name "@" (str idx) ": saved frame link escapes into an XMM register")))
             (t (xav-amir-step-regs ins prev-ins prev-vk prev-aux prev-nfx st fn-name idx meta-ngc is-jtbl-last l2b rt-tbls code-lbls
                  rmask wmask (fxor mkind (fxor (fxshl base 4) (fxor (fxshl width 10) (if is-uncounted-cs-save 65536 0))))
@@ -517,7 +525,7 @@
              (aux1 (if (and (fx= op 2) framed (not (eq rslots 0))) (xav-amir-fx-slot-load aux0 ins rsp framed rslots fpm) aux0))
              (fpm1 (xav-amir-link-taint-fpm
                      (xav-amir-step-fpm-inline ins prev-ins op rsp framed fpm l2b rmask wmask code-lbls nhr-cs3)
-                     ins op mkind base disp width rsp framed rbp-saved fpm))
+                     ins op mkind base disp width rsp framed rbp-saved fpm (xav-amir-fn-t2-in-b rt-tbls fn-name)))
              (nhr-seed (if (fx= nhr-cs0 nhr-cs3)
                          0
                          (fxor (if (and (fx= (fxand nhr-cs0 1) 0) (not (fx= (fxand nhr-cs3 1) 0))) 4096 0)
@@ -2172,7 +2180,10 @@
                         (if (or (null mir-fns) (not (null dup-err)))
                           (values nil (map) (map) (map) (map) (map) (map))
                           (xav-amir-compute-interproc mir-fns llmaps (list fn-entries code-lbls strict-p allow-fpx)))
-                       (let* ((mir-nhr (if (and (not (null mir-fns)) (null dup-err) (null b-err))
+                       (let* ((fn-mvmin1 (if (and (not (null mir-fns)) (null dup-err) (null b-err))
+                                           (xav-t2-seed-raw-mv-mvmin (nth 4 form) lmod fn-mvmin icache)
+                                           fn-mvmin))
+                              (mir-nhr (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                          (xav-amir-compute-nhr-set mir-fns (nth 0 rt-tbls) icache)
                                          (map)))
                               (mir-ipra (if (and (not (null mir-fns)) (null dup-err) (null b-err))
@@ -2188,12 +2199,16 @@
                             ((not (null b-err)) (values nil b-err 0 0))
                             (t (xav-amir-verify-fns-loop mir-fns fn-entries
                                  (list (nth 0 rt-tbls) (nth 1 rt-tbls) (nth 2 rt-tbls) (nth 3 rt-tbls) (nth 4 rt-tbls)
-                                       mir-nhr strict-p fn-amasks fn-mvmin icache env-callers env-roots env-ext mir-ipra
-                                       dump-no-tc)
+                                       mir-nhr strict-p fn-amasks fn-mvmin1 icache env-callers env-roots env-ext mir-ipra
+                                       dump-no-tc (xav-t2-in-bytes-map (nth 4 form) lmod (map)))
                                  code-lbls 0 0)))
                           (if (null ok-m)
                             (values nil (cat "[" (str mode) " MIR] " msg-m) (fx+ nf-h nf-l) m-fns m-insts)
-                            (values t "OK" (fx+ nf-h nf-l) m-fns m-insts)))))))))))))))
+                            (let ((v2-p (equal (nth 1 (xav-mir-dump-root-of form "x64")) 2)))
+                              (bind (ok-t2 msg-t2) (xav-x64-tier2-verify-mod (nth 4 form) lmod v2-p)
+                                (if (null ok-t2)
+                                  (values nil (cat "[" (str mode) " MIR-T2] " msg-t2) (fx+ nf-h nf-l) m-fns m-insts)
+                                  (values t "OK" (fx+ nf-h nf-l) m-fns m-insts))))))))))))))))))
     (t
      (values nil (cat "unknown AIR dump head: " (str (car form))) 0 0 0))))
 

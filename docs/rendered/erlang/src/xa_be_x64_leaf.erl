@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 108 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 142 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_sig_ok_p/3, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_mins_ok_p/2, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_any_reads_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/5, xa_be_x64_leaf_emit_blks/5, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir/6, xa_be_x64_emit_export_c_tramp_leaf/5, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_index/3, xa_be_x64_leaf_tramp_try/3, xa_be_x64_emit_export_c_tramps_loop/6, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_leaf_st_clone/3, xa_be_x64_leaf_st_air/3, xa_be_x64_leaf_st_ir/1, xa_be_x64_leaf_st_loop_src/2, xa_be_x64_leaf_st_redef_fn/0, xa_be_x64_leaf_st_dup_blk_fn/0, xa_be_x64_leaf_st_loop/2, xa_be_x64_leaf_selftest/0, xa_be_x64_leaf_selftest_cases_m/4, xa_be_x64_leaf_selftest_cases_a/6, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_tc_r15_lib_helpers/0, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3, xa_be_x64_v_binop_opc_16/2, xa_be_x64_v_fast_sqrt/7, xa_be_x64_emit_v_sqrt_mem/7, xa_be_x64_v_mem_form/6, xa_be_x64_v_mem_addr/7, xa_be_x64_ra_op_gpr/3, xa_be_x64_ra_op_xmm/3, xa_be_x64_wide_inst_bad_p/4, xa_be_x64_wide_bcast_bad_p/4, xa_be_x64_wide_mem_bad_p/4, xa_be_x64_wide_unlowered_p/3, xa_be_x64_wide_spill_loop/4, xa_be_x64_wide_unlowered_blks/6, xa_be_x64_wide_unlowered_insts/5, xa_be_x64_v_kind/2, xa_be_x64_v_ext_disp/1, xa_be_x64_v_mem_emit/5, xa_be_x64_v_addr/7, xa_be_x64_v_fast_i32_mul/5, xa_be_x64_v_fast_i32_minmax/6, xa_be_x64_v_fast_broadcast_16/7, xa_be_x64_simd_int_minmax/3, xa_be_x64_simd_flt_lane_opc/2, xa_be_x64_simd_flt_lane_binop/7, xa_be_x64_vsib_fold_fn/1, xa_be_x64_vsf_blks/7, xa_be_x64_vsf_cand/2, xa_be_x64_vsf_off_var/1, xa_be_x64_vsf_pick/7, xa_be_x64_vsf_keep/5, xa_be_x64_vsf_insts/5, xa_be_x64_tier2_out_bytes/1, xa_be_x64_tier2_in_p/1, xa_be_x64_mir_dump_root/0, xa_be_x64_tier2_dump_ev/2]).
+-export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_sig_ok_p/3, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_mins_ok_p/2, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_any_reads_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/5, xa_be_x64_leaf_emit_blks/5, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir/6, xa_be_x64_emit_export_c_tramp_leaf/5, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_index/3, xa_be_x64_leaf_tramp_try/3, xa_be_x64_emit_export_c_tramps_loop/6, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_leaf_st_clone/3, xa_be_x64_leaf_st_air/3, xa_be_x64_leaf_st_ir/1, xa_be_x64_leaf_st_loop_src/2, xa_be_x64_leaf_st_redef_fn/0, xa_be_x64_leaf_st_dup_blk_fn/0, xa_be_x64_leaf_st_loop/2, xa_be_x64_leaf_selftest/0, xa_be_x64_leaf_selftest_cases_m/4, xa_be_x64_leaf_selftest_cases_a/6, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_tc_r15_lib_helpers/0, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3, xa_be_x64_v_binop_opc_16/2, xa_be_x64_v_fast_sqrt/7, xa_be_x64_emit_v_sqrt_mem/7, xa_be_x64_v_mem_form/6, xa_be_x64_v_mem_addr/7, xa_be_x64_ra_op_gpr/3, xa_be_x64_ra_op_xmm/3, xa_be_x64_wide_inst_bad_p/4, xa_be_x64_wide_bcast_bad_p/4, xa_be_x64_wide_mem_bad_p/4, xa_be_x64_wide_unlowered_p/3, xa_be_x64_wide_spill_loop/4, xa_be_x64_wide_unlowered_blks/6, xa_be_x64_wide_unlowered_insts/5, xa_be_x64_v_kind/2, xa_be_x64_v_ext_disp/1, xa_be_x64_v_mem_emit/5, xa_be_x64_v_addr/7, xa_be_x64_v_fast_i32_mul/5, xa_be_x64_v_fast_i32_minmax/6, xa_be_x64_v_fast_broadcast_16/7, xa_be_x64_simd_int_minmax/3, xa_be_x64_simd_flt_lane_opc/2, xa_be_x64_simd_flt_lane_binop/7, xa_be_x64_vsib_fold_fn/1, xa_be_x64_vsf_blks/7, xa_be_x64_vsf_cand/2, xa_be_x64_vsf_off_var/1, xa_be_x64_vsf_pick/7, xa_be_x64_vsf_keep/5, xa_be_x64_vsf_insts/5, xa_be_x64_tier2_max_insts/5, xa_be_x64_tier2_max_blks/5, xa_be_x64_tier2_out_bytes_tgt/2, xa_be_x64_tier2_out_bytes/1, xa_be_x64_ir_has_tier2_in_p/1, xa_be_x64_tier2_in_p_tgt/2, xa_be_x64_tier2_in_p/1, xa_be_x64_entry_split_v2/11, xa_be_x64_load_tier2_params/3, xa_be_x64_emit_entry_params_v2/8, xa_be_x64_split_call_args_lay/11, xa_be_x64_store_tier2_args/6, xa_be_x64_emit_abi_args_setup/11, xa_be_x64_emit_recv_raw_mv/5, xa_be_x64_lower_abi_call/10, xa_be_x64_raw_mv_fp_limit/1, xa_be_x64_mir_dump_root/0, xa_be_x64_t2_join/2, xa_be_x64_t2_fmt_layout/4, xa_be_x64_t2_scan_entry/5, xa_be_x64_t2_scan_calls/4, xa_be_t2_in_vid_map/4, xa_be_t2_op_vid/1, xa_be_t2_call_vid_map/4, xa_be_t2_collect_air_calls/5, xa_be_t2_collect_air_calls_i/5, xa_be_x64_t2_fmt_entry_rows/3, xa_be_x64_t2_fmt_call_slots/3, xa_be_x64_t2_fmt_calls/3, xa_be_t2_fmt_section/5, xa_be_t2_str_list/2, xa_be_x64_t2_collect_ro_lbls/2, xa_be_x64_t2_rodata_scan/4, xa_be_x64_t2_fmt_rodata/2, xa_be_x64_tier2_dump_ev_tgt_data/4, xa_be_x64_tier2_dump_ev_tgt/3, xa_be_x64_tier2_dump_ev_data/3, xa_be_x64_tier2_dump_ev/2]).
 
 %% Report whether an FFI scalar type is one the leaf entry tags in place: i64/int and u64/c-ptr after a 61-bit range
 %% check, i32/u32 always.
@@ -3103,23 +3103,896 @@ xa_be_x64_vsf_insts(Insts, I, N, Fm, Acc) ->
             end
     end.
 
+%% Maximum Tier-2 outgoing slot count across all instructions of block `insts` from `i` to `n`.
+xa_be_x64_tier2_max_insts(Insts, I, N, Tgt, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            M = case ((Op =:= "call") orelse (Op =:= "call.u")) of
+                true -> xa_air_int_tier2_count(xa_air_int_call_layout(Ins, Tgt));
+                false -> 0
+            end,
+            xa_be_x64_tier2_max_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Tgt,
+                case (M > Acc) of
+                    true -> M;
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Maximum Tier-2 outgoing slot count across all blocks of `blks` from `b` to `nb`.
+xa_be_x64_tier2_max_blks(Blks, B, Nb, Tgt, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            Insts = xa_air_blk_insts(al_at(Blks, B)),
+            Acc1 = xa_be_x64_tier2_max_insts(Insts, 0, al_len(Insts), Tgt, Acc),
+            xa_be_x64_tier2_max_blks(Blks, al_wrap((B + 1)), Nb, Tgt, Acc1)
+    end.
+
+%% Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x` under `tgt`.
+xa_be_x64_tier2_out_bytes_tgt(X, Tgt) ->
+    case ((not ((is_list(X) andalso X =/= []) andalso (al_car(X) =:= 'air-fn'))) orelse
+        al_truthy(xa_air_int_win64_p(Tgt))) of
+        true -> 0;
+        false ->
+            Blks = xa_air_fn_blocks(X),
+            xa_air_int_tier2_bytes(xa_be_x64_tier2_max_blks(Blks, 0, al_len(Blks), Tgt, 0))
+    end.
+
 %% Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
-%% rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`). None yet, so 0.
+%% rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`).
 xa_be_x64_tier2_out_bytes(X) ->
-    0.
+    case ((is_list(X) andalso X =/= []) andalso
+        (al_car(X) =:= 'air-fn') andalso
+        al_truthy(xa_air_w13b_ends_with_p(xa_air_fn_name(X), "_rmv6"))) of
+        true -> 0;
+        false -> xa_be_x64_tier2_out_bytes_tgt(X, xa_air_ra_target_x64())
+    end.
 
-%% True when `x` (an AIR function or its IR) has incoming Tier-2 parameters and so must stay framed; none yet.
+%% True when x86-64 MIR list `xs` loads any incoming Tier-2 parameter from `[rbp + disp]` (`disp >= 16`).
+xa_be_x64_ir_has_tier2_in_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false ->
+            Ins = al_car(Xs),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> -1
+            end,
+            case (((Op =:= 2) orelse (Op =:= 95)) andalso
+                al_pairp(al_cdr(Ins)) andalso
+                al_pairp(al_cdr(al_cdr(Ins))) andalso
+                al_pairp(al_cdr(al_cdr(al_cdr(Ins)))) andalso
+                (al_nth(2, Ins) =:= 5) andalso
+                (al_nth(3, Ins) >= 16)) of
+                true -> true;
+                false -> xa_be_x64_ir_has_tier2_in_p(al_cdr(Xs))
+            end
+    end.
+
+%% True when `x` (an AIR function or its MIR list) has incoming Tier-2 parameters under `tgt` and must stay framed.
+xa_be_x64_tier2_in_p_tgt(X, Tgt) ->
+    case ((is_list(X) andalso X =/= []) andalso (al_car(X) =:= 'air-fn')) of
+        true -> ((not al_truthy(xa_air_int_win64_p(Tgt))) andalso
+            (xa_air_int_tier2_count(xa_air_int_fn_layout(X, Tgt)) > 0));
+        false -> case (is_list(X) andalso X =/= []) of
+            true -> xa_be_x64_ir_has_tier2_in_p(X);
+            false -> nil
+        end
+    end.
+
+%% True when `x` (an AIR function or its MIR list) has incoming Tier-2 parameters and so must stay framed.
 xa_be_x64_tier2_in_p(X) ->
-    nil.
+    case ((is_list(X) andalso X =/= []) andalso
+        (al_car(X) =:= 'air-fn') andalso
+        al_truthy(xa_air_w13b_ends_with_p(xa_air_fn_name(X), "_rmv6"))) of
+        true -> nil;
+        false -> xa_be_x64_tier2_in_p_tgt(X, xa_air_ra_target_x64())
+    end.
 
-%% Root symbol of x86-64 MIR dumps: `xa-air-mir-dump` until W13-B switches to the `-v2` root with mandatory evidence.
+%% Split entry parameters under a `raw-f64-v2` layout `lay` into `(reg-pairs extras has-extra-p t2-loads)`.
+xa_be_x64_entry_split_v2(Params, Pos, Lay, LocMap, Vmap, LiveM, Target, RegPairs, Extras, T2Loads, HasEx) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> [lists:reverse(RegPairs), lists:reverse(Extras), HasEx, lists:reverse(T2Loads)];
+        false ->
+            P = al_car(Params),
+            Pname = xa_air_v_param_name(P),
+            Vid0 = xa_air_ra_vmap_get(Vmap, Pname),
+            Vid = case (Vid0 =:= nil orelse Vid0 =:= []) of
+                true -> -1;
+                false -> Vid0
+            end,
+            LiveP = case (Vid >= 0) of true -> xa_be_x64_live_vid_p(LiveM, Vid); false -> nil end,
+            Loc = case al_truthy(LiveP) of
+                true -> maps:get(Vid, LocMap, nil);
+                false -> nil
+            end,
+            Slot = xa_air_int_arg_slot(Lay, Pos),
+            Kind = al_car(Slot),
+            Targs = xa_air_ra_tgt_args(Target),
+            case (Kind =:= gpr) of
+                true -> xa_be_x64_entry_split_v2(
+                    al_cdr(Params),
+                    al_wrap((Pos + 1)),
+                    Lay,
+                    LocMap,
+                    Vmap,
+                    LiveM,
+                    Target,
+                    case (Loc =:= nil orelse Loc =:= []) of
+                        true -> RegPairs;
+                        false -> al_cons(al_cons(Loc, al_nth(al_nth(1, Slot), Targs)), RegPairs)
+                    end,
+                    Extras,
+                    T2Loads,
+                    HasEx
+                );
+                false -> case (Kind =:= fp) of
+                    true -> xa_be_x64_entry_split_v2(
+                        al_cdr(Params),
+                        al_wrap((Pos + 1)),
+                        Lay,
+                        LocMap,
+                        Vmap,
+                        LiveM,
+                        Target,
+                        case (Loc =:= nil orelse Loc =:= []) of
+                            true -> RegPairs;
+                            false -> al_cons(al_cons(Loc, al_nth(1, Slot)), RegPairs)
+                        end,
+                        Extras,
+                        T2Loads,
+                        HasEx
+                    );
+                    false -> case (Kind =:= tier2) of
+                        true -> xa_be_x64_entry_split_v2(
+                            al_cdr(Params),
+                            al_wrap((Pos + 1)),
+                            Lay,
+                            LocMap,
+                            Vmap,
+                            LiveM,
+                            Target,
+                            RegPairs,
+                            Extras,
+                            case (Loc =:= nil orelse Loc =:= []) of
+                                true -> T2Loads;
+                                false -> al_cons(al_cons(al_nth(1, Slot), Loc), T2Loads)
+                            end,
+                            HasEx
+                        );
+                        false -> case (Kind =:= extra) of
+                            true -> xa_be_x64_entry_split_v2(
+                                al_cdr(Params),
+                                al_wrap((Pos + 1)),
+                                Lay,
+                                LocMap,
+                                Vmap,
+                                LiveM,
+                                Target,
+                                RegPairs,
+                                case (Loc =:= nil orelse Loc =:= []) of
+                                    true -> Extras;
+                                    false -> al_cons([al_nth(1, Slot), al_nth(2, Slot), Loc], Extras)
+                                end,
+                                T2Loads,
+                                true
+                            );
+                            false -> xa_be_x64_entry_split_v2(
+                                al_cdr(Params),
+                                al_wrap((Pos + 1)),
+                                Lay,
+                                LocMap,
+                                Vmap,
+                                LiveM,
+                                Target,
+                                RegPairs,
+                                Extras,
+                                T2Loads,
+                                HasEx
+                            )
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Emit loads for incoming Tier-2 stack parameters from `[rbp + 16 + 8*j]` into their RA locations.
+xa_be_x64_load_tier2_params(T2Loads, Fr, St) ->
+    case (T2Loads =:= nil orelse T2Loads =:= []) of
+        true -> St;
+        false ->
+            It = al_car(T2Loads),
+            J = al_car(It),
+            Xloc = xa_be_x64_resolve_loc(al_cdr(It), Fr),
+            Disp = al_wrap((16 + al_wrap((8 * J)))),
+            St1 = case (al_car(Xloc) =:= xmm) of
+                true -> xa_be_x64_emit([95, al_cdr(Xloc), 5, Disp], St);
+                false -> case (al_car(Xloc) =:= gpr) of
+                    true -> xa_be_x64_emit([2, al_cdr(Xloc), 5, Disp], St);
+                    false -> _Th1 = St,
+                    _Th2 = xa_be_x64_emit([2, 11, 5, Disp], _Th1),
+                    xa_be_x64_store_gpr(Xloc, 11, _Th2)
+                end
+            end,
+            xa_be_x64_load_tier2_params(al_cdr(T2Loads), Fr, St1)
+    end.
+
+%% Emit entry parameter copies for a `raw-f64-v2` function (Tier-1 XMM8..14 + Tier-2 `[rbp + 16 + 8*j]`).
+xa_be_x64_emit_entry_params_v2(AirFn, RaRes, LocMap, Vmap, Fr, Target, CloSelfVids, St) ->
+    Params = xa_air_fn_params(AirFn),
+    LiveM = xa_be_x64_fr_live_m(Fr),
+    Lay = xa_air_int_fn_layout(AirFn, Target),
+    Sp = xa_be_x64_entry_split_v2(Params, 0, Lay, LocMap, Vmap, LiveM, Target, nil, nil, nil, nil),
+    CloPairs = xa_be_x64_clo_self_pairs(CloSelfVids, LocMap, LiveM, nil),
+    RegPairs = xa_append_fast(al_nth(0, Sp), CloPairs),
+    Extras = al_nth(1, Sp),
+    HasExtraP = al_nth(2, Sp),
+    T2Loads = al_nth(3, Sp),
+    Movs = case (RegPairs =:= nil orelse RegPairs =:= []) of
+        true -> nil;
+        false -> xa_be_x64_resolve_parcopy_fr(RegPairs, Fr)
+    end,
+    case ((is_list(Movs) andalso Movs =/= []) andalso (al_car(Movs) =:= err)) of
+        true -> error(("Entry v2 parcopy error: " ++ al_nth(1, Movs)));
+        false ->
+            _Th1 = St,
+            _Th2 = xa_be_x64_emit_parcopy_movs(Movs, Fr, _Th1),
+            _Th3 = xa_be_x64_load_extra_params(HasExtraP, Extras, Fr, _Th2),
+            xa_be_x64_load_tier2_params(T2Loads, Fr, _Th3)
+    end.
+
+%% Split call arguments `args` under layout `lay` into `(reg-pairs imm-regs extras n-extra-qwords t2-stores)`.
+xa_be_x64_split_call_args_lay(Args, Pos, Lay, Vmap, LocMap, Target, RegPairs, ImmRegs, Extras, MaxE, T2Stores) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true ->
+            [
+                lists:reverse(RegPairs),
+                lists:reverse(ImmRegs),
+                lists:reverse(Extras),
+                MaxE,
+                lists:reverse(T2Stores)
+            ];
+        false ->
+            Op = al_car(Args),
+            Tag = xa_air_v_op_tag(Op),
+            Slot = xa_air_int_arg_slot(Lay, Pos),
+            Kind = al_car(Slot),
+            Targs = xa_air_ra_tgt_args(Target),
+            case ((Kind =:= gpr) orelse (Kind =:= fp)) of
+                true -> DstReg = case (Kind =:= gpr) of
+                    true -> al_nth(al_nth(1, Slot), Targs);
+                    false -> al_nth(1, Slot)
+                end,
+                case (Tag =:= var) of
+                    true ->
+                        Loc = maps:get(xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(Op)), LocMap, nil),
+                        xa_be_x64_split_call_args_lay(
+                            al_cdr(Args),
+                            al_wrap((Pos + 1)),
+                            Lay,
+                            Vmap,
+                            LocMap,
+                            Target,
+                            al_cons(al_cons(DstReg, Loc), RegPairs),
+                            ImmRegs,
+                            Extras,
+                            MaxE,
+                            T2Stores
+                        );
+                    false ->
+                        xa_be_x64_split_call_args_lay(
+                            al_cdr(Args),
+                            al_wrap((Pos + 1)),
+                            Lay,
+                            Vmap,
+                            LocMap,
+                            Target,
+                            RegPairs,
+                            al_cons(al_cons(DstReg, Op), ImmRegs),
+                            Extras,
+                            MaxE,
+                            T2Stores
+                        )
+                end;
+                false -> case (Kind =:= tier2) of
+                    true -> xa_be_x64_split_call_args_lay(
+                        al_cdr(Args),
+                        al_wrap((Pos + 1)),
+                        Lay,
+                        Vmap,
+                        LocMap,
+                        Target,
+                        RegPairs,
+                        ImmRegs,
+                        Extras,
+                        MaxE,
+                        al_cons(al_cons(al_nth(1, Slot), Op), T2Stores)
+                    );
+                    false -> case (Kind =:= extra) of
+                        true -> Ei = al_nth(1, Slot),
+                        Rk = al_nth(2, Slot),
+                        Ne = al_wrap((Ei + case (Rk =:= simd) of
+    true -> 2;
+    false -> 1
+end)),
+                        xa_be_x64_split_call_args_lay(
+                            al_cdr(Args),
+                            al_wrap((Pos + 1)),
+                            Lay,
+                            Vmap,
+                            LocMap,
+                            Target,
+                            RegPairs,
+                            ImmRegs,
+                            al_cons([Ei, Rk, Op], Extras),
+                            case (Ne > MaxE) of
+                                true -> Ne;
+                                false -> MaxE
+                            end,
+                            T2Stores
+                        );
+                        false -> xa_be_x64_split_call_args_lay(
+                            al_cdr(Args),
+                            al_wrap((Pos + 1)),
+                            Lay,
+                            Vmap,
+                            LocMap,
+                            Target,
+                            RegPairs,
+                            ImmRegs,
+                            Extras,
+                            MaxE,
+                            T2Stores
+                        )
+                    end
+                end
+            end
+    end.
+
+%% Store Tier-2 call arguments into `[rsp + 8*j]` using only scratch `r11` (before Tier-1/ABI register parcopy).
+xa_be_x64_store_tier2_args(T2Stores, LocMap, Vmap, Fr, DataMap, St) ->
+    case (T2Stores =:= nil orelse T2Stores =:= []) of
+        true -> St;
+        false ->
+            It = al_car(T2Stores),
+            J = al_car(It),
+            Op = al_cdr(It),
+            Disp = al_wrap((8 * J)),
+            VarP = (xa_air_v_op_tag(Op) =:= var),
+            Xloc = case al_truthy(VarP) of
+                true -> xa_be_x64_vreg_loc(xa_air_v_op_arg1(Op), LocMap, Vmap, Fr);
+                false -> nil
+            end,
+            St1 = case (al_truthy(VarP) andalso (al_car(Xloc) =:= xmm)) of
+                true -> xa_be_x64_emit([96, 4, Disp, al_cdr(Xloc)], St);
+                false -> case (al_truthy(VarP) andalso (al_car(Xloc) =:= mem)) of
+                    true -> _Th1 = St,
+                    _Th2 = xa_be_x64_emit([2, 11, 5, al_cdr(Xloc)], _Th1),
+                    xa_be_x64_emit([3, 4, Disp, 11], _Th2);
+                    false -> case (al_truthy(VarP) andalso (al_car(Xloc) =:= gpr)) of
+                        true -> xa_be_x64_emit([3, 4, Disp, al_cdr(Xloc)], St);
+                        false -> _Th1_1 = St,
+                        _Th2_1 = xa_be_x64_load_op_gpr(Op, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1_1),
+                        xa_be_x64_emit([3, 4, Disp, 11], _Th2_1)
+                    end
+                end
+            end,
+            xa_be_x64_store_tier2_args(al_cdr(T2Stores), LocMap, Vmap, Fr, DataMap, St1)
+    end.
+
+%% Set up arguments for a direct call or tailcall carrying `(attr abi ...)`: extras -> Tier-2 `[rsp+8j]` -> parcopy.
+xa_be_x64_emit_abi_args_setup(Ins, Args, ExtraPairs, Valtbl, LocMap, Vmap, Fr, DataMap, Td, IsTailP, St) ->
+    Target = xa_air_ra_target_for_x64_td(Td),
+    Lay = xa_air_int_call_layout(Ins, Target),
+    case (Lay =:= nil orelse Lay =:= []) of
+        true -> xa_be_x64_emit_fixed_args_setup(Args, ExtraPairs, Valtbl, LocMap, Vmap, Fr, DataMap, St);
+        false ->
+            _Chk = case (al_truthy(IsTailP) andalso (xa_air_int_tier2_count(Lay) > 0)) of
+                true -> error("x64 Tier-2 tailcall is forbidden (must demote)");
+                false -> nil
+            end,
+            Sp = xa_be_x64_split_call_args_lay(Args, 0, Lay, Vmap, LocMap, Target, nil, nil, nil, 0, nil),
+            RegPairs = xa_append_fast(al_nth(0, Sp), ExtraPairs),
+            ImmRegs = al_nth(1, Sp),
+            Extras = al_nth(2, Sp),
+            NQwords = al_nth(3, Sp),
+            T2Stores = al_nth(4, Sp),
+            St1 = begin
+                _Th1 = St,
+                _Th2 = xa_be_x64_store_extra_call_args(Extras, NQwords, LocMap, Vmap, Fr, DataMap, _Th1),
+                xa_be_x64_store_tier2_args(T2Stores, LocMap, Vmap, Fr, DataMap, _Th2)
+            end,
+            Movs = case (RegPairs =:= nil orelse RegPairs =:= []) of
+                true -> nil;
+                false -> xa_be_x64_resolve_parcopy_fr(RegPairs, Fr)
+            end,
+            case ((is_list(Movs) andalso Movs =/= []) andalso (al_car(Movs) =:= err)) of
+                true -> error(("ABI call parcopy error: " ++ al_nth(1, Movs)));
+                false ->
+                    _Th1_1 = St1,
+                    _Th2_1 = xa_be_x64_emit_parcopy_movs(Movs, Fr, _Th1_1),
+                    xa_be_x64_load_imm_call_args(ImmRegs, LocMap, Vmap, Fr, DataMap, _Th2_1)
+            end
+    end.
+
+%% Receive `raw-mv` call results directly from `xmm0..xmm7` and `rax/rdx/rcx/r8` via parallel copies (zero TC access,
+%% zero `mv-roots`, zero `gs:[224]` clear).
+xa_be_x64_emit_recv_raw_mv(Dsts, LocMap, Vmap, Fr, St) ->
+    Sp = xa_be_x64_split_recv_dsts(Dsts, LocMap, Vmap, Fr, 0, nil, nil, nil, nil),
+    GprRa = al_nth(0, Sp),
+    GprLive = al_nth(2, Sp),
+    FpPairs = al_nth(3, Sp),
+    FpMovs = case (FpPairs =:= nil orelse FpPairs =:= []) of
+        true -> nil;
+        false -> xa_be_x64_resolve_parcopy_fr(FpPairs, Fr)
+    end,
+    St1 = case ((is_list(FpMovs) andalso FpMovs =/= []) andalso (al_car(FpMovs) =:= err)) of
+        true -> error(("raw-mv recv FP parcopy error: " ++ al_nth(1, FpMovs)));
+        false -> xa_be_x64_emit_parcopy_movs(FpMovs, Fr, St)
+    end,
+    Pairs = xa_be_x64_mv_build_parcopy_123(GprRa, GprLive, 0, nil),
+    Movs = case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> nil;
+        false -> xa_air_ra_resolve_parcopy(Pairs, "r11")
+    end,
+    case ((is_list(Movs) andalso Movs =/= []) andalso (al_car(Movs) =:= err)) of
+        true -> error(("raw-mv recv GPR parcopy error: " ++ al_nth(1, Movs)));
+        false -> xa_be_x64_emit_parcopy_movs(Movs, Fr, St1)
+    end.
+
+%% Lower a direct `call` / `call.u` instruction carrying `(attr abi ...)` (`raw-f64-v2` and/or `raw-mv`).
+xa_be_x64_lower_abi_call(Ins, Ctx, St, Args, Dsts, DataMap, LocMap, Vmap, Fr, Valtbl) ->
+    Rdsts = xa_be_x64_mv_live_dsts(Dsts, al_at(Ctx, 8)),
+    Cname = xa_air_v_callee_name(Args),
+    Flbl = xa_be_x64_fn_lbl(Cname, al_at(Ctx, 0)),
+    Td = case (al_len(Ctx) > 13) of
+        true -> al_at(Ctx, 13);
+        false -> nil
+    end,
+    RmvP = xa_air_int_call_raw_mv_p(Ins),
+    ExactP = ((not al_truthy(RmvP)) andalso
+        (xa_list_len(Rdsts) > 1) andalso
+        (not al_null(xa_air_v_get_attr(xa_air_inst_attrs(Ins), "mv-exact")))),
+    St0 = case ((xa_list_len(Rdsts) > 1) andalso (not al_truthy(RmvP)) andalso (not al_truthy(ExactP))) of
+        true -> xa_be_x64_emit([150, 224, 0], St);
+        false -> St
+    end,
+    St1 = begin
+        _Th1 = St0,
+        _Th2 = xa_be_x64_emit_abi_args_setup(
+            Ins,
+            al_cdr(Args),
+            nil,
+            Valtbl,
+            LocMap,
+            Vmap,
+            Fr,
+            DataMap,
+            Td,
+            nil,
+            _Th1
+        ),
+        xa_be_x64_emit([9, Flbl], _Th2)
+    end,
+    case al_truthy(RmvP) of
+        true -> xa_be_x64_emit_recv_raw_mv(Rdsts, LocMap, Vmap, Fr, St1);
+        false -> case al_truthy(ExactP) of
+            true -> xa_be_x64_emit_recv_exact(Rdsts, LocMap, Vmap, Fr, St1);
+            false -> xa_be_x64_mv_post_clear(Dsts, Rdsts, xa_be_x64_emit_recv_results(Rdsts, LocMap, Vmap, Fr, St1))
+        end
+    end.
+
+%% Win64-aware FP return register ceiling for `raw-mv`: 6 on Win64 (`xmm0..xmm5`), 8 on SysV/Android.
+xa_be_x64_raw_mv_fp_limit(Win64P) ->
+    case al_truthy(Win64P) of
+        true -> 6;
+        false -> 8
+    end.
+
+%% Root symbol of x86-64 MIR dumps: versioned `-v2` with mandatory `(ev 1 (air-fn ...) (tier2-v1 ...))` evidence.
 xa_be_x64_mir_dump_root() ->
-    "xa-air-mir-dump".
+    "xa-air-mir-dump-v2".
 
-%% Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts` (the
-%% `imap` / `def` / `use` / `calls` binding and `tier2-v1` records); "" while dumps stay `-v1`.
+%% Format a list of strings/symbols separated by spaces.
+xa_be_x64_t2_join(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false ->
+            xa_be_x64_t2_join(
+                al_cdr(Xs),
+                case (Acc =:= "") of
+                    true -> al_car(Xs);
+                    false -> (Acc ++ (" " ++ al_car(Xs)))
+                end
+            )
+    end.
+
+%% Format `(POS REP CLASS LOC)` entries of layout `lay` for parameter reps `preps`.
+xa_be_x64_t2_fmt_layout(Preps, Lay, Pos, Acc) ->
+    case (Preps =:= nil orelse Preps =:= []) of
+        true -> xa_be_x64_t2_join(lists:reverse(Acc), "");
+        false ->
+            Slot = xa_air_int_arg_slot(Lay, Pos),
+            Cls = al_str(al_car(Slot)),
+            Loc = case (al_car(Slot) =:= extra) of
+                true -> ("(" ++ (al_str(al_nth(1, Slot)) ++ (" " ++ (al_str(al_nth(2, Slot)) ++ ")"))));
+                false -> case al_pairp(al_cdr(Slot)) of
+                    true -> al_str(al_nth(1, Slot));
+                    false -> "nil"
+                end
+            end,
+            Item = ("(" ++ (al_str(Pos) ++ (" " ++ (al_str(al_car(Preps)) ++ (" " ++ (Cls ++ (" " ++ (Loc ++ ")")))))))),
+            xa_be_x64_t2_fmt_layout(al_cdr(Preps), Lay, al_wrap((Pos + 1)), al_cons(Item, Acc))
+    end.
+
+%% Scan x86-64 MIR `ninsts` before the first call for `[rbp + 16 + 8*j]` Tier-2 entry loads: `(start end (j idx) ...)`.
+xa_be_x64_t2_scan_entry(Xs, Idx, Start, End, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> [Start, End, lists:reverse(Acc)];
+        false ->
+            Ins = al_car(Xs),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> -1
+            end,
+            case ((Op =:= 9) orelse (Op =:= 59)) of
+                true -> [Start, End, lists:reverse(Acc)];
+                false -> case (((Op =:= 2) orelse (Op =:= 95)) andalso
+                    al_pairp(al_cdr(al_cdr(al_cdr(Ins)))) andalso
+                    (al_nth(2, Ins) =:= 5) andalso
+                    (al_nth(3, Ins) >= 16) andalso
+                    (al_mod(al_wrap((al_nth(3, Ins) - 16)), 8) =:= 0)) of
+                    true -> J = al_wrap(al_div(al_wrap((al_nth(3, Ins) - 16)), 8)),
+                    xa_be_x64_t2_scan_entry(
+                        al_cdr(Xs),
+                        al_wrap((Idx + 1)),
+                        case (Start < 0) of
+                            true -> Idx;
+                            false -> Start
+                        end,
+                        al_wrap((Idx + 1)),
+                        al_cons([J, Idx, al_nth(1, Ins)], Acc)
+                    );
+                    false -> xa_be_x64_t2_scan_entry(al_cdr(Xs), al_wrap((Idx + 1)), Start, End, Acc)
+                end
+            end
+    end.
+
+%% Scan x86-64 MIR `ninsts` for Tier-2 call sites: `(call-idx callee (j store-idx) ...)`.
+xa_be_x64_t2_scan_calls(Xs, Idx, CurStores, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Xs),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> -1
+            end,
+            case (((Op =:= 3) orelse (Op =:= 96)) andalso
+                al_pairp(al_cdr(al_cdr(Ins))) andalso
+                (al_nth(1, Ins) =:= 4) andalso
+                (al_nth(2, Ins) >= 0) andalso
+                (al_mod(al_nth(2, Ins), 8) =:= 0)) of
+                true -> J = al_wrap(al_div(al_nth(2, Ins), 8)),
+                xa_be_x64_t2_scan_calls(al_cdr(Xs), al_wrap((Idx + 1)), al_cons(al_cons(J, Idx), CurStores), Acc);
+                false -> case ((Op =:= 9) andalso al_pairp(al_cdr(Ins))) of
+                    true -> xa_be_x64_t2_scan_calls(
+                        al_cdr(Xs),
+                        al_wrap((Idx + 1)),
+                        nil,
+                        case (CurStores =:= nil orelse CurStores =:= []) of
+                            true -> Acc;
+                            false -> al_cons([Idx, al_str(al_nth(1, Ins)), lists:reverse(CurStores)], Acc)
+                        end
+                    );
+                    false -> case ((Op =:= 0) orelse
+                        (Op =:= 5) orelse
+                        (Op =:= 7) orelse
+                        (Op =:= 21) orelse
+                        (Op =:= 59) orelse
+                        (Op =:= 60)) of
+                        true -> xa_be_x64_t2_scan_calls(al_cdr(Xs), al_wrap((Idx + 1)), nil, Acc);
+                        false -> xa_be_x64_t2_scan_calls(al_cdr(Xs), al_wrap((Idx + 1)), CurStores, Acc)
+                    end
+                end
+            end
+    end.
+
+%% Build map `j -> param-name` for incoming Tier-2 slots of `afn` under layout `lay`.
+xa_be_t2_in_vid_map(Params, Lay, Pos, Acc) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> Acc;
+        false ->
+            Slot = xa_air_int_arg_slot(Lay, Pos),
+            xa_be_t2_in_vid_map(
+                al_cdr(Params),
+                Lay,
+                al_wrap((Pos + 1)),
+                case ((is_list(Slot) andalso Slot =/= []) andalso (al_car(Slot) =:= tier2)) of
+                    true -> al_put(Acc, al_nth(1, Slot), al_str(xa_air_v_param_name(al_car(Params))));
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Printable AIR operand identifier (`var` name or `"_imm"` for immediates) for `tier2-v1` call slot bindings.
+xa_be_t2_op_vid(Op) ->
+    case (xa_air_v_op_tag(Op) =:= var) of
+        true -> al_str(xa_air_v_op_arg1(Op));
+        false -> "_imm"
+    end.
+
+%% Build map `j -> air-vid` for outgoing Tier-2 argument slots of call args `args` under layout `lay`.
+xa_be_t2_call_vid_map(Args, Lay, Pos, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> Acc;
+        false ->
+            Slot = xa_air_int_arg_slot(Lay, Pos),
+            xa_be_t2_call_vid_map(
+                al_cdr(Args),
+                Lay,
+                al_wrap((Pos + 1)),
+                case ((is_list(Slot) andalso Slot =/= []) andalso (al_car(Slot) =:= tier2)) of
+                    true -> al_put(Acc, al_nth(1, Slot), xa_be_t2_op_vid(al_car(Args)));
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Collect ordered list of Tier-2 call `j -> air-vid` maps across all blocks of `afn` under `tgt`.
+xa_be_t2_collect_air_calls(Blks, B, Nb, Tgt, Acc) ->
+    case (B >= Nb) of
+        true -> lists:reverse(Acc);
+        false ->
+            Insts = xa_air_blk_insts(al_at(Blks, B)),
+            Acc1 = xa_be_t2_collect_air_calls_i(Insts, 0, al_len(Insts), Tgt, Acc),
+            xa_be_t2_collect_air_calls(Blks, al_wrap((B + 1)), Nb, Tgt, Acc1)
+    end.
+
+%% Helper for xa-be-t2-collect-air-calls over one block's instructions.
+xa_be_t2_collect_air_calls_i(Insts, I, N, Tgt, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Lay = case ((Op =:= "call") orelse (Op =:= "call.u")) of
+                true -> xa_air_int_call_layout(Ins, Tgt);
+                false -> nil
+            end,
+            xa_be_t2_collect_air_calls_i(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Tgt,
+                case ((not (Lay =:= nil orelse Lay =:= [])) andalso (xa_air_int_tier2_count(Lay) > 0)) of
+                    true -> al_cons(xa_be_t2_call_vid_map(al_cdr(xa_air_inst_args(Ins)), Lay, 0, #{}), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Format `(entry-copy START END (J AIR-VID MACH-IDX LOC) ...)` rows from entry-scan output and `in-vmap`.
+xa_be_x64_t2_fmt_entry_rows(Rows, InVmap, Acc) ->
+    case (Rows =:= nil orelse Rows =:= []) of
+        true -> xa_be_x64_t2_join(lists:reverse(Acc), "");
+        false ->
+            R = al_car(Rows),
+            J = al_nth(0, R),
+            Vid = case maps:is_key(J, InVmap) of
+                true -> maps:get(J, InVmap, nil);
+                false -> "_"
+            end,
+            xa_be_x64_t2_fmt_entry_rows(
+                al_cdr(Rows),
+                InVmap,
+                al_cons(("(" ++ (al_str(J) ++ (" " ++ (xa_ir_sexp_esc(Vid) ++ (" " ++ (al_str(al_nth(1, R)) ++ (" " ++ (al_str(al_nth(2, R)) ++ ")")))))))), Acc)
+            )
+    end.
+
+%% Format `(J AIR-VID MACH-IDX)` slot entries of one call using `cvmap`.
+xa_be_x64_t2_fmt_call_slots(Ss, Cvmap, Acc) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> xa_be_x64_t2_join(lists:reverse(Acc), "");
+        false ->
+            S = al_car(Ss),
+            J = al_car(S),
+            Vid = case ((not (Cvmap =:= nil orelse Cvmap =:= [])) andalso maps:is_key(J, Cvmap)) of
+                true -> maps:get(J, Cvmap, nil);
+                false -> "_"
+            end,
+            xa_be_x64_t2_fmt_call_slots(
+                al_cdr(Ss),
+                Cvmap,
+                al_cons(("(" ++ (al_str(J) ++ (" " ++ (xa_ir_sexp_esc(Vid) ++ (" " ++ (al_str(al_cdr(S)) ++ ")")))))), Acc)
+            )
+    end.
+
+%% Format call list entries `(BL-INDEX CALLEE M-CALL (J AIR-VID MACH-IDX) ...)` for `tier2-v1`.
+xa_be_x64_t2_fmt_calls(Cs, AirCs, Acc) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> xa_be_x64_t2_join(lists:reverse(Acc), "");
+        false ->
+            C = al_car(Cs),
+            Ss = al_nth(2, C),
+            Cvmap = case (is_list(AirCs) andalso AirCs =/= []) of
+                true -> al_car(AirCs);
+                false -> nil
+            end,
+            Sstr = xa_be_x64_t2_fmt_call_slots(Ss, Cvmap, nil),
+            Item = ("(" ++ (al_str(al_nth(0, C)) ++ (" \"" ++ (al_nth(1, C) ++ ("\" " ++ (al_str(xa_list_len(Ss)) ++ case (Sstr =:= "") of
+    true -> ")";
+    false -> (" " ++ (Sstr ++ ")"))
+end)))))),
+            xa_be_x64_t2_fmt_calls(
+                al_cdr(Cs),
+                case (is_list(AirCs) andalso AirCs =/= []) of
+                    true -> al_cdr(AirCs);
+                    false -> nil
+                end,
+                al_cons(Item, Acc)
+            )
+    end.
+
+%% Build `(tier2-v1 ...)` text for AIR function `afn`, target `tgt`, out-bytes `ob`, entry-scan `ec` and call-scan `cs`.
+xa_be_t2_fmt_section(Afn, Tgt, Ob, Ec, Cs) ->
+    Preps = lists:reverse(xa_air_int_param_types(xa_air_fn_params(Afn), nil)),
+    Rreps = xa_air_fn_rets(Afn),
+    Conv = xa_air_int_fn_conv(xa_air_fn_attrs(Afn)),
+    Lay = xa_air_int_fn_layout(Afn, Tgt),
+    MIn = xa_air_int_tier2_count(Lay),
+    InVmap = case (MIn > 0) of
+        true -> xa_be_t2_in_vid_map(xa_air_fn_params(Afn), Lay, 0, #{});
+        false -> #{}
+    end,
+    Blks = xa_air_fn_blocks(Afn),
+    AirCs = case (Ob > 0) of
+        true -> xa_be_t2_collect_air_calls(Blks, 0, al_len(Blks), Tgt, nil);
+        false -> nil
+    end,
+    Pstr = xa_be_x64_t2_join(xa_be_t2_str_list(Preps, nil), ""),
+    Rstr = xa_be_x64_t2_join(xa_be_t2_str_list(Rreps, nil), ""),
+    Lstr = xa_be_x64_t2_fmt_layout(Preps, Lay, 0, nil),
+    S0 = case (al_nth(0, Ec) < 0) of
+        true -> 0;
+        false -> al_nth(0, Ec)
+    end,
+    E0 = al_nth(1, Ec),
+    Erows = xa_be_x64_t2_fmt_entry_rows(al_nth(2, Ec), InVmap, nil),
+    Crows = xa_be_x64_t2_fmt_calls(Cs, AirCs, nil),
+    ("(tier2-v1 (sig (params" ++ (case (Pstr =:= "") of
+    true -> "";
+    false -> (" " ++ Pstr)
+end ++ (") (rets" ++ (case (Rstr =:= "") of
+    true -> "";
+    false -> (" " ++ Rstr)
+end ++ (") " ++ (xa_std_format_sexp(Conv) ++ (") (layout" ++ (case (Lstr =:= "") of
+    true -> "";
+    false -> (" " ++ Lstr)
+end ++ (") " ++ (al_str(MIn) ++ (" " ++ (al_str(Ob) ++ (" (entry-copy " ++ (al_str(S0) ++ (" " ++ (al_str(E0) ++ (case (Erows =:= "") of
+    true -> "";
+    false -> (" " ++ Erows)
+end ++ (") (calls" ++ (case (Crows =:= "") of
+    true -> "";
+    false -> (" " ++ Crows)
+end ++ "))"))))))))))))))))))).
+
+%% Convert rep list `xs` into printable strings.
+xa_be_t2_str_list(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_be_t2_str_list(al_cdr(Xs), al_cons(xa_air_fmt_type(al_car(Xs)), Acc))
+    end.
+
+%% Collect all RIP-relative rodata labels referenced by `movdqu xmm, [rip+lbl]` (op 180) in `ninsts`.
+xa_be_x64_t2_collect_ro_lbls(Insts, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> Acc;
+        false ->
+            Ins = al_car(Insts),
+            xa_be_x64_t2_collect_ro_lbls(
+                al_cdr(Insts),
+                case ((is_list(Ins) andalso Ins =/= []) andalso
+                    (al_car(Ins) =:= 180) andalso
+                    al_pairp(al_cdr(Ins)) andalso
+                    al_pairp(al_cdr(al_cdr(Ins))) andalso
+                    is_list(al_nth(2, Ins))) of
+                    true -> al_put(Acc, al_nth(2, Ins), true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Scan reversed `xcmdata` for immutable 16B rodata pool entries `(50) (0 lbl) (46 lo) (46 hi)` whose `lbl` is in `want`.
+xa_be_x64_t2_rodata_scan(Xs, Want, Seen, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false ->
+            D0 = al_car(Xs),
+            R1 = al_cdr(Xs),
+            case ((is_list(D0) andalso D0 =/= []) andalso
+                (al_car(D0) =:= 46) andalso
+                (is_list(R1) andalso R1 =/= []) andalso
+                al_pairp(al_car(R1)) andalso
+                (al_car(al_car(R1)) =:= 46) andalso
+                is_number(al_car(al_cdr(al_car(R1))))) of
+                true ->
+                    R2 = al_cdr(R1),
+                    case ((is_list(R2) andalso R2 =/= []) andalso
+                        al_pairp(al_car(R2)) andalso
+                        (al_car(al_car(R2)) =:= 0) andalso
+                        is_list(al_car(al_cdr(al_car(R2)))) andalso
+                        maps:is_key(al_car(al_cdr(al_car(R2))), Want) andalso
+                        (not maps:is_key(al_car(al_cdr(al_car(R2))), Seen)) andalso
+                        al_pairp(al_cdr(R2)) andalso
+                        (al_car(al_cdr(R2)) =:= [50])) of
+                        true ->
+                            Lbl = al_car(al_cdr(al_car(R2))),
+                            Lo = al_car(al_cdr(al_car(R1))),
+                            Row = (" (" ++ (xa_ir_sexp_esc(Lbl) ++ (" " ++ (al_str(Lo) ++ ")")))),
+                            xa_be_x64_t2_rodata_scan(al_cdr(R2), Want, al_put(Seen, Lbl, true), (Row ++ Acc));
+                        false -> xa_be_x64_t2_rodata_scan(R1, Want, Seen, Acc)
+                    end;
+                false -> xa_be_x64_t2_rodata_scan(R1, Want, Seen, Acc)
+            end
+    end.
+
+%% Format optional ` (rodata (LBL BITS) ...)` evidence section for rodata constants referenced in `ninsts`.
+xa_be_x64_t2_fmt_rodata(Ninsts, Xcmdata) ->
+    case (Xcmdata =:= nil orelse Xcmdata =:= []) of
+        true -> "";
+        false ->
+            Want = xa_be_x64_t2_collect_ro_lbls(Ninsts, #{}),
+            case (al_len(Want) =:= 0) of
+                true -> "";
+                false ->
+                    Rows = xa_be_x64_t2_rodata_scan(Xcmdata, Want, #{}, ""),
+                    case (Rows =:= "") of
+                        true -> "";
+                        false -> (" (rodata" ++ (Rows ++ ")"))
+                    end
+            end
+    end.
+
+%% Text of the evidence element of one x86-64 `-v2` dump entry for AIR function `afn`, MIR `ninsts`, target `tgt`,
+%% and optional `xcmdata` for exact rodata constant pool resolution.
+xa_be_x64_tier2_dump_ev_tgt_data(Afn, Ninsts, Tgt, Xcmdata) ->
+    Ob = xa_be_x64_tier2_out_bytes_tgt(Afn, Tgt),
+    MIn = xa_air_int_tier2_count(xa_air_int_fn_layout(Afn, Tgt)),
+    Ec = case (MIn > 0) of
+        true -> xa_be_x64_t2_scan_entry(Ninsts, 0, -1, 0, nil);
+        false -> [0, 0, nil]
+    end,
+    Cs = case (Ob > 0) of
+        true -> xa_be_x64_t2_scan_calls(Ninsts, 0, nil, nil);
+        false -> nil
+    end,
+    AfnSec = ("(air-fn " ++ (xa_ir_sexp_esc(xa_air_fn_name(Afn)) ++ ") ")),
+    RoSec = case (Ob > 0) of
+        true -> xa_be_x64_t2_fmt_rodata(Ninsts, Xcmdata);
+        false -> ""
+    end,
+    (" (ev 1 " ++ (AfnSec ++ (xa_be_t2_fmt_section(Afn, Tgt, Ob, Ec, Cs) ++ (RoSec ++ ")")))).
+
+%% Text of the evidence element of one x86-64 `-v2` dump entry for AIR function `afn`, MIR `ninsts` and target `tgt`.
+xa_be_x64_tier2_dump_ev_tgt(Afn, Ninsts, Tgt) ->
+    xa_be_x64_tier2_dump_ev_tgt_data(Afn, Ninsts, Tgt, nil).
+
+%% Text of the evidence element of one x86-64 dump entry for AIR function `afn`, final MIR `ninsts` and `xcmdata`.
+xa_be_x64_tier2_dump_ev_data(Afn, Ninsts, Xcmdata) ->
+    xa_be_x64_tier2_dump_ev_tgt_data(Afn, Ninsts, xa_air_ra_target_x64(), Xcmdata).
+
+%% Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts`.
 xa_be_x64_tier2_dump_ev(Afn, Ninsts) ->
-    "".
+    xa_be_x64_tier2_dump_ev_tgt_data(Afn, Ninsts, xa_air_ra_target_x64(), nil).
 
 %% Alien semantics helpers
 
@@ -3135,6 +4008,13 @@ al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     end;
 al_div(A, B) when is_float(A), is_float(B) ->
     A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

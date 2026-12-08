@@ -113,7 +113,10 @@ export function xaAirIpaOriginName(fn: unknown): unknown {
   }
 }
 
-/** Strips `entry`, `ffi-export`, and `ipa-owner` attributes from `attrs` for a specialized clone. */
+/**
+ * Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+ * for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
+ */
 export function xaAirIpaStripCloneAttrs(attrs: unknown, acc: unknown): unknown {
   if ((attrs === null)) {
     return reverse(acc);
@@ -126,12 +129,43 @@ export function xaAirIpaStripCloneAttrs(attrs: unknown, acc: unknown): unknown {
           al_equal(a, "ffi-export")
             ? true
             : (
-              pairp(a)
-                ? (() => {
-                  const k = al_str(head(a));
-                  return (al_equal(k, "entry") || (al_equal(k, "ffi-export") || al_equal(k, "ipa-owner")));
-                })()
-                : null
+              al_equal(a, "raw-mv")
+                ? true
+                : (
+                  al_equal(a, "raw-f64-v2")
+                    ? true
+                    : (
+                      al_equal(a, "closed-world")
+                        ? true
+                        : al_or(
+                          (
+                            symbolp(a)
+                              ? (() => {
+                                const s = symbolToString(a);
+                                return (al_equal(s, "raw-mv") || (al_equal(s, "raw-f64-v2") || al_equal(s, "closed-world")));
+                              })()
+                              : null
+                          ),
+                          () => (
+                            pairp(a)
+                              ? (() => {
+                                const k = al_str(head(a));
+                                return (
+                                  al_equal(k, "entry") ||
+                                  (
+                                    al_equal(k, "ffi-export") ||
+                                    (
+                                      al_equal(k, "ipa-owner") ||
+                                      (al_equal(k, "raw-mv") || (al_equal(k, "raw-f64-v2") || al_equal(k, "closed-world")))
+                                    )
+                                  )
+                                );
+                              })()
+                              : null
+                          )
+                        )
+                    )
+                )
             )
         )
     );
@@ -1213,20 +1247,26 @@ export function xaAirIpaSpecHofLoop(fs: unknown, orig: unknown, st: unknown, acc
   }
 }
 
-/** Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total). */
+/**
+ * Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total),
+ * then runs W13-B closed-world `raw-f64-v2` / `raw-mv` ABI promotion.
+ */
 export function xaAirIpaSpecHof(funcs: unknown, dataKinds: unknown): unknown {
   const fm = xaAirSroaFnMap(funcs, new Map());
   const st = [fm, new Map(), new Map(), new Map(), 0n, 0n, null];
   const p1 = xaAirIpaSpecHofLoop(funcs, funcs, st, null, null);
   const r1 = head(p1);
   const st1 = tail(p1);
-  if (al_eq(r1, funcs)) {
-    return funcs;
-  } else {
-    const fm2 = xaAirSroaFnMap(r1, new Map());
-    const st2 = [fm2, nth(1n, st1), nth(2n, st1), nth(3n, st1), nth(4n, st1), nth(5n, st1), null];
-    return head(xaAirIpaSpecHofLoop(r1, r1, st2, null, null));
-  }
+  const r2 = (
+    al_eq(r1, funcs)
+      ? funcs
+      : (() => {
+        const fm2 = xaAirSroaFnMap(r1, new Map());
+        const st2 = [fm2, nth(1n, st1), nth(2n, st1), nth(3n, st1), nth(4n, st1), nth(5n, st1), null];
+        return head(xaAirIpaSpecHofLoop(r1, r1, st2, null, null));
+      })()
+  );
+  return xaAirW13bPromoteMod(r2, dataKinds);
 }
 
 /**

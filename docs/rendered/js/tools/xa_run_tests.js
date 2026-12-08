@@ -2945,6 +2945,20 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       xrtAlnScript(repo, "tests/compiler/w13d_fpre_verify_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "w13b-layout-sites", "", [
+      repo,
+      needCd,
+      "w13bsite",
+      xrtAlnScript(repo, "tests/compiler/w13b_layout_sites_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "w13b-mv-f64-abi", "", [
+      repo,
+      needCd,
+      "w13bmv",
+      xrtAlnScript(repo, "tests/multi_target/w13b_mv_f64_abi_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "p12-typefacts", "", [
       repo,
       needCd,

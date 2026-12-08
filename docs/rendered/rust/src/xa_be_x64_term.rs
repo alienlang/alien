@@ -334,14 +334,19 @@ pub fn xa_be_x64_emit_ret(args: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
     let data_map = al_at(ctx, 1);
     let valtbl = xa_air_fn_valtbl(air_fn);
     let no_tc_p = xa_be_x64_fn_no_tc_p(air_fn);
+    let raw_mv_p = xa_air_int_fn_raw_mv_p(air_fn);
+    let win64_p = if (ctx.len() > 13) {
+        (if (!(al_at(ctx, 13)).is_none()) { xa_tgt_win64_abi_p(al_at(ctx, 13)) } else { None })
+    } else {
+        None
+    };
     let part = xa_be_x64_partition_ret_args(args, xa_air_fn_rets(air_fn), valtbl, None, None);
     let gpr_items = head(part);
     let fp_items = tail(part);
-    let _fp_chk = if al_truthy(&(xa_be_x64_fp_ret_count_ok_p(xa_list_len(fp_items)))) {
-        None
-    } else {
-        panic!("{}", concat("x64 ret FP overflow: max 8 FP/SIMD return regs, got ", xa_list_len(fp_items).to_string()))
-    };
+    let nf = xa_list_len(fp_items);
+    let ng = xa_list_len(gpr_items);
+    let _fp_chk = (if (al_truthy(&(raw_mv_p)) &&
+        ((nf > xa_be_x64_raw_mv_fp_limit(win64_p)) || (ng > 4) || (al_wrap((ng + nf)) > 8))) { panic!("{}", concat("x64 raw-mv ret overflow: ng=", concat(ng.to_string(), concat(" nf=", nf.to_string())))) } else { (if (!al_truthy(&(xa_be_x64_fp_ret_count_ok_p(nf)))) { panic!("{}", concat("x64 ret FP overflow: max 8 FP/SIMD return regs, got ", nf.to_string())) } else { None }) });
     let tfp = vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"];
     let fp_sp = if fp_items.is_none() {
         cons(None, None)
@@ -358,10 +363,13 @@ pub fn xa_be_x64_emit_ret(args: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
             xa_be_x64_load_imm_typed_args(tail(fp_sp), loc_map, vmap, fr, data_map, __th_2)
         }
     };
-    let ng = xa_list_len(gpr_items);
     if (ng == 0) {
         let st1 = xa_be_x64_emit(vec![4, 0, 7], st_fp);
-        let __th_1 = (if al_truthy(&(no_tc_p)) { st1 } else { xa_be_x64_emit(vec![150, 224, 0], st1) });
+        let __th_1 = if (al_truthy(&(no_tc_p)) || al_truthy(&(raw_mv_p))) {
+            st1
+        } else {
+            xa_be_x64_emit(vec![150, 224, 0], st1)
+        };
         let __th_2 = xa_be_x64_emit_prof_exit(fr, __th_1);
         let __th_3 = xa_be_x64_emit_epilogue(fr, __th_2);
         xa_be_x64_emit(vec![21], __th_3)
@@ -370,12 +378,20 @@ pub fn xa_be_x64_emit_ret(args: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
         let a0 = head(it0);
         let box0 = (tail(it0).to_string() == "val");
         let st1 = xa_be_x64_load_op_gpr(a0, 0, loc_map, vmap, fr, box0, data_map, st_fp);
-        let __th_1 = (if al_truthy(&(no_tc_p)) { st1 } else { xa_be_x64_emit(vec![150, 224, 0], st1) });
+        let __th_1 = if (al_truthy(&(no_tc_p)) || al_truthy(&(raw_mv_p))) {
+            st1
+        } else {
+            xa_be_x64_emit(vec![150, 224, 0], st1)
+        };
         let __th_2 = xa_be_x64_emit_prof_exit(fr, __th_1);
         let __th_3 = xa_be_x64_emit_epilogue(fr, __th_2);
         xa_be_x64_emit(vec![21], __th_3)
     } else {
-        let st1 = xa_be_x64_store_mv_extra_typed(gpr_items, 0, loc_map, vmap, fr, data_map, st_fp);
+        let st1 = if al_truthy(&(raw_mv_p)) {
+            st_fp
+        } else {
+            xa_be_x64_store_mv_extra_typed(gpr_items, 0, loc_map, vmap, fr, data_map, st_fp)
+        };
         let mv_pairs = xa_be_x64_typed_reg_pairs(gpr_items, vec!["rax", "rdx", "rcx", "r8"], None, vmap, loc_map, None, None);
         let reg_pairs = head(mv_pairs);
         let imm_items = tail(mv_pairs);
@@ -387,7 +403,7 @@ pub fn xa_be_x64_emit_ret(args: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
         };
         let st3 = xa_be_x64_load_imm_typed_args(imm_items, loc_map, vmap, fr, data_map, st2);
         let frameless_p = xa_be_x64_fr_frameless_p(fr);
-        let st4 = {
+        let st4 = (if al_truthy(&(no_tc_p)) { st3 } else { (if al_truthy(&(raw_mv_p)) { xa_be_x64_emit(vec![70, 11, 224], st3) } else { {
             let __th_1 = st3;
             let __th_2 = xa_be_x64_emit(vec![4, 11, ng], __th_1);
             let __th_3 = xa_be_x64_emit(vec![71, 216, 11], __th_2);
@@ -396,7 +412,7 @@ pub fn xa_be_x64_emit_ret(args: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
                 __th_3
             );
             xa_be_x64_emit(vec![71, 224, 11], __th_4)
-        };
+        } }) });
         let __th_1 = st4;
         let __th_2 = xa_be_x64_emit_prof_exit(fr, __th_1);
         let __th_3 = xa_be_x64_emit_epilogue(fr, __th_2);
@@ -2094,11 +2110,28 @@ pub fn xa_be_x64_lower_term(bid: Val, term: Val, next_bid: Val, air_fn: Val, ctx
             let cname = xa_air_v_callee_name(args);
             let flbl = xa_be_x64_fn_lbl(cname, fn_lbl_map);
             let tg = xa_be_x64_retguard_code(xa_air_term_attrs(term));
+            let td = (if (ctx.len() > 13) { ctx[13] } else { None });
+            let st0 = if (!xa_air_int_abi_attr(term).is_none()) {
+                xa_be_x64_emit_abi_args_setup(
+                    term,
+                    tail(args),
+                    None,
+                    valtbl,
+                    loc_map,
+                    vmap,
+                    fr,
+                    data_map,
+                    td,
+                    true,
+                    st
+                )
+            } else {
+                xa_be_x64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, st)
+            };
             let st1 = {
-                let __th_1 = st;
-                let __th_2 = xa_be_x64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, __th_1);
-                let __th_3 = xa_be_x64_emit_prof_exit(fr, __th_2);
-                xa_be_x64_emit_epilogue(fr, __th_3)
+                let __th_1 = st0;
+                let __th_2 = xa_be_x64_emit_prof_exit(fr, __th_1);
+                xa_be_x64_emit_epilogue(fr, __th_2)
             };
             if tg.is_none() {
                 xa_be_x64_emit(vec![7, flbl], st1)

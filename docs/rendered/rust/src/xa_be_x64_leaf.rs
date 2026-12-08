@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 142 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -18,6 +18,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Report whether an FFI scalar type is one the leaf entry tags in place: i64/int and u64/c-ptr after a 61-bit range
@@ -2799,25 +2800,639 @@ pub fn xa_be_x64_vsf_insts(insts: Val, i: Val, n: Val, fm: Val, acc: Val) -> Val
     }
 }
 
+/// Maximum Tier-2 outgoing slot count across all instructions of block `insts` from `i` to `n`.
+pub fn xa_be_x64_tier2_max_insts(insts: Val, i: Val, n: Val, tgt: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let m = if ((op == "call") || (op == "call.u")) {
+            xa_air_int_tier2_count(xa_air_int_call_layout(ins, tgt))
+        } else {
+            0
+        };
+        xa_be_x64_tier2_max_insts(insts, al_wrap((i + 1)), n, tgt, (if (m > acc) { m } else { acc }))
+    }
+}
+
+/// Maximum Tier-2 outgoing slot count across all blocks of `blks` from `b` to `nb`.
+pub fn xa_be_x64_tier2_max_blks(blks: Val, b: Val, nb: Val, tgt: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        acc
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blks, b));
+        let acc1 = xa_be_x64_tier2_max_insts(insts, 0, insts.len(), tgt, acc);
+        xa_be_x64_tier2_max_blks(blks, al_wrap((b + 1)), nb, tgt, acc1)
+    }
+}
+
+/// Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x` under `tgt`.
+pub fn xa_be_x64_tier2_out_bytes_tgt(x: Val, tgt: Val) -> Val {
+    if ((!(pairp(x) && al_eq(head(x), sym("air-fn")))) || al_truthy(&(xa_air_int_win64_p(tgt)))) {
+        0
+    } else {
+        let blks = xa_air_fn_blocks(x);
+        xa_air_int_tier2_bytes(xa_be_x64_tier2_max_blks(blks, 0, blks.len(), tgt, 0))
+    }
+}
+
 /// Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
-/// rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`). None yet, so 0.
+/// rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`).
 pub fn xa_be_x64_tier2_out_bytes(x: Val) -> Val {
-    0
+    if (pairp(x) &&
+        al_eq(head(x), sym("air-fn")) &&
+        al_truthy(&(xa_air_w13b_ends_with_p(xa_air_fn_name(x), "_rmv6")))) {
+        0
+    } else {
+        xa_be_x64_tier2_out_bytes_tgt(x, xa_air_ra_target_x64())
+    }
 }
 
-/// True when `x` (an AIR function or its IR) has incoming Tier-2 parameters and so must stay framed; none yet.
+/// True when x86-64 MIR list `xs` loads any incoming Tier-2 parameter from `[rbp + disp]` (`disp >= 16`).
+pub fn xa_be_x64_ir_has_tier2_in_p(xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        if (((op == 2) || (op == 95)) &&
+            pairp(tail(ins)) &&
+            pairp(tail(tail(ins))) &&
+            pairp(tail(tail(tail(ins)))) &&
+            (nth(2, ins) == 5) &&
+            (nth(3, ins) >= 16)) {
+            true
+        } else {
+            xa_be_x64_ir_has_tier2_in_p(tail(xs))
+        }
+    }
+}
+
+/// True when `x` (an AIR function or its MIR list) has incoming Tier-2 parameters under `tgt` and must stay framed.
+pub fn xa_be_x64_tier2_in_p_tgt(x: Val, tgt: Val) -> Val {
+    if (pairp(x) && al_eq(head(x), sym("air-fn"))) {
+        (
+            (!al_truthy(&(xa_air_int_win64_p(tgt)))) &&
+            (xa_air_int_tier2_count(xa_air_int_fn_layout(x, tgt)) > 0)
+        )
+    } else if pairp(x) {
+        xa_be_x64_ir_has_tier2_in_p(x)
+    } else {
+        None
+    }
+}
+
+/// True when `x` (an AIR function or its MIR list) has incoming Tier-2 parameters and so must stay framed.
 pub fn xa_be_x64_tier2_in_p(x: Val) -> Val {
-    None
+    if (pairp(x) &&
+        al_eq(head(x), sym("air-fn")) &&
+        al_truthy(&(xa_air_w13b_ends_with_p(xa_air_fn_name(x), "_rmv6")))) {
+        None
+    } else {
+        xa_be_x64_tier2_in_p_tgt(x, xa_air_ra_target_x64())
+    }
 }
 
-/// Root symbol of x86-64 MIR dumps: `xa-air-mir-dump` until W13-B switches to the `-v2` root with mandatory evidence.
+/// Split entry parameters under a `raw-f64-v2` layout `lay` into `(reg-pairs extras has-extra-p t2-loads)`.
+pub fn xa_be_x64_entry_split_v2(params: Val, pos: Val, lay: Val, loc_map: Val, vmap: Val, live_m: Val, target: Val, reg_pairs: Val, extras: Val, t2_loads: Val, has_ex: Val) -> Val {
+    if params.is_none() {
+        vec![reverse(reg_pairs), reverse(extras), has_ex, reverse(t2_loads)]
+    } else {
+        let p = head(params);
+        let pname = xa_air_v_param_name(p);
+        let vid0 = xa_air_ra_vmap_get(vmap, pname);
+        let vid = (if vid0.is_none() { -1 } else { vid0 });
+        let live_p = (if (vid >= 0) { xa_be_x64_live_vid_p(live_m, vid) } else { None });
+        let loc = (if al_truthy(&(live_p)) { loc_map.get(vid) } else { None });
+        let slot = xa_air_int_arg_slot(lay, pos);
+        let kind = head(slot);
+        let targs = xa_air_ra_tgt_args(target);
+        if al_eq(kind, sym("gpr")) {
+            xa_be_x64_entry_split_v2(tail(params), al_wrap((pos + 1)), lay, loc_map, vmap, live_m, target, (if loc.is_none() { reg_pairs } else { cons(cons(loc, nth(nth(1, slot), targs)), reg_pairs) }), extras, t2_loads, has_ex)
+        } else if al_eq(kind, sym("fp")) {
+            xa_be_x64_entry_split_v2(tail(params), al_wrap((pos + 1)), lay, loc_map, vmap, live_m, target, (if loc.is_none() { reg_pairs } else { cons(cons(loc, nth(1, slot)), reg_pairs) }), extras, t2_loads, has_ex)
+        } else if al_eq(kind, sym("tier2")) {
+            xa_be_x64_entry_split_v2(tail(params), al_wrap((pos + 1)), lay, loc_map, vmap, live_m, target, reg_pairs, extras, (if loc.is_none() { t2_loads } else { cons(cons(nth(1, slot), loc), t2_loads) }), has_ex)
+        } else if al_eq(kind, sym("extra")) {
+            xa_be_x64_entry_split_v2(tail(params), al_wrap((pos + 1)), lay, loc_map, vmap, live_m, target, reg_pairs, (if loc.is_none() { extras } else { cons(vec![nth(1, slot), nth(2, slot), loc], extras) }), t2_loads, true)
+        } else {
+            xa_be_x64_entry_split_v2(tail(params), al_wrap((pos + 1)), lay, loc_map, vmap, live_m, target, reg_pairs, extras, t2_loads, has_ex)
+        }
+    }
+}
+
+/// Emit loads for incoming Tier-2 stack parameters from `[rbp + 16 + 8*j]` into their RA locations.
+pub fn xa_be_x64_load_tier2_params(t2_loads: Val, fr: Val, st: Val) -> Val {
+    if t2_loads.is_none() {
+        st
+    } else {
+        let it = head(t2_loads);
+        let j = head(it);
+        let xloc = xa_be_x64_resolve_loc(tail(it), fr);
+        let disp = al_wrap((16 + al_wrap((8 * j))));
+        let st1 = (if al_eq(head(xloc), sym("xmm")) { xa_be_x64_emit(vec![95, tail(xloc), 5, disp], st) } else { (if al_eq(head(xloc), sym("gpr")) { xa_be_x64_emit(vec![2, tail(xloc), 5, disp], st) } else { {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_emit(vec![2, 11, 5, disp], __th_1);
+            xa_be_x64_store_gpr(xloc, 11, __th_2)
+        } }) });
+        xa_be_x64_load_tier2_params(tail(t2_loads), fr, st1)
+    }
+}
+
+/// Emit entry parameter copies for a `raw-f64-v2` function (Tier-1 XMM8..14 + Tier-2 `[rbp + 16 + 8*j]`).
+pub fn xa_be_x64_emit_entry_params_v2(air_fn: Val, ra_res: Val, loc_map: Val, vmap: Val, fr: Val, target: Val, clo_self_vids: Val, st: Val) -> Val {
+    let params = xa_air_fn_params(air_fn);
+    let live_m = xa_be_x64_fr_live_m(fr);
+    let lay = xa_air_int_fn_layout(air_fn, target);
+    let sp = xa_be_x64_entry_split_v2(params, 0, lay, loc_map, vmap, live_m, target, None, None, None, None);
+    let clo_pairs = xa_be_x64_clo_self_pairs(clo_self_vids, loc_map, live_m, None);
+    let reg_pairs = xa_append_fast(nth(0, sp), clo_pairs);
+    let extras = nth(1, sp);
+    let has_extra_p = nth(2, sp);
+    let t2_loads = nth(3, sp);
+    let movs = (if reg_pairs.is_none() { None } else { xa_be_x64_resolve_parcopy_fr(reg_pairs, fr) });
+    if (pairp(movs) && al_eq(head(movs), sym("err"))) {
+        panic!("{}", concat("Entry v2 parcopy error: ", nth(1, movs)));
+    } else {
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_emit_parcopy_movs(movs, fr, __th_1);
+        let __th_3 = xa_be_x64_load_extra_params(has_extra_p, extras, fr, __th_2);
+        xa_be_x64_load_tier2_params(t2_loads, fr, __th_3)
+    }
+}
+
+/// Split call arguments `args` under layout `lay` into `(reg-pairs imm-regs extras n-extra-qwords t2-stores)`.
+pub fn xa_be_x64_split_call_args_lay(args: Val, pos: Val, lay: Val, vmap: Val, loc_map: Val, target: Val, reg_pairs: Val, imm_regs: Val, extras: Val, max_e: Val, t2_stores: Val) -> Val {
+    if args.is_none() {
+        vec![reverse(reg_pairs), reverse(imm_regs), reverse(extras), max_e, reverse(t2_stores)]
+    } else {
+        let op = head(args);
+        let tag = xa_air_v_op_tag(op);
+        let slot = xa_air_int_arg_slot(lay, pos);
+        let kind = head(slot);
+        let targs = xa_air_ra_tgt_args(target);
+        if (al_eq(kind, sym("gpr")) || al_eq(kind, sym("fp"))) {
+            let dst_reg = (if al_eq(kind, sym("gpr")) { nth(nth(1, slot), targs) } else { nth(1, slot) });
+            if al_eq(tag, sym("var")) {
+                let loc = loc_map.get(xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op)));
+                xa_be_x64_split_call_args_lay(tail(args), al_wrap((pos + 1)), lay, vmap, loc_map, target, cons(cons(dst_reg, loc), reg_pairs), imm_regs, extras, max_e, t2_stores)
+            } else {
+                xa_be_x64_split_call_args_lay(tail(args), al_wrap((pos + 1)), lay, vmap, loc_map, target, reg_pairs, cons(cons(dst_reg, op), imm_regs), extras, max_e, t2_stores)
+            }
+        } else if al_eq(kind, sym("tier2")) {
+            xa_be_x64_split_call_args_lay(tail(args), al_wrap((pos + 1)), lay, vmap, loc_map, target, reg_pairs, imm_regs, extras, max_e, cons(cons(nth(1, slot), op), t2_stores))
+        } else if al_eq(kind, sym("extra")) {
+            let ei = nth(1, slot);
+            let rk = nth(2, slot);
+            let ne = al_wrap((ei + (if al_eq(rk, sym("simd")) { 2 } else { 1 })));
+            xa_be_x64_split_call_args_lay(tail(args), al_wrap((pos + 1)), lay, vmap, loc_map, target, reg_pairs, imm_regs, cons(vec![ei, rk, op], extras), (if (ne > max_e) { ne } else { max_e }), t2_stores)
+        } else {
+            xa_be_x64_split_call_args_lay(tail(args), al_wrap((pos + 1)), lay, vmap, loc_map, target, reg_pairs, imm_regs, extras, max_e, t2_stores)
+        }
+    }
+}
+
+/// Store Tier-2 call arguments into `[rsp + 8*j]` using only scratch `r11` (before Tier-1/ABI register parcopy).
+pub fn xa_be_x64_store_tier2_args(t2_stores: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    if t2_stores.is_none() {
+        st
+    } else {
+        let it = head(t2_stores);
+        let j = head(it);
+        let op = tail(it);
+        let disp = al_wrap((8 * j));
+        let var_p = al_eq(xa_air_v_op_tag(op), sym("var"));
+        let xloc = if al_truthy(&(var_p)) {
+            xa_be_x64_vreg_loc(xa_air_v_op_arg1(op), loc_map, vmap, fr)
+        } else {
+            None
+        };
+        let st1 = (if (al_truthy(&(var_p)) && al_eq(head(xloc), sym("xmm"))) { xa_be_x64_emit(vec![96, 4, disp, tail(xloc)], st) } else { (if (al_truthy(&(var_p)) && al_eq(head(xloc), sym("mem"))) { {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_emit(vec![2, 11, 5, tail(xloc)], __th_1);
+            xa_be_x64_emit(vec![3, 4, disp, 11], __th_2)
+        } } else { (if (al_truthy(&(var_p)) && al_eq(head(xloc), sym("gpr"))) { xa_be_x64_emit(vec![3, 4, disp, tail(xloc)], st) } else { {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_load_op_gpr(op, 11, loc_map, vmap, fr, None, data_map, __th_1);
+            xa_be_x64_emit(vec![3, 4, disp, 11], __th_2)
+        } }) }) });
+        xa_be_x64_store_tier2_args(tail(t2_stores), loc_map, vmap, fr, data_map, st1)
+    }
+}
+
+/// Set up arguments for a direct call or tailcall carrying `(attr abi ...)`: extras -> Tier-2 `[rsp+8j]` -> parcopy.
+pub fn xa_be_x64_emit_abi_args_setup(ins: Val, args: Val, extra_pairs: Val, valtbl: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, td: Val, is_tail_p: Val, st: Val) -> Val {
+    let target = xa_air_ra_target_for_x64_td(td);
+    let lay = xa_air_int_call_layout(ins, target);
+    if lay.is_none() {
+        xa_be_x64_emit_fixed_args_setup(args, extra_pairs, valtbl, loc_map, vmap, fr, data_map, st)
+    } else {
+        let _chk = if (al_truthy(&(is_tail_p)) && (xa_air_int_tier2_count(lay) > 0)) {
+            panic!("{}", "x64 Tier-2 tailcall is forbidden (must demote)")
+        } else {
+            None
+        };
+        let sp = xa_be_x64_split_call_args_lay(args, 0, lay, vmap, loc_map, target, None, None, None, 0, None);
+        let reg_pairs = xa_append_fast(nth(0, sp), extra_pairs);
+        let imm_regs = nth(1, sp);
+        let extras = nth(2, sp);
+        let n_qwords = nth(3, sp);
+        let t2_stores = nth(4, sp);
+        let st1 = {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_store_extra_call_args(extras, n_qwords, loc_map, vmap, fr, data_map, __th_1);
+            xa_be_x64_store_tier2_args(t2_stores, loc_map, vmap, fr, data_map, __th_2)
+        };
+        let movs = (if reg_pairs.is_none() { None } else { xa_be_x64_resolve_parcopy_fr(reg_pairs, fr) });
+        if (pairp(movs) && al_eq(head(movs), sym("err"))) {
+            panic!("{}", concat("ABI call parcopy error: ", nth(1, movs)));
+        } else {
+            let __th_1 = st1;
+            let __th_2 = xa_be_x64_emit_parcopy_movs(movs, fr, __th_1);
+            xa_be_x64_load_imm_call_args(imm_regs, loc_map, vmap, fr, data_map, __th_2)
+        }
+    }
+}
+
+/// Receive `raw-mv` call results directly from `xmm0..xmm7` and `rax/rdx/rcx/r8` via parallel copies (zero TC access,
+/// zero `mv-roots`, zero `gs:[224]` clear).
+pub fn xa_be_x64_emit_recv_raw_mv(dsts: Val, loc_map: Val, vmap: Val, fr: Val, st: Val) -> Val {
+    let sp = xa_be_x64_split_recv_dsts(dsts, loc_map, vmap, fr, 0, None, None, None, None);
+    let gpr_ra = nth(0, sp);
+    let gpr_live = nth(2, sp);
+    let fp_pairs = nth(3, sp);
+    let fp_movs = (if fp_pairs.is_none() { None } else { xa_be_x64_resolve_parcopy_fr(fp_pairs, fr) });
+    let st1 = if (pairp(fp_movs) && al_eq(head(fp_movs), sym("err"))) {
+        panic!("{}", concat("raw-mv recv FP parcopy error: ", nth(1, fp_movs)))
+    } else {
+        xa_be_x64_emit_parcopy_movs(fp_movs, fr, st)
+    };
+    let pairs = xa_be_x64_mv_build_parcopy_123(gpr_ra, gpr_live, 0, None);
+    let movs = (if pairs.is_none() { None } else { xa_air_ra_resolve_parcopy(pairs, "r11") });
+    if (pairp(movs) && al_eq(head(movs), sym("err"))) {
+        panic!("{}", concat("raw-mv recv GPR parcopy error: ", nth(1, movs)));
+    } else {
+        xa_be_x64_emit_parcopy_movs(movs, fr, st1)
+    }
+}
+
+/// Lower a direct `call` / `call.u` instruction carrying `(attr abi ...)` (`raw-f64-v2` and/or `raw-mv`).
+pub fn xa_be_x64_lower_abi_call(ins: Val, ctx: Val, st: Val, args: Val, dsts: Val, data_map: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val) -> Val {
+    let rdsts = xa_be_x64_mv_live_dsts(dsts, ctx[8]);
+    let cname = xa_air_v_callee_name(args);
+    let flbl = xa_be_x64_fn_lbl(cname, ctx[0]);
+    let td = (if (ctx.len() > 13) { ctx[13] } else { None });
+    let rmv_p = xa_air_int_call_raw_mv_p(ins);
+    let exact_p = (
+        (!al_truthy(&(rmv_p))) &&
+        (
+            (xa_list_len(rdsts) > 1) &&
+            (!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "mv-exact")).is_none())
+        )
+    );
+    let st0 = if ((xa_list_len(rdsts) > 1) && (!al_truthy(&(rmv_p))) && (!al_truthy(&(exact_p)))) {
+        xa_be_x64_emit(vec![150, 224, 0], st)
+    } else {
+        st
+    };
+    let st1 = {
+        let __th_1 = st0;
+        let __th_2 = xa_be_x64_emit_abi_args_setup(ins, tail(args), None, valtbl, loc_map, vmap, fr, data_map, td, None, __th_1);
+        xa_be_x64_emit(vec![9, flbl], __th_2)
+    };
+    if al_truthy(&(rmv_p)) {
+        xa_be_x64_emit_recv_raw_mv(rdsts, loc_map, vmap, fr, st1)
+    } else if al_truthy(&(exact_p)) {
+        xa_be_x64_emit_recv_exact(rdsts, loc_map, vmap, fr, st1)
+    } else {
+        xa_be_x64_mv_post_clear(dsts, rdsts, xa_be_x64_emit_recv_results(rdsts, loc_map, vmap, fr, st1))
+    }
+}
+
+/// Win64-aware FP return register ceiling for `raw-mv`: 6 on Win64 (`xmm0..xmm5`), 8 on SysV/Android.
+pub fn xa_be_x64_raw_mv_fp_limit(win64_p: Val) -> Val {
+    if al_truthy(&(win64_p)) {
+        6
+    } else {
+        8
+    }
+}
+
+/// Root symbol of x86-64 MIR dumps: versioned `-v2` with mandatory `(ev 1 (air-fn ...) (tier2-v1 ...))` evidence.
 pub fn xa_be_x64_mir_dump_root() -> Val {
-    "xa-air-mir-dump"
+    "xa-air-mir-dump-v2"
 }
 
-/// Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts` (the
-/// `imap` / `def` / `use` / `calls` binding and `tier2-v1` records); "" while dumps stay `-v1`.
+/// Format a list of strings/symbols separated by spaces.
+pub fn xa_be_x64_t2_join(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_be_x64_t2_join(tail(xs), (if (acc == "") { head(xs) } else { concat(acc, concat(" ", head(xs))) }))
+    }
+}
+
+/// Format `(POS REP CLASS LOC)` entries of layout `lay` for parameter reps `preps`.
+pub fn xa_be_x64_t2_fmt_layout(preps: Val, lay: Val, pos: Val, acc: Val) -> Val {
+    if preps.is_none() {
+        xa_be_x64_t2_join(reverse(acc), "")
+    } else {
+        let slot = xa_air_int_arg_slot(lay, pos);
+        let cls = head(slot).to_string();
+        let loc = (if al_eq(head(slot), sym("extra")) { concat("(", concat((nth(1, slot)).to_string(), concat(" ", concat((nth(2, slot)).to_string(), ")")))) } else { (if pairp(tail(slot)) { (nth(1, slot)).to_string() } else { "nil" }) });
+        let item = concat("(", concat(pos.to_string(), concat(" ", concat(head(preps).to_string(), concat(" ", concat(cls, concat(" ", concat(loc, ")"))))))));
+        xa_be_x64_t2_fmt_layout(tail(preps), lay, al_wrap((pos + 1)), cons(item, acc))
+    }
+}
+
+/// Scan x86-64 MIR `ninsts` before the first call for `[rbp + 16 + 8*j]` Tier-2 entry loads: `(start end (j idx) ...)`.
+pub fn xa_be_x64_t2_scan_entry(xs: Val, idx: Val, start: Val, end: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        vec![start, end, reverse(acc)]
+    } else {
+        let ins = head(xs);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        if ((op == 9) || (op == 59)) {
+            vec![start, end, reverse(acc)]
+        } else if (((op == 2) || (op == 95)) &&
+            pairp(tail(tail(tail(ins)))) &&
+            (nth(2, ins) == 5) &&
+            (nth(3, ins) >= 16) &&
+            (al_mod(al_wrap((nth(3, ins) - 16)), 8) == 0)) {
+            let j = al_wrap(al_div(al_wrap((nth(3, ins) - 16)), 8));
+            xa_be_x64_t2_scan_entry(tail(xs), al_wrap((idx + 1)), (if (start < 0) { idx } else { start }), al_wrap((idx + 1)), cons(vec![j, idx, nth(1, ins)], acc))
+        } else {
+            xa_be_x64_t2_scan_entry(tail(xs), al_wrap((idx + 1)), start, end, acc)
+        }
+    }
+}
+
+/// Scan x86-64 MIR `ninsts` for Tier-2 call sites: `(call-idx callee (j store-idx) ...)`.
+pub fn xa_be_x64_t2_scan_calls(xs: Val, idx: Val, cur_stores: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        if (((op == 3) || (op == 96)) &&
+            pairp(tail(tail(ins))) &&
+            (nth(1, ins) == 4) &&
+            (nth(2, ins) >= 0) &&
+            (al_mod(nth(2, ins), 8) == 0)) {
+            let j = al_wrap(al_div(nth(2, ins), 8));
+            xa_be_x64_t2_scan_calls(tail(xs), al_wrap((idx + 1)), cons(cons(j, idx), cur_stores), acc)
+        } else if ((op == 9) && pairp(tail(ins))) {
+            xa_be_x64_t2_scan_calls(tail(xs), al_wrap((idx + 1)), None, if cur_stores.is_none() {
+                acc
+            } else {
+                cons(vec![idx, (nth(1, ins)).to_string(), reverse(cur_stores)], acc)
+            })
+        } else if ((op == 0) || (op == 5) || (op == 7) || (op == 21) || (op == 59) || (op == 60)) {
+            xa_be_x64_t2_scan_calls(tail(xs), al_wrap((idx + 1)), None, acc)
+        } else {
+            xa_be_x64_t2_scan_calls(tail(xs), al_wrap((idx + 1)), cur_stores, acc)
+        }
+    }
+}
+
+/// Build map `j -> param-name` for incoming Tier-2 slots of `afn` under layout `lay`.
+pub fn xa_be_t2_in_vid_map(params: Val, lay: Val, pos: Val, acc: Val) -> Val {
+    if params.is_none() {
+        acc
+    } else {
+        let slot = xa_air_int_arg_slot(lay, pos);
+        xa_be_t2_in_vid_map(tail(params), lay, al_wrap((pos + 1)), if (pairp(slot) && al_eq(head(slot), sym("tier2"))) {
+            map_put(acc, nth(1, slot), xa_air_v_param_name(head(params)).to_string())
+        } else {
+            acc
+        })
+    }
+}
+
+/// Printable AIR operand identifier (`var` name or `"_imm"` for immediates) for `tier2-v1` call slot bindings.
+pub fn xa_be_t2_op_vid(op: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(op), sym("var")) {
+        xa_air_v_op_arg1(op).to_string()
+    } else {
+        "_imm"
+    }
+}
+
+/// Build map `j -> air-vid` for outgoing Tier-2 argument slots of call args `args` under layout `lay`.
+pub fn xa_be_t2_call_vid_map(args: Val, lay: Val, pos: Val, acc: Val) -> Val {
+    if args.is_none() {
+        acc
+    } else {
+        let slot = xa_air_int_arg_slot(lay, pos);
+        xa_be_t2_call_vid_map(tail(args), lay, al_wrap((pos + 1)), if (pairp(slot) && al_eq(head(slot), sym("tier2"))) {
+            map_put(acc, nth(1, slot), xa_be_t2_op_vid(head(args)))
+        } else {
+            acc
+        })
+    }
+}
+
+/// Collect ordered list of Tier-2 call `j -> air-vid` maps across all blocks of `afn` under `tgt`.
+pub fn xa_be_t2_collect_air_calls(blks: Val, b: Val, nb: Val, tgt: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        reverse(acc)
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blks, b));
+        let acc1 = xa_be_t2_collect_air_calls_i(insts, 0, insts.len(), tgt, acc);
+        xa_be_t2_collect_air_calls(blks, al_wrap((b + 1)), nb, tgt, acc1)
+    }
+}
+
+/// Helper for xa-be-t2-collect-air-calls over one block's instructions.
+pub fn xa_be_t2_collect_air_calls_i(insts: Val, i: Val, n: Val, tgt: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let lay = (if ((op == "call") || (op == "call.u")) { xa_air_int_call_layout(ins, tgt) } else { None });
+        xa_be_t2_collect_air_calls_i(insts, al_wrap((i + 1)), n, tgt, if ((!lay.is_none()) && (xa_air_int_tier2_count(lay) > 0)) {
+            cons(xa_be_t2_call_vid_map(tail(xa_air_inst_args(ins)), lay, 0, HashMap::new()), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Format `(entry-copy START END (J AIR-VID MACH-IDX LOC) ...)` rows from entry-scan output and `in-vmap`.
+pub fn xa_be_x64_t2_fmt_entry_rows(rows: Val, in_vmap: Val, acc: Val) -> Val {
+    if rows.is_none() {
+        xa_be_x64_t2_join(reverse(acc), "")
+    } else {
+        let r = head(rows);
+        let j = nth(0, r);
+        let vid = (if in_vmap.contains_key(j) { in_vmap.get(j) } else { "_" });
+        xa_be_x64_t2_fmt_entry_rows(tail(rows), in_vmap, cons(
+            concat("(", concat(j.to_string(), concat(" ", concat(xa_ir_sexp_esc(vid), concat(" ", concat((nth(1, r)).to_string(), concat(" ", concat((nth(2, r)).to_string(), ")")))))))),
+            acc
+        ))
+    }
+}
+
+/// Format `(J AIR-VID MACH-IDX)` slot entries of one call using `cvmap`.
+pub fn xa_be_x64_t2_fmt_call_slots(ss: Val, cvmap: Val, acc: Val) -> Val {
+    if ss.is_none() {
+        xa_be_x64_t2_join(reverse(acc), "")
+    } else {
+        let s = head(ss);
+        let j = head(s);
+        let vid = (if ((!cvmap.is_none()) && cvmap.contains_key(j)) { cvmap.get(j) } else { "_" });
+        xa_be_x64_t2_fmt_call_slots(tail(ss), cvmap, cons(
+            concat("(", concat(j.to_string(), concat(" ", concat(xa_ir_sexp_esc(vid), concat(" ", concat(tail(s).to_string(), ")")))))),
+            acc
+        ))
+    }
+}
+
+/// Format call list entries `(BL-INDEX CALLEE M-CALL (J AIR-VID MACH-IDX) ...)` for `tier2-v1`.
+pub fn xa_be_x64_t2_fmt_calls(cs: Val, air_cs: Val, acc: Val) -> Val {
+    if cs.is_none() {
+        xa_be_x64_t2_join(reverse(acc), "")
+    } else {
+        let c = head(cs);
+        let ss = nth(2, c);
+        let cvmap = (if pairp(air_cs) { head(air_cs) } else { None });
+        let sstr = xa_be_x64_t2_fmt_call_slots(ss, cvmap, None);
+        let item = concat("(", concat((nth(0, c)).to_string(), concat(" \"", concat(nth(1, c), concat("\" ", concat(xa_list_len(ss).to_string(), (if (sstr == "") { ")" } else { concat(" ", concat(sstr, ")")) })))))));
+        xa_be_x64_t2_fmt_calls(tail(cs), (if pairp(air_cs) { tail(air_cs) } else { None }), cons(item, acc))
+    }
+}
+
+/// Build `(tier2-v1 ...)` text for AIR function `afn`, target `tgt`, out-bytes `ob`, entry-scan `ec` and call-scan `cs`.
+pub fn xa_be_t2_fmt_section(afn: Val, tgt: Val, ob: Val, ec: Val, cs: Val) -> Val {
+    let preps = reverse(xa_air_int_param_types(xa_air_fn_params(afn), None));
+    let rreps = xa_air_fn_rets(afn);
+    let conv = xa_air_int_fn_conv(xa_air_fn_attrs(afn));
+    let lay = xa_air_int_fn_layout(afn, tgt);
+    let m_in = xa_air_int_tier2_count(lay);
+    let in_vmap = if (m_in > 0) {
+        xa_be_t2_in_vid_map(xa_air_fn_params(afn), lay, 0, HashMap::new())
+    } else {
+        HashMap::new()
+    };
+    let blks = xa_air_fn_blocks(afn);
+    let air_cs = (if (ob > 0) { xa_be_t2_collect_air_calls(blks, 0, blks.len(), tgt, None) } else { None });
+    let pstr = xa_be_x64_t2_join(xa_be_t2_str_list(preps, None), "");
+    let rstr = xa_be_x64_t2_join(xa_be_t2_str_list(rreps, None), "");
+    let lstr = xa_be_x64_t2_fmt_layout(preps, lay, 0, None);
+    let s0 = (if (nth(0, ec) < 0) { 0 } else { nth(0, ec) });
+    let e0 = nth(1, ec);
+    let erows = xa_be_x64_t2_fmt_entry_rows(nth(2, ec), in_vmap, None);
+    let crows = xa_be_x64_t2_fmt_calls(cs, air_cs, None);
+    concat("(tier2-v1 (sig (params", concat((if (pstr == "") { "" } else { concat(" ", pstr) }), concat(") (rets", concat((if (rstr == "") { "" } else { concat(" ", rstr) }), concat(") ", concat(xa_std_format_sexp(conv), concat(") (layout", concat((if (lstr == "") { "" } else { concat(" ", lstr) }), concat(") ", concat(m_in.to_string(), concat(" ", concat(ob.to_string(), concat(" (entry-copy ", concat(s0.to_string(), concat(" ", concat(e0.to_string(), concat((if (erows == "") { "" } else { concat(" ", erows) }), concat(") (calls", concat((if (crows == "") { "" } else { concat(" ", crows) }), "))")))))))))))))))))))
+}
+
+/// Convert rep list `xs` into printable strings.
+pub fn xa_be_t2_str_list(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xa_be_t2_str_list(tail(xs), cons(xa_air_fmt_type(head(xs)), acc))
+    }
+}
+
+/// Collect all RIP-relative rodata labels referenced by `movdqu xmm, [rip+lbl]` (op 180) in `ninsts`.
+pub fn xa_be_x64_t2_collect_ro_lbls(insts: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        acc
+    } else {
+        let ins = head(insts);
+        xa_be_x64_t2_collect_ro_lbls(tail(insts), if (pairp(ins) &&
+                (head(ins) == 180) &&
+                pairp(tail(ins)) &&
+                pairp(tail(tail(ins))) &&
+                stringp(nth(2, ins))) {
+            map_put(acc, nth(2, ins), true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Scan reversed `xcmdata` for immutable 16B rodata pool entries `(50) (0 lbl) (46 lo) (46 hi)` whose `lbl` is in `want`.
+pub fn xa_be_x64_t2_rodata_scan(xs: Val, want: Val, seen: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        let d0 = head(xs);
+        let r1 = tail(xs);
+        if (pairp(d0) &&
+            al_eq(head(d0), 46) &&
+            pairp(r1) &&
+            pairp(head(r1)) &&
+            al_eq(head(head(r1)), 46) &&
+            numberp(head(tail(head(r1))))) {
+            let r2 = tail(r1);
+            if (pairp(r2) &&
+                pairp(head(r2)) &&
+                al_eq(head(head(r2)), 0) &&
+                stringp(head(tail(head(r2)))) &&
+                want.contains_key(head(tail(head(r2)))) &&
+                (!seen.contains_key(head(tail(head(r2))))) &&
+                pairp(tail(r2)) &&
+                (head(tail(r2)) == vec![50])) {
+                let lbl = head(tail(head(r2)));
+                let lo = head(tail(head(r1)));
+                let row = concat(" (", concat(xa_ir_sexp_esc(lbl), concat(" ", concat(lo.to_string(), ")"))));
+                xa_be_x64_t2_rodata_scan(tail(r2), want, map_put(seen, lbl, true), concat(row, acc))
+            } else {
+                xa_be_x64_t2_rodata_scan(r1, want, seen, acc)
+            }
+        } else {
+            xa_be_x64_t2_rodata_scan(r1, want, seen, acc)
+        }
+    }
+}
+
+/// Format optional ` (rodata (LBL BITS) ...)` evidence section for rodata constants referenced in `ninsts`.
+pub fn xa_be_x64_t2_fmt_rodata(ninsts: Val, xcmdata: Val) -> Val {
+    if xcmdata.is_none() {
+        ""
+    } else {
+        let want = xa_be_x64_t2_collect_ro_lbls(ninsts, HashMap::new());
+        if (want.len() == 0) {
+            ""
+        } else {
+            let rows = xa_be_x64_t2_rodata_scan(xcmdata, want, HashMap::new(), "");
+            if (rows == "") {
+                ""
+            } else {
+                concat(" (rodata", concat(rows, ")"))
+            }
+        }
+    }
+}
+
+/// Text of the evidence element of one x86-64 `-v2` dump entry for AIR function `afn`, MIR `ninsts`, target `tgt`,
+/// and optional `xcmdata` for exact rodata constant pool resolution.
+pub fn xa_be_x64_tier2_dump_ev_tgt_data(afn: Val, ninsts: Val, tgt: Val, xcmdata: Val) -> Val {
+    let ob = xa_be_x64_tier2_out_bytes_tgt(afn, tgt);
+    let m_in = xa_air_int_tier2_count(xa_air_int_fn_layout(afn, tgt));
+    let ec = (if (m_in > 0) { xa_be_x64_t2_scan_entry(ninsts, 0, -1, 0, None) } else { vec![0, 0, None] });
+    let cs = (if (ob > 0) { xa_be_x64_t2_scan_calls(ninsts, 0, None, None) } else { None });
+    let afn_sec = concat("(air-fn ", concat(xa_ir_sexp_esc(xa_air_fn_name(afn)), ") "));
+    let ro_sec = (if (ob > 0) { xa_be_x64_t2_fmt_rodata(ninsts, xcmdata) } else { "" });
+    concat(" (ev 1 ", concat(afn_sec, concat(xa_be_t2_fmt_section(afn, tgt, ob, ec, cs), concat(ro_sec, ")"))))
+}
+
+/// Text of the evidence element of one x86-64 `-v2` dump entry for AIR function `afn`, MIR `ninsts` and target `tgt`.
+pub fn xa_be_x64_tier2_dump_ev_tgt(afn: Val, ninsts: Val, tgt: Val) -> Val {
+    xa_be_x64_tier2_dump_ev_tgt_data(afn, ninsts, tgt, None)
+}
+
+/// Text of the evidence element of one x86-64 dump entry for AIR function `afn`, final MIR `ninsts` and `xcmdata`.
+pub fn xa_be_x64_tier2_dump_ev_data(afn: Val, ninsts: Val, xcmdata: Val) -> Val {
+    xa_be_x64_tier2_dump_ev_tgt_data(afn, ninsts, xa_air_ra_target_x64(), xcmdata)
+}
+
+/// Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts`.
 pub fn xa_be_x64_tier2_dump_ev(afn: Val, ninsts: Val) -> Val {
-    ""
+    xa_be_x64_tier2_dump_ev_tgt_data(afn, ninsts, xa_air_ra_target_x64(), None)
 }
 

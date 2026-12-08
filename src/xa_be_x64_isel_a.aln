@@ -392,18 +392,20 @@
 
 ;; Resolve and emit cycle-free entry parameter and r10 closure-self copies plus overflow arg loads.
 (def xa-be-x64-emit-entry-params (air-fn ra-res loc-map vmap fr target clo-self-vids st)
-  (let* ((params (xa-air-fn-params air-fn))
-         (live-m (xa-be-x64-fr-live-m fr))
-         (sp (xa-be-x64-entry-param-split params 0 0 0 loc-map vmap live-m target nil nil))
-         (clo-pairs (xa-be-x64-clo-self-pairs clo-self-vids loc-map live-m nil))
-         (reg-pairs (xa-append-fast (nth 0 sp) clo-pairs))
-         (extras (nth 1 sp))
-         (has-extra-p (nth 2 sp))
-         (movs (if (null reg-pairs) nil (xa-be-x64-resolve-parcopy-fr reg-pairs fr))))
-    (if (and (pairp movs) (eq (car movs) 'err))
-      (error (cat "Entry parcopy error: " (nth 1 movs)))
-      (let ((st1 (xa-be-x64-emit-parcopy-movs movs fr st)))
-        (xa-be-x64-load-extra-params has-extra-p extras fr st1)))))
+  (if (xa-air-int-fn-v2-p air-fn)
+    (xa-be-x64-emit-entry-params-v2 air-fn ra-res loc-map vmap fr target clo-self-vids st)
+    (let* ((params (xa-air-fn-params air-fn))
+           (live-m (xa-be-x64-fr-live-m fr))
+           (sp (xa-be-x64-entry-param-split params 0 0 0 loc-map vmap live-m target nil nil))
+           (clo-pairs (xa-be-x64-clo-self-pairs clo-self-vids loc-map live-m nil))
+           (reg-pairs (xa-append-fast (nth 0 sp) clo-pairs))
+           (extras (nth 1 sp))
+           (has-extra-p (nth 2 sp))
+           (movs (if (null reg-pairs) nil (xa-be-x64-resolve-parcopy-fr reg-pairs fr))))
+      (if (and (pairp movs) (eq (car movs) 'err))
+        (error (cat "Entry parcopy error: " (nth 1 movs)))
+        (let ((st1 (xa-be-x64-emit-parcopy-movs movs fr st)))
+          (xa-be-x64-load-extra-params has-extra-p extras fr st1))))))
 
 ;; Map immediate multipliers 3, 5, and 9 to LEA SIB scale shifts (1, 2, 3) for single-cycle multiply.
 (def xa-be-x64-mul-lea-sc (imm)
@@ -1710,10 +1712,12 @@
 ;; Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it
 ;; (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
 (def xa-be-x64-lower-inst-op-c (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
-  (let ((saves (xa-be-x64-csp-saves ctx ipos)))
+  (let* ((saves (xa-be-x64-csp-saves ctx ipos))
+         (st0 (xa-be-x64-emit-csp-saves-in nil saves fr st)))
     (xa-be-x64-emit-csp-restores-in nil saves fr
-      (xa-be-x64-lower-call-op ins ctx (xa-be-x64-emit-csp-saves-in nil saves fr st) opstr args dsts data-map loc-map
-        vmap fr valtbl))))
+      (if (and (or (equal opstr "call") (equal opstr "call.u")) (not (null (xa-air-int-abi-attr ins))))
+        (xa-be-x64-lower-abi-call ins ctx st0 args dsts data-map loc-map vmap fr valtbl)
+        (xa-be-x64-lower-call-op ins ctx st0 opstr args dsts data-map loc-map vmap fr valtbl)))))
 
 ;; Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.
 (def xa-be-x64-emit-alloc-hdr (r-dst hdr st)

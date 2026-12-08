@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 131 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 133 fns, 0 structs | 8 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1762,10 +1762,11 @@ def xa_m4b_fn_jtbls(insts, jtbl_m, seen, acc):
         else:
             return xa_m4b_fn_jtbls(tail(insts), jtbl_m, seen, acc)
 
-# Format exact streamed user IR lists `user-irs` as `USER-MIR` entries `(flbl meta-ngc 0 nil ninsts jtbls)`.
-def xa_m4b_fmt_user_mir_irs(irs, jtbl_m, acc):
+# Build `fn-lbl -> normalized-insts` map across streamed `user-irs` for 1-to-1 `lfuncs`-ordered `--image` dumps.
+# local
+def xa_m4b_irs_by_lbl(irs, acc):
     if (irs is None):
-        return xa_join_rev(cons(")\n", acc))
+        return acc
     else:
         ninsts = xa_norm_insts(head(irs))
         flbl = (
@@ -1776,22 +1777,44 @@ def xa_m4b_fmt_user_mir_irs(irs, jtbl_m, acc):
                 stringp(nth(1, head(ninsts))))
             else ""
         )
-        ngc = xa_m4b_ir_max_gc_slots(ninsts, 0)
-        jts = xa_m4b_fn_jtbls(ninsts, jtbl_m, {}, None)
-        return xa_m4b_fmt_user_mir_irs(tail(irs), jtbl_m, (
+        return xa_m4b_irs_by_lbl(tail(irs), (acc if al_equal(flbl, "") else map_put(acc, flbl, ninsts)))
+
+# Tail loop formatting `lfuncs` in AIR-L order using `ir-m` (`fn-lbl -> ninsts`) and `jtbl-m` with `(ev 1 ...)` evidence.
+# local
+def xa_m4b_fmt_lfuncs_mir(lfuncs, fn_lbl_map, ir_m, jtbl_m, mdata, acc):
+    if (lfuncs is None):
+        return xa_join_rev(cons(")\n", acc))
+    else:
+        afn = head(lfuncs)
+        flbl = xa_be_x64_fn_lbl(xa_air_fn_name(afn), fn_lbl_map)
+        ninsts = (ir_m.get(flbl) if (flbl in ir_m) else None)
+        return xa_m4b_fmt_lfuncs_mir(tail(lfuncs), fn_lbl_map, ir_m, jtbl_m, mdata, (
             acc
-            if al_equal(flbl, "")
-            else cons(
-                xa_cat5(
-                    "(",
-                    xa_ir_sexp_esc(flbl),
-                    xa_cat3(" ", str(ngc), " 0 nil\n"),
-                    xa_ir_sexp_list(ninsts),
-                    xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(jts), ")\n")
-                ),
-                acc
-            )
+            if (ninsts is None)
+            else (
+                lambda ngc:
+                    (
+                        lambda jts:
+                            (
+                                lambda ev_s:
+                                    cons(
+                                        xa_cat5(
+                                            "(",
+                                            xa_ir_sexp_esc(flbl),
+                                            xa_cat3(" ", str(ngc), " 0 nil\n"),
+                                            xa_ir_sexp_list(ninsts),
+                                            xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(jts), ev_s, ")\n")
+                                        ),
+                                        acc
+                                    )
+                            )(xa_be_x64_tier2_dump_ev_data(afn, ninsts, mdata))
+                    )(xa_m4b_fn_jtbls(ninsts, jtbl_m, {}, None))
+            )(xa_m4b_ir_max_gc_slots(ninsts, 0))
         ))
+
+# Format exact streamed user IR lists `user-irs` in `lfuncs` order as `USER-MIR` entries `(flbl meta-ngc 0 nil ninsts jtbls ev)`.
+def xa_m4b_fmt_user_mir_irs(irs, lfuncs, fn_lbl_map, jtbl_m, mdata, acc):
+    return xa_m4b_fmt_lfuncs_mir(lfuncs, fn_lbl_map, xa_m4b_irs_by_lbl(irs, {}), jtbl_m, mdata, acc)
 
 # Record one code edge `(kd . tnm)` from `snm` into `em` if `lbl` resolves to a tiled code item in `items-v`.
 # local

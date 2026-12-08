@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 134 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1109,11 +1109,26 @@ func xaAirH2lEmitInst(ins any, st any) any {
 	return xaAirH2lStPushInst(st, ins)
 }
 
-// Record a raw block in lowering order, unpacking the shared header only once.
+// Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
+// carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
 func xaAirH2lCloseBlk(term any, st any) any {
 	hdr := alVecRef(st, 4)
-	insts := reverse(xaAirH2lStInsts(st))
-	fblk := func() any { if (hdr == nil) { return []any{nil, nil, insts, term, nil} }; return []any{alVecRef(hdr, 0), alVecRef(hdr, 1), insts, term, alVecRef(hdr, 2)} }()
+	insts0 := reverse(xaAirH2lStInsts(st))
+	battrs := func() any { if (hdr == nil) { return nil }; return alVecRef(hdr, 2) }()
+	f64m := xaAirH2lStF64map(st)
+	b3P := alAnd(
+		(!(f64m == nil)),
+		func() any {
+			return alAnd(
+				(alLen(f64m) > 0),
+				func() any {
+					return alAnd(xaAirVHasAttrP(battrs, "cold"), func() any { return xaAirH2lB3SinkTermP(term) })
+				},
+			)
+		},
+	)
+	rw := func() any { if alTruthy(b3P) { return xaAirH2lB3BoxAtSinkL(insts0, term, f64m) }; return alCons(insts0, term) }()
+	fblk := func() any { if (hdr == nil) { return []any{nil, nil, alHead(rw), alTail(rw), nil} }; return []any{alVecRef(hdr, 0), alVecRef(hdr, 1), alHead(rw), alTail(rw), battrs} }()
 	return xaAirH2lStAddFblk(st, fblk)
 }
 
@@ -2856,6 +2871,264 @@ func xaAirH2lEmitGenDivmod(isDiv any, aOp any, bOp any, dst any, aFix any, bFix 
 			svr := xaAirH2lEmitFresh("val", "call.rt", []any{[]any{alSym("imm-sym"), rtLbl}, aOp, bOp}, st5)
 			st6 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(svr)}, src), alTail(svr))
 			return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st6)
+		}
+	}
+}
+
+// True when terminator `tm` is a B3 cold-sink terminator (`trap`, `unreachable`, or audited `tailcall.rt`).
+func xaAirH2lB3SinkTermP(tm any) any {
+	top := alStr(xaAirTermOp(tm))
+	targs := xaAirTermArgs(tm)
+	if (alEqual(top, "trap") || alEqual(top, "unreachable")) {
+		return true
+	} else if (alEqual(top, "tailcall.rt") &&
+		pairp(targs) &&
+		alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym"))) {
+		return xaAirDualB3SinkP(alStr(xaAirVOpArg1(alHead(targs))))
+	} else {
+		return nil
+	}
+}
+
+// Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`.
+func xaAirH2lB3BoxArgsL(args any, f64map any, uid any, pre any, acc any) any {
+	if (args == nil) {
+		return []any{pre, reverse(acc), uid}
+	} else {
+		op := alHead(args)
+		if (alEq(xaAirVOpTag(op), alSym("var")) && alHas(f64map, xaAirVOpArg1(op))) {
+			rawv := alGet(f64map, xaAirVOpArg1(op))
+			bnm := alCat("__b3_lbox_", alStr(uid))
+			bins := xaAirMkInst(
+				[]any{[]any{bnm, "val"}},
+				"call.rt",
+				[]any{[]any{alSym("imm-sym"), "rt_f64_box"}, []any{alSym("var"), rawv}},
+				nil,
+				nil,
+				nil,
+			)
+			return xaAirH2lB3BoxArgsL(
+				alTail(args),
+				f64map,
+				alWrap((uid + 1)),
+				alCons(bins, pre),
+				alCons([]any{alSym("var"), bnm}, acc),
+			)
+		} else {
+			return xaAirH2lB3BoxArgsL(alTail(args), f64map, uid, pre, alCons(op, acc))
+		}
+	}
+}
+
+// Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks.
+func xaAirH2lB3RwInstsL(insts any, f64map any, uid any, acc any) any {
+	if (insts == nil) {
+		return alCons(reverse(acc), uid)
+	} else {
+		ins := alHead(insts)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		isSink := alAnd(
+			alEqual(op, "call.rt"),
+			func() any {
+				return alAnd(
+					pairp(args),
+					func() any {
+						return alAnd(
+							alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
+							func() any {
+								return xaAirDualB3SinkP(alStr(xaAirVOpArg1(alHead(args))))
+							},
+						)
+					},
+				)
+			},
+		)
+		if (!alTruthy(isSink)) {
+			return xaAirH2lB3RwInstsL(alTail(insts), f64map, uid, alCons(ins, acc))
+		} else {
+			br := xaAirH2lB3BoxArgsL(alTail(args), f64map, uid, nil, nil)
+			nins := xaAirMkInst(
+				xaAirInstDsts(ins),
+				xaAirInstOp(ins),
+				alCons(alHead(args), nth(1, br)),
+				xaAirInstFacts(ins),
+				xaAirInstSrc(ins),
+				xaAirInstAttrs(ins),
+			)
+			acc1 := func() any { if (nth(0, br) == nil) { return acc }; return xaAppendFast(nth(0, br), acc) }()
+			return xaAirH2lB3RwInstsL(alTail(insts), f64map, nth(2, br), alCons(nins, acc1))
+		}
+	}
+}
+
+// Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block.
+func xaAirH2lB3BoxAtSinkL(insts any, tm any, f64map any) any {
+	ir := xaAirH2lB3RwInstsL(insts, f64map, 0, nil)
+	top := alStr(xaAirTermOp(tm))
+	targs := xaAirTermArgs(tm)
+	isTsink := alOr(
+		alAnd(
+			alEqual(top, "tailcall.rt"),
+			func() any {
+				return alAnd(
+					pairp(targs),
+					func() any {
+						return alAnd(
+							alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym")),
+							func() any {
+								return xaAirDualB3SinkP(alStr(xaAirVOpArg1(alHead(targs))))
+							},
+						)
+					},
+				)
+			},
+		),
+		func() any {
+			return (alEqual(top, "trap") && pairp(targs) && pairp(alTail(targs)))
+		},
+	)
+	if (!alTruthy(isTsink)) {
+		return alCons(alHead(ir), tm)
+	} else {
+		br := xaAirH2lB3BoxArgsL(alTail(targs), f64map, alTail(ir), nil, nil)
+		ntm := xaAirMkTerm(
+			xaAirTermOp(tm),
+			alCons(alHead(targs), nth(1, br)),
+			xaAirTermSrc(tm),
+			xaAirTermAttrs(tm),
+		)
+		ninsts := func() any { if (nth(0, br) == nil) { return alHead(ir) }; return xaAppendFast(alHead(ir), reverse(nth(0, br))) }()
+		return alCons(ninsts, ntm)
+	}
+}
+
+// True when block `blk` is a cold block ending in `trap`, `unreachable`, or a `tailcall.rt` to an audited B3 sink.
+func xaAirH2lB3SinkBlkP(blk any) any {
+	return alAnd(
+		xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold"),
+		func() any {
+			return xaAirH2lB3SinkTermP(xaAirBlkTerm(blk))
+		},
+	)
+}
+
+// Emit `h.f64.box` immediately before each audited B3 sink operand in `args` whose var is in `f64-set`.
+func xaAirH2lB3BoxArgs(args any, f64Set any, uid any, pre any, acc any) any {
+	if (args == nil) {
+		return []any{pre, reverse(acc), uid}
+	} else {
+		op := alHead(args)
+		if (alEq(xaAirVOpTag(op), alSym("var")) && alHas(f64Set, xaAirVOpArg1(op))) {
+			bnm := alCat("__b3_box_", alStr(uid))
+			bins := xaAirMkInst([]any{[]any{bnm, "val"}}, "h.f64.box", []any{op}, nil, nil, nil)
+			return xaAirH2lB3BoxArgs(
+				alTail(args),
+				f64Set,
+				alWrap((uid + 1)),
+				alCons(bins, pre),
+				alCons([]any{alSym("var"), bnm}, acc),
+			)
+		} else {
+			return xaAirH2lB3BoxArgs(alTail(args), f64Set, uid, pre, alCons(op, acc))
+		}
+	}
+}
+
+// Rewrite instructions of cold sink block `insts` to materialize `h.f64.box` directly before audited `call.rt` sinks.
+func xaAirH2lB3RwInsts(insts any, i any, n any, f64Set any, uid any, acc any) any {
+	if (i >= n) {
+		return alCons(xaAirListToVec(reverse(acc)), uid)
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		isSink := alAnd(
+			alEqual(op, "call.rt"),
+			func() any {
+				return alAnd(
+					pairp(args),
+					func() any {
+						return alAnd(
+							alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
+							func() any {
+								return xaAirDualB3SinkP(alStr(xaAirVOpArg1(alHead(args))))
+							},
+						)
+					},
+				)
+			},
+		)
+		if (!alTruthy(isSink)) {
+			return xaAirH2lB3RwInsts(insts, alWrap((i + 1)), n, f64Set, uid, alCons(ins, acc))
+		} else {
+			br := xaAirH2lB3BoxArgs(alTail(args), f64Set, uid, nil, nil)
+			nins := xaAirMkInst(
+				xaAirInstDsts(ins),
+				xaAirInstOp(ins),
+				alCons(alHead(args), nth(1, br)),
+				xaAirInstFacts(ins),
+				xaAirInstSrc(ins),
+				xaAirInstAttrs(ins),
+			)
+			acc1 := func() any { if (nth(0, br) == nil) { return acc }; return xaAppendFast(nth(0, br), acc) }()
+			return xaAirH2lB3RwInsts(insts, alWrap((i + 1)), n, f64Set, nth(2, br), alCons(nins, acc1))
+		}
+	}
+}
+
+// Materialize `h.f64.box` immediately before each audited B3 sink use in cold block `blk` (never lifted to block entry).
+func xaAirH2lB3BoxAtSink(blk any, f64Set any) any {
+	if (!alTruthy(xaAirH2lB3SinkBlkP(blk))) {
+		return blk
+	} else {
+		insts := xaAirBlkInsts(blk)
+		ir := xaAirH2lB3RwInsts(insts, 0, alLen(insts), f64Set, 0, nil)
+		tm := xaAirBlkTerm(blk)
+		top := alStr(xaAirTermOp(tm))
+		targs := xaAirTermArgs(tm)
+		isTsink := alAnd(
+			alEqual(top, "tailcall.rt"),
+			func() any {
+				return alAnd(
+					pairp(targs),
+					func() any {
+						return alAnd(
+							alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym")),
+							func() any {
+								return xaAirDualB3SinkP(alStr(xaAirVOpArg1(alHead(targs))))
+							},
+						)
+					},
+				)
+			},
+		)
+		if (!alTruthy(isTsink)) {
+			return xaAirMkBlk(
+				xaAirBlkId(blk),
+				xaAirBlkName(blk),
+				xaAirBlkParams(blk),
+				alHead(ir),
+				tm,
+				xaAirBlkAttrs(blk),
+			)
+		} else {
+			br := xaAirH2lB3BoxArgs(alTail(targs), f64Set, alTail(ir), nil, nil)
+			ntm := xaAirMkTerm(
+				xaAirTermOp(tm),
+				alCons(alHead(targs), nth(1, br)),
+				xaAirTermSrc(tm),
+				xaAirTermAttrs(tm),
+			)
+			ninsts := func() any { if (nth(0, br) == nil) { return alHead(ir) }; return xaAirListToVec(xaAppendFast(xaAirW13bVecToList(alHead(ir), 0, alLen(alHead(ir)), nil), reverse(nth(0, br)))) }()
+			return xaAirMkBlk(
+				xaAirBlkId(blk),
+				xaAirBlkName(blk),
+				xaAirBlkParams(blk),
+				ninsts,
+				ntm,
+				xaAirBlkAttrs(blk),
+			)
 		}
 	}
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 143 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -28,8 +28,21 @@ function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DC
   }
   return Uint8Array.from(out);
 }
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -3811,6 +3824,193 @@ function xaAirM4aSelftest() {
     return [true, "xa-air-m4a-selftest"];
   } else {
     return [null, "xa-air-m4a-selftest", reverse(e9)];
+  }
+}
+
+/**
+ * Audit every audited B3 cold-sink routine in `xa-air-dual-b3-sinks` from its actual AIR-L body in `xa-air-rt-core-mod`,
+ * and confirm non-sinks (`rt_add2`, `rt_b_cons`) fail the body audit.
+ */
+function xaAirW13bAuditSinks(sinks, errs) {
+  const rm = xaAirRtCoreMod("x86-64");
+  if (al_truthy(xaAirErrP(rm))) {
+    return cons("b3-rt-core-mod-err", errs);
+  } else {
+    const rtM = ((pairp(rm) && al_eq(head(rm), sym("air-mod"))) ? rm : tail(rm));
+    const rtFm = xaAirSroaFnMap(xaAirModFuncs(rtM), new Map());
+    const e1 = xaAirW13bAuditSinkList(sinks, rtFm, errs);
+    const e2 = (
+      (rtFm.has("rt_add2") && al_truthy(xaAirW13bAuditSinkFn((rtFm.get("rt_add2") ?? null))))
+        ? cons("b3-non-sink-rt_add2-passed", e1)
+        : e1
+    );
+    if ((rtFm.has("rt_b_cons") && al_truthy(xaAirW13bAuditSinkFn((rtFm.get("rt_b_cons") ?? null))))) {
+      return cons("b3-non-sink-rt_b_cons-passed", e2);
+    } else {
+      return e2;
+    }
+  }
+}
+
+/** Build a list of `n` copies of `v`. */
+function xaAirW13bRepN(n, v, acc) {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaAirW13bRepN(al_wrap((n - 1n)), v, cons(v, acc));
+  }
+}
+
+/**
+ * W13-B unit selftest: layout engine (x64 SysV, AArch64, Win64; Tier-1, Tier-2, raw-mv, standalone raw-mv, legacy
+ * SIMD overflow), real AIR-body B3 sink audit & placement, `xa-air-dual-abi-desc` (XAO1 & XAO7), and ABI verifier.
+ */
+function xaAirW13bSelftest() {
+  const x64 = xaAirRaTargetX64();
+  const a64 = xaAirRaTargetA64();
+  const w64 = xaAirRaTargetWin64();
+  const f17 = xaAirW13bRepN(17n, "f64", null);
+  const f33 = xaAirW13bRepN(33n, "f64", null);
+  const lx17 = xaAirIntArgLayout(x64, sym("raw-f64-v2"), f17, ["f64"]);
+  const la17 = xaAirIntArgLayout(a64, sym("raw-f64-v2"), f17, ["f64"]);
+  const lw17 = xaAirIntArgLayout(w64, sym("raw-f64-v2"), f17, ["f64"]);
+  const lx33 = xaAirIntArgLayout(x64, sym("raw-f64-v2"), f33, ["f64"]);
+  const lmv = xaAirIntArgLayout(x64, sym("raw-mv"), ["val", "val"], ["i64", "f64", "val", "f64"]);
+  const lmvw = xaAirIntArgLayout(w64, sym("raw-mv"), ["val"], ["f64", "f64", "f64", "f64", "f64", "f64", "f64"]);
+  const e0 = xaAirW13bAuditSinks(xaAirDualB3Sinks(), null);
+  const e1 = (
+    (al_equal(xaAirIntArgSlot(lx17, 8n), [sym("fp"), "xmm8"]) &&
+      al_equal(xaAirIntArgSlot(lx17, 14n), [sym("fp"), "xmm14"]) &&
+      al_equal(xaAirIntArgSlot(lx17, 15n), [sym("tier2"), 0n]) &&
+      al_equal(xaAirIntArgSlot(lx17, 16n), [sym("tier2"), 1n]) &&
+      (xaAirIntTier2Count(lx17) === 2n))
+      ? e0
+      : cons("x64-v2-17", e0)
+  );
+  const e2 = (
+    (al_equal(xaAirIntArgSlot(la17, 8n), [sym("fp"), "d16"]) &&
+      al_equal(xaAirIntArgSlot(la17, 15n), [sym("fp"), "d23"]) &&
+      al_equal(xaAirIntArgSlot(la17, 16n), [sym("tier2"), 0n]) &&
+      (xaAirIntTier2Count(la17) === 1n))
+      ? e1
+      : cons("a64-v2-17", e1)
+  );
+  const e3 = (
+    (al_equal(xaAirIntArgSlot(lw17, 5n), [sym("fp"), "xmm5"]) &&
+      al_equal(xaAirIntArgSlot(lw17, 6n), [sym("extra"), 0n, sym("fp")]) &&
+      (xaAirIntTier2Count(lw17) === 0n))
+      ? e2
+      : cons("win64-v2-unchanged", e2)
+  );
+  const e4 = (
+    (al_equal(xaAirIntArgSlot(lx33, 31n), [sym("tier2"), 16n]) &&
+      al_equal(xaAirIntArgSlot(lx33, 32n), [sym("boxed")]) &&
+      (xaAirIntTier2Count(lx33) === 17n))
+      ? e3
+      : cons("x64-v2-33-boxed", e3)
+  );
+  const e5 = (
+    (al_equal(xaAirIntArgSlot(lmv, 0n), [sym("gpr"), 0n]) &&
+      al_equal(xaAirIntRetSlot(lmv, 0n), [sym("gpr"), "rax"]) &&
+      al_equal(xaAirIntRetSlot(lmv, 1n), [sym("fp"), "xmm0"]) &&
+      al_equal(xaAirIntRetSlot(lmv, 2n), [sym("gpr"), "rdx"]) &&
+      al_equal(xaAirIntRetSlot(lmv, 3n), [sym("fp"), "xmm1"]) &&
+      al_equal(xaAirIntRetSlot(lmvw, 5n), [sym("fp"), "xmm5"]) &&
+      al_equal(xaAirIntRetSlot(lmvw, 6n), [sym("fp-overflow"), 6n]))
+      ? e4
+      : cons("raw-mv-layout", e4)
+  );
+  const b3Blk = xaAirMkBlk(
+    0n,
+    "cold_err",
+    null,
+    [
+      xaAirMkInst([["p0", "ptr"]], "l.alloc", [[sym("imm-i"), 16n], [sym("imm-i"), 0n]], null, null, null),
+      xaAirMkInst(null, "call.rt", [[sym("imm-sym"), "rt_err_type"]], null, null, null),
+      xaAirMkInst(
+        null,
+        "call.rt",
+        [[sym("imm-sym"), "rt_err_len_type"], [sym("var"), "x"]],
+        null,
+        null,
+        null
+      )
+    ],
+    xaAirMkTerm("unreachable", null, null, null),
+    ["cold"]
+  );
+  const b3Rw = xaAirH2lB3BoxAtSink(b3Blk, mapPut(new Map(), "x", true));
+  const b3Is = xaAirBlkInsts(b3Rw);
+  const e6 = (
+    ((al_len(b3Is) === 4n) &&
+      al_equal(al_str(xaAirInstOp(al_vec_ref(b3Is, 0n))), "l.alloc") &&
+      al_equal(al_str(xaAirInstOp(al_vec_ref(b3Is, 1n))), "call.rt") &&
+      al_equal(al_str(xaAirInstOp(al_vec_ref(b3Is, 2n))), "h.f64.box") &&
+      al_equal(al_str(xaAirInstOp(al_vec_ref(b3Is, 3n))), "call.rt"))
+      ? e5
+      : cons("b3-box-placement", e5)
+  );
+  const wmod = xaAirParseMod(head(xaStdParseLisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (attrs closed-world) (block entry ((x f64)) (ret x))))")));
+  const umod = xaAirParseMod(head(xaStdParseLisp("(air-module m (func __air_lam_q_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")));
+  const xao7Min = bytesConcat(["XAO7", bytesU32(0n), xaAirStZeros(88n, null)]);
+  const d1 = (al_truthy(xaAirErrP(wmod)) ? "" : xaAirDualAbiDesc(null, tail(wmod), null, "OBJ"));
+  const d7 = (al_truthy(xaAirErrP(wmod)) ? "" : xaAirDualAbiDesc(null, tail(wmod), true, xao7Min));
+  const du = (al_truthy(xaAirErrP(umod)) ? "" : xaAirDualAbiDesc(null, tail(umod), null, "OBJ"));
+  const p1 = xaAirDualAbiDescExtract(null, d1);
+  const recs = (stringp(p1) ? head(xaStdParseLisp(p1)) : null);
+  const rec0 = (pairp(recs) ? head(recs) : null);
+  const wsym = ((pairp(rec0) && (xaListLen(rec0) === 5n)) ? nth(1n, rec0) : "");
+  const e7 = ((!stringp(p1)) ? cons(["b4-p1-nil", d1], e6) : ((!(al_equal(d7, xao7Min))) ? cons("b4-xao7-modified", e6) : ((!(al_equal(du, "OBJ"))) ? cons(["b4-user-name-spoof", du], e6) : ((!(pairp(rec0) &&
+    (xaListLen(rec0) === 5n) &&
+    al_eq(nth(0n, rec0), sym("abi-desc")) &&
+    stringp(wsym) &&
+    (al_len(wsym) > 24n) &&
+    al_truthy(stringEqAt(wsym, 0n, "__air_w_")) &&
+    al_equal(al_sub(wsym, al_wrap((al_len(wsym) - 5n)), al_len(wsym)), "_pt-x") &&
+    al_equal(nth(2n, rec0), [sym("params"), [0n, "f64", sym("fp"), "xmm0"]]) &&
+    al_equal(nth(3n, rec0), [sym("rets"), [0n, "f64", sym("fp"), "xmm0"]]) &&
+    al_equal(nth(4n, rec0), [sym("dropped-guards")]))) ? cons(["b4-shape", rec0], e6) : e6))));
+  const w64Fn = xaAirMkFn(
+    "__air_lam_w64_f7",
+    [
+      ["a0", "f64", null],
+      ["a1", "f64", null],
+      ["a2", "f64", null],
+      ["a3", "f64", null],
+      ["a4", "f64", null],
+      ["a5", "f64", null],
+      ["a6", "f64", null]
+    ],
+    ["f64"],
+    0n,
+    0n,
+    [],
+    new Map(),
+    null,
+    new Map(),
+    ["raw-f64-v2"]
+  );
+  const w64Ev = xaBeX64Tier2DumpEvTgt(w64Fn, null, w64);
+  const e8 = (
+    ((stringFind(w64Ev, "(5 f64 fp xmm5)", 0n) >= 0n) &&
+      (stringFind(w64Ev, "(6 f64 extra (0 fp))", 0n) >= 0n) &&
+      (stringFind(w64Ev, "xmm6", 0n) < 0n))
+      ? e7
+      : cons("win64-mir-dump-ev", e7)
+  );
+  if ((e8 === null)) {
+    return [true, "xa-air-w13b-selftest"];
+  } else {
+    return [null, "xa-air-w13b-selftest", reverse(e8)];
+  }
+}
+
+/** Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures. */
+function xaAirStZeros(n, acc) {
+  if ((n <= 0n)) {
+    return bytesConcat(acc);
+  } else {
+    return xaAirStZeros(al_wrap((n - 1n)), cons(bytesByte(0n), acc));
   }
 }
 

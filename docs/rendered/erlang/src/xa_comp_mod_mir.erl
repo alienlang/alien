@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 131 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 133 fns, 0 structs | 8 effectful]
 -module(alien_mod).
--export([xa_air_lean_code_loop/5, xa_air_lean_concat_rev/2, xa_air_lean_label_sets/3, xa_air_lean_str_ops/2, xa_air_lean_seed_ext/4, xa_dump_air_lean_core/2, xa_dump_air_lean_to/2, xa_dump_air_lean_o2_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/10, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_compile_one/8, xa_air_par_rt_lower_compile_loop/12, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_comp_tmpl_skip_to_sp/3, xa_comp_tmpl_words/4, xa_comp_tmpl_run_tail/5, xa_comp_tmpl_run_direct/6, xa_comp_tmpl_pieces/5, xa_comp_tmpl_shard/6, xa_comp_tmpl_index_loop/7, xa_comp_tmpl_index/1, xa_comp_tmpl_defs/8, xa_comp_tmpl_code/9, xa_comp_tmpl_link_fast/7, xa_comp_rt_reg_entry_key_names/2, xa_comp_rt_reg_alias_keys/2, xa_comp_rt_full_fast_loop/4, xa_comp_rt_full_fast/0, xa_comp_rt_tmpl_starts/4, xa_comp_rt_tmpl_chunk_loop/9, xa_comp_rt_par_tmpl_chunk/1, xa_comp_rt_build_tmpl_tasks/9, xa_air_par_lower_compile_rt/10, xa_air_par_vhl_list/4, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf_o2/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_data_z/3, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_rt_data_opts/2, xa_air_m4b_rt_data_pal/0, xa_air_m4b_rt_data_pal_for/1, xa_m4b_data_objs_from_parts/4, xa_m4b_ir_top_labels/4, xa_m4b_sha256_hex/1, xa_m4b_jtbls_to_map/2, xa_m4b_fmt_user_mir_irs/3, xa_m4b_build_rt_air_v1/1, xa_m4b_verify_grounding/1]).
+-export([xa_air_lean_code_loop/5, xa_air_lean_concat_rev/2, xa_air_lean_label_sets/3, xa_air_lean_str_ops/2, xa_air_lean_seed_ext/4, xa_dump_air_lean_core/2, xa_dump_air_lean_to/2, xa_dump_air_lean_o2_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/10, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_compile_one/8, xa_air_par_rt_lower_compile_loop/12, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_comp_tmpl_skip_to_sp/3, xa_comp_tmpl_words/4, xa_comp_tmpl_run_tail/5, xa_comp_tmpl_run_direct/6, xa_comp_tmpl_pieces/5, xa_comp_tmpl_shard/6, xa_comp_tmpl_index_loop/7, xa_comp_tmpl_index/1, xa_comp_tmpl_defs/8, xa_comp_tmpl_code/9, xa_comp_tmpl_link_fast/7, xa_comp_rt_reg_entry_key_names/2, xa_comp_rt_reg_alias_keys/2, xa_comp_rt_full_fast_loop/4, xa_comp_rt_full_fast/0, xa_comp_rt_tmpl_starts/4, xa_comp_rt_tmpl_chunk_loop/9, xa_comp_rt_par_tmpl_chunk/1, xa_comp_rt_build_tmpl_tasks/9, xa_air_par_lower_compile_rt/10, xa_air_par_vhl_list/4, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf_o2/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_data_z/3, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_rt_data_opts/2, xa_air_m4b_rt_data_pal/0, xa_air_m4b_rt_data_pal_for/1, xa_m4b_data_objs_from_parts/4, xa_m4b_ir_top_labels/4, xa_m4b_sha256_hex/1, xa_m4b_jtbls_to_map/2, xa_m4b_fmt_user_mir_irs/6, xa_m4b_build_rt_air_v1/1, xa_m4b_verify_grounding/1]).
 
 %% Compile each AIR-L function through the x86-64 backend as the shipped build does (peephole, normalize), returning
 %% the reversed list of per-function instruction chunks.
@@ -2290,10 +2290,11 @@ xa_m4b_fn_jtbls(Insts, JtblM, Seen, Acc) ->
             end
     end.
 
-%% Format exact streamed user IR lists `user-irs` as `USER-MIR` entries `(flbl meta-ngc 0 nil ninsts jtbls)`.
-xa_m4b_fmt_user_mir_irs(Irs, JtblM, Acc) ->
+%% Build `fn-lbl -> normalized-insts` map across streamed `user-irs` for 1-to-1 `lfuncs`-ordered `--image` dumps.
+% local
+xa_m4b_irs_by_lbl(Irs, Acc) ->
     case (Irs =:= nil orelse Irs =:= []) of
-        true -> xa_join_rev(al_cons(")\n", Acc));
+        true -> Acc;
         false ->
             Ninsts = xa_norm_insts(al_car(Irs)),
             Flbl = case ((is_list(Ninsts) andalso Ninsts =/= []) andalso
@@ -2303,24 +2304,53 @@ xa_m4b_fmt_user_mir_irs(Irs, JtblM, Acc) ->
                 true -> al_nth(1, al_car(Ninsts));
                 false -> ""
             end,
-            Ngc = xa_m4b_ir_max_gc_slots(Ninsts, 0),
-            Jts = xa_m4b_fn_jtbls(Ninsts, JtblM, #{}, nil),
-            xa_m4b_fmt_user_mir_irs(
+            xa_m4b_irs_by_lbl(
                 al_cdr(Irs),
-                JtblM,
                 case (Flbl =:= "") of
                     true -> Acc;
+                    false -> al_put(Acc, Flbl, Ninsts)
+                end
+            )
+    end.
+
+%% Tail loop formatting `lfuncs` in AIR-L order using `ir-m` (`fn-lbl -> ninsts`) and `jtbl-m` with `(ev 1 ...)` evidence.
+% local
+xa_m4b_fmt_lfuncs_mir(Lfuncs, FnLblMap, IrM, JtblM, Mdata, Acc) ->
+    case (Lfuncs =:= nil orelse Lfuncs =:= []) of
+        true -> xa_join_rev(al_cons(")\n", Acc));
+        false ->
+            Afn = al_car(Lfuncs),
+            Flbl = xa_be_x64_fn_lbl(xa_air_fn_name(Afn), FnLblMap),
+            Ninsts = case maps:is_key(Flbl, IrM) of
+                true -> maps:get(Flbl, IrM, nil);
+                false -> nil
+            end,
+            xa_m4b_fmt_lfuncs_mir(
+                al_cdr(Lfuncs),
+                FnLblMap,
+                IrM,
+                JtblM,
+                Mdata,
+                case (Ninsts =:= nil orelse Ninsts =:= []) of
+                    true -> Acc;
                     false ->
+                        Ngc = xa_m4b_ir_max_gc_slots(Ninsts, 0),
+                        Jts = xa_m4b_fn_jtbls(Ninsts, JtblM, #{}, nil),
+                        EvS = xa_be_x64_tier2_dump_ev_data(Afn, Ninsts, Mdata),
                         al_cons(xa_cat5(
                     "(",
                     xa_ir_sexp_esc(Flbl),
                     xa_cat3(" ", al_str(Ngc), " 0 nil\n"),
                     xa_ir_sexp_list(Ninsts),
-                    xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(Jts), ")\n")
+                    xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(Jts), EvS, ")\n")
                 ), Acc)
                 end
             )
     end.
+
+%% Format exact streamed user IR lists `user-irs` in `lfuncs` order as `USER-MIR` entries `(flbl meta-ngc 0 nil ninsts jtbls ev)`.
+xa_m4b_fmt_user_mir_irs(Irs, Lfuncs, FnLblMap, JtblM, Mdata, Acc) ->
+    xa_m4b_fmt_lfuncs_mir(Lfuncs, FnLblMap, xa_m4b_irs_by_lbl(Irs, #{}), JtblM, Mdata, Acc).
 
 %% Record one code edge `(kd . tnm)` from `snm` into `em` if `lbl` resolves to a tiled code item in `items-v`.
 % local

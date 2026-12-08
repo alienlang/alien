@@ -301,7 +301,17 @@ export function xaBeA64EmitRet(bid: unknown, args: unknown, airFn: unknown, ctx:
   );
   const ng = xaListLen(gprItems);
   const noTcP = ((al_len(ctx) > 14n) ? al_at(ctx, 14n) : null);
-  const epiInfo = (((fpItems === null) && (ng <= 1n) && (al_len(ctx) > 12n)) ? al_at(ctx, 12n) : null);
+  const rawMvP = xaAirIntFnRawMvP(airFn);
+  const _rmvChk = (
+    (al_truthy(rawMvP) && ((ng > 8n) || (al_wrap((ng + xaListLen(fpItems))) > 8n)))
+      ? (() => { throw new Error(("A64 raw-mv ret overflow: ng=" + al_str(ng))); })()
+      : null
+  );
+  const epiInfo = (
+    ((!al_truthy(rawMvP)) && (fpItems === null) && (ng <= 1n) && (al_len(ctx) > 12n))
+      ? al_at(ctx, 12n)
+      : null
+  );
   if ((ng === 0n)) {
     const s0 = xaBeA64Emit([sym("movz"), 0n, 7n, 0n], stFp);
     if (((!(epiInfo === null)) && (!(bid === nth(0n, epiInfo))) && (nth(2n, epiInfo)).has(bid))) {
@@ -312,7 +322,7 @@ export function xaBeA64EmitRet(bid: unknown, args: unknown, airFn: unknown, ctx:
           ? xaBeA64Emit([sym("lbl"), nth(1n, epiInfo)], s0)
           : s0
       );
-      const s2 = (al_truthy(noTcP) ? s1 : xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], s1));
+      const s2 = ((al_truthy(noTcP) || al_truthy(rawMvP)) ? s1 : xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], s1));
       const __th_1 = s2;
       const __th_2 = xaBeA64EmitProfExit(fr, __th_1);
       const __th_3 = xaBeA64EmitEpilogue(fr, __th_2);
@@ -331,14 +341,18 @@ export function xaBeA64EmitRet(bid: unknown, args: unknown, airFn: unknown, ctx:
           ? xaBeA64Emit([sym("lbl"), nth(1n, epiInfo)], s0)
           : s0
       );
-      const s2 = (al_truthy(noTcP) ? s1 : xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], s1));
+      const s2 = ((al_truthy(noTcP) || al_truthy(rawMvP)) ? s1 : xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], s1));
       const __th_1 = s2;
       const __th_2 = xaBeA64EmitProfExit(fr, __th_1);
       const __th_3 = xaBeA64EmitEpilogue(fr, __th_2);
       return xaBeA64Emit([sym("ret")], __th_3);
     }
   } else {
-    const st1 = xaBeA64StoreMvExtraTyped(gprItems, 0n, locMap, vmap, fr, dataMap, stFp);
+    const st1 = (
+      al_truthy(rawMvP)
+        ? stFp
+        : xaBeA64StoreMvExtraTyped(gprItems, 0n, locMap, vmap, fr, dataMap, stFp)
+    );
     const tret = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"];
     const mvPairs = xaBeA64TypedRegPairs(gprItems, tret, null, vmap, locMap, null, null);
     const regPairs = head(mvPairs);
@@ -351,16 +365,20 @@ export function xaBeA64EmitRet(bid: unknown, args: unknown, airFn: unknown, ctx:
     );
     const st3 = xaBeA64LoadImmTypedArgs(immItems, locMap, vmap, fr, dataMap, st2);
     const framelessP = xaBeA64FrFramelessP(fr);
-    const st4 = (() => {
-      const __th_1 = st3;
-      const __th_2 = xaBeA64EmitImm64(16n, ng, __th_1);
-      const __th_3 = xaBeA64Emit([sym("str-x"), 16n, 28n, 216n], __th_2);
-      const __th_4 = xaBeA64Emit(
-        (al_truthy(framelessP) ? [sym("mov-rr"), 16n, 29n] : [sym("ldr-x"), 16n, 29n, 0n]),
-        __th_3
-      );
-      return xaBeA64Emit([sym("str-x"), 16n, 28n, 224n], __th_4);
-    })();
+    const st4 = (
+      (al_truthy(noTcP) || al_truthy(rawMvP))
+        ? st3
+        : (() => {
+          const __th_1 = st3;
+          const __th_2 = xaBeA64EmitImm64(16n, ng, __th_1);
+          const __th_3 = xaBeA64Emit([sym("str-x"), 16n, 28n, 216n], __th_2);
+          const __th_4 = xaBeA64Emit(
+            (al_truthy(framelessP) ? [sym("mov-rr"), 16n, 29n] : [sym("ldr-x"), 16n, 29n, 0n]),
+            __th_3
+          );
+          return xaBeA64Emit([sym("str-x"), 16n, 28n, 224n], __th_4);
+        })()
+    );
     const __th_1 = st4;
     const __th_2 = xaBeA64EmitProfExit(fr, __th_1);
     const __th_3 = xaBeA64EmitEpilogue(fr, __th_2);
@@ -1891,11 +1909,16 @@ export function xaBeA64LowerTerm(bid: unknown, term: unknown, nextBid: unknown, 
       const cname = xaAirVCalleeName(args);
       const flbl = xaBeA64FnLbl(cname, fnLblMap);
       const tg = xaBeA64RetguardCode(xaAirTermAttrs(term));
+      const lay = xaAirIntCallLayout(term, xaAirRaTargetA64());
+      const st0 = (
+        (lay === null)
+          ? xaBeA64EmitFixedArgsSetup(tail(args), null, valtbl, locMap, vmap, fr, dataMap, st)
+          : xaBeA64EmitAbiArgsSetup(lay, tail(args), null, valtbl, locMap, vmap, fr, dataMap, true, st)
+      );
       const st1 = (() => {
-        const __th_1 = st;
-        const __th_2 = xaBeA64EmitFixedArgsSetup(tail(args), null, valtbl, locMap, vmap, fr, dataMap, __th_1);
-        const __th_3 = xaBeA64EmitProfExit(fr, __th_2);
-        return xaBeA64EmitEpilogue(fr, __th_3);
+        const __th_1 = st0;
+        const __th_2 = xaBeA64EmitProfExit(fr, __th_1);
+        return xaBeA64EmitEpilogue(fr, __th_2);
       })();
       if ((tg === null)) {
         return xaBeA64Emit([sym("b"), flbl], st1);

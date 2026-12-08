@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3862,15 +3862,94 @@ func xaBeA64MirDumpRoot() any {
 	return "xa-air-a64-mir-dump"
 }
 
-// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
-// ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
-func xaBeA64MirDumpEv(afn any, irList any) any {
+// Collect all rodata pool labels referenced by `adr-lbl`/`adrp`/`add-lo12` in AArch64 MIR `insts`.
+func xaBeA64T2CollectRoLbls(insts any, acc any) any {
+	if (insts == nil) {
+		return acc
+	} else {
+		ins := alHead(insts)
+		op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
+		lbl := func() any {
+			if ((alEq(op, alSym("adr-lbl")) || alEq(op, alSym("adrp"))) &&
+				(xaListLen(ins) >= 3) &&
+				stringp(nth(2, ins))) {
+				return nth(2, ins)
+			} else if (alEq(op, alSym("add-lo12")) && (xaListLen(ins) >= 4) && stringp(nth(3, ins))) {
+				return nth(3, ins)
+			} else {
+				return nil
+			}
+		}()
+		return xaBeA64T2CollectRoLbls(
+			alTail(insts),
+			func() any { if stringp(lbl) { return alPut(acc, lbl, true) }; return acc }(),
+		)
+	}
+}
+
+// Scan reversed `xcmdata` for immutable 8B AArch64 pool entries `(50) (0 lbl) (46 bits)` whose `lbl` is in `want`.
+func xaBeA64T2RodataScan(xs any, want any, seen any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		d0 := alHead(xs)
+		r1 := alTail(xs)
+		if (pairp(d0) &&
+			alEq(alHead(d0), 46) &&
+			numberp(alHead(alTail(d0))) &&
+			pairp(r1) &&
+			pairp(alHead(r1)) &&
+			alEq(alHead(alHead(r1)), 0) &&
+			stringp(alHead(alTail(alHead(r1)))) &&
+			alHas(want, alHead(alTail(alHead(r1)))) &&
+			(!(alHas(seen, alHead(alTail(alHead(r1)))))) &&
+			pairp(alTail(r1)) &&
+			alEqual(alHead(alTail(r1)), []any{50})) {
+			lbl := alHead(alTail(alHead(r1)))
+			bits := alHead(alTail(d0))
+			row := alCat(" (", alCat(xaIrSexpEsc(lbl), alCat(" ", alCat(alStr(bits), ")"))))
+			return xaBeA64T2RodataScan(alTail(r1), want, alPut(seen, lbl, true), alCat(row, acc))
+		} else {
+			return xaBeA64T2RodataScan(r1, want, seen, acc)
+		}
+	}
+}
+
+// Format optional ` (rodata (LBL BITS) ...)` evidence section for AArch64 rodata constants referenced in `ir-list`.
+func xaBeA64T2FmtRodata(irList any, xcmdata any) any {
+	if (xcmdata == nil) {
+		return ""
+	} else {
+		want := xaBeA64T2CollectRoLbls(irList, map[any]any{})
+		if (alLen(want) == 0) {
+			return ""
+		} else {
+			rows := xaBeA64T2RodataScan(xcmdata, want, map[any]any{}, "")
+			if alEqual(rows, "") {
+				return ""
+			} else {
+				return alCat(" (rodata", alCat(rows, ")"))
+			}
+		}
+	}
+}
+
+// Text appended to one AArch64 dump entry for AIR function `afn`, MIR `ir-list` and `xcmdata`: includes `(rodata ...)`
+// when `ir-list` loads rodata pool constants for Tier-2 out-slot calls.
+func xaBeA64MirDumpEvData(afn any, irList any, xcmdata any) any {
 	t2 := xaBeA64Tier2DumpEv(afn, irList)
 	if alEqual(t2, "") {
 		return ""
 	} else {
-		return alCat(" (ev 1 ", alCat(t2, ")"))
+		ro := func() any { if (xaBeA64Tier2OutBytes(afn) > 0) { return xaBeA64T2FmtRodata(irList, xcmdata) }; return "" }()
+		return alCat(" (ev 1 ", alCat(t2, alCat(ro, ")")))
 	}
+}
+
+// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
+// ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
+func xaBeA64MirDumpEv(afn any, irList any) any {
+	return xaBeA64MirDumpEvData(afn, irList, nil)
 }
 
 // Header of a Typed Alien-S AArch64 MIR dump in `mode`: today's `-v1` root with no AIR-H and no AIR-L (W13-A prints

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 11 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 13 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -107,6 +107,16 @@ func alStr(x any) string {
 }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // True when GPR `r` (0..30) holds a frame, TC or catch-record pointer of unknown offset (`unk-m`, `ctop-m`, `ccand-m`,
@@ -163,15 +173,51 @@ func xavA64TcPlainLoadP(ins []any, toff int64) bool {
 	return xavA64TcPlainSpanP(lo, alWrap((lo + xavA64LoadWidth(alHead(ins)))))
 }
 
+// Return incoming Tier-2 stack-argument byte count `8 * M-IN` for MIR entry `fent` when `lmod` is present (so
+// `xav-tier2-verify-mod` validates `M-IN` against the bound AIR-L signature and every caller's out-slot stores),
+// or 0 otherwise.
+func xavT2FnInBytes(fent any, lmod any) int64 {
+	if ((lmod == nil) || (!(pairp(fent) && (xavListLen(fent) == 7)))) {
+		return 0
+	} else {
+		t2 := xavT2FindSection(nth(6, fent))
+		if (pairp(t2) &&
+			(xavListLen(t2) == 7) &&
+			alTruthy(fixnump(nth(3, t2))) &&
+			(nth(3, t2) > 0) &&
+			(nth(3, t2) <= 4096)) {
+			return alWrap((8 * nth(3, t2)))
+		} else {
+			return 0
+		}
+	}
+}
+
+// Build `fn-name -> t2-in-bytes` map across MIR entries `fents` when `lmod` is present (empty map otherwise).
+func xavT2InBytesMap(fents any, lmod any, acc any) any {
+	if ((lmod == nil) || (!pairp(fents))) {
+		return acc
+	} else {
+		fe := alHead(fents)
+		nb := xavT2FnInBytes(fe, lmod)
+		return xavT2InBytesMap(
+			alTail(fents),
+			lmod,
+			func() any { if ((nb > 0) && stringp(nth(0, fe))) { return alPut(acc, nth(0, fe), nb) }; return acc }(),
+		)
+	}
+}
+
 // Why load `ins` (GPR or FP/SIMD, single, pair, register-offset or acquire) may read an address that no register map
 // follows: 1 a saved frame link (the own saved x29 `[fp, fp+8)` while the frame record is pushed, any word of the
-// caller's frame at or above the entry sp, a stale word below sp, where a returned callee's frame record holds this
-// function's x29, any word through x29 of an unframed function, the caller's frame record, or through an unknown-offset
-// frame, TC or catch-record pointer, or a register-offset load with a frame base or index); 2 a private thread-context
-// word (TC bytes outside the plain-data ranges of xav-a64-tc-plain-span-p, such as the multi-value marker [x28 + 224]
-// that holds the caller's frame pointer, or a register-offset load with an x28 or TC pointer base or index); 0 neither.
+// caller's frame at or above the entry sp outside the verified `[0, t2-in-b)` Tier-2 incoming stack-argument window,
+// a stale word below sp, where a returned callee's frame record holds this function's x29, any word through x29 of an
+// unframed function, the caller's frame record, or through an unknown-offset frame, TC or catch-record pointer, or a
+// register-offset load with a frame base or index); 2 a private thread-context word (TC bytes outside the plain-data
+// ranges of xav-a64-tc-plain-span-p, such as the multi-value marker [x28 + 224] that holds the caller's frame pointer,
+// or a register-offset load with an x28 or TC pointer base or index); 0 neither.
 // local
-func xavA64LinkLoadKind(ins []any, st []any) int64 {
+func xavA64LinkLoadKind(ins []any, st []any, t2InB int64) int64 {
 	op := alHead(ins)
 	w := xavA64LoadWidth(op)
 	di := xavA64DynIndex(ins)
@@ -204,7 +250,7 @@ func xavA64LinkLoadKind(ins []any, st []any) int64 {
 		if alTruthy(isStk) {
 			lo := alWrap((boff + off))
 			hi := alWrap((lo + w))
-			if ((hi > 0) ||
+			if (((hi > 0) && ((lo < 0) || (hi > t2InB))) ||
 				(lo < alAt(st, 0)) ||
 				(alTruthy(alAt(st, 2)) && (lo < alWrap((alAt(st, 3) + 8))) && (hi > alAt(st, 3)))) {
 				return 1
@@ -227,15 +273,15 @@ func xavA64LinkLoadKind(ins []any, st []any) int64 {
 
 // True when load `ins` may read a saved frame link or a private thread-context word (xav-a64-link-load-kind), a stack,
 // frame or TC address that no register map follows.
-func xavA64LinkLoadP(ins []any, st []any) bool {
-	return (!(xavA64LinkLoadKind(ins, st) == 0))
+func xavA64LinkLoadP(ins []any, st []any, t2InB int64) bool {
+	return (!(xavA64LinkLoadKind(ins, st, t2InB) == 0))
 }
 
 // GPR mask (x0..x28) that the frame-link taint marks as unknown-offset frame pointers after `ins`, or 0: every GPR a
 // load that may read a saved frame link or a private TC word (xav-a64-link-load-p) writes, so the loaded word can be
 // neither written through, stored, moved into an FP/SIMD register nor returned.
-func xavA64LinkTaintMask(ins []any, st []any, wmask int64) int64 {
-	if ((!((wmask & 536870911) == 0)) && alTruthy(xavA64LinkLoadP(ins, st))) {
+func xavA64LinkTaintMask(ins []any, st []any, wmask int64, t2InB int64) int64 {
+	if ((!((wmask & 536870911) == 0)) && alTruthy(xavA64LinkLoadP(ins, st, t2InB))) {
 		return (wmask & 536870911)
 	} else {
 		return 0
@@ -257,8 +303,8 @@ func xavA64FpLoadOpP(op any) bool {
 // Per-instruction policy of the AArch64 step: an FP/SIMD load that may read a saved frame link or a private TC word
 // is refused (no register map follows an FP/SIMD register), then the call, indirect call, label and FP/SIMD move policy
 // (xav-a64-check-inst-policy). "" or why.
-func xavA64InstPolicyErr(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSet, strictP bool, fnName string, idx int64) string {
-	k := func() any { if alTruthy(xavA64FpLoadOpP(alHead(ins))) { return xavA64LinkLoadKind(ins, st) }; return 0 }()
+func xavA64InstPolicyErr(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSet, strictP bool, fnName string, idx int64, t2InB int64) string {
+	k := func() any { if alTruthy(xavA64FpLoadOpP(alHead(ins))) { return xavA64LinkLoadKind(ins, st, t2InB) }; return 0 }()
 	if (k == 1) {
 		return alCat(fnName, "@", alStr(idx), ": saved frame link escapes into an FP/SIMD register")
 	} else if (k == 2) {

@@ -2016,7 +2016,8 @@
                         (str tot-bytes)
                         (if noguard-p " t\n" " nil\n")
                         (xa-ir-sexp-list ninsts)
-                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls) (xa-be-x64-tier2-dump-ev afn ninsts) ")\n"))))
+                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls)
+                          (xa-be-x64-tier2-dump-ev-data afn ninsts (xa-cmod-xcmdata new-cmod)) ")\n"))))
           (xa-dump-air-mir-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod facts
             (xa-be-x64-ipra-record ipra afn ir-list) (cons entry acc)))))))
 
@@ -2124,7 +2125,8 @@
                         (str tot-bytes)
                         (if noguard-p " t\n" " nil\n")
                         (xa-dump-air-a64-insts ir-list)
-                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls) (xa-be-a64-mir-dump-ev afn ir-list) ")\n"))))
+                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls)
+                          (xa-be-a64-mir-dump-ev-data afn ir-list (xa-cmod-xcmdata new-cmod)) ")\n"))))
           (xa-dump-air-a64-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod target sv-m nhr (cons entry acc)))))))
 
 ;; Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one

@@ -499,19 +499,23 @@ pub fn xa_be_x64_clo_self_pairs(vids: Val, loc_map: Val, live_m: Val, acc: Val) 
 
 /// Resolve and emit cycle-free entry parameter and r10 closure-self copies plus overflow arg loads.
 pub fn xa_be_x64_emit_entry_params(air_fn: Val, ra_res: Val, loc_map: Val, vmap: Val, fr: Val, target: Val, clo_self_vids: Val, st: Val) -> Val {
-    let params = xa_air_fn_params(air_fn);
-    let live_m = xa_be_x64_fr_live_m(fr);
-    let sp = xa_be_x64_entry_param_split(params, 0, 0, 0, loc_map, vmap, live_m, target, None, None);
-    let clo_pairs = xa_be_x64_clo_self_pairs(clo_self_vids, loc_map, live_m, None);
-    let reg_pairs = xa_append_fast(nth(0, sp), clo_pairs);
-    let extras = nth(1, sp);
-    let has_extra_p = nth(2, sp);
-    let movs = (if reg_pairs.is_none() { None } else { xa_be_x64_resolve_parcopy_fr(reg_pairs, fr) });
-    if (pairp(movs) && al_eq(head(movs), sym("err"))) {
-        panic!("{}", concat("Entry parcopy error: ", nth(1, movs)));
+    if al_truthy(&(xa_air_int_fn_v2_p(air_fn))) {
+        xa_be_x64_emit_entry_params_v2(air_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st)
     } else {
-        let st1 = xa_be_x64_emit_parcopy_movs(movs, fr, st);
-        xa_be_x64_load_extra_params(has_extra_p, extras, fr, st1)
+        let params = xa_air_fn_params(air_fn);
+        let live_m = xa_be_x64_fr_live_m(fr);
+        let sp = xa_be_x64_entry_param_split(params, 0, 0, 0, loc_map, vmap, live_m, target, None, None);
+        let clo_pairs = xa_be_x64_clo_self_pairs(clo_self_vids, loc_map, live_m, None);
+        let reg_pairs = xa_append_fast(nth(0, sp), clo_pairs);
+        let extras = nth(1, sp);
+        let has_extra_p = nth(2, sp);
+        let movs = (if reg_pairs.is_none() { None } else { xa_be_x64_resolve_parcopy_fr(reg_pairs, fr) });
+        if (pairp(movs) && al_eq(head(movs), sym("err"))) {
+            panic!("{}", concat("Entry parcopy error: ", nth(1, movs)));
+        } else {
+            let st1 = xa_be_x64_emit_parcopy_movs(movs, fr, st);
+            xa_be_x64_load_extra_params(has_extra_p, extras, fr, st1)
+        }
     }
 }
 
@@ -2297,19 +2301,12 @@ pub fn xa_be_x64_emit_csp_restores_in(cold_p: Val, saves: Val, fr: Val, st: Val)
 /// (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
 pub fn xa_be_x64_lower_inst_op_c(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: Val, opstr: Val, c0: Val, c2: Val, args: Val, dsts: Val, data_map: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, has_d0: Val, d0: Val, d0_ty: Val, d0_xloc: Val) -> Val {
     let saves = xa_be_x64_csp_saves(ctx, ipos);
-    xa_be_x64_emit_csp_restores_in(None, saves, fr, xa_be_x64_lower_call_op(
-        ins,
-        ctx,
-        xa_be_x64_emit_csp_saves_in(None, saves, fr, st),
-        opstr,
-        args,
-        dsts,
-        data_map,
-        loc_map,
-        vmap,
-        fr,
-        valtbl
-    ))
+    let st0 = xa_be_x64_emit_csp_saves_in(None, saves, fr, st);
+    xa_be_x64_emit_csp_restores_in(None, saves, fr, if (((opstr == "call") || (opstr == "call.u")) && (!xa_air_int_abi_attr(ins).is_none())) {
+        xa_be_x64_lower_abi_call(ins, ctx, st0, args, dsts, data_map, loc_map, vmap, fr, valtbl)
+    } else {
+        xa_be_x64_lower_call_op(ins, ctx, st0, opstr, args, dsts, data_map, loc_map, vmap, fr, valtbl)
+    })
 }
 
 /// Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.

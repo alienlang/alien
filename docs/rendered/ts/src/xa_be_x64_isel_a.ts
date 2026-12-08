@@ -560,19 +560,23 @@ export function xaBeX64CloSelfPairs(vids: unknown, locMap: unknown, liveM: unkno
 
 /** Resolve and emit cycle-free entry parameter and r10 closure-self copies plus overflow arg loads. */
 export function xaBeX64EmitEntryParams(airFn: unknown, raRes: unknown, locMap: unknown, vmap: unknown, fr: unknown, target: unknown, cloSelfVids: unknown, st: unknown): unknown {
-  const params = xaAirFnParams(airFn);
-  const liveM = xaBeX64FrLiveM(fr);
-  const sp = xaBeX64EntryParamSplit(params, 0n, 0n, 0n, locMap, vmap, liveM, target, null, null);
-  const cloPairs = xaBeX64CloSelfPairs(cloSelfVids, locMap, liveM, null);
-  const regPairs = xaAppendFast(nth(0n, sp), cloPairs);
-  const extras = nth(1n, sp);
-  const hasExtraP = nth(2n, sp);
-  const movs = ((regPairs === null) ? null : xaBeX64ResolveParcopyFr(regPairs, fr));
-  if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
-    throw new Error(("Entry parcopy error: " + nth(1n, movs)));
+  if (al_truthy(xaAirIntFnV2P(airFn))) {
+    return xaBeX64EmitEntryParamsV2(airFn, raRes, locMap, vmap, fr, target, cloSelfVids, st);
   } else {
-    const st1 = xaBeX64EmitParcopyMovs(movs, fr, st);
-    return xaBeX64LoadExtraParams(hasExtraP, extras, fr, st1);
+    const params = xaAirFnParams(airFn);
+    const liveM = xaBeX64FrLiveM(fr);
+    const sp = xaBeX64EntryParamSplit(params, 0n, 0n, 0n, locMap, vmap, liveM, target, null, null);
+    const cloPairs = xaBeX64CloSelfPairs(cloSelfVids, locMap, liveM, null);
+    const regPairs = xaAppendFast(nth(0n, sp), cloPairs);
+    const extras = nth(1n, sp);
+    const hasExtraP = nth(2n, sp);
+    const movs = ((regPairs === null) ? null : xaBeX64ResolveParcopyFr(regPairs, fr));
+    if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
+      throw new Error(("Entry parcopy error: " + nth(1n, movs)));
+    } else {
+      const st1 = xaBeX64EmitParcopyMovs(movs, fr, st);
+      return xaBeX64LoadExtraParams(hasExtraP, extras, fr, st1);
+    }
   }
 }
 
@@ -2237,18 +2241,11 @@ export function xaBeX64EmitCspRestoresIn(coldP: unknown, saves: unknown, fr: unk
  */
 export function xaBeX64LowerInstOpC(ins: unknown, ipos: unknown, airFn: unknown, ctx: unknown, st: unknown, opstr: unknown, c0: unknown, c2: unknown, args: unknown, dsts: unknown, dataMap: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, hasD0: unknown, d0: unknown, d0Ty: unknown, d0Xloc: unknown): unknown {
   const saves = xaBeX64CspSaves(ctx, ipos);
-  return xaBeX64EmitCspRestoresIn(null, saves, fr, xaBeX64LowerCallOp(
-    ins,
-    ctx,
-    xaBeX64EmitCspSavesIn(null, saves, fr, st),
-    opstr,
-    args,
-    dsts,
-    dataMap,
-    locMap,
-    vmap,
-    fr,
-    valtbl
+  const st0 = xaBeX64EmitCspSavesIn(null, saves, fr, st);
+  return xaBeX64EmitCspRestoresIn(null, saves, fr, (
+    ((al_equal(opstr, "call") || al_equal(opstr, "call.u")) && (!(xaAirIntAbiAttr(ins) === null)))
+      ? xaBeX64LowerAbiCall(ins, ctx, st0, args, dsts, dataMap, locMap, vmap, fr, valtbl)
+      : xaBeX64LowerCallOp(ins, ctx, st0, opstr, args, dsts, dataMap, locMap, vmap, fr, valtbl)
   ));
 }
 

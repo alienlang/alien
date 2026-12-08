@@ -263,7 +263,17 @@ def xa_be_a64_emit_ret(bid, args, air_fn, ctx, st):
     )
     ng = xa_list_len(gpr_items)
     no_tc_p = (al_at(ctx, 14) if (al_len(ctx) > 14) else None)
-    epi_info = (al_at(ctx, 12) if ((fp_items is None) and (ng <= 1) and (al_len(ctx) > 12)) else None)
+    raw_mv_p = xa_air_int_fn_raw_mv_p(air_fn)
+    _rmv_chk = (
+        raise_err(("A64 raw-mv ret overflow: ng=" + str(ng)))
+        if (al_truthy(raw_mv_p) and ((ng > 8) or (al_wrap((ng + xa_list_len(fp_items))) > 8)))
+        else None
+    )
+    epi_info = (
+        al_at(ctx, 12)
+        if ((not al_truthy(raw_mv_p)) and (fp_items is None) and (ng <= 1) and (al_len(ctx) > 12))
+        else None
+    )
     if al_num_eq(ng, 0):
         s0 = xa_be_a64_emit([sym("movz"), 0, 7, 0], st_fp)
         if ((not (epi_info is None)) and
@@ -276,7 +286,11 @@ def xa_be_a64_emit_ret(bid, args, air_fn, ctx, st):
                 if ((not (epi_info is None)) and al_num_eq(bid, nth(0, epi_info)))
                 else s0
             )
-            s2 = (s1 if al_truthy(no_tc_p) else xa_be_a64_emit([sym("str-x"), 31, 28, 224], s1))
+            s2 = (
+                s1
+                if (al_truthy(no_tc_p) or al_truthy(raw_mv_p))
+                else xa_be_a64_emit([sym("str-x"), 31, 28, 224], s1)
+            )
             __th_1 = s2
             __th_2 = xa_be_a64_emit_prof_exit(fr, __th_1)
             __th_3 = xa_be_a64_emit_epilogue(fr, __th_2)
@@ -296,13 +310,21 @@ def xa_be_a64_emit_ret(bid, args, air_fn, ctx, st):
                 if ((not (epi_info is None)) and al_num_eq(bid, nth(0, epi_info)))
                 else s0
             )
-            s2 = (s1 if al_truthy(no_tc_p) else xa_be_a64_emit([sym("str-x"), 31, 28, 224], s1))
+            s2 = (
+                s1
+                if (al_truthy(no_tc_p) or al_truthy(raw_mv_p))
+                else xa_be_a64_emit([sym("str-x"), 31, 28, 224], s1)
+            )
             __th_1 = s2
             __th_2 = xa_be_a64_emit_prof_exit(fr, __th_1)
             __th_3 = xa_be_a64_emit_epilogue(fr, __th_2)
             return xa_be_a64_emit([sym("ret")], __th_3)
     else:
-        st1 = xa_be_a64_store_mv_extra_typed(gpr_items, 0, loc_map, vmap, fr, data_map, st_fp)
+        st1 = (
+            st_fp
+            if al_truthy(raw_mv_p)
+            else xa_be_a64_store_mv_extra_typed(gpr_items, 0, loc_map, vmap, fr, data_map, st_fp)
+        )
         tret = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
         mv_pairs = xa_be_a64_typed_reg_pairs(gpr_items, tret, None, vmap, loc_map, None, None)
         reg_pairs = head(mv_pairs)
@@ -316,21 +338,25 @@ def xa_be_a64_emit_ret(bid, args, air_fn, ctx, st):
         st3 = xa_be_a64_load_imm_typed_args(imm_items, loc_map, vmap, fr, data_map, st2)
         frameless_p = xa_be_a64_fr_frameless_p(fr)
         st4 = (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        xa_be_a64_emit([sym("str-x"), 16, 28, 224], __th_4)
-                                )(xa_be_a64_emit(
-                                        ([sym("mov-rr"), 16, 29] if al_truthy(frameless_p) else [sym("ldr-x"), 16, 29, 0]),
-                                        __th_3
-                                    ))
-                        )(xa_be_a64_emit([sym("str-x"), 16, 28, 216], __th_2))
-                )(xa_be_a64_emit_imm64(16, ng, __th_1))
-        )(st3)
+            st3
+            if (al_truthy(no_tc_p) or al_truthy(raw_mv_p))
+            else (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    (
+                                        lambda __th_4:
+                                            xa_be_a64_emit([sym("str-x"), 16, 28, 224], __th_4)
+                                    )(xa_be_a64_emit(
+                                            ([sym("mov-rr"), 16, 29] if al_truthy(frameless_p) else [sym("ldr-x"), 16, 29, 0]),
+                                            __th_3
+                                        ))
+                            )(xa_be_a64_emit([sym("str-x"), 16, 28, 216], __th_2))
+                    )(xa_be_a64_emit_imm64(16, ng, __th_1))
+            )(st3)
+        )
         __th_1 = st4
         __th_2 = xa_be_a64_emit_prof_exit(fr, __th_1)
         __th_3 = xa_be_a64_emit_epilogue(fr, __th_2)
@@ -1814,13 +1840,16 @@ def xa_be_a64_lower_term(bid, term, next_bid, air_fn, ctx, st):
             cname = xa_air_v_callee_name(args)
             flbl = xa_be_a64_fn_lbl(cname, fn_lbl_map)
             tg = xa_be_a64_retguard_code(xa_air_term_attrs(term))
+            lay = xa_air_int_call_layout(term, xa_air_ra_target_a64())
+            st0 = (
+                xa_be_a64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, st)
+                if (lay is None)
+                else xa_be_a64_emit_abi_args_setup(lay, tail(args), None, valtbl, loc_map, vmap, fr, data_map, True, st)
+            )
             st1 = (
                 lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (lambda __th_3: xa_be_a64_emit_epilogue(fr, __th_3))(xa_be_a64_emit_prof_exit(fr, __th_2))
-                    )(xa_be_a64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, __th_1))
-            )(st)
+                    (lambda __th_2: xa_be_a64_emit_epilogue(fr, __th_2))(xa_be_a64_emit_prof_exit(fr, __th_1))
+            )(st0)
             if (tg is None):
                 return xa_be_a64_emit([sym("b"), flbl], st1)
             else:

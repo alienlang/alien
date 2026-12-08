@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 11 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 13 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -110,15 +110,42 @@ def xav_a64_tc_plain_load_p(ins: list[Any], toff: int) -> bool:
     lo = al_wrap((toff + xav_a64_load_off(ins)))
     return xav_a64_tc_plain_span_p(lo, al_wrap((lo + xav_a64_load_width(head(ins)))))
 
+# Return incoming Tier-2 stack-argument byte count `8 * M-IN` for MIR entry `fent` when `lmod` is present (so
+# `xav-tier2-verify-mod` validates `M-IN` against the bound AIR-L signature and every caller's out-slot stores),
+# or 0 otherwise.
+def xav_t2_fn_in_bytes(fent, lmod) -> int:
+    if ((lmod is None) or (not (pairp(fent) and al_num_eq(xav_list_len(fent), 7)))):
+        return 0
+    else:
+        t2 = xav_t2_find_section(nth(6, fent))
+        if (pairp(t2) and
+            al_num_eq(xav_list_len(t2), 7) and
+            al_truthy(fixnump(nth(3, t2))) and
+            (nth(3, t2) > 0) and
+            (nth(3, t2) <= 4096)):
+            return al_wrap((8 * nth(3, t2)))
+        else:
+            return 0
+
+# Build `fn-name -> t2-in-bytes` map across MIR entries `fents` when `lmod` is present (empty map otherwise).
+def xav_t2_in_bytes_map(fents, lmod, acc):
+    if ((lmod is None) or (not pairp(fents))):
+        return acc
+    else:
+        fe = head(fents)
+        nb = xav_t2_fn_in_bytes(fe, lmod)
+        return xav_t2_in_bytes_map(tail(fents), lmod, (map_put(acc, nth(0, fe), nb) if ((nb > 0) and stringp(nth(0, fe))) else acc))
+
 # Why load `ins` (GPR or FP/SIMD, single, pair, register-offset or acquire) may read an address that no register map
 # follows: 1 a saved frame link (the own saved x29 `[fp, fp+8)` while the frame record is pushed, any word of the
-# caller's frame at or above the entry sp, a stale word below sp, where a returned callee's frame record holds this
-# function's x29, any word through x29 of an unframed function, the caller's frame record, or through an unknown-offset
-# frame, TC or catch-record pointer, or a register-offset load with a frame base or index); 2 a private thread-context
-# word (TC bytes outside the plain-data ranges of xav-a64-tc-plain-span-p, such as the multi-value marker [x28 + 224]
-# that holds the caller's frame pointer, or a register-offset load with an x28 or TC pointer base or index); 0 neither.
+# caller's frame at or above the entry sp outside the verified `[0, t2-in-b)` Tier-2 incoming stack-argument window,
+# a stale word below sp, where a returned callee's frame record holds this function's x29, any word through x29 of an
+# unframed function, the caller's frame record, or through an unknown-offset frame, TC or catch-record pointer, or a
+# register-offset load with a frame base or index); 2 a private thread-context word (TC bytes outside the plain-data
+# ranges of xav-a64-tc-plain-span-p, such as the multi-value marker [x28 + 224] that holds the caller's frame pointer,
+# or a register-offset load with an x28 or TC pointer base or index); 0 neither.
 # local
-def xav_a64_link_load_kind(ins: list[Any], st: list[Any]) -> int:
+def xav_a64_link_load_kind(ins: list[Any], st: list[Any], t2_in_b: int) -> int:
     op = head(ins)
     w = xav_a64_load_width(op)
     di = xav_a64_dyn_index(ins)
@@ -149,7 +176,7 @@ def xav_a64_link_load_kind(ins: list[Any], st: list[Any]) -> int:
         if al_truthy(is_stk):
             lo = al_wrap((boff + off))
             hi = al_wrap((lo + w))
-            if ((hi > 0) or
+            if (((hi > 0) and ((lo < 0) or (hi > t2_in_b))) or
                 (lo < al_at(st, 0)) or
                 (al_truthy(al_at(st, 2)) and (lo < al_wrap((al_at(st, 3) + 8))) and (hi > al_at(st, 3)))):
                 return 1
@@ -167,14 +194,14 @@ def xav_a64_link_load_kind(ins: list[Any], st: list[Any]) -> int:
 
 # True when load `ins` may read a saved frame link or a private thread-context word (xav-a64-link-load-kind), a stack,
 # frame or TC address that no register map follows.
-def xav_a64_link_load_p(ins: list[Any], st: list[Any]) -> bool:
-    return al_bool((not al_num_eq(xav_a64_link_load_kind(ins, st), 0)))
+def xav_a64_link_load_p(ins: list[Any], st: list[Any], t2_in_b: int) -> bool:
+    return al_bool((not al_num_eq(xav_a64_link_load_kind(ins, st, t2_in_b), 0)))
 
 # GPR mask (x0..x28) that the frame-link taint marks as unknown-offset frame pointers after `ins`, or 0: every GPR a
 # load that may read a saved frame link or a private TC word (xav-a64-link-load-p) writes, so the loaded word can be
 # neither written through, stored, moved into an FP/SIMD register nor returned.
-def xav_a64_link_taint_mask(ins: list[Any], st: list[Any], wmask: int) -> int:
-    if ((not al_num_eq((wmask & 536870911), 0)) and al_truthy(xav_a64_link_load_p(ins, st))):
+def xav_a64_link_taint_mask(ins: list[Any], st: list[Any], wmask: int, t2_in_b: int) -> int:
+    if ((not al_num_eq((wmask & 536870911), 0)) and al_truthy(xav_a64_link_load_p(ins, st, t2_in_b))):
         return (wmask & 536870911)
     else:
         return 0
@@ -191,8 +218,8 @@ def xav_a64_fp_load_op_p(op) -> bool:
 # Per-instruction policy of the AArch64 step: an FP/SIMD load that may read a saved frame link or a private TC word
 # is refused (no register map follows an FP/SIMD register), then the call, indirect call, label and FP/SIMD move policy
 # (xav-a64-check-inst-policy). "" or why.
-def xav_a64_inst_policy_err(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: str, idx: int) -> str:
-    k = (xav_a64_link_load_kind(ins, st) if al_truthy(xav_a64_fp_load_op_p(head(ins))) else 0)
+def xav_a64_inst_policy_err(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: str, idx: int, t2_in_b: int) -> str:
+    k = (xav_a64_link_load_kind(ins, st, t2_in_b) if al_truthy(xav_a64_fp_load_op_p(head(ins))) else 0)
     if al_num_eq(k, 1):
         return (fn_name + "@" + str(idx) + ": saved frame link escapes into an FP/SIMD register")
     elif al_num_eq(k, 2):

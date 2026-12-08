@@ -88,7 +88,8 @@ pub fn xa_air_ipa_origin_name(fn_: Val) -> Val {
     }
 }
 
-/// Strips `entry`, `ffi-export`, and `ipa-owner` attributes from `attrs` for a specialized clone.
+/// Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+/// for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 pub fn xa_air_ipa_strip_clone_attrs(attrs: Val, acc: Val) -> Val {
     if attrs.is_none() {
         reverse(acc)
@@ -100,13 +101,41 @@ pub fn xa_air_ipa_strip_clone_attrs(attrs: Val, acc: Val) -> Val {
             if (a == "ffi-export") {
                 true
             } else {
-                if pairp(a) {
-                    {
-                        let k = head(a).to_string();
-                        ((k == "entry") || ((k == "ffi-export") || (k == "ipa-owner")))
-                    }
+                if (a == "raw-mv") {
+                    true
                 } else {
-                    None
+                    if (a == "raw-f64-v2") {
+                        true
+                    } else {
+                        if (a == "closed-world") {
+                            true
+                        } else {
+                            al_or(
+                                if symbolp(a) {
+                                    {
+                                        let s = symbol_to_string(a);
+                                        ((s == "raw-mv") || ((s == "raw-f64-v2") || (s == "closed-world")))
+                                    }
+                                } else {
+                                    None
+                                },
+                                || if pairp(a) {
+                                    {
+                                        let k = head(a).to_string();
+                                        (
+                                            (k == "entry") ||
+                                            (
+                                                (k == "ffi-export") ||
+                                                ((k == "ipa-owner") || ((k == "raw-mv") || ((k == "raw-f64-v2") || (k == "closed-world"))))
+                                            )
+                                        )
+                                    }
+                                } else {
+                                    None
+                                }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1205,20 +1234,24 @@ pub fn xa_air_ipa_spec_hof_loop(fs: Val, orig: Val, st: Val, acc: Val, chg: Val)
     }
 }
 
-/// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
+/// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total),
+/// then runs W13-B closed-world `raw-f64-v2` / `raw-mv` ABI promotion.
 pub fn xa_air_ipa_spec_hof(funcs: Val, data_kinds: Val) -> Val {
     let fm = xa_air_sroa_fn_map(funcs, HashMap::new());
     let st = vec![fm, HashMap::new(), HashMap::new(), HashMap::new(), 0, 0, None];
     let p1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, None, None);
     let r1 = head(p1);
     let st1 = tail(p1);
-    if al_eq(r1, funcs) {
+    let r2 = if al_eq(r1, funcs) {
         funcs
     } else {
-        let fm2 = xa_air_sroa_fn_map(r1, HashMap::new());
-        let st2 = vec![fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None];
-        head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
-    }
+        {
+            let fm2 = xa_air_sroa_fn_map(r1, HashMap::new());
+            let st2 = vec![fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None];
+            head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
+        }
+    };
+    xa_air_w13b_promote_mod(r2, data_kinds)
 }
 
 /// The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,

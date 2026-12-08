@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 152 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/4, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
+-export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/4, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_fp_dest_mask/1, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
 
 %% Return true when `x` is a fixnum integer (not a float or BigInt).
 % local
@@ -2110,7 +2110,6 @@ xav_a64_vbit(R) ->
 
 %% Return the bitmask of FP/SIMD destination registers v0..v31 written by `ins` (scalar FP ops, FP loads, NEON lane and
 %% vector ops, `fmov-dx`/`scvtf-dx`/`v-dup-gpr` from a GPR); `bl`/`blr` count none here.
-% local
 % -spec xav_a64_fp_dest_mask(list()) -> integer().
 xav_a64_fp_dest_mask(Ins) ->
     case al_car(Ins) of
@@ -2645,8 +2644,8 @@ xav_a64_check_exit(St, FnName, Idx, What) ->
 %% provenance `(ctop-m, ccand-m, crec-m)` using a strict whitelist: ANY non-whitelisted op reading a pointer value
 %% taints its written GPRs into `unk-m`, and non-plain TC loads taint their destination into `unk-m`.
 % local
-% -spec xav_a64_step_ptrs(list(), list(), integer(), boolean(), integer(), integer()) -> {xai_int_int_map(), xai_int_int_map(), integer(), integer(), integer(), integer()}.
-xav_a64_step_ptrs(Ins, St, Wmask, Framed, SpOff, FpOff) ->
+% -spec xav_a64_step_ptrs(list(), list(), integer(), boolean(), integer(), integer(), integer()) -> {xai_int_int_map(), xai_int_int_map(), integer(), integer(), integer(), integer()}.
+xav_a64_step_ptrs(Ins, St, Wmask, Framed, SpOff, FpOff, T2InB) ->
     Op = al_car(Ins),
     Keep = (Wmask bxor 2147483647),
     TcIn = al_at(St, 14),
@@ -2699,7 +2698,7 @@ xav_a64_step_ptrs(Ins, St, Wmask, Framed, SpOff, FpOff) ->
                 (not (((CtopIn bor CrecIn) band xav_bit(xav_i2(Ins))) =:= 0))) of
                 true -> {values, Tc0, Stk0, (Unk0 bor Rbit), (Ctop0 bor Rbit), Ccand0, Crec0};
                 false -> case (not al_truthy(IsTc)) of
-                    true -> {values, Tc0, Stk0, (Unk0 bor xav_a64_link_taint_mask(Ins, St, Wmask)), Ctop0, Ccand0, Crec0};
+                    true -> {values, Tc0, Stk0, (Unk0 bor xav_a64_link_taint_mask(Ins, St, Wmask, T2InB)), Ctop0, Ccand0, Crec0};
                     false -> case ((Op =:= 'ldr-x') andalso (al_wrap((Toff + xav_i3(Ins))) =:= 208)) of
                         true -> {values, Tc0, Stk0, (Unk0 bor Rbit), (Ctop0 bor Rbit), Ccand0, Crec0};
                         false -> case al_truthy(xav_a64_tc_plain_load_p(Ins, Toff)) of
@@ -2840,7 +2839,7 @@ end + Delta_1))), Stk0, Unk0, Ctop0, Ccand0, Crec0};
                                 ReadsPtr = (not ((xav_a64_gpr_val_read_mask(Ins) band Pm_1) =:= 0)),
                                 {values, Tc0, Stk0, (Unk0 bor case al_truthy(ReadsPtr) of
     true -> (Wmask band 2147483647);
-    false -> xav_a64_link_taint_mask(Ins, St, Wmask)
+    false -> xav_a64_link_taint_mask(Ins, St, Wmask, T2InB)
 end), Ctop0, Ccand0, Crec0}
                             end
                         end
@@ -3804,8 +3803,8 @@ xav_a64_env_wr_p(St, R) ->
 
 %% Step one non-branch AArch64 instruction (including `bl`/`blr`), returning `(values ok next-st err)`.
 % local
-% -spec xav_a64_step_inst(list(), list(), xai_str_set(), xai_str_set(), boolean(), string(), integer(), boolean(), boolean()) -> {boolean(), list(), string()}.
-xav_a64_step_inst(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx, NextBrk, InPat) ->
+% -spec xav_a64_step_inst(list(), list(), xai_str_set(), xai_str_set(), boolean(), string(), integer(), boolean(), boolean(), integer()) -> {boolean(), list(), string()}.
+xav_a64_step_inst(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx, NextBrk, InPat, T2InB) ->
     Op = al_car(Ins),
     Wmask = xav_a64_gpr_write_mask(Ins),
     ESa = xav_a64_sa_store_err(Ins, St, FnName, Idx),
@@ -3818,7 +3817,7 @@ xav_a64_step_inst(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx, NextBrk, 
         false ->
             {values, ERes, NhpRem} = xav_a64_check_reserved_writes(Ins, St, Wmask, StrictP, FnName, Idx),
             EPol = case (ERes =:= "") of
-                true -> xav_a64_inst_policy_err(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx);
+                true -> xav_a64_inst_policy_err(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx, T2InB);
                 false -> ERes
             end,
             case (not (EPol =:= "")) of
@@ -3835,7 +3834,7 @@ xav_a64_step_inst(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx, NextBrk, 
                                 false -> Nsaves1
                             end,
                             {values, Nub, Num} = xav_a64_step_ubnds(Ins, al_at(St, 6), al_at(St, 7), Wmask),
-                            {values, Ntc, Nstk, Nunk, Nctop, Nccand, Ncrec} = xav_a64_step_ptrs(Ins, St, Wmask, Nfr, Nsp, Nfpo),
+                            {values, Ntc, Nstk, Nunk, Nctop, Nccand, Ncrec} = xav_a64_step_ptrs(Ins, St, Wmask, Nfr, Nsp, Nfpo, T2InB),
                             Nconsts = xav_a64_step_consts(Ins, al_at(St, 13), Wmask, FnEntries, StrictP, FnName),
                             NhpPre = xav_a64_step_hp_pre(Ins, al_at(St, 8), al_at(St, 13), Wmask),
                             Keep = (Wmask bxor 2147483647),
@@ -4516,15 +4515,15 @@ xav_a64_term_throw_edges(Ins0, St, FnName, Idx) ->
 %% extra edges lead from potential throw points to the function's own catch handlers and `dead` marks a block cut short
 %% by a call to a noreturn trap / unwind label (xav-a64-trap-lbl-p), whose fallthrough never executes.
 % local
-% -spec xav_a64_step_blk_body(list(), integer(), integer(), integer(), list(), xai_str_set(), xai_str_set(), xai_str_int_map(), boolean(), string(), list()) -> {boolean(), list(), string(), list(), boolean()}.
-xav_a64_step_blk_body(Imap, S, I, Lim, St, FnEntries, LocalLbls, L2b, StrictP, FnName, Acc) ->
+% -spec xav_a64_step_blk_body(list(), integer(), integer(), integer(), list(), xai_str_set(), xai_str_set(), xai_str_int_map(), boolean(), string(), list(), integer()) -> {boolean(), list(), string(), list(), boolean()}.
+xav_a64_step_blk_body(Imap, S, I, Lim, St, FnEntries, LocalLbls, L2b, StrictP, FnName, Acc, T2InB) ->
     case (I >= Lim) of
         true -> {values, true, St, "", Acc, nil};
         false ->
             Ins = al_at(Imap, I),
             NextBrk = ((al_wrap((I + 1)) < al_len(Imap)) andalso (al_at(Imap, al_wrap((I + 1))) =:= [brk, 0])),
             K = xav_a64_catch_enter_k(Imap, S, Lim, I),
-            {values, Ok, Nst, Err} = xav_a64_step_inst(Ins, St, FnEntries, LocalLbls, StrictP, FnName, I, NextBrk, (K >= 0)),
+            {values, Ok, Nst, Err} = xav_a64_step_inst(Ins, St, FnEntries, LocalLbls, StrictP, FnName, I, NextBrk, (K >= 0), T2InB),
             case ((not al_truthy(Ok)) orelse (not (xav_a64_fuel_tick_err(Imap, S, I, St, FnName) =:= ""))) of
                 true ->
                     {values, nil, St, case (not al_truthy(Ok)) of
@@ -4552,7 +4551,8 @@ end, Acc, nil};
                                 L2b,
                                 StrictP,
                                 FnName,
-                                Acc1
+                                Acc1,
+                                T2InB
                             )
                         end
                     end
@@ -4724,8 +4724,8 @@ end)};
 
 %% Run worklist fixpoint dataflow verification over all reachable AArch64 basic blocks.
 % local
-% -spec xav_a64_wl_loop(list(), #{integer() => list()}, list(), list(), xai_str_int_map(), xai_str_set(), #{string() => list()}, xai_str_set(), boolean(), string(), integer(), integer()) -> {boolean(), string()}.
-xav_a64_wl_loop(Wl, InMap, Bmap, Imap, L2b, Llbls, JtblM, FnEntries, StrictP, FnName, Steps, MaxSteps) ->
+% -spec xav_a64_wl_loop(list(), #{integer() => list()}, list(), list(), xai_str_int_map(), xai_str_set(), #{string() => list()}, xai_str_set(), boolean(), string(), integer(), integer(), integer()) -> {boolean(), string()}.
+xav_a64_wl_loop(Wl, InMap, Bmap, Imap, L2b, Llbls, JtblM, FnEntries, StrictP, FnName, Steps, MaxSteps, T2InB) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true -> {values, true, "OK"};
         false -> case (Steps > MaxSteps) of
@@ -4746,7 +4746,7 @@ xav_a64_wl_loop(Wl, InMap, Bmap, Imap, L2b, Llbls, JtblM, FnEntries, StrictP, Fn
                     false -> E
                 end
             end,
-            {values, Okb, St1, Eb, Xedges, Dead} = xav_a64_step_blk_body(Imap, S, S, BodyEnd, St0, FnEntries, Llbls, L2b, StrictP, FnName, nil),
+            {values, Okb, St1, Eb, Xedges, Dead} = xav_a64_step_blk_body(Imap, S, S, BodyEnd, St0, FnEntries, Llbls, L2b, StrictP, FnName, nil, T2InB),
             case (not al_truthy(Okb)) of
                 true -> {values, nil, Eb};
                 false -> case al_truthy(Dead) of
@@ -4766,7 +4766,8 @@ xav_a64_wl_loop(Wl, InMap, Bmap, Imap, L2b, Llbls, JtblM, FnEntries, StrictP, Fn
                                 StrictP,
                                 FnName,
                                 al_wrap((Steps + 1)),
-                                MaxSteps
+                                MaxSteps,
+                                T2InB
                             )
                     end;
                     false -> case al_truthy(IsCatchTail) of
@@ -4790,7 +4791,8 @@ xav_a64_wl_loop(Wl, InMap, Bmap, Imap, L2b, Llbls, JtblM, FnEntries, StrictP, Fn
                                             StrictP,
                                             FnName,
                                             al_wrap((Steps + 1)),
-                                            MaxSteps
+                                            MaxSteps,
+                                            T2InB
                                         )
                                 end
                             end
@@ -4827,7 +4829,8 @@ xav_a64_wl_loop(Wl, InMap, Bmap, Imap, L2b, Llbls, JtblM, FnEntries, StrictP, Fn
                                             StrictP,
                                             FnName,
                                             al_wrap((Steps + 1)),
-                                            MaxSteps
+                                            MaxSteps,
+                                            T2InB
                                         )
                                 end
                             end
@@ -4973,17 +4976,14 @@ end),
                                         StrictP,
                                         FnName,
                                         0,
-                                        al_wrap((256 + al_wrap((Nb * 32))))
+                                        al_wrap((256 + al_wrap((Nb * 32)))),
+                                        xav_t2_fn_in_bytes(Fent, Lmod)
                                     ),
                                     {values, Ok1, Msg1} = case al_truthy(Ok) of
                                         true -> xav_a64_csp_check(Fent, Imap, Cfg, Lmod);
                                         false -> {values, Ok, Msg}
                                     end,
-                                    {values, Ok2, Msg2} = case al_truthy(Ok1) of
-                                        true -> xav_a64_tier2_check(Fent, Imap, Cfg, Lmod);
-                                        false -> {values, Ok1, Msg1}
-                                    end,
-                                    {values, Ok2, Msg2, N}
+                                    {values, Ok1, Msg1, N}
                             end
                     end
             end
@@ -5110,7 +5110,13 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                                             ),
                                             case (not al_truthy(OkM)) of
                                                 true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] " ++ MsgM), al_wrap((NfH + NfL)), Mf, Mi};
-                                                false -> {values, true, "OK", al_wrap((NfH + NfL)), Mf, Mi}
+                                                false ->
+                                                    V2P = (al_nth(1, xav_mir_dump_root_of(Form, "a64")) =:= 2),
+                                                    {values, OkT2, MsgT2} = xav_a64_tier2_verify_mod(MirFns, Lmod, V2P),
+                                                    case (not al_truthy(OkT2)) of
+                                                        true -> {values, nil, ("[" ++ Mode ++ " A64-MIR-T2] " ++ MsgT2), al_wrap((NfH + NfL)), Mf, Mi};
+                                                        false -> {values, true, "OK", al_wrap((NfH + NfL)), Mf, Mi}
+                                                    end
                                             end
                                     end
                                 end

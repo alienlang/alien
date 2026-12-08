@@ -217,10 +217,10 @@
     (if (fx< i 0)
       dump
       (let* ((b0 (string-find dump "\n(\n" i))
-             (b1 (if (fx< b0 0) -1 (string-find dump "\n) nil)" b0))))
+             (b1 (if (fx< b0 0) -1 (string-find dump "\n) nil" b0))))
         (if (fx< b1 0)
           dump
-          (cat (sub dump 0 b0) "\n(\n(0 \"" nm "\")\n" raw-ops "\n) nil)" (sub dump (fx+ b1 7) (len dump))))))))
+          (cat (sub dump 0 b0) "\n(\n(0 \"" nm "\")\n" raw-ops "\n) nil" (sub dump (fx+ b1 6) (len dump))))))))
 
 ;; Run all 11 Opus R2 PoCs: raw-byte USER-MIR (`u_ppjmp`, `u_nbrw`), code-pointer arithmetic (`ppjmp`, `ptrarith`,
 ;; `detarith`), legacy high-byte regs (`highbyte`, `highbyte2`), FS/GS prefix (`fsload`, `gsload`, `fscmp`), and `nbrwrite`.
