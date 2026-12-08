@@ -1,0 +1,345 @@
+;;; lib/touch/fe_emit.aln -- Normalized Checked Alien Source Emitter for Touch MIR
+;;; Extracted from lib/touch/fe.aln to keep frontend modules comfortably below the 2,000-LOC cap.
+;;; Pure: --caps none --strict-types, zero !dyn.
+
+(module touch.fe_emit
+  (export fe-emit-native-alien)
+
+  (import result :as res)
+  (import touch.fe_sexpr :as sx)
+  (import touch.fe_builtins :as bi)
+  (import touch.fe :as fe)
+
+  ;; Look up MirTypeDef by type index.
+  (def- find-typedef-idx ((types (list fe/MirTypeDef)) (idx i64)) -> (res/Option fe/MirTypeDef)
+    (cond
+      ((null types) (res/None))
+      ((= (fe/mirtypedef-type-idx (car types)) idx) (res/Some (car types)))
+      (t (find-typedef-idx (cdr types) idx))))
+
+  ;; Render a MirType back into normalized Alien type syntax.
+  (def- emit-type ((ty fe/MirType)) -> str
+    (match ty
+      ((fe/MTNil) "nil")
+      ((fe/MTBool) "bool")
+      ((fe/MTI59) "i64")
+      ((fe/MTStr) "str")
+      ((fe/MTList et) (cat "(list " (emit-type et) ")"))
+      ((fe/MTVec et) (cat "(vec " (emit-type et) ")"))
+      ((fe/MTPair a b) (cat "(pair " (emit-type a) " " (emit-type b) ")"))
+      ((fe/MTRef _ nm) nm)
+      ((fe/MTVNode) "VNode")
+      ((fe/MTStyle) "Style")
+      ((fe/MTEffect) "Effect")
+      ((fe/MTEvent) "Event")
+      ((fe/MTAmstVal) "AmstVal")
+      ((fe/MTViewTree) "ViewTree")
+      ((fe/MTAny) "i64")))
+
+  ;; Return the first k elements of xs.
+  (def- take-binds ((xs (list fe/MirBind)) (k i64) (acc (list fe/MirBind))) -> (list fe/MirBind)
+    (if (or (<= k 0) (null xs))
+      (reverse acc)
+      (take-binds (cdr xs) (- k 1) (cons (car xs) acc))))
+
+  ;; Drop the first k elements of xs.
+  (def- drop-binds ((xs (list fe/MirBind)) (k i64)) -> (list fe/MirBind)
+    (if (or (<= k 0) (null xs))
+      xs
+      (drop-binds (cdr xs) (- k 1))))
+
+  ;; Name of constructor cid in cs, or "" when absent.
+  (def- ctor-name-by-id ((cs (list fe/MirCtor)) (cid i64)) -> str
+    (cond
+      ((null cs) "")
+      ((= (fe/mirctor-ctor-id (car cs)) cid) (fe/mirctor-name (car cs)))
+      (t (ctor-name-by-id (cdr cs) cid))))
+
+  ;; Name of field fidx in fs, or "" when absent.
+  (def- field-name-at ((fs (list fe/MirField)) (fidx i64)) -> str
+    (cond
+      ((null fs) "")
+      ((= fidx 0) (fe/mirfield-name (car fs)))
+      (t (field-name-at (cdr fs) (- fidx 1)))))
+
+  ;; Call-position constructor name for (tidx, cid): `make-<Struct>`, a user
+  ;; ADT constructor, or a builtin AmstVal/Event constructor ("" if unknown).
+  (def- emit-ctor-name ((types (list fe/MirTypeDef)) (tidx i64) (cid i64)) -> str
+    (match (find-typedef-idx types tidx)
+      ((res/Some td)
+       (if (fe/mirtypedef-is-adt td)
+         (ctor-name-by-id (fe/mirtypedef-ctors td) cid)
+         (cat "make-" (fe/mirtypedef-name td))))
+      ((res/None) (bi/builtin-ctor-name (bi/builtin-ctors) tidx cid))))
+
+  ;; Pattern head for (tidx, cid): the struct type name (native struct
+  ;; patterns), a user ADT constructor, or a builtin constructor.
+  (def- emit-pattern-head ((types (list fe/MirTypeDef)) (tidx i64) (cid i64)) -> str
+    (match (find-typedef-idx types tidx)
+      ((res/Some td)
+       (if (fe/mirtypedef-is-adt td)
+         (ctor-name-by-id (fe/mirtypedef-ctors td) cid)
+         (fe/mirtypedef-name td)))
+      ((res/None) (bi/builtin-ctor-name (bi/builtin-ctors) tidx cid))))
+
+  ;; Accessor name `<Struct>-<field>` (or a builtin `ev-*` name) for field
+  ;; fidx of type tidx, or "" when the pair names no accessor.
+  (def- emit-accessor-name ((types (list fe/MirTypeDef)) (tidx i64) (fidx i64)) -> str
+    (match (find-typedef-idx types tidx)
+      ((res/Some td)
+       (if (fe/mirtypedef-is-adt td)
+         ""
+         (let ((fnm (field-name-at (fe/mirtypedef-fields td) fidx)))
+           (if (equal fnm "") "" (cat (fe/mirtypedef-name td) "-" fnm)))))
+      ((res/None) (bi/builtin-accessor-name (bi/builtin-accessors) tidx fidx))))
+
+  ;; Predicate name `<Struct>-p`, `<Data>-p` (cid < 0) or `<Ctor>-p`, or "".
+  (def- emit-pred-name ((types (list fe/MirTypeDef)) (tidx i64) (cid i64)) -> str
+    (match (find-typedef-idx types tidx)
+      ((res/Some td)
+       (if (and (fe/mirtypedef-is-adt td) (>= cid 0))
+         (let ((cnm (ctor-name-by-id (fe/mirtypedef-ctors td) cid)))
+           (if (equal cnm "") "" (cat cnm "-p")))
+         (cat (fe/mirtypedef-name td) "-p")))
+      ((res/None) "")))
+
+  ;; Count the leading binds named `__let_tmp_*` (emitted only by lower-let-par).
+  (def- count-let-tmps ((bs (list fe/MirBind)) (acc i64)) -> i64
+    (if (and (not (null bs)) (sx/str-starts-with? (fe/mirbind-name (car bs)) "__let_tmp_"))
+      (count-let-tmps (cdr bs) (+ acc 1))
+      acc))
+
+  ;; True iff vs binds each user variable to the matching temporary of ts, in order.
+  (def- par-let-tail? ((ts (list fe/MirBind)) (vs (list fe/MirBind))) -> bool
+    (cond
+      ((and (null ts) (null vs)) t)
+      ((or (null ts) (null vs)) nil)
+      (t
+       (match (fe/mirbind-val (car vs))
+         ((fe/MEVar nm)
+          (and (equal nm (fe/mirbind-name (car ts)))
+               (not (sx/str-starts-with? (fe/mirbind-name (car vs)) "__"))
+               (par-let-tail? (cdr ts) (cdr vs))))
+         (_ nil)))))
+
+  ;; Render `(let ((v e) ...) body)` from the temporaries and variable binds of a
+  ;; lowered parallel let, so the output stays valid user syntax.
+  (def- emit-par-binds ((ts (list fe/MirBind)) (vs (list fe/MirBind)) (types (list fe/MirTypeDef))
+                        (acc (list str))) -> str
+    (if (or (null ts) (null vs))
+      (sx/join-strs (reverse acc) " " nil)
+      (emit-par-binds (cdr ts) (cdr vs) types
+                      (cons (cat "(" (fe/mirbind-name (car vs)) " "
+                                 (emit-expr (fe/mirbind-val (car ts)) types) ")")
+                            acc))))
+
+  ;; Render a list of MirExpr values separated by spaces.
+  (def- emit-expr-list ((es (list fe/MirExpr)) (types (list fe/MirTypeDef)) (acc (list str))) -> str
+    (if (null es)
+      (sx/join-strs (reverse acc) " " nil)
+      (emit-expr-list (cdr es) types (cons (emit-expr (car es) types) acc))))
+
+  ;; Render MirBind list for normalized let* emission.
+  (def- emit-binds ((bs (list fe/MirBind)) (types (list fe/MirTypeDef)) (acc (list str))) -> str
+    (if (null bs)
+      (sx/join-strs (reverse acc) " " nil)
+      (let ((b (car bs)))
+        (emit-binds (cdr bs) types
+                    (cons (cat "(" (fe/mirbind-name b) " " (emit-expr (fe/mirbind-val b) types) ")") acc)))))
+
+  ;; True iff bs is the 3-temp binding emitted by dynamic `(pack-layout-flags w ac r)`.
+  (def- plf-binds? ((bs (list fe/MirBind))) -> bool
+    (and (= (len bs) 3)
+         (equal (fe/mirbind-name (nth 0 bs)) "__plf_w")
+         (equal (fe/mirbind-name (nth 1 bs)) "__plf_ac")
+         (equal (fe/mirbind-name (nth 2 bs)) "__plf_r")))
+
+  ;; Render MELet as the parallel `let` or `pack-layout-flags` it was lowered from, or as `let*`.
+  (def- emit-let ((bs (list fe/MirBind)) (body fe/MirExpr) (types (list fe/MirTypeDef))) -> str
+    (if (plf-binds? bs)
+      (cat "(pack-layout-flags "
+           (emit-expr (fe/mirbind-val (nth 0 bs)) types) " "
+           (emit-expr (fe/mirbind-val (nth 1 bs)) types) " "
+           (emit-expr (fe/mirbind-val (nth 2 bs)) types) ")")
+      (let ((k (count-let-tmps bs 0)))
+        (if (and (> k 0) (= (len bs) (* 2 k))
+                 (par-let-tail? (take-binds bs k nil) (drop-binds bs k)))
+          (cat "(let (" (emit-par-binds (take-binds bs k nil) (drop-binds bs k) types nil) ") "
+               (emit-expr body types) ")")
+          (cat "(let* (" (emit-binds bs types nil) ") " (emit-expr body types) ")")))))
+
+  ;; Render every reachable MECase arm in order as `(k body)` / `((k ...) body)`.
+  (def- emit-case-arms ((arms (list fe/MirCaseArm)) (types (list fe/MirTypeDef)) (seen (list i64))
+                        (acc (list str))) -> (list str)
+    (if (null arms)
+      (reverse acc)
+      (let* ((arm (car arms))
+             (ks (sx/fresh-case-keys (fe/mircasearm-keys arm) seen nil))
+             (seen1 (append ks seen)))
+        (if (null ks)
+          (emit-case-arms (cdr arms) types seen1 acc)
+          (let ((key-src (if (null (cdr ks))
+                           (str (car ks))
+                           (cat "(" (sx/join-strs (sx/ints-to-strs ks nil) " " nil) ")"))))
+            (emit-case-arms (cdr arms) types seen1
+                            (cons (cat "(" key-src " " (emit-expr (fe/mircasearm-body arm) types) ")")
+                                  acc)))))))
+
+  ;; Render every reachable MEMatch arm in order. Arms after a catch-all and
+  ;; repeated constructor arms never run in any engine, and native Alien
+  ;; rejects them as unreachable, so they are omitted.
+  (def- emit-match-arms ((arms (list fe/MirMatchArm)) (types (list fe/MirTypeDef))
+                         (seen (list (pair i64 i64))) (acc (list str))) -> (list str)
+    (if (null arms)
+      (reverse acc)
+      (let* ((arm (car arms))
+             (tidx (fe/mirmatcharm-type-idx arm))
+             (cid (fe/mirmatcharm-ctor-id arm))
+             (bvs (fe/mirmatcharm-bind-vars arm))
+             (body (emit-expr (fe/mirmatcharm-body arm) types)))
+        (cond
+          ((< tidx 0)
+           (reverse (cons (cat "(" (if (null bvs) "_" (car bvs)) " " body ")") acc)))
+          ((sx/pat-seen? tidx cid seen)
+           (emit-match-arms (cdr arms) types seen acc))
+          (t
+           (let ((pat (cat "(" (emit-pattern-head types tidx cid)
+                           (if (null bvs) "" (cat " " (sx/join-strs bvs " " nil))) ")")))
+             (emit-match-arms (cdr arms) types (cons (cons tidx cid) seen)
+                              (cons (cat "(" pat " " body ")") acc))))))))
+
+  ;; True iff e is `(bit-and (struct-get x 255) 65535)`, the lowering of ev-kind.
+  (def- ev-kind-form? ((l fe/MirExpr) (r fe/MirExpr)) -> bool
+    (match r
+      ((fe/MEInt v)
+       (and (= v 65535)
+            (match l
+              ((fe/MEStructGet _ fidx _) (= fidx 255))
+              (_ nil))))
+      (_ nil)))
+
+  ;; Operand of an ev-kind form recognized by ev-kind-form?.
+  (def- ev-kind-arg ((l fe/MirExpr)) -> fe/MirExpr
+    (match l
+      ((fe/MEStructGet obj _ _) obj)
+      (_ l)))
+
+  ;; Render MirExpr into normalized checked Alien source syntax: every case and
+  ;; match arm, real struct/ADT constructor, accessor and predicate names, and
+  ;; the source spelling of every primitive, so fe-compile accepts the output
+  ;; and lowers it back to the same program.
+  (def- emit-expr ((e fe/MirExpr) (types (list fe/MirTypeDef))) -> str
+    (match e
+      ((fe/MENil) "nil")
+      ((fe/MEBool v) (if v "t" "(not t)"))
+      ((fe/MEInt v) (str v))
+      ((fe/MEStr s) (sx/escape-str-loop s 0 (len s) nil))
+      ((fe/MEVar nm) nm)
+      ((fe/MELet bs body) (emit-let bs body types))
+      ((fe/MEIf ce te ee)
+       (cat "(if " (emit-expr ce types) " " (emit-expr te types) " " (emit-expr ee types) ")"))
+      ((fe/MECase sc arms def-e)
+       (let ((arm-srcs (emit-case-arms arms types nil nil)))
+         (cat "(case " (emit-expr sc types)
+              (if (null arm-srcs) "" (cat " " (sx/join-strs arm-srcs " " nil)))
+              " (else " (emit-expr def-e types) "))")))
+      ((fe/MEMatch sc arms)
+       (let ((arm-srcs (emit-match-arms arms types nil nil)))
+         (cat "(match " (emit-expr sc types)
+              (if (null arm-srcs) "" (cat " " (sx/join-strs arm-srcs " " nil))) ")")))
+      ((fe/MEAnd es) (cat "(and" (if (null es) "" (cat " " (emit-expr-list es types nil))) ")"))
+      ((fe/MEOr es) (cat "(or" (if (null es) "" (cat " " (emit-expr-list es types nil))) ")"))
+      ((fe/MENot a) (cat "(not " (emit-expr a types) ")"))
+      ((fe/MEProgn es) (cat "(progn " (emit-expr-list es types nil) ")"))
+      ((fe/MEBinOp op l r)
+       (if (and (equal op "bit-and") (ev-kind-form? l r))
+         (cat "(ev-kind " (emit-expr (ev-kind-arg l) types) ")")
+         (cat "(" (bi/emit-binop-name op) " " (emit-expr l types) " " (emit-expr r types) ")")))
+      ((fe/MEStrOp op args)
+       (cat "(" (bi/emit-strop-name op) (if (null args) "" (cat " " (emit-expr-list args types nil))) ")"))
+      ((fe/MEPrim op args) (cat "(" op (if (null args) "" (cat " " (emit-expr-list args types nil))) ")"))
+      ((fe/MEMkStruct tidx cid args)
+       (let ((cnm (emit-ctor-name types tidx cid)))
+         (cat "(" (if (equal cnm "") (cat "make-struct-" (str tidx) "-" (str cid)) cnm)
+              (if (null args) "" (cat " " (emit-expr-list args types nil))) ")")))
+      ((fe/MEStructGet obj fidx tidx)
+       (let ((anm (emit-accessor-name types tidx fidx)))
+         (if (equal anm "")
+           (cat "(struct-get " (emit-expr obj types) " " (str fidx) ")")
+           (cat "(" anm " " (emit-expr obj types) ")"))))
+      ((fe/MEStructPred obj tidx cid)
+       (let ((pnm (emit-pred-name types tidx cid)))
+         (if (equal pnm "")
+           (cat "(struct-pred " (emit-expr obj types) " " (str tidx) " " (str cid) ")")
+           (cat "(" pnm " " (emit-expr obj types) ")"))))
+      ((fe/MEMkVNode kind key props binds children style extra)
+       (cat "(v-node " (str kind) " " (emit-expr key types) " " (emit-expr props types) " "
+            (emit-expr binds types) " " (emit-expr children types) " " (emit-expr style types) " "
+            (emit-expr extra types) ")"))
+      ((fe/MECall nm _ args _ _)
+       (cat "(" nm (if (null args) "" (cat " " (emit-expr-list args types nil))) ")"))
+      ((fe/METrap code) (cat "(trap " (str code) ")"))))
+
+  ;; Render struct fields for normalized Alien emission.
+  (def- emit-fields ((fs (list fe/MirField)) (acc (list str))) -> str
+    (if (null fs)
+      (sx/join-strs (reverse acc) " " nil)
+      (let ((f (car fs)))
+        (emit-fields (cdr fs) (cons (cat "(" (fe/mirfield-name f) " " (emit-type (fe/mirfield-ty f)) ")") acc)))))
+
+  ;; Render ADT constructors for normalized Alien emission.
+  (def- emit-ctors ((cs (list fe/MirCtor)) (acc (list str))) -> str
+    (if (null cs)
+      (sx/join-strs (reverse acc) " " nil)
+      (let* ((ct (car cs))
+             (fs (fe/mirctor-fields ct)))
+        (emit-ctors (cdr cs)
+                    (cons (cat "(" (fe/mirctor-name ct)
+                               (if (null fs) "" (cat " " (emit-fields fs nil))) ")")
+                          acc)))))
+
+  ;; Render all MirTypeDef declarations.
+  (def- emit-typedefs ((ts (list fe/MirTypeDef)) (acc (list str))) -> (list str)
+    (if (null ts)
+      (reverse acc)
+      (let* ((td (car ts))
+             (line (if (fe/mirtypedef-is-adt td)
+                     (cat "(data " (fe/mirtypedef-name td) " " (emit-ctors (fe/mirtypedef-ctors td) nil) ")")
+                     (let ((fs (fe/mirtypedef-fields td)))
+                       (cat "(struct " (fe/mirtypedef-name td)
+                            (if (null fs) "" (cat " " (emit-fields fs nil))) ")")))))
+        (emit-typedefs (cdr ts) (cons line acc)))))
+
+  ;; Render function parameters; untyped parameters stay bare so they lower
+  ;; back to MTAny instead of acquiring an i64 annotation.
+  (def- emit-params ((ps (list fe/MirParam)) (acc (list str))) -> str
+    (if (null ps)
+      (sx/join-strs (reverse acc) " " nil)
+      (let ((pm (car ps)))
+        (emit-params (cdr ps)
+                     (cons (match (fe/mirparam-ty pm)
+                             ((fe/MTAny) (fe/mirparam-name pm))
+                             (_ (cat "(" (fe/mirparam-name pm) " " (emit-type (fe/mirparam-ty pm)) ")")))
+                           acc)))))
+
+  ;; Render all MirFn definitions, keeping any declared return type.
+  (def- emit-fns ((fns (list fe/MirFn)) (types (list fe/MirTypeDef)) (acc (list str))) -> (list str)
+    (if (null fns)
+      (reverse acc)
+      (let* ((f (car fns))
+             (kw (if (fe/mirfn-is-private f) "def-" "def"))
+             (ret (match (fe/mirfn-ret-ty f)
+                    ((fe/MTAny) "")
+                    (_ (cat " -> " (emit-type (fe/mirfn-ret-ty f))))))
+             (line (cat "(" kw " " (fe/mirfn-name f) " (" (emit-params (fe/mirfn-params f) nil) ")" ret " "
+                        (emit-expr (fe/mirfn-body f) types) ")")))
+        (emit-fns (cdr fns) types (cons line acc)))))
+
+  ;; Emit a normalized checked Alien source string from a verified MirMod. The
+  ;; output re-compiles through fe-compile to the same module, and its type,
+  ;; constructor, accessor, predicate, case and match forms are native Alien.
+  (def fe-emit-native-alien ((m fe/MirMod)) -> str
+    (let ((clines (sx/emit-caps (fe/mirmod-cap-mask m)))
+          (tlines (emit-typedefs (fe/mirmod-types m) nil))
+          (flines (emit-fns (fe/mirmod-fns m) (fe/mirmod-types m) nil)))
+      (sx/join-strs (append clines (append tlines flines)) "\n" nil))))
