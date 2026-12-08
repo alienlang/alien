@@ -175,6 +175,35 @@ static int32_t dlp_validate_ptr_args(const RtState *st, const RtCompiledPlan *pl
     return RT_FFI_OK;
 }
 
+/* CR11-W5: true when output j has a source after a launch: its staging buffer, or (released after a
+ * patched first launch) an owning entry the patch table can re-stage on demand. */
+static bool dlp_cg_out_ok(const RtCompiledPlan *pl, int j) {
+    if (rt_plan_cg_out_src(pl, j)) return true;
+    int s = pl->cg_out_src[j];
+    return s >= 0 && s <= j && s < pl->cg_n_out && pl->cg_patch && pl->cg_patch->ok[pl->cg_n_in + s];
+}
+
+/* CR11-W5: per-output patch targets of a DLPack launch. Output j is written in place only when the
+ * plan has a patch table, the caller buffer is cuMemAlloc-aligned, resident on this device, and
+ * shares no byte with any input or other output (in-place updates stay staged, copied after the
+ * graph ran); every other entry is 0 (staged). */
+static const CUdeviceptr *dlp_cg_patch_dsts(const RtState *st, const RtCompiledPlan *pl, int32_t n_in,
+                                            RtSlot *const *in_ptrs, int32_t n_out, const RtDlPtrArg *outputs,
+                                            const size_t *out_nbytes) {
+    static CUdeviceptr dst[RT_PLAN_MAX_IO];
+    for (int32_t j = 0; j < n_out; ++j) {
+        uint64_t v = outputs[j].dev_ptr;
+        bool ok = pl->cg_patch && v != 0 && out_nbytes[j] > 0 && v % RT_CGP_ALIGN == 0;
+        for (int32_t i = 0; ok && i < n_in; ++i)
+            ok = !dlp_ranges_overlap(v, out_nbytes[j], in_ptrs[i]->dev_ptr, in_ptrs[i]->nbytes);
+        for (int32_t k = 0; ok && k < n_out; ++k)
+            ok = k == j || !dlp_ranges_overlap(v, out_nbytes[j], outputs[k].dev_ptr, out_nbytes[k]);
+        ok = ok && rt_cgp_ptr_device(st, pl->cg_patch, (CUdeviceptr)v, out_nbytes[j]);
+        dst[j] = ok ? (CUdeviceptr)v : 0;
+    }
+    return dst;
+}
+
 /* Validates output descriptors against captured plan output metadata before launching. */
 static bool dlp_cg_check_outputs(const RtCompiledPlan *pl, int32_t n_out, const RtDlPtrArg *outputs,
                                  const size_t *out_nbytes, char *errbuf, size_t errsz) {
@@ -185,7 +214,7 @@ static bool dlp_cg_check_outputs(const RtCompiledPlan *pl, int32_t n_out, const 
                      (int)j, pl->cg_out_numel[j], (int)pl->cg_out_dtype[j]);
             return false;
         }
-        if (out_nbytes[j] > 0 && (!rt_plan_cg_out_src(pl, j) || outputs[j].dev_ptr == 0)) {
+        if (out_nbytes[j] > 0 && (!dlp_cg_out_ok(pl, (int)j) || outputs[j].dev_ptr == 0)) {
             snprintf(errbuf, errsz, "invalid CUDA Graph output buffer at %d", (int)j);
             return false;
         }
@@ -197,17 +226,11 @@ static bool dlp_cg_check_outputs(const RtCompiledPlan *pl, int32_t n_out, const 
 static bool dlp_cg_copy_outputs_to_ptrs(RtState *st, RtCompiledPlan *pl,
                                         int32_t n_out, const RtDlPtrArg *outputs,
                                         const size_t *out_nbytes, char *errbuf, size_t errsz) {
-    static RtCudaCopy copies[RT_PLAN_MAX_IO];
+    static CUdeviceptr dst[RT_PLAN_MAX_IO];
     if (!dlp_cg_check_outputs(pl, n_out, outputs, out_nbytes, errbuf, errsz)) return false;
-    int n = 0;
-    for (int32_t j = 0; j < n_out; ++j) {
-        if (out_nbytes[j] == 0) continue;
-        CUdeviceptr src = rt_plan_cg_out_src(pl, j);
-        CUdeviceptr dst = (CUdeviceptr)outputs[j].dev_ptr;
-        if (dst == src) continue;
-        copies[n++] = (RtCudaCopy){ dst, src, out_nbytes[j] };
-    }
-    return rt_cuda_copy_many(st, copies, n, pl->cg_bcopy_enable, &pl->cg_copy_batches);
+    for (int32_t j = 0; j < n_out; ++j) dst[j] = (CUdeviceptr)outputs[j].dev_ptr;
+    /* CR11-W5: outputs the graph wrote in place are skipped, duplicates read their owner's location. */
+    return rt_plan_cg_copy_outputs_to(st, pl, dst);
 }
 
 /* Runs the steady-state CUDA Graph replay directly on caller_stream with zero sync when async. */
@@ -229,7 +252,10 @@ static int32_t dlp_cg_replay(RtState *st, RtCompiledPlan *pl, CUstream caller_st
     CUstream saved = st->cu.stream;
     st->cu.stream = caller_stream;
     bool launched = false;
-    if (!rt_plan_cg_stage_inputs(st, pl, in_ptrs)) goto replay_fail;
+    /* CR11-W5: patched inputs / outputs are bound to the caller's buffers instead of staged. */
+    if (!rt_plan_cg_stage_io(st, pl, in_ptrs,
+                             dlp_cg_patch_dsts(st, pl, pl->cg_n_in, in_ptrs, n_out, outputs, out_nbytes)))
+        goto replay_fail;
     launched = true;
     if (st->cu.cuGraphLaunch(pl->cg_exec, caller_stream) != CUDA_SUCCESS) goto replay_fail;
     if (!dlp_cg_copy_outputs_to_ptrs(st, pl, n_out, outputs, out_nbytes, errbuf, sizeof(errbuf))) goto replay_fail;
@@ -475,6 +501,7 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
     st->cu.is_capturing = true;
     st->plan_own_capture = true;
     st->plan_pool_limit = RT_MAX_POOL;
+    rt_cg_alloc_log_set(st, pl->cg_patch_enable); /* CR11-W5 */
     bool cap_ok = true;
     for (int i = 0; i < pl->n_ops; ++i) {
         uint64_t oh = 0;
@@ -495,8 +522,13 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
     if (cap_ok && eres == CUDA_SUCCESS && graph && st->n_deferred_frees == 0) {
         if (st->cu.cuGraphInstantiateWithFlags(&exec, graph, 0ULL) != CUDA_SUCCESS) exec = NULL;
     }
-    if (graph) st->cu.cuGraphDestroy(graph);
+    /* CR11-W5: a patch-enabled plan keeps the template for its node handles (rt_plan_cg_patch_attach). */
+    if (graph && (!exec || !pl->cg_patch_enable)) {
+        st->cu.cuGraphDestroy(graph);
+        graph = NULL;
+    }
     if (!exec) {
+        rt_cg_alloc_log_set(st, false);
         rt_cgraph_drain_deferred_frees(st, 0);
         for (int i = 0; i < pl->n_ops; ++i) {
             if (reg_h[i]) { rt_free_slot_idx(st, rt_handle_slot(reg_h[i])); reg_h[i] = 0; }
@@ -511,6 +543,7 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
 
     pl->cg_exec = exec;
     dlp_cg_detach_buffers(st, pl, reg_h, in_ptrs, n_in);
+    rt_plan_cg_patch_attach(st, pl, graph); /* CR11-W5: takes the template graph, closes the log */
     /* Transfer all recycled scratch blocks from our isolated capture pool into pl->cg_scratch_bufs. */
     bool scratch_overflow = false;
     for (int p = 0; p < st->cu_pool_len; ++p) {
@@ -538,9 +571,11 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
         (void)dlp_switch_stream(st, saved_stream);
         return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s", eb);
     }
-    bool run_ok = st->cu.cuGraphLaunch(pl->cg_exec, cap_stream) == CUDA_SUCCESS &&
+    bool run_ok = rt_plan_cgp_bind(st, pl, in_ptrs, dlp_cg_patch_dsts(st, pl, n_in, in_ptrs, n_out, outputs, out_nbytes)) &&
+                  st->cu.cuGraphLaunch(pl->cg_exec, cap_stream) == CUDA_SUCCESS &&
                   dlp_cg_copy_outputs_to_ptrs(st, pl, n_out, outputs, out_nbytes, eb, sizeof(eb)) &&
                   rt_cuda_sync(st) == CUDA_SUCCESS;
+    if (run_ok) rt_plan_cgp_release(st, pl); /* CR11-W5 */
     (void)dlp_switch_stream(st, saved_stream);
     if (!run_ok) {
         (void)rt_plan_cg_destroy(st, pl);
@@ -977,7 +1012,17 @@ RT_FFI_API int32_t alien_ml_dlpack_plan_run_ptrs(RtFfiState *handle, int64_t pla
             pl->cg_bind_enable = !(ben && ben[0] == '0' && ben[1] == '\0');
             const char *cen = getenv("ALIEN_ML_PLAN_CG_BATCH_COPY");
             pl->cg_bcopy_enable = !(cen && cen[0] == '0' && cen[1] == '\0');
+            rt_plan_cgp_env(pl); /* CR11-W5 */
         }
+    }
+    /* CR11-W5: RT_DLPACK_RUN_CG_PATCH opts this plan into zero-copy pointer patching; a graph captured
+     * without a patch table is dropped so the next capture builds one. */
+    if ((run_flags & RT_DLPACK_RUN_CG_PATCH) && !pl->cg_patch_enable && st->is_cuda) {
+        if ((pl->cg_exec || pl->cg_captured) && !rt_plan_cg_destroy(st, pl))
+            return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED join before patch enable failed"));
+        const char *ren = getenv("ALIEN_ML_PLAN_CG_PATCH_RELEASE");
+        pl->cg_patch_enable = true;
+        pl->cg_patch_release = !(ren && strcmp(ren, "0") == 0);
     }
     bool use_cg = st->is_cuda && st->cu.loaded && pl->cgraph_enable && !pl->cg_disabled &&
                   !(run_flags & RT_DLPACK_RUN_NO_CGRAPH) && rt_cgraph_plan_supported(st) &&
@@ -1048,5 +1093,75 @@ RT_FFI_API int32_t alien_ml_dlpack_load_ptx(RtFfiState *handle, const char *name
                                   "%s %s", ec[0] ? ec : "ERR_CUDA", eb[0] ? eb : "PTX load failed"));
     }
     *out_kid = (int32_t)kid;
+    return ffi_leave(RT_FFI_OK);
+}
+
+/* -------------------------------------------------------------------------
+ * CR11-W5: bounded / reclaimable device pool and patch telemetry (append-only ABI)
+ * ------------------------------------------------------------------------- */
+
+RT_FFI_API int32_t alien_ml_ctx_set_pool_cap_mb(RtFfiState *handle, uint64_t mb) {
+    if (mb > RT_CU_POOL_MAX_MB) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG pool cap above %llu MiB",
+                                                (unsigned long long)RT_CU_POOL_MAX_MB);
+    RtState *st = NULL;
+    int32_t rc = ffi_enter(handle, false, &st);
+    if (rc != RT_FFI_OK) return rc;
+    rc = ffi_check_poison(st);
+    if (rc != RT_FFI_OK) return ffi_leave(rc);
+    if (st->is_cuda && st->cu.is_capturing) {
+        return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE cannot change the pool cap during capture"));
+    }
+    bool joined = rt_ctx_set_pool_cap_mb(st, mb);
+    if (st->poisoned) return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED pool trim join failed"));
+    return ffi_leave(joined ? RT_FFI_OK : ffi_fail(RT_FFI_E_CUDA, "ERR_DIST_TIMEOUT pool trim stream join failed"));
+}
+
+RT_FFI_API int32_t alien_ml_ctx_trim_pool(RtFfiState *handle, uint64_t target_bytes, uint64_t *out_freed_bytes) {
+    if (out_freed_bytes) *out_freed_bytes = 0;
+    RtState *st = NULL;
+    int32_t rc = ffi_enter(handle, false, &st);
+    if (rc != RT_FFI_OK) return rc;
+    rc = ffi_check_poison(st);
+    if (rc != RT_FFI_OK) return ffi_leave(rc);
+    if (st->is_cuda && st->cu.is_capturing) {
+        return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE cannot trim the pool during capture"));
+    }
+    size_t target = target_bytes > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)target_bytes;
+    bool joined = true;
+    size_t freed = rt_ctx_trim_pool(st, target, &joined);
+    if (out_freed_bytes) *out_freed_bytes = (uint64_t)freed;
+    if (st->poisoned) return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED pool trim join failed"));
+    return ffi_leave(joined ? RT_FFI_OK : ffi_fail(RT_FFI_E_CUDA, "ERR_DIST_TIMEOUT pool trim stream join failed"));
+}
+
+RT_FFI_API int32_t alien_ml_ctx_pool_stats(RtFfiState *handle, RtDlPoolStats *out) {
+    if (out == NULL) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL out");
+    RtState *st = NULL;
+    int32_t rc = ffi_enter_ex(handle, true, false, &st);
+    if (rc != RT_FFI_OK) return rc;
+    RtCtxPoolStats ps;
+    rt_ctx_pool_stats(st, &ps);
+    *out = (RtDlPoolStats){ ps.pool_bytes, ps.cap_bytes, ps.entries, ps.trims, ps.trimmed_bytes,
+                            ps.evictions, ps.oom_flushes };
+    return ffi_leave(RT_FFI_OK);
+}
+
+RT_FFI_API int32_t alien_ml_dlpack_plan_patch_stats(RtFfiState *handle, int64_t plan_id, RtDlPlanPatchStats *out) {
+    if (out == NULL) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL out");
+    RtState *st = NULL;
+    int32_t rc = ffi_enter_ex(handle, true, false, &st);
+    if (rc != RT_FFI_OK) return rc;
+    RtCompiledPlan *pl = (plan_id >= INT_MIN && plan_id <= INT_MAX) ? rt_plan_lookup(st, (int)plan_id) : NULL;
+    if (!pl) return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG unknown plan_id"));
+    memset(out, 0, sizeof(*out));
+    out->patch_enable = pl->cg_patch_enable ? 1 : 0;
+    out->patch_live = pl->cg_patch ? 1 : 0;
+    out->patch_inputs = pl->cg_patch_n_in;
+    out->patch_outputs = pl->cg_patch_n_out;
+    out->hits = pl->cg_patch_hits;
+    out->fallbacks = pl->cg_patch_fallbacks;
+    out->d2d_bytes_saved = pl->cg_d2d_bytes_saved;
+    out->node_sets = pl->cg_patch ? pl->cg_patch->node_sets : 0;
+    out->released_bytes = pl->cg_patch_released;
     return ffi_leave(RT_FFI_OK);
 }
