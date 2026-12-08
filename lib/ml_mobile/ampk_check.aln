@@ -7,7 +7,7 @@
 
 (module ml_mobile.ampk_check
   (export Verdict make-verdict verdict-status verdict-check verdict-where
-          check-prefix check-tensors check-package u64-at)
+          check-prefix check-tensors check-parts check-package u64-at)
 
   ;; The result of a check: status (0 accepted, 2 rejected), rule id and location.
   (struct Verdict (status i64) (check i64) (where i64))
@@ -28,7 +28,7 @@
     (let ((lo (bytes-u32-at b i)) (hi (bytes-u32-at b (fx+ i 4))))
       (if (fx>= hi 134217728) (fx+ 576460752303423488 lo) (fx+ (fxshl hi 32) lo))))
 
-  ;; A u16, u32 at i.
+  ;; A little-endian u16 at i.
   (def- u16 ((b str) (i i64)) -> i64 (fxor (byte b i) (fxshl (byte b (fx+ i 1)) 8)))
   ;; A u32 at i.
   (def- u32 ((b str) (i i64)) -> i64 (bytes-u32-at b i))
@@ -47,6 +47,10 @@
       ((and (fx> a 0) (fx> b (fx/ (fx- (value-limit) 1) a))) -1)
       (t (fx* a b))))
 
+  ;; Whether the u64 at i equals v exactly (v below 2^61): both 32-bit words compared, never the mapped value.
+  (def- u64-eq ((b str) (i i64) (v i64)) -> bool
+    (and (fx= (bytes-u32-at b i) (fxand v 4294967295)) (fx= (bytes-u32-at b (fx+ i 4)) (fxshr v 32))))
+
   ;; Header (A.1); file-size checks against observed.
   (def- check-header ((p str) (observed i64) (wasm32 bool)) -> Verdict
     (let ((count (u32 p 12)) (fsize (u64-at p 16)))
@@ -55,7 +59,7 @@
         ((not (fx= (u16 p 4) 1)) (bad 2 4))
         ((not (fx= (u32 p 8) 128)) (bad 3 8))
         ((or (fx< count 5) (fx> count 16)) (bad 4 12))
-        ((or (not (fx= fsize observed)) (fx< fsize 1152)) (bad 5 16))
+        ((or (not (u64-eq p 16 observed)) (fx< fsize 1152)) (bad 5 16))
         ((fx>= fsize (if wasm32 4294967296 1099511627776)) (bad 6 16))
         ((not (fx= (u32 p 24) 0)) (bad 7 24))
         (t (check-header-tail p (packer-end p 0))))))
@@ -65,7 +69,7 @@
     (cond
       ((fx>= i 24) 24)
       ((fx= (byte p (fx+ 32 i)) 0) i)
-      ((or (fx< (byte p (fx+ 32 i)) 32) (fx> (byte p (fx+ 32 i)) 126)) (fx- -1 i))
+      ((fx> (byte p (fx+ 32 i)) 127) (fx- -1 i))
       (t (packer-end p (fx+ i 1)))))
 
   ;; The packer id's padding and the reserved fields.
@@ -86,20 +90,22 @@
   (def- check-unused ((p str) (i i64)) -> Verdict
     (cond ((fx>= i 16) (ok)) ((zeros-p p (fx+ 128 (fx* 32 i)) 32) (check-unused p (fx+ i 1))) (t (bad 20 i))))
 
-  ;; Used slots: reserved, flags, alignment, kinds and their uniqueness. seen is the list of known kinds so far.
+  ;; Used slots: reserved, flags (TOKENIZER may carry the optional flag; the required kinds may not), alignment,
+  ;; and kinds, each at most once whether known or not. seen is the list of kinds so far.
   (def- check-used ((p str) (i i64) (count i64) (seen (list i64))) -> Verdict
     (if (fx>= i count)
       (check-missing seen 1)
       (let* ((s (slot p i))
              (kind (at s 0)) (flags (at s 1)) (align (at s 4))
-             (known (and (fx>= kind 1) (fx<= kind 6))))
+             (known (and (fx>= kind 1) (fx<= kind 6)))
+             (required (and (fx>= kind 1) (fx<= kind 5))))
         (cond
           ((not (fx= (at s 5) 0)) (bad 21 i))
-          ((or (not (fx= (fxand flags -2) 0)) (and known (not (fx= flags 0)))) (bad 22 i))
+          ((or (not (fx= (fxand flags -2) 0)) (and required (not (fx= flags 0)))) (bad 22 i))
           ((or (fx< align 6) (fx> align 16) (and (fx= kind 1) (fx> align 7)) (and (fx= kind 3) (not (fx= align 16)))) (bad 23 i))
-          ((and (not known) (fx= (fxand flags 1) 0)) (bad 24 i))
-          ((and known (member-p kind seen)) (bad 25 i))
-          (t (check-used p (fx+ i 1) count (if known (cons kind seen) seen)))))))
+          ((or (fx= kind 0) (and (not known) (fx= (fxand flags 1) 0))) (bad 24 i))
+          ((member-p kind seen) (bad 25 i))
+          (t (check-used p (fx+ i 1) count (cons kind seen)))))))
 
   ;; Whether x is in xs.
   (def- member-p ((x i64) (xs (list i64))) -> bool
@@ -280,13 +286,14 @@
         (t (let ((blocks (mul48 rows nb)))
              (cons (mul48 blocks (if (fx= dt 12) 128 192)) (mul48 blocks (if (fx= dt 12) 16 18))))))))
 
-  ;; The span table: 16 KiB multiples, sizes in 1..1 GiB, in order and disjoint, inside WEIGHTS of wsize bytes.
+  ;; The span table divides WEIGHTS of wsize bytes: 16 KiB multiples of 1..1 GiB, the first at 0 and each next at
+  ;; the previous end, and a tail after the last span shorter than 64 KiB.
   (def- check-spans ((sec str) (nt i64) (ns i64) (wsize i64) (i i64) (prev-end i64)) -> Verdict
     (if (fx>= i ns)
-      (ok)
+      (if (fx>= (fx- wsize prev-end) 65536) (bad 67 ns) (ok))
       (let* ((e (fx+ 16 (fx+ (fx* 64 nt) (fx* 16 i)))) (off (u64-at sec e)) (size (u64-at sec (fx+ e 8))))
-        (if (or (not (fx= (fxmod off 16384) 0)) (not (fx= (fxmod size 16384) 0)) (fx= size 0) (fx> size 1073741824)
-                (fx> size wsize) (fx> off (fx- wsize size)) (fx< off prev-end))
+        (if (or (not (fx= (fxmod size 16384) 0)) (fx= size 0) (fx> size 1073741824)
+                (fx> size wsize) (fx> off (fx- wsize size)) (not (fx= off prev-end)))
           (bad 67 i)
           (check-spans sec nt ns wsize (fx+ i 1) (fx+ off size))))))
 
@@ -294,7 +301,8 @@
   (def- inside ((off i64) (size i64) (s-off i64) (s-size i64)) -> bool
     (and (fx>= off s-off) (fx<= size s-size) (fx<= (fx- off s-off) (fx- s-size size))))
 
-  ;; The dimension checks of a tensor entry from k: (rows . ok-p) as -1 when a dimension is invalid.
+  ;; The dimension checks of a tensor entry from dimension k: the product of dimensions 1 to 3 (the rows), -2 when a
+  ;; dimension is invalid, or -1 when the product reaches 2^48.
   (def- dims-rows ((e str) (k i64) (ndims i64) (elems i64) (rows i64)) -> i64
     (if (fx>= k 4)
       rows
@@ -330,7 +338,7 @@
            (d0 (u32 sec (fx+ e 16))))
       (cond
         ((fx= rows -2) (bad 63 i))
-        ((or (fx< rows 0) (fx< (mul48 rows d0) 0)) (bad 63 i))
+        ((fx< (mul48 rows d0) 0) (bad 63 i))
         (t (let* ((want (expected-sizes dt layout d0 rows)))
              (cond
                ((or (fx< (car want) 0) (fx< (cdr want) 0) (not (fx= qsize (car want))) (not (fx= ssize (cdr want)))
@@ -339,18 +347,19 @@
                ((or (not (fx= (fxmod qoff 64) 0)) (not (fx= (fxmod soff 64) 0))) (bad 65 i))
                ((fx>= span ns) (bad 66 i))
                (t (let* ((s (fx+ 16 (fx+ (fx* 64 nt) (fx* 16 span)))) (s-off (u64-at sec s)) (s-size (u64-at sec (fx+ s 8))))
-                    (if (or (not (inside qoff qsize s-off s-size)) (and (not (fx= ssize 0)) (not (inside soff ssize s-off s-size))))
-                      (bad 66 i)
-                      (ok))))))))))
+                    (cond
+                      ((or (not (inside qoff qsize s-off s-size)) (and (not (fx= ssize 0)) (not (inside soff ssize s-off s-size)))) (bad 66 i))
+                      ((and (not (fx= ssize 0)) (fx< qoff (fx+ soff ssize)) (fx< soff (fx+ qoff qsize))) (bad 69 i))
+                      (t (ok)))))))))))
 
   ;; Every tensor in order.
   (def- tensors-loop ((sec str) (i i64) (nt i64) (ns i64)) -> Verdict
     (if (fx>= i nt) (ok) (let ((v (check-tensor sec i nt ns))) (if (ok-p v) (tensors-loop sec (fx+ i 1) nt ns) v))))
 
-  ;; Step 6 on the TENSORS section bytes, given the WEIGHTS size.
-  (def check-tensors ((sec str) (wsize i64)) -> Verdict
+  ;; Step 6 on the TENSORS section bytes, given the size its descriptor declares and the WEIGHTS size.
+  (def check-tensors ((sec str) (size i64) (wsize i64)) -> Verdict
     (let ((len0 (len sec)))
-      (if (fx< len0 16)
+      (if (or (not (fx= len0 size)) (fx< len0 16))
         (bad 60 0)
         (let ((nt (u32 sec 0)) (ns (u32 sec 4)))
           (cond
@@ -358,13 +367,28 @@
             ((not (zeros-p sec 8 8)) (bad 68 0))
             (t (let ((sp (check-spans sec nt ns wsize 0 0))) (if (ok-p sp) (tensors-loop sec 0 nt ns) sp))))))))
 
-  ;; The whole structural check of a package: the prefix, then TENSORS (a package shorter than the prefix is a
-  ;; file-size rejection, as the C harness reports it).
+  ;; Steps 2 and 6 on the parts the validator reads: the 1,152-byte prefix of a file of observed size and the bytes
+  ;; given as its TENSORS section (checked against the size the TENSORS descriptor declares).
+  (def check-parts ((prefix str) (observed i64) (tensors str) (wasm32 bool)) -> Verdict
+    (let ((v (check-prefix prefix observed wasm32)))
+      (if (not (ok-p v))
+        v
+        (let* ((count (u32 prefix 12)) (ti (kind-index prefix 2 0 count)) (wi (kind-index prefix 3 0 count)))
+          (check-tensors tensors (at (slot prefix ti) 3) (at (slot prefix wi) 3))))))
+
+  ;; The prefix of a package: its first 1,152 bytes, zero padded when the file is shorter (the size check then
+  ;; rejects it).
+  (def- prefix-of ((pkg str)) -> str
+    (if (fx< (len pkg) 1152) (cat pkg (zero-bytes (fx- 1152 (len pkg)))) (sub pkg 0 1152)))
+
+  ;; n zero bytes.
+  (def- zero-bytes ((n i64)) -> str
+    (cond ((fx<= n 0) "") ((fx= n 1) (bytes-byte 0)) (t (let ((h (zero-bytes (fx/ n 2)))) (cat h (cat h (zero-bytes (fxmod n 2))))))))
+
+  ;; The whole structural check of a package: the prefix, then the TENSORS bytes its descriptor locates.
   (def check-package ((pkg str) (wasm32 bool)) -> Verdict
-    (if (fx< (len pkg) 1152)
-      (bad 5 (len pkg))
-      (let ((v (check-prefix (sub pkg 0 1152) (len pkg) wasm32)))
-        (if (not (ok-p v))
-          v
-          (let* ((count (u32 pkg 12)) (ti (kind-index pkg 2 0 count)) (s (slot pkg ti)) (wi (kind-index pkg 3 0 count)))
-            (check-tensors (sub pkg (at s 2) (fx+ (at s 2) (at s 3))) (at (slot pkg wi) 3))))))))
+    (let* ((p (prefix-of pkg)) (v (check-prefix p (len pkg) wasm32)))
+      (if (not (ok-p v))
+        v
+        (let* ((count (u32 p 12)) (s (slot p (kind-index p 2 0 count))))
+          (check-parts p (len pkg) (sub pkg (at s 2) (fx+ (at s 2) (at s 3))) wasm32))))))

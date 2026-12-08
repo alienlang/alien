@@ -963,7 +963,7 @@ $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_DIR)/ampk_tier_dotpr
 	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_fenv.o
 
 # Run the Alien-ML mobile (ml_mobile) domain gate: every suite of tests/ml_mobile/manifest.txt in parallel
-# (manifest, strict pure builds, alien-fmt, size caps, bit-exact kernels, build audits). MLM_TEST_ARGS=--fast
+# (manifest, strict pure builds, alien-fmt, size caps, bit-exact kernels, build audits, container). MLM_TEST_ARGS=--fast
 # builds -O2 only. AArch64 runs need qemu-aarch64 and ld.lld (or LLD=path), wasm32 runs wasm-ld (or WASM_LD),
 # and the AArch64 decoded-object canaries llvm-objdump (or LLVM_OBJDUMP) on non-AArch64 hosts.
 test-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
