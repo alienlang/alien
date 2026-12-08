@@ -1128,7 +1128,7 @@ fun xaBeA64PeepKillsGprP(ins: Any?, d: Any?): Any? {
         "mov-rr", "mvn-r", "neg-r", "clz", "rbit", "rev", "rev32", "ror-i32", "ror-i64", "add-i", "sub-i", "add-i12", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "ubfm", "sbfm", "ldur-x", "ldr-x", "ldur-w", "ldr-w", "ldursw-x", "ldrsw-x", "ldur-h", "ldr-h", "ldursh-x", "ldrsh-x", "ldur-b", "ldr-b", "ldursb-x", "ldrsb-x" -> {
             return (nth(1L, ins) == d && !(nth(2L, ins) == d))
         }
-        "add-r", "sub-r", "adds-r", "subs-r", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "csel", "csinc", "csinv", "csneg", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx" -> {
+        "add-r", "sub-r", "adds-r", "subs-r", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "csel", "csinc", "csinv", "csneg", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx" -> {
             return (nth(1L, ins) == d && !(nth(2L, ins) == d) && !(nth(3L, ins) == d))
         }
         "madd", "msub" -> {
@@ -1171,7 +1171,7 @@ fun xaBeA64PeepFoldMovOp(d: Any?, s: Any?, ins1: Any?): Any? {
                 return null
             }
         }
-        "add-r", "sub-r", "adds-r", "subs-r", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32" -> {
+        "add-r", "sub-r", "adds-r", "subs-r", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32" -> {
             if (nth(1L, ins1) == d && (nth(2L, ins1) == d || nth(3L, ins1) == d)) {
                 return listOf(
                     op1,
@@ -1225,7 +1225,7 @@ fun xaBeA64PeepNotReadsGprP(ins: Any?, d: Any?): Any? {
         "mov-rr", "mvn-r", "neg-r", "clz", "rbit", "rev", "rev32", "ror-i32", "ror-i64", "add-i", "sub-i", "add-i12", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "ubfm", "sbfm", "ldur-x", "ldr-x", "ldur-w", "ldr-w", "ldursw-x", "ldrsw-x", "ldur-h", "ldr-h", "ldursh-x", "ldrsh-x", "ldur-b", "ldr-b", "ldursb-x", "ldrsb-x" -> {
             return !(nth(2L, ins) == d)
         }
-        "add-r", "sub-r", "adds-r", "subs-r", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "csel", "csinc", "csinv", "csneg", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx" -> {
+        "add-r", "sub-r", "adds-r", "subs-r", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "csel", "csinc", "csinv", "csneg", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx" -> {
             return (!(nth(2L, ins) == d) && !(nth(3L, ins) == d))
         }
         "madd", "msub" -> {
@@ -1797,7 +1797,7 @@ fun xaBeA64PeepCopyProp(ins: Any?, copyM: Any?): Any? {
                     return listOf(op, nth(1L, ins), na, nth(3L, ins), nth(4L, ins))
                 }
             }
-            "add-r", "sub-r", "adds-r", "subs-r", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32" -> {
+            "add-r", "sub-r", "adds-r", "subs-r", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32" -> {
                 val a = nth(2L, ins)
                 val b = nth(3L, ins)
                 val na = xaBeA64PeepCpReg(a, copyM)
@@ -2244,7 +2244,7 @@ private fun xaBeA64PeepPairLdstLoop(xs: Any?, acc: Any?, fpOnly: Any?): Any? {
 // Return true when opcode `op` defines a single GPR in operand slot 1.
 fun xaBeA64PeepSingleGprDefP(op: Any?): Any? {
     when (op) {
-        "mov-rr", "movz", "movn", "movk", "add-i", "add-i12", "sub-i", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12", "add-r", "sub-r", "adds-r", "subs-r", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "madd", "msub", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "lslv", "lsrv", "asrv", "rorv", "rorv32", "ror-i32", "ror-i64", "ubfm", "sbfm", "rbit", "clz", "rev", "rev32", "neg-r", "mvn-r", "cset", "csel", "csinc", "csinv", "csneg", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s", "ldr-x", "ldur-x", "ldr-w", "ldur-w", "ldrsw-x", "ldursw-x", "ldr-h", "ldur-h", "ldrsh-x", "ldursh-x", "ldr-b", "ldur-b", "ldrsb-x", "ldursb-x", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx" -> {
+        "mov-rr", "movz", "movn", "movk", "add-i", "add-i12", "sub-i", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12", "add-r", "sub-r", "adds-r", "subs-r", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "madd", "msub", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "lslv", "lsrv", "asrv", "rorv", "rorv32", "ror-i32", "ror-i64", "ubfm", "sbfm", "rbit", "clz", "rev", "rev32", "neg-r", "mvn-r", "cset", "csel", "csinc", "csinv", "csneg", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s", "ldr-x", "ldur-x", "ldr-w", "ldur-w", "ldrsw-x", "ldursw-x", "ldr-h", "ldur-h", "ldrsh-x", "ldursh-x", "ldr-b", "ldur-b", "ldrsb-x", "ldursb-x", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx" -> {
             return true
         }
         else -> {
@@ -2542,7 +2542,7 @@ fun xaBeA64PeepFpdStep(ins: Any?, fpd: Any?, env: Any?, ssm: Any?): Any? {
         "movk" -> {
             return xaBeA64PeepFpdSet(nth(1L, ins), xaBeA64PeepFpdSrcP(nth(1L, ins), fpd), fpd)
         }
-        "add-r", "sub-r", "adds-r", "subs-r", "add-ext", "sub-ext", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "csel", "csinc", "csinv", "csneg" -> {
+        "add-r", "sub-r", "adds-r", "subs-r", "add-ext", "sub-ext", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "csel", "csinc", "csinv", "csneg" -> {
             return xaBeA64PeepFpdSet(
                 nth(1L, ins),
                 (xaBeA64PeepFpdSrcP(nth(2L, ins), fpd) != null || xaBeA64PeepFpdSrcP(nth(3L, ins), fpd) != null),
@@ -2786,7 +2786,7 @@ private fun xaBeA64PeepFpdMayDeriveP(xs: Any?, ssm: Any?): Any? {
                     return xaBeA64PeepFpdMayDeriveP(xs.second, ssm)
                 }
             }
-            "add-r", "sub-r", "adds-r", "subs-r", "add-ext", "sub-ext", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "csel", "csinc", "csinv", "csneg" -> {
+            "add-r", "sub-r", "adds-r", "subs-r", "add-ext", "sub-ext", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "csel", "csinc", "csinv", "csneg" -> {
                 if (cadr(ins) < 29L && (nth(2L, ins) == 29L || nth(3L, ins) == 29L)) {
                     return true
                 } else {

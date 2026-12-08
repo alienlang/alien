@@ -1329,15 +1329,31 @@ func xaBeA64EmitShift(skind any, dty any, dstXloc any, opA any, opB any, locMap 
 	}
 }
 
-// Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; must guard div0!)
-func xaBeA64EmitDivrem(opstr any, d0Ty any, dstXloc any, opA any, opB any, locMap any, vmap any, fr any, dataMap any, st any) any {
+// Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; guards div0 unless `(attr nz t)`).
+// Uses 32-bit `udiv32` when `(attr u32 t)` proves both operands fit in [0, 2^32-1], and stages constant operands
+// in scratch `x16`/`x17` when `not rem-p` to avoid spilling live allocated GPRs.
+func xaBeA64EmitDivrem(opstr any, d0Ty any, dstXloc any, opA any, opB any, attrs any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	signedP := (alEqual(opstr, "l.sdiv") || alEqual(opstr, "l.srem"))
 	remP := (alEqual(opstr, "l.srem") || alEqual(opstr, "l.urem"))
+	nzP := xaBeA64AttrFlagP(attrs, "nz")
+	u32P := alAnd(
+		(!alTruthy(signedP)),
+		func() any {
+			return alAnd(
+				(!alTruthy(remP)),
+				func() any {
+					return alAnd(alEqual(alStr(d0Ty), "i64"), func() any { return xaBeA64AttrFlagP(attrs, "u32") })
+				},
+			)
+		},
+	)
 	wty := alStr(d0Ty)
+	sub64P := (alEqual(wty, "i8") || alEqual(wty, "i16") || alEqual(wty, "i32"))
 	dg := xaBeA64OpGprId(dstXloc)
 	ag := func() any { if alEq(xaAirVOpTag(opA), alSym("var")) { return xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opA), locMap, vmap, fr)) }; return -1 }()
 	bg := func() any { if alEq(xaAirVOpTag(opB), alSym("var")) { return xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opB), locMap, vmap, fr)) }; return -1 }()
-	needT0 := alOr(remP, func() any { return ((ag < 0) || (bg < 0)) })
+	aConstP := alEq(xaAirVOpTag(opA), alSym("imm-i"))
+	bConstP := alEq(xaAirVOpTag(opB), alSym("imm-i"))
 	forb := func() any {
 		f0 := func() any { if (dg >= 0) { return []any{dg} }; return nil }()
 		f1 := func() any { if (ag >= 0) { return alCons(ag, f0) }; return f0 }()
@@ -1351,15 +1367,45 @@ func xaBeA64EmitDivrem(opstr any, d0Ty any, dstXloc any, opA any, opB any, locMa
 	t1 := xaBeA64PickGprTemp(alCons(t0, forb))
 	tmp0 := xaBeA64FrTmp0(fr)
 	tmp1 := xaBeA64FrTmp1(fr)
-	ra := func() any { if ((ag >= 0) && (!(alEqual(wty, "i8") || alEqual(wty, "i16") || alEqual(wty, "i32")))) { return ag }; return t0 }()
-	rb := func() any { if ((bg >= 0) && (!(alEqual(wty, "i8") || alEqual(wty, "i16") || alEqual(wty, "i32")))) { return bg }; return t1 }()
-	saveT0 := (!(ra == ag))
-	saveT1 := (!(rb == bg))
+	useS16A := alAnd(
+		(!alTruthy(remP)),
+		func() any {
+			return alAnd((!alTruthy(sub64P)), func() any { return alAnd((ag < 0), func() any { return aConstP }) })
+		},
+	)
+	useS17B := alAnd(
+		(!alTruthy(remP)),
+		func() any {
+			return alAnd((!alTruthy(sub64P)), func() any { return alAnd((bg < 0), func() any { return bConstP }) })
+		},
+	)
+	ra := func() any {
+		if ((ag >= 0) && (!alTruthy(sub64P))) {
+			return ag
+		} else if alTruthy(useS16A) {
+			return 16
+		} else {
+			return t0
+		}
+	}()
+	rb := func() any {
+		if ((bg >= 0) && (!alTruthy(sub64P))) {
+			return bg
+		} else if alTruthy(useS17B) {
+			return 17
+		} else {
+			return t1
+		}
+	}()
+	saveT0 := ((!(ra == ag)) && (!alTruthy(useS16A)))
+	saveT1 := ((!(rb == bg)) && (!alTruthy(useS17B)))
+	loadA := (!(ra == ag))
+	loadB := (!(rb == bg))
 	rD := func() any { if (dg >= 0) { return dg }; return 16 }()
 	s0 := func() any { if alTruthy(saveT0) { return xaBeA64EmitStoreOff(alSym("x"), ra, 29, tmp0, 17, st) }; return st }()
 	s1 := func() any { if alTruthy(saveT1) { return xaBeA64EmitStoreOff(alSym("x"), rb, 29, tmp1, 17, s0) }; return s0 }()
 	s2 := func() any {
-		if alTruthy(saveT0) {
+		if alTruthy(loadA) {
 			__th_1 := s1
 			__th_2 := xaBeA64LoadOpGpr(opA, ra, locMap, vmap, fr, nil, dataMap, __th_1)
 			return xaBeA64WrapRegWidth(ra, wty, signedP, __th_2)
@@ -1368,7 +1414,7 @@ func xaBeA64EmitDivrem(opstr any, d0Ty any, dstXloc any, opA any, opB any, locMa
 		}
 	}()
 	s3 := func() any {
-		if alTruthy(saveT1) {
+		if alTruthy(loadB) {
 			__th_1 := s2
 			__th_2 := xaBeA64LoadOpGpr(opB, rb, locMap, vmap, fr, nil, dataMap, __th_1)
 			return xaBeA64WrapRegWidth(rb, wty, signedP, __th_2)
@@ -1376,14 +1422,26 @@ func xaBeA64EmitDivrem(opstr any, d0Ty any, dstXloc any, opA any, opB any, locMa
 			return s2
 		}
 	}()
-	divOp := func() any { if alTruthy(signedP) { return alSym("sdiv") }; return alSym("udiv") }()
-	lzR := xaBeA64NewLbl(".La_divz_", s3)
-	ldivz := alHead(lzR)
+	divOp := func() any {
+		if alTruthy(signedP) {
+			return alSym("sdiv")
+		} else if alTruthy(u32P) {
+			return alSym("udiv32")
+		} else {
+			return alSym("udiv")
+		}
+	}()
 	s4 := func() any {
-		__th_1 := alTail(lzR)
-		__th_2 := xaBeA64Emit([]any{alSym("cbz"), rb, ldivz}, __th_1)
-		__th_3 := xaBeA64EmitCold([]any{alSym("lbl"), ldivz}, __th_2)
-		return xaBeA64EmitTrapCallCold("rt_div_zero", fr, __th_3)
+		if alTruthy(nzP) {
+			return s3
+		} else {
+			lzR := xaBeA64NewLbl(".La_divz_", s3)
+			ldivz := alHead(lzR)
+			__th_1 := alTail(lzR)
+			__th_2 := xaBeA64Emit([]any{alSym("cbz"), rb, ldivz}, __th_1)
+			__th_3 := xaBeA64EmitCold([]any{alSym("lbl"), ldivz}, __th_2)
+			return xaBeA64EmitTrapCallCold("rt_div_zero", fr, __th_3)
+		}
 	}()
 	s5 := func() any {
 		if alTruthy(remP) {

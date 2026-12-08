@@ -3689,7 +3689,7 @@ fun xaBeA64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
                     return Pair("invalid stlxr operand at #" + idx.toString(), errs)
                 }
             }
-            "add-r", "adds-r", "sub-r", "subs-r", "add-ext", "sub-ext", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "v-sha256h", "v-sha256h2", "v-sha256su1", "casal-x", "casal-w", "casal-h", "casal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w" -> {
+            "add-r", "adds-r", "sub-r", "subs-r", "add-ext", "sub-ext", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "v-sha256h", "v-sha256h2", "v-sha256su1", "casal-x", "casal-w", "casal-h", "casal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w" -> {
                 if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
                     xaBeA64ChkReg31P(nth(2L, ins)) != null &&
                     xaBeA64ChkReg31P(nth(3L, ins)) != null) {

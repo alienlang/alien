@@ -687,6 +687,8 @@ func xaOpId(op any) int64 {
 		case 100:
 			if alEqual(op, "div-r") {
 				return 65
+			} else if alEqual(op, "div-r32") {
+				return 238
 			} else if alEqual(op, "divsd-xx") {
 				return 89
 			} else if alEqual(op, "divpd-xx") {
@@ -3393,7 +3395,7 @@ func xaGcdRegpos(op any) any {
 		return nil
 	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163:
 		return []any{1, 2}
-	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70, 80, 84, 93, 132, 137, 183, 138, 207, 141, 177, 178, 235, 236:
+	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 238, 67, 70, 80, 84, 93, 132, 137, 183, 138, 207, 141, 177, 178, 235, 236:
 		return []any{1}
 	case 2, 14, 38, 135, 143:
 		return []any{1}
@@ -3738,7 +3740,7 @@ func xaGcdFwd(xs any, i any, gen any, kill any, evs any, st any) any {
 		op := alHead(ins)
 		__xar_case_k := op
 		switch __xar_case_k {
-		case 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 4, 61, 62, 63, 64, 65, 66, 57, 58, 67, 18, 20, 70, 137, 183, 138, 207:
+		case 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 4, 61, 62, 63, 64, 65, 66, 238, 57, 58, 67, 18, 20, 70, 137, 183, 138, 207:
 			if (alEq(alHead(alTail(ins)), 5) || (!(alVecRef(st, 5) == nil))) {
 				return xaGcdFwdGen(xs, i, gen, kill, evs, st)
 			} else {
@@ -5018,6 +5020,8 @@ func xaGasInstHigh(op any, ins any) any {
 		return xaGasYyy("  vdivpd ", nth(1, ins), nth(2, ins), nth(3, ins))
 	case 214:
 		return xaCat5("  vsqrtpd ", xaYmmName(nth(1, ins)), ", ", xaYmmName(nth(2, ins)), "\n")
+	case 238:
+		return xaCat3("  div ", xaReg32Name(nth(1, ins)), "\n")
 	case 186:
 		__xar_case_k_2 := nth(1, ins)
 		switch __xar_case_k_2 {

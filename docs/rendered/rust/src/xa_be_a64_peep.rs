@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 56 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1177,6 +1177,296 @@ pub fn xa_be_a64_p9_peep_selftest() -> Val {
         panic!("{}", "a64 P9 NHR selftest failed");
     } else {
         true
+    }
+}
+
+// local
+fn xa_be_a64_hc_imm_weight(op: Val, idx: Val, c: Val) -> i64 {
+    if ((!numberp(c)) || f64p(c)) {
+        0
+    } else if (((op == "l.mul") || (op == "l.umulh") || (op == "l.mulh")) && (idx == 1)) {
+        if ((c < 0) || (c > 65535)) {
+            8
+        } else if (c > 1) {
+            3
+        } else {
+            0
+        }
+    } else if (((op == "l.udiv") || (op == "l.sdiv")) && (idx == 0)) {
+        if ((c < 0) || (c > 65535)) {
+            6
+        } else {
+            0
+        }
+    } else if ((op == "l.add") ||
+        (op == "l.sub") ||
+        (op == "l.lt") ||
+        (op == "l.le") ||
+        (op == "l.gt") ||
+        (op == "l.ge") ||
+        (op == "l.eq") ||
+        (op == "l.ne")) {
+        if ((c >= 0) && (c <= 4095)) {
+            0
+        } else if ((c < 0) || (c > 65535)) {
+            6
+        } else {
+            2
+        }
+    } else {
+        0
+    }
+}
+
+// local
+fn xa_be_a64_hc_add_cnt(c: Val, w: i64, cnt_m: Val, ks: Val) -> Val {
+    if (w <= 0) {
+        cons(cnt_m, ks)
+    } else {
+        let prev = (if cnt_m.contains_key(c) { cnt_m.get(c) } else { 0 });
+        let nks = (if (prev == 0) { cons(c, ks) } else { ks });
+        cons(map_put(cnt_m, c, al_wrap((prev + w))), nks)
+    }
+}
+
+// local
+fn xa_be_a64_hc_count_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, cnt_m: Val, ks: Val) -> Val {
+    if (i >= n) {
+        cons(cnt_m, ks)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let dsts = xa_air_inst_dsts(ins);
+        let i64_ok = (
+            pairp(dsts) &&
+            (
+                (xa_air_v_dst_type(head(dsts)).to_string() == "i64") ||
+                (
+                    (xa_air_v_dst_type(head(dsts)).to_string() == "b1") &&
+                    (pairp(args) && ((xa_air_v_op_type(nth(0, args), valtbl)).to_string() == "i64"))
+                )
+            )
+        );
+        if ((!al_truthy(&(i64_ok))) ||
+            (!pairp(args)) ||
+            (!pairp(tail(args))) ||
+            ((op == "l.add") && (nth(1, args) == vec![sym("imm-i"), 0]))) {
+            xa_be_a64_hc_count_insts(insts, al_wrap((i + 1)), n, valtbl, cnt_m, ks)
+        } else {
+            let a0 = nth(0, args);
+            let a1 = nth(1, args);
+            let r0 = if al_eq(xa_air_v_op_tag(a0), sym("imm-i")) {
+                xa_be_a64_hc_add_cnt(xa_air_v_op_arg1(a0), xa_be_a64_hc_imm_weight(op, 0, xa_air_v_op_arg1(a0)), cnt_m, ks)
+            } else {
+                cons(cnt_m, ks)
+            };
+            let r1 = if al_eq(xa_air_v_op_tag(a1), sym("imm-i")) {
+                xa_be_a64_hc_add_cnt(xa_air_v_op_arg1(a1), xa_be_a64_hc_imm_weight(op, 1, xa_air_v_op_arg1(a1)), head(r0), tail(r0))
+            } else {
+                r0
+            };
+            xa_be_a64_hc_count_insts(insts, al_wrap((i + 1)), n, valtbl, head(r1), tail(r1))
+        }
+    }
+}
+
+// local
+fn xa_be_a64_hc_count_blks(bids: Val, bm: Val, valtbl: Val, cnt_m: Val, ks: Val) -> Val {
+    if bids.is_none() {
+        cons(cnt_m, ks)
+    } else {
+        let iv = bm.get(head(bids));
+        let r = xa_be_a64_hc_count_insts(iv, 0, iv.len(), valtbl, cnt_m, ks);
+        xa_be_a64_hc_count_blks(tail(bids), bm, valtbl, head(r), tail(r))
+    }
+}
+
+// local
+fn xa_be_a64_hc_pick_best(ks: Val, cnt_m: Val, taken: Val, best_k: Val, best_w: i64) -> Val {
+    if ks.is_none() {
+        best_k
+    } else {
+        let k = head(ks);
+        let w = cnt_m.get(k);
+        if ((!taken.contains_key(k)) && (w > best_w)) {
+            xa_be_a64_hc_pick_best(tail(ks), cnt_m, taken, k, w)
+        } else {
+            xa_be_a64_hc_pick_best(tail(ks), cnt_m, taken, best_k, best_w)
+        }
+    }
+}
+
+// local
+fn xa_be_a64_hc_pick_n(ks: Val, cnt_m: Val, valtbl: Val, rem: i64, id: i64, km: Val, ins_acc: Val) -> Val {
+    if (rem <= 0) {
+        vec![km, reverse(ins_acc), id]
+    } else {
+        let bk = xa_be_a64_hc_pick_best(ks, cnt_m, km, None, 3);
+        if bk.is_none() {
+            vec![km, reverse(ins_acc), id]
+        } else {
+            let fr = xa_air_opt_fresh_var("_a64k_", id, valtbl);
+            let vn = head(fr);
+            let mi = xa_air_mk_inst(
+                vec![vec![vn, "i64"]],
+                "l.add",
+                vec![vec![sym("imm-i"), bk], vec![sym("imm-i"), 0]],
+                None,
+                None,
+                None
+            );
+            xa_be_a64_hc_pick_n(ks, cnt_m, valtbl, al_wrap((rem - 1)), tail(fr), map_put(km, bk, vn), cons(mi, ins_acc))
+        }
+    }
+}
+
+// local
+fn xa_be_a64_hc_rw_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, km: Val, acc: Val, chg: Val) -> Val {
+    if (i >= n) {
+        if al_truthy(&(chg)) {
+            xa_air_list_to_vec(reverse(acc))
+        } else {
+            None
+        }
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let dsts = xa_air_inst_dsts(ins);
+        let i64_ok = (
+            pairp(dsts) &&
+            (
+                (xa_air_v_dst_type(head(dsts)).to_string() == "i64") ||
+                (
+                    (xa_air_v_dst_type(head(dsts)).to_string() == "b1") &&
+                    (pairp(args) && ((xa_air_v_op_type(nth(0, args), valtbl)).to_string() == "i64"))
+                )
+            )
+        );
+        if ((!al_truthy(&(i64_ok))) ||
+            (!pairp(args)) ||
+            (!pairp(tail(args))) ||
+            ((op == "l.add") && (nth(1, args) == vec![sym("imm-i"), 0]))) {
+            xa_be_a64_hc_rw_insts(insts, al_wrap((i + 1)), n, valtbl, km, cons(ins, acc), chg)
+        } else {
+            let a0 = nth(0, args);
+            let a1 = nth(1, args);
+            let h0 = (
+                al_eq(xa_air_v_op_tag(a0), sym("imm-i")) &&
+                (
+                    (xa_be_a64_hc_imm_weight(op, 0, xa_air_v_op_arg1(a0)) > 0) &&
+                    km.contains_key(xa_air_v_op_arg1(a0))
+                )
+            );
+            let h1 = (
+                al_eq(xa_air_v_op_tag(a1), sym("imm-i")) &&
+                (
+                    (xa_be_a64_hc_imm_weight(op, 1, xa_air_v_op_arg1(a1)) > 0) &&
+                    km.contains_key(xa_air_v_op_arg1(a1))
+                )
+            );
+            if (al_truthy(&(h0)) || al_truthy(&(h1))) {
+                let na0 = (if al_truthy(&(h0)) { vec![sym("var"), km.get(xa_air_v_op_arg1(a0))] } else { a0 });
+                let na1 = (if al_truthy(&(h1)) { vec![sym("var"), km.get(xa_air_v_op_arg1(a1))] } else { a1 });
+                let nins = xa_air_mk_inst(
+                    dsts,
+                    xa_air_inst_op(ins),
+                    cons(na0, cons(na1, tail(tail(args)))),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                );
+                xa_be_a64_hc_rw_insts(insts, al_wrap((i + 1)), n, valtbl, km, cons(nins, acc), true)
+            } else {
+                xa_be_a64_hc_rw_insts(insts, al_wrap((i + 1)), n, valtbl, km, cons(ins, acc), chg)
+            }
+        }
+    }
+}
+
+// local
+fn xa_be_a64_hc_rw_blks(bids: Val, bm: Val, valtbl: Val, km: Val) -> Val {
+    if bids.is_none() {
+        bm
+    } else {
+        let b = head(bids);
+        let iv = bm.get(b);
+        let nv = xa_be_a64_hc_rw_insts(iv, 0, iv.len(), valtbl, km, None, None);
+        xa_be_a64_hc_rw_blks(tail(bids), (if nv.is_none() { bm } else { map_put(bm, b, nv) }), valtbl, km)
+    }
+}
+
+// local
+fn xa_be_a64_hc_loops(hdrs: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, blocks: Val, blkidx: Val, valtbl: Val, bm: Val, entry_ins: Val, id: i64, chg: Val) -> Val {
+    if hdrs.is_none() {
+        vec![bm, entry_ins, id, chg]
+    } else {
+        let h = head(hdrs);
+        let li = xa_air_opt_licm_loop_info(h, hm, preds_m, rn, rpo, bm, blocks, blkidx, valtbl);
+        let bids = nth(1, li);
+        let pre = nth(2, li);
+        if (pre.is_none() || (!(al_truthy(&(xa_air_opt_lh_loop_safe_p(bids, bm)))))) {
+            xa_be_a64_hc_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, id, chg)
+        } else {
+            let cr = xa_be_a64_hc_count_blks(bids, bm, valtbl, HashMap::new(), None);
+            let pr = xa_be_a64_hc_pick_n(tail(cr), head(cr), valtbl, 6, id, HashMap::new(), None);
+            let km = nth(0, pr);
+            let pins = nth(1, pr);
+            if pins.is_none() {
+                xa_be_a64_hc_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, nth(2, pr), chg)
+            } else {
+                let bm1 = xa_be_a64_hc_rw_blks(bids, bm, valtbl, km);
+                if al_eq(pre, sym("entry")) {
+                    xa_be_a64_hc_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, xa_append_fast(entry_ins, pins), nth(2, pr), true)
+                } else {
+                    let pv = bm1.get(pre);
+                    let npv = xa_air_opt_licm_vec_append(pv, 0, pv.len(), pins, None);
+                    xa_be_a64_hc_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, map_put(bm1, pre, npv), entry_ins, nth(2, pr), true)
+                }
+            }
+        }
+    }
+}
+
+/// Hoist up to 6 multi-instruction / >12-bit immediates out of call-free natural loops on AArch64.
+pub fn xa_be_a64_hoist_loop_consts(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = (if vecp(blocks) { blocks.len() } else { 0 });
+    let blkidx = xa_air_fn_blkidx(fn_);
+    if ((nb <= 1) ||
+        blkidx.is_none() ||
+        al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "isr"))) ||
+        (!(al_truthy(&(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))))) ||
+        al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb))) ||
+        al_truthy(&(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks)))) {
+        fn_
+    } else {
+        let valtbl = xa_air_fn_valtbl(fn_);
+        let pri = xa_air_opt_blks_pri(blocks, blkidx);
+        let preds_m = nth(0, pri);
+        let rpo = nth(1, pri);
+        let idom = nth(2, pri);
+        let hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, HashMap::new());
+        if (hm.len() == 0) {
+            fn_
+        } else {
+            let rn = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());
+            let bm0 = xa_air_opt_licm_bm_init(blocks, 0, nb, HashMap::new());
+            let hdrs = xa_air_opt_licm_headers(rpo, hm, None);
+            let res = xa_be_a64_hc_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm0, None, 0, None);
+            if (!(al_truthy(&(nth(3, res))))) {
+                fn_
+            } else {
+                let blks = xa_air_opt_licm_blks_from_bm(blocks, 0, nb, nth(0, res), None);
+                let blks2 = if (nth(1, res)).is_none() {
+                    blks
+                } else {
+                    xa_air_opt_licm_entry_pre(blks, nth(1, res), blkidx, valtbl)
+                };
+                xa_air_opt_rebuild_fn(fn_, xa_air_list_to_vec(blks2))
+            }
+        }
     }
 }
 

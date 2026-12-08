@@ -2664,27 +2664,28 @@ func xaAirPrepCmod(forms any, capsStr any, shk any, prof any, pure any, o2 any, 
 	return xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, nil)
 }
 
-// Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
-// function's intermediate forms are live at a time (no materialized H-opt or H2L module).
-func xaAirOptHlFnsLoop(fns any, dataKinds any, acc any) any {
+// Fused per-function AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over a module's functions.
+func xaAirOptHlFnsLoop(fns any, dataKinds any, kdCtx any, acc any) any {
 	if (fns == nil) {
 		return reverse(acc)
 	} else {
 		return xaAirOptHlFnsLoop(
 			alTail(fns),
 			dataKinds,
-			alCons(xaAirOptLFn(xaAirH2lFnWithData(xaAirOptHFnDk(alHead(fns), dataKinds), dataKinds)), acc),
+			kdCtx,
+			alCons(xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(alHead(fns), dataKinds), dataKinds), kdCtx)), acc),
 		)
 	}
 }
 
-// Parallel worker running fused AIR-H opt -> H-to-L -> AIR-L opt over one contiguous slice of functions.
+// Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
 func xaAirOptHlParChunk(task any) any {
-	return xaAirOptHlFnsLoop(alHead(task), alTail(task), nil)
+	sh := alTail(task)
+	return xaAirOptHlFnsLoop(alHead(task), alHead(sh), alTail(sh), nil)
 }
 
-// Build contiguous order-preserving chunks of functions paired with shared `data-kinds` for `pmap-vec`.
-func xaAirOptHlSplitLoop(fns any, k any, nworkers any, q any, r any, dataKinds any, acc any) any {
+// Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
+func xaAirOptHlSplitLoop(fns any, k any, nworkers any, q any, r any, shared any, acc any) any {
 	if (k >= nworkers) {
 		return xaAirListToVec(reverse(acc))
 	} else {
@@ -2696,8 +2697,8 @@ func xaAirOptHlSplitLoop(fns any, k any, nworkers any, q any, r any, dataKinds a
 			nworkers,
 			q,
 			r,
-			dataKinds,
-			alCons(alCons(alHead(pr), dataKinds), acc),
+			shared,
+			alCons(alCons(alHead(pr), shared), acc),
 		)
 	}
 }
@@ -2712,19 +2713,28 @@ func xaAirOptHlMergeLoop(resVec any, idx any, n any, accRev any) any {
 }
 
 // Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
-// module-wide W13-C certifier runs first, before any split.
-func xaAirOptHlFns(fns0 any, dataKinds0 any) any {
+// module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+func xaAirOptHlFns(fns0 any, dataKinds0 any, modData any) any {
 	wcr := xaAirWproofCertifyFns(fns0, dataKinds0)
 	fns := alHead(wcr)
 	dataKinds := alTail(wcr)
+	kdCtx := xaAirOptKdCollectSeeds(fns, modData)
 	n := xaListLen(fns)
 	if (n >= 24) {
 		nw := 8
-		tasks := xaAirOptHlSplitLoop(fns, 0, nw, alWrap(alDiv(n, nw)), alMod(n, nw), dataKinds, nil)
+		tasks := xaAirOptHlSplitLoop(
+			fns,
+			0,
+			nw,
+			alWrap(alDiv(n, nw)),
+			alMod(n, nw),
+			alCons(dataKinds, kdCtx),
+			nil,
+		)
 		resVec := pmapVec(xaAirOptHlParChunk, tasks)
 		return xaAirOptHlMergeLoop(resVec, 0, alLen(resVec), nil)
 	} else {
-		return xaAirOptHlFnsLoop(fns, dataKinds, nil)
+		return xaAirOptHlFnsLoop(fns, dataKinds, kdCtx, nil)
 	}
 }
 
@@ -2746,7 +2756,7 @@ func xaAirOptCompileHmodOpts(fastP any, hmod any, noInlineP any) any {
 		hmod1 := func() any { if alTruthy(noInlineP) { return hmod }; return xaAirOptHInlineMod(hmod) }()
 		dataKinds := xaAirH2lBuildDataKinds(xaAirModData(hmod1), map[any]any{})
 		privP := xaAirVHasAttrP(xaAirModAttrs(hmod1), "privileged")
-		lfns := xaAirLFixEffectsOpts(xaAirOptHlFns(xaAirModFuncs(hmod1), dataKinds), privP)
+		lfns := xaAirLFixEffectsOpts(xaAirOptHlFns(xaAirModFuncs(hmod1), dataKinds, xaAirModData(hmod1)), privP)
 		return xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), lfns, xaAirModAttrs(hmod1))
 	}
 }

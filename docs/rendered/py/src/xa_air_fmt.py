@@ -448,19 +448,25 @@ def xa_air_reserved_clause_p(hd) -> bool:
                 al_equal(hd, "wproof-calls") or
                 (
                     al_equal(hd, "abi") or
-                    (al_equal(hd, "fma3") or (al_equal(hd, "f16c") or al_equal(hd, "fpre")))
+                    (
+                        al_equal(hd, "fma3") or
+                        (al_equal(hd, "f16c") or (al_equal(hd, "fpre") or (al_equal(hd, "nz") or al_equal(hd, "u32"))))
+                    )
                 )
             )
         )
     )
 
-# Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`), rejected in parsed input
+# Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`), rejected in parsed input
 # as atoms and as list heads since `xa-air-v-has-tag-p` matches both shapes.
 def xa_air_reserved_fn_attr_p(x) -> bool:
     k = (xa_air_ident_str(head(x)) if (pairp(x) and al_truthy(xa_air_proper_list_p(x))) else (xa_air_ident_str(x) if (symbolp(x) or stringp(x)) else None))
     return (
         al_equal(k, "h-final") or
-        (al_equal(k, "wproof-body") or (al_equal(k, "wproof-calls") or al_equal(k, "fpre")))
+        (
+            al_equal(k, "wproof-body") or
+            (al_equal(k, "wproof-calls") or (al_equal(k, "fpre") or al_equal(k, "mod-local")))
+        )
     )
 
 # Rejects (attr k v) keys that have dedicated first-class clause syntax.
