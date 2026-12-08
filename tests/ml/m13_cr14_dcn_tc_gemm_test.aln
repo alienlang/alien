@@ -4,6 +4,10 @@
 ;;;   * ml.cuda_dcn_tc_gemm compiles under --caps none and contains zero !dyn.
 ;;;   * Fail-closed dtype / bias-dt / shape / 32-bit index / missing-kernel / missing-ref checks.
 ;;;   * ptxas -v: 0 stack, 0 spill, 0 warnings across sm_80 / sm_86 / sm_90 / sm_100 (and 0 bra.uni).
+;;;   * Gate 1d: all 56 kernels load their slice lengths and trap fail-closed (documented element counts,
+;;;     blockDim, M / N / K < 2^30) before any global access; fast kernels reach cp.async only when
+;;;     N % 8 == 0, K % 8 == 0 and every base is 16-byte aligned (else the scalar tile), vec2 prep only for
+;;;     even N and 4-byte aligned bases, and the general kernels keep grid-y <= 65535 (row-tile stride).
 ;;; Gate 2 (live CUDA; [SKIP] when CUDA unavailable unless ALIEN_ML_REQUIRE_CUDA=1):
 ;;;   * Standalone FP64 parity across odd, aligned, and adversarial shapes (M in {1, 7, 17, 127, 128, 129, 256, 2048},
 ;;;     N in {8, 16, 24, 64, 120, 128, 136, 256, 4096}, K in {8, 16, 24, 32, 40, 96, 128, 160, 192, 224, 232, 256, 512, 4096},
@@ -204,6 +208,179 @@
         (print (cat "[PASS] Gate 1c: ptxas -v 0-stack / 0-spill / 0-warnings / 0-bra.uni across sm_80/86/90/100 ("
                     (str (length entries)) " kernels)"))
         t))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1d: fail-closed launch guards + alignment / shape dispatch (structural, GPU-free)
+;; ---------------------------------------------------------------------------
+
+;; Index of the first line of ls containing needle (counting from i), or -1.
+(def- line-index ((ls (list str)) (needle str) (i i64)) -> i64
+  (cond ((null ls) -1)
+        ((s/contains (car ls) needle) i)
+        (t (line-index (cdr ls) needle (fx+ i 1)))))
+
+;; Index of the first global memory access (ld / st / red / cp.async) or barrier of ls (from i), or -1.
+(def- first-global ((ls (list str)) (i i64)) -> i64
+  (cond ((null ls) -1)
+        ((or (s/contains (car ls) "ld.global") (s/contains (car ls) "st.global") (s/contains (car ls) "red.global")
+             (s/contains (car ls) "cp.async.cg") (s/contains (car ls) "bar.sync"))
+         i)
+        (t (first-global (cdr ls) (fx+ i 1)))))
+
+;; Counts lines of ls containing needle.
+(def- count-lines ((ls (list str)) (needle str) (acc i64)) -> i64
+  (cond ((null ls) acc)
+        ((s/contains (car ls) needle) (count-lines (cdr ls) needle (fx+ acc 1)))
+        (t (count-lines (cdr ls) needle acc))))
+
+;; Pointer (slice) parameter names of an entry, in declaration order, from its ".param .u64 p_<x>" declarations.
+(def- slice-params ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls)
+    (reverse acc)
+    (slice-params (cdr ls) (slice-params-line (s/split-str (car ls) ",") acc))))
+
+;; Adds the non-length u64 parameter names of one header line's comma-separated parts.
+(def- slice-params-line ((ps (list str)) (acc (list str))) -> (list str)
+  (if (null ps) acc
+    (let* ((w (s/trim (car ps)))
+           (w2 (if (s/ends-with w ")") (sub w 0 (fx- (len w) 1)) w)))
+      (slice-params-line (cdr ps)
+                         (if (and (s/starts-with w2 ".param .u64 p_") (not (s/ends-with w2 "_len")))
+                           (cons (sub w2 14 (len w2)) acc)
+                           acc)))))
+
+;; Scalar name of a guard register (%r144 = m, %r145 = n, %r146 = k).
+(def- gname ((r str)) -> str
+  (cond ((equal r "%r144") "m") ((equal r "%r145") "n") ((equal r "%r146") "k") (t r)))
+
+;; (slice . sorted factor names) of every length compare: "ld.param.u64 %rd30, [p_<x>_len]", then %rd31 from
+;; cvt.u64.u32 / mul.wide.u32 of guard registers, then "setp.lt.u64 %p19, %rd30, %rd31".
+(def- dcn-guard-needs ((ls (list str)) (x str) (fs (list str)) (acc (list any))) -> (list any)
+  (if (null ls)
+    (reverse acc)
+    (let* ((l (car ls)) (tl (cdr ls)) (arg (sub l (fx+ (s/index-of l ", ") 2) (fx- (len l) 1))))
+      (cond
+        ((s/starts-with l "  ld.param.u64 %rd30, [p_") (dcn-guard-needs tl (sub l 25 (fx- (len l) 6)) nil acc))
+        ((s/starts-with l "  cvt.u64.u32 %rd31, ") (dcn-guard-needs tl x (list (gname arg)) acc))
+        ((s/starts-with l "  mul.wide.u32 %rd31, ")
+         (let ((ab (s/split-str arg ", "))) (dcn-guard-needs tl x (list (gname (car ab)) (gname (cadr ab))) acc)))
+        ((s/starts-with l "  setp.lt.u64 %p19, %rd30, %rd31;")
+         (dcn-guard-needs tl x fs (cons (cons x (s/sort-strings fs)) acc)))
+        (t (dcn-guard-needs tl x fs acc))))))
+
+;; Documented element-count factors of every slice of DCN kernel nm (A [M, K], op(W) N * K, bias N, the rest [M, N];
+;; prep: five [M, N] slices and db [N]).
+(def- dcn-guard-spec ((nm str)) -> (list any)
+  (let ((mn (list "m" "n")))
+    (cond
+      ((s/contains nm "bwd_prep")
+       (list (cons "dout" mn) (cons "x0" mn) (cons "yb" mn) (cons "dy" mn) (cons "dx0" mn) (cons "db" (list "n"))))
+      ((s/contains nm "bwd_dx")
+       (append (list (cons "a" (list "k" "m")) (cons "b" (list "k" "n")) (cons "res" mn))
+               (if (s/contains nm "_add2") (list (cons "res2" mn)) nil) (list (cons "out" mn))))
+      (t (append (list (cons "a" (list "k" "m")) (cons "b" (list "k" "n")) (cons "bias" (list "n")) (cons "x0" mn)
+                       (cons "res" mn) (cons "out" mn))
+                 (if (or (s/contains nm "_tr") (s/contains nm "fwd_train")) (list (cons "yb" mn)) nil))))))
+
+;; Value of string key k in association list al, or nil.
+(def- assoc-str ((k str) (al (list any))) -> any
+  (cond ((null al) nil) ((equal (car (car al)) k) (cdr (car al))) (t (assoc-str k (cdr al)))))
+
+;; Checks that the guard compares every documented slice against exactly its documented element count.
+(def- check-dcn-needs ((nm str) (spec (list any)) (needs (list any)) (n i64)) -> bool
+  (if (null spec)
+    (check (cat nm " guard compares only declared slices") (fx= (length needs) n))
+    (let* ((x (car (car spec))) (got (assoc-str x needs)) (want (s/sort-strings (cdr (car spec)))))
+      (check (cat nm " guard needs " x " = " (format-sexp got) ", documented " (format-sexp want)) (equal got want))
+      (check-dcn-needs nm (cdr spec) needs n))))
+
+;; Checks that each pointer parameter of ps is alignment-tested with mask before the dispatch branch.
+(def- check-aligned ((nm str) (ls (list str)) (ps (list str)) (mask str)) -> bool
+  (if (null ps) t
+    (let ((i (line-index ls (cat "  ld.param.u64 %rd32, [p_" (car ps) "];") 0)))
+      (check (cat nm ": base " (car ps) " alignment-tested (mask " mask ")")
+             (and (fx>= i 0) (s/contains (nth (fx+ i 1) ls) (cat "and.b64 %rd32, %rd32, " mask ";"))))
+      (check-aligned nm ls (cdr ps) mask))))
+
+;; Checks the vector-path dispatch of entry ls: fast kernels test N | K mod 8 and every base mod 16 and branch to the
+;; scalar tile before the first cp.async; vec2 prep tests N mod 2 and its 16-bit bases mod 4 before the first 32-bit
+;; access; general and scalar prep kernels issue no vector access. Returns the kernel's vector access count.
+(def- check-dispatch ((nm str) (ls (list str)) (ps (list str))) -> i64
+  (let ((nv (fx+ (count-lines ls "cp.async.cg" 0)
+                 (fx+ (count-lines ls ".global.v4" 0) (count-lines ls ".global.b32" 0)))))
+    (cond
+      ((or (s/contains nm "_tc_fwd") (s/contains nm "_tc_bwd_dx"))
+       (check (cat nm " tests (N | K) % 8") (fx>= (line-index ls "  and.b32 %r147, %r147, 7;" 0) 0))
+       (check-aligned nm ls ps "15")
+       (let ((b (line-index ls "  @%p20 bra L_tc_scalar;" 0)))
+         (check (cat nm " dispatches before its first cp.async") (and (fx>= b 0) (fx< b (line-index ls "cp.async.cg" 0))))
+         (check (cat nm " drops CTAs past the tile count") (fx>= (line-index ls "  setp.ge.u64 %p21, %rd32, %rd33;" 0) 0))))
+      ((s/contains nm "_v2")
+       (check (cat nm " tests N % 2") (fx>= (line-index ls "  and.b32 %r147, %r145, 1;" 0) 0))
+       (check-aligned nm ls (list "dout" "x0" "yb" "dy" "dx0") "3")
+       (let ((b (line-index ls "  @%p20 bra L_bp_pair;" 0)))
+         (check (cat nm " dispatches before its first 32-bit access")
+                (and (fx>= b 0) (fx< b (line-index ls ".global.b32" 0))))))
+      (t (check (cat nm " issues no vector access") (fx= nv 0))))
+    nv))
+
+;; Checks one entry: blockDim, the 2^30 dimension bounds, every documented slice length, the trap before the first
+;; global access or barrier, and the alignment / shape dispatch; returns its vector access count.
+(def- check-dcn-entry ((ls (list str))) -> i64
+  (let* ((hdr (car ls))
+         (nm (sub hdr 16 (s/index-of hdr "(")))
+         (fast (or (s/contains nm "_tc_fwd") (s/contains nm "_tc_bwd_dx")))
+         (ps (slice-params ls nil))
+         (trap-i (line-index ls "  @%p18 trap;" 0)))
+    (check (cat nm " blockDim guard")
+           (fx>= (line-index ls (cat "  setp.ne.u32 %p18, %r147, " (if fast "128;" "256;")) 0) 0))
+    (check (cat nm " M bound") (fx>= (line-index ls "  setp.gt.u32 %p19, %r144, 1073741823;" 0) 0))
+    (check (cat nm " N bound") (fx>= (line-index ls "  setp.gt.u32 %p19, %r145, 1073741823;" 0) 0))
+    (check (cat nm " K bound")
+           (or (s/contains nm "bwd_prep") (fx>= (line-index ls "  setp.gt.u32 %p19, %r146, 1073741823;" 0) 0)))
+    (check-dcn-needs nm (dcn-guard-spec nm) (dcn-guard-needs ls "" nil nil) (length ps))
+    (check (cat nm " traps before its first global access") (and (fx>= trap-i 0) (fx< trap-i (first-global ls 0))))
+    (check-dispatch nm ls ps)))
+
+;; All 56 kernel entries (both dtypes, layouts, bias dtypes, modes and prep variants).
+(def- all-guard-entries ((dts (list sym)) (acc (list (list str)))) -> (list (list str))
+  (if (null dts) acc
+    (let ((dt (car dts)))
+      (all-guard-entries
+       (cdr dts)
+       (append (guard-entries-tb dt t) (guard-entries-tb dt nil)
+               (list (dcn/dcn-tc-bwd-prep-ptx dt nil t) (dcn/dcn-tc-bwd-prep-ptx dt nil nil)
+                     (dcn/dcn-tc-bwd-prep-ptx dt t t) (dcn/dcn-tc-bwd-prep-ptx dt t nil))
+               acc)))))
+
+;; The 12 GEMM entries of one dtype and layout.
+(def- guard-entries-tb ((dt sym) (tb bool)) -> (list (list str))
+  (list (dcn/dcn-tc-cross-fwd-ptx dt tb 'f32) (dcn/dcn-tc-cross-fwd-ptx dt tb dt)
+        (dcn/dcn-tc-cross-fwd-train-ptx dt tb 'f32) (dcn/dcn-tc-cross-fwd-train-ptx dt tb dt)
+        (dcn/dcn-tc-cross-bwd-dx-ptx dt tb nil) (dcn/dcn-tc-cross-bwd-dx-ptx dt tb t)
+        (dcn/dcn-tc-general-fwd-ptx dt tb 'f32 nil) (dcn/dcn-tc-general-fwd-ptx dt tb 'f32 t)
+        (dcn/dcn-tc-general-fwd-ptx dt tb dt nil) (dcn/dcn-tc-general-fwd-ptx dt tb dt t)
+        (dcn/dcn-tc-general-bwd-dx-ptx dt tb nil) (dcn/dcn-tc-general-bwd-dx-ptx dt tb t)))
+
+;; Sums check-dcn-entry over es.
+(def- sum-dcn-entries ((es (list (list str))) (acc i64)) -> i64
+  (if (null es) acc (sum-dcn-entries (cdr es) (fx+ acc (check-dcn-entry (car es))))))
+
+;; Verifies every DCN kernel traps fail-closed (slice lengths, blockDim, 2^30 dimensions) before it touches global
+;; memory, dispatches element-aligned or unaligned-shape launches to its scalar path, and that the general kernels'
+;; grid-y stays within the CUDA limit (row tiles strided by nctaid.y).
+(def- gate1-guards! () -> bool !io
+  (let* ((es (all-guard-entries (list 'bf16 'f16) nil))
+         (nv (sum-dcn-entries es 0))
+         (gen (dcn/dcn-tc-general-fwd-ptx 'bf16 t 'f32 nil)))
+    (check (cat "vector accesses found: " (str nv)) (fx> nv 0))
+    (check "general grid-y capped at 65535 for B = 2^21"
+           (and (fx= (dcn/dcn-tc-general-grid-y 2097152) 65535) (fx= (dcn/dcn-tc-general-grid-y 17) 2)))
+    (check "general kernel strides row tiles by nctaid.y"
+           (and (fx>= (line-index gen "  add.u32 %r21, %r21, %r8;" 0) 0) (fx>= (line-index gen "  bra L_gen_row;" 0) 0)))
+    (print (cat "[PASS] Gate 1d: fail-closed launch guards in " (str (length es)) " kernels, " (str nv)
+                " vector / cp.async accesses behind alignment + shape dispatch, general grid-y <= 65535"))
+    t))
 
 ;; ---------------------------------------------------------------------------
 ;; GPU Session Helpers & FP64 Reference
@@ -922,7 +1099,8 @@
   (let* ((dir (sh/mktemp-dir "alien-cr14-w1"))
          (_g1a (gate1-caps! dir))
          (_g1b (gate1-fail-closed!))
-         (_g1c (gate1-ptxas! dir)))
+         (_g1c (gate1-ptxas! dir))
+         (_g1d (gate1-guards!)))
     (if (and (cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
       (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
       (let* ((bin (daemon-bin))
