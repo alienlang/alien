@@ -581,7 +581,8 @@ func formatStatusLine(code int64) string {
 	case 503:
 		return "HTTP/1.1 503 Service Unavailable\r\n"
 	default:
-		return alCat("HTTP/1.1 ", alStr(code), " ", statusReason(code), "\r\n")
+		c := func() any { if ((code >= 100) && (code <= 999)) { return code }; return 200 }()
+		return alCat("HTTP/1.1 ", alStr(c), " ", statusReason(c), "\r\n")
 	}
 }
 

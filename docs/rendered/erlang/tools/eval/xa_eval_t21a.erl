@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 51 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 69 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xae_t21a_ntbase_tag/0, xae_t21a_ntbase_p/1, xae_t21a_carrier_r2_p/1, xae_t21a_carrier_args_p/1, xae_t21a_carrier_p/1, xae_t21a_unwrap_carrier_r2/1, xae_t21a_prescan_carrier/4, xae_t21a_desugar_forms/1, xae_t21a_finalize_prescan/2, xae_t21a_sym_amp_p/1, xae_t21a_qual_nt_head_p/2, xae_t21a_erased_name/2, xae_t21a_validate_qual_sym/4, xae_t21a_validate_qual_app/7, xae_t21a_mod_rw_qual_sym/3, xae_t21a_extract_bind_lhs/2, xae_t21a_bang_nt_ok_p/2, xae_t21a_qual_nt_ok_p/3, xae_t21a_is_newtype_p/2, xae_t21a_type_pat_test/3, xae_t21a_eval_nt_ok_p/4, xae_t21a_eval_newtype/2]).
+-export([xae_t21a_ntbase_tag/0, xae_t21a_ntbase_p/1, xae_t21a_carrier_r2_p/1, xae_t21a_carrier_args_p/1, xae_t21a_carrier_p/1, xae_t21a_unwrap_carrier_r2/1, xae_t21a_prescan_carrier/4, xae_t21a_desugar_forms/1, xae_t21a_finalize_prescan/2, xae_t21a_sym_amp_p/1, xae_t21a_qual_nt_head_p/2, xae_t21a_erased_name/2, xae_t21a_validate_qual_sym/4, xae_t21a_validate_qual_app/7, xae_t21a_mod_rw_qual_sym/3, xae_t21a_extract_bind_lhs/2, xae_t21a_bang_nt_ok_p/2, xae_t21a_qual_nt_ok_p/3, xae_t21a_is_newtype_p/2, xae_t21a_type_pat_test/3, xae_t21a_eval_nt_ok_p/4, xae_t21a_eval_newtype/2, xae_t21a_chk_helper_redefs/2, xae_t21a_chk_extern_name/2]).
 
 %% Unforgeable marker function tagging the base type of a desugared newtype carrier `(struct Hdr (field (<tag> Base)))`.
 xae_t21a_ntbase_tag() ->
@@ -731,57 +731,122 @@ xae_t21a_check_one_cycle(Nm, Path, Smap) ->
             end
     end.
 
-%% True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype).
+%% True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype), following newtype chains with the
+%% type aliases of each base expanded as the compiler expands them before it collects newtype bases.
 % local
 % -spec xae_t21a_base_affine_p(any(), any(), any(), integer()) -> boolean().
 xae_t21a_base_affine_p(Ty, Tpset, Smap, Depth) ->
     case (Depth > 32) of
         true -> nil;
-        false -> case (is_atom(Ty) andalso (not (Ty =:= nil orelse Ty =:= []))) of
-            true -> case xae_sym_bang_p(Ty) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    begin
-                        S = string:lowercase(al_str(Ty)),
-                        case maps:is_key(S, Tpset) of
-                            true -> nil;
-                            false ->
-                                Rec = maps:get(al_sym(("__nt_base:" ++ S)), Smap, nil),
-                                case (Rec =:= nil orelse Rec =:= []) of
-                                    true -> nil;
-                                    false ->
-                                        xae_t21a_base_affine_p(
-                                            al_at(Rec, 1),
-                                            xae_tparam_set(al_at(Rec, 0), #{}),
-                                            Smap,
-                                            al_wrap((Depth + 1))
-                                        )
-                                end
+        false ->
+            Ex = xae_t21a_ta_exp(Ty, Tpset, #{}, nil, Smap, 0),
+            Hd = case (is_atom(Ex) andalso (not (Ex =:= nil orelse Ex =:= []))) of
+                true -> Ex;
+                false -> case ((is_list(Ex) andalso Ex =/= []) andalso is_atom(al_car(Ex)) andalso (not al_null(al_car(Ex)))) of
+                    true -> al_car(Ex);
+                    false -> nil
+                end
+            end,
+            S = case (Hd =:= nil orelse Hd =:= []) of
+                true -> "";
+                false -> string:lowercase(al_str(Hd))
+            end,
+            case (Hd =:= nil orelse Hd =:= []) of
+                true -> nil;
+                false -> case al_truthy(xae_sym_bang_p(Hd)) of
+                    true -> true;
+                    false -> case (is_atom(Ex) andalso maps:is_key(S, Tpset)) of
+                        true -> nil;
+                        false -> case maps:is_key(al_sym(("__nt_base:" ++ S)), Smap) of
+                            true -> Rec = maps:get(al_sym(("__nt_base:" ++ S)), Smap, nil),
+                            xae_t21a_base_affine_p(
+                                al_at(Rec, 1),
+                                xae_tparam_set(al_at(Rec, 0), #{}),
+                                Smap,
+                                al_wrap((Depth + 1))
+                            );
+                            false -> nil
                         end
                     end
+                end
+            end
+    end.
+
+%% Type `ty` with its aliases expanded like the compiler's `xa-ta-exp-eval`: an alias becomes its target with the
+%% (already expanded) arguments substituted (`sub`), the header parameters `tpset` shadow aliases, and inside an alias
+%% body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes `(struct Name)`, so an alias that names a
+%% newtype directly stands for its carrier struct, not for the newtype's chain.
+% local
+% -spec xae_t21a_ta_exp(any(), any(), any(), boolean(), any(), integer()) -> any().
+xae_t21a_ta_exp(Ty, Tpset, Sub, Inbody, Smap, Depth) ->
+    case (Depth > 32) of
+        true -> Ty;
+        false -> case (is_atom(Ty) andalso (not (Ty =:= nil orelse Ty =:= []))) of
+            true -> S = string:lowercase(al_str(Ty)),
+            Ar = case (maps:is_key(S, Sub) orelse maps:is_key(S, Tpset)) of
+                true -> nil;
+                false -> xae_lookup_alias(S, Smap)
+            end,
+            case maps:is_key(S, Sub) of
+                true -> maps:get(S, Sub, nil);
+                false -> case maps:is_key(S, Tpset) of
+                    true -> Ty;
+                    false -> case ((not (Ar =:= nil orelse Ar =:= [])) andalso al_null(al_at(Ar, 0))) of
+                        true -> xae_t21a_ta_exp(al_at(Ar, 1), #{}, #{}, true, Smap, al_wrap((Depth + 1)));
+                        false -> case (al_truthy(Inbody) andalso
+                            (Ar =:= nil orelse Ar =:= []) andalso
+                            (xae_lookup_tdecl_arity(S, Smap) =:= 0)) of
+                            true -> [struct, Ty];
+                            false -> Ty
+                        end
+                    end
+                end
             end;
-            false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty)) andalso (not al_null(al_car(Ty)))) of
-                true -> case xae_sym_bang_p(al_car(Ty)) of
-                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                    _ ->
-                        begin
-                            Hs = string:lowercase(al_str(al_car(Ty))),
-                            Rec_1 = maps:get(al_sym(("__nt_base:" ++ Hs)), Smap, nil),
-                            case (Rec_1 =:= nil orelse Rec_1 =:= []) of
-                                true -> nil;
-                                false ->
-                                    xae_t21a_base_affine_p(
-                                        al_at(Rec_1, 1),
-                                        xae_tparam_set(al_at(Rec_1, 0), #{}),
-                                        Smap,
-                                        al_wrap((Depth + 1))
-                                    )
-                            end
+            false -> case ((is_list(Ty) andalso Ty =/= []) andalso
+                al_truthy(xae_proper_list_p(Ty)) andalso
+                is_atom(al_car(Ty)) andalso
+                (not al_null(al_car(Ty)))) of
+                true -> Hs = string:lowercase(al_str(al_car(Ty))),
+                case ((Hs =:= "struct") orelse (Hs =:= "quote")) of
+                    true -> Ty;
+                    false ->
+                        Ar_1 = xae_lookup_alias(Hs, Smap),
+                        Args = xae_t21a_ta_exp_list(al_cdr(Ty), Tpset, Sub, Inbody, Smap, Depth, nil),
+                        case ((not (Ar_1 =:= nil orelse Ar_1 =:= [])) andalso
+                            (xae_proper_list_len_loop(al_at(Ar_1, 0), 0) =:= xae_proper_list_len_loop(Args, 0))) of
+                            true ->
+                                xae_t21a_ta_exp(
+                                    al_at(Ar_1, 1),
+                                    #{},
+                                    xae_t15r_zip_map(al_at(Ar_1, 0), Args, #{}),
+                                    true,
+                                    Smap,
+                                    al_wrap((Depth + 1))
+                                );
+                            false -> al_cons(al_car(Ty), Args)
                         end
                 end;
-                false -> nil
+                false -> Ty
             end
         end
+    end.
+
+%% Each element of type list `ts` expanded by `xae-t21a-ta-exp`, in order.
+% local
+% -spec xae_t21a_ta_exp_list(any(), any(), any(), boolean(), any(), integer(), any()) -> any().
+xae_t21a_ta_exp_list(Ts, Tpset, Sub, Inbody, Smap, Depth, Acc) ->
+    case (not (is_list(Ts) andalso Ts =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_t21a_ta_exp_list(
+                al_cdr(Ts),
+                Tpset,
+                Sub,
+                Inbody,
+                Smap,
+                Depth,
+                al_cons(xae_t21a_ta_exp(al_car(Ts), Tpset, Sub, Inbody, Smap, al_wrap((Depth + 1))), Acc)
+            )
     end.
 
 %% Compute and memoize the erased runtime descriptor `__nt_erased:<nm>` for one newtype (after cycle checks).
@@ -1199,6 +1264,269 @@ xae_t21a_eval_newtype(Args, Genv) ->
             )
     end,
     {values, Sname, G5}.
+
+%% Generated helper names of newtype `nm` in the finalized prescan `smap`: `make-<n>`, `<n>-p` (not for an affine
+%% newtype), `<n>-<field>` and `<n>-with-<field>`, exactly the globals `xae-t21a-eval-newtype` binds.
+% local
+% -spec xae_t21a_helper_names(string(), any()) -> any().
+xae_t21a_helper_names(Nm, Smap) ->
+    Rec = maps:get(al_sym(("__nt_base:" ++ Nm)), Smap, nil),
+    case (Rec =:= nil orelse Rec =:= []) of
+        true -> nil;
+        false ->
+            Fstr = string:lowercase(al_str(al_at(Rec, 2))),
+            Mp = xae_split_mod_prefix(Nm),
+            Tl = [(Nm ++ "-" ++ Fstr), (Nm ++ "-with-" ++ Fstr)],
+            al_cons((al_car(Mp) ++ "make-" ++ al_cdr(Mp)), case al_truthy(maps:get(al_sym(("__nt_affine:" ++ Nm)), Smap, nil)) of
+    true -> Tl;
+    false -> al_cons((Nm ++ "-p"), Tl)
+end)
+    end.
+
+%% Raises the helper collision diagnostic the compiler raises for generated name `h` of newtype `nm`.
+% local
+% -spec xae_t21a_helper_clash(string(), string()) -> any().
+xae_t21a_helper_clash(H, Nm) ->
+    xae_raise(("newtype: helper " ++ H ++ " of newtype " ++ Nm ++ " collides with another definition of " ++ H ++ " in this unit")).
+
+%% Adds helper names `hs` of newtype `nm` to map `hm` (`helper -> newtype`); a name another newtype or an earlier helper
+%% of `nm` itself generates raises (`(newtype Make i64 make)` names its constructor and accessor `make-make`).
+% local
+% -spec xae_t21a_helper_put(any(), string(), any()) -> any().
+xae_t21a_helper_put(Hs, Nm, Hm) ->
+    case (not (is_list(Hs) andalso Hs =/= [])) of
+        true -> Hm;
+        false -> case maps:is_key(al_car(Hs), Hm) of
+            true -> xae_t21a_helper_clash(al_car(Hs), Nm);
+            false -> xae_t21a_helper_put(al_cdr(Hs), Nm, al_put(Hm, al_car(Hs), Nm))
+        end
+    end.
+
+%% Helper map of the newtype names `nms` in declaration order; a repeated name (`seen`) is skipped, so a redeclared
+%% newtype is the duplicate type evaluation reports.
+% local
+xae_t21a_helper_map(Nms, Smap, Hm, Seen) ->
+    case (not (is_list(Nms) andalso Nms =/= [])) of
+        true -> Hm;
+        false -> case maps:is_key(al_car(Nms), Seen) of
+            true -> xae_t21a_helper_map(al_cdr(Nms), Smap, Hm, Seen);
+            false -> xae_t21a_helper_map(
+                al_cdr(Nms),
+                Smap,
+                xae_t21a_helper_put(xae_t21a_helper_names(al_car(Nms), Smap), al_car(Nms), Hm),
+                al_put(Seen, al_car(Nms), true)
+            )
+        end
+    end.
+
+%% Lowercase name of a field or variant spec (a symbol, or the head of a list spec), or "" when it has none.
+% local
+% -spec xae_t21a_spec_name(any()) -> string().
+xae_t21a_spec_name(Spec) ->
+    X = case (is_list(Spec) andalso Spec =/= []) of
+        true -> al_car(Spec);
+        false -> Spec
+    end,
+    case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+        true -> string:lowercase(al_str(X));
+        false -> ""
+    end.
+
+%% Accessor `<s>-<f>` and updater `<s>-with-<f>` names of struct fields `fields`, newest first onto `acc`.
+% local
+% -spec xae_t21a_field_names(string(), any(), any()) -> any().
+xae_t21a_field_names(S, Fields, Acc) ->
+    case (not (is_list(Fields) andalso Fields =/= [])) of
+        true -> Acc;
+        false ->
+            Fnm = xae_t21a_spec_name(al_car(Fields)),
+            xae_t21a_field_names(
+                S,
+                al_cdr(Fields),
+                case (Fnm =:= "") of
+                    true -> Acc;
+                    false -> [(S ++ "-with-" ++ Fnm) | al_cons((S ++ "-" ++ Fnm), Acc)]
+                end
+            )
+    end.
+
+%% Constructor `<v>`, predicate `<v>-p` and accessor `<v>-<field>` names of ADT variants `vars`, newest first onto `acc`.
+% local
+xae_t21a_variant_names(Vars, Acc) ->
+    case (not (is_list(Vars) andalso Vars =/= [])) of
+        true -> Acc;
+        false ->
+            V = al_car(Vars),
+            Vn = xae_t21a_spec_name(V),
+            xae_t21a_variant_names(
+                al_cdr(Vars),
+                case (Vn =:= "") of
+                    true -> Acc;
+                    false ->
+                        xae_t21a_vfield_names(
+                            Vn,
+                            case (is_list(V) andalso V =/= []) of
+                                true -> al_cdr(V);
+                                false -> nil
+                            end,
+                            [(Vn ++ "-p") | al_cons(Vn, Acc)]
+                        )
+                end
+            )
+    end.
+
+%% Accessor names `<v>-<field>` of one variant's fields, newest first onto `acc`.
+% local
+% -spec xae_t21a_vfield_names(string(), any(), any()) -> any().
+xae_t21a_vfield_names(V, Fields, Acc) ->
+    case (not (is_list(Fields) andalso Fields =/= [])) of
+        true -> Acc;
+        false ->
+            Fnm = xae_t21a_spec_name(al_car(Fields)),
+            xae_t21a_vfield_names(
+                V,
+                al_cdr(Fields),
+                case (Fnm =:= "") of
+                    true -> Acc;
+                    false -> al_cons((V ++ "-" ++ Fnm), Acc)
+                end
+            )
+    end.
+
+%% Helper names a struct or data declaration `f` (head `hn`) binds, in the compiler's emission order (struct: `make-<s>`,
+%% `<s>-p`, then each field's accessor and updater; data: `<t>-p`, then each variant's constructor, predicate and
+%% accessors), its fields read as `xae-eval-defstruct` reads them (`xae-defstruct-raw-fields` under the header's type
+%% parameters); nil for a malformed header or a type named like a newtype, whose redeclaration evaluation reports.
+% local
+% -spec xae_t21a_decl_names(string(), any(), any()) -> any().
+xae_t21a_decl_names(Hn, F, Smap) ->
+    Hdr = al_car(al_cdr(F)),
+    H = xae_def_hdr_name(Hdr),
+    Nm = case (H =:= nil orelse H =:= []) of
+        true -> "";
+        false -> string:lowercase(al_str(H))
+    end,
+    case ((Nm =:= "") orelse (not al_null(maps:get(al_sym(("__nt_base:" ++ Nm)), Smap, nil)))) of
+        true -> nil;
+        false -> case (Hn =:= "data") of
+            true -> lists:reverse(xae_t21a_variant_names(al_cdr(al_cdr(F)), [(Nm ++ "-p")]));
+            false -> Mp = xae_split_mod_prefix(Nm),
+            Tps = case (is_list(Hdr) andalso Hdr =/= []) of
+                true -> xae_collect_sym_strs(al_cdr(Hdr), nil);
+                false -> nil
+            end,
+            lists:reverse(xae_t21a_field_names(
+    Nm,
+    xae_defstruct_raw_fields(al_cdr(al_cdr(F)), xae_tparam_set(Tps, #{}), Smap),
+    [(Nm ++ "-p"), (al_car(Mp) ++ "make-" ++ al_cdr(Mp))]
+))
+        end
+    end.
+
+%% Global names top-level form `f` (head `hn`) binds other than newtype helpers: a `def` family name, or the helpers
+%% of a struct or ADT declaration.
+% local
+% -spec xae_t21a_form_names(string(), any(), any()) -> any().
+xae_t21a_form_names(Hn, F, Smap) ->
+    case ((Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun") orelse (Hn =:= "defun-local")) of
+        true -> Nm = xae_def_hdr_name(al_car(al_cdr(F))),
+        case (Nm =:= nil orelse Nm =:= []) of
+            true -> nil;
+            false -> [string:lowercase(al_str(Nm))]
+        end;
+        false -> case al_truthy(xae_t21a_carrier_p(F)) of
+            true -> nil;
+            false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data")) of
+                true -> xae_t21a_decl_names(Hn, F, Smap);
+                false -> nil
+            end
+        end
+    end.
+
+%% Raises when one of `names` is a generated helper of map `hm`.
+% local
+% -spec xae_t21a_chk_names(any(), any()) -> boolean().
+xae_t21a_chk_names(Names, Hm) ->
+    case (not (is_list(Names) andalso Names =/= [])) of
+        true -> true;
+        false -> case maps:is_key(al_car(Names), Hm) of
+            true -> xae_t21a_helper_clash(al_car(Names), maps:get(al_car(Names), Hm, nil));
+            false -> xae_t21a_chk_names(al_cdr(Names), Hm)
+        end
+    end.
+
+%% Checks every top-level form of `forms` (module wrappers removed, `progn` bodies spliced) against helper map `hm`.
+% local
+% -spec xae_t21a_chk_defs(any(), any(), any()) -> boolean().
+xae_t21a_chk_defs(Forms, Hm, Smap) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> true;
+        false ->
+            F = al_car(Forms),
+            Hn = case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (not al_null(al_car(F))) andalso
+                al_pairp(al_cdr(F))) of
+                true -> string:lowercase(al_str(al_car(F)));
+                false -> ""
+            end,
+            case ((Hn =:= "__xa_mod_top") andalso al_pairp(al_cdr(al_cdr(F)))) of
+                true -> xae_t21a_chk_defs(al_cons(al_nth(2, F), al_cdr(Forms)), Hm, Smap);
+                false -> case ((Hn =:= "progn") andalso al_truthy(xae_proper_list_p(F))) of
+                    true -> xae_t21a_chk_defs((al_cdr(F) ++ al_cdr(Forms)), Hm, Smap);
+                    false -> _C = xae_t21a_chk_names(xae_t21a_form_names(Hn, F, Smap), Hm),
+                    xae_t21a_chk_defs(al_cdr(Forms), Hm, Smap)
+                end
+            end
+    end.
+
+%% Rejects a program in which a generated newtype helper shares its name with another top-level definition (a `def`,
+%% a struct or ADT helper, or another newtype's helper), like the compiler: compiled code erases every call of such a
+%% name to the helper while its checker would type the call with the other definition. `smap` is the finalized prescan.
+% -spec xae_t21a_chk_helper_redefs(any(), any()) -> boolean().
+xae_t21a_chk_helper_redefs(Forms, Smap) ->
+    Nms = al_map_get_or(Smap, '__nt_names', nil),
+    case (Nms =:= nil orelse Nms =:= []) of
+        true -> true;
+        false -> xae_t21a_chk_defs(Forms, xae_t21a_helper_map(lists:reverse(Nms), Smap, #{}, #{}), Smap)
+    end.
+
+%% Raises the compiler's `--out-obj` diagnostic when extern-c binding `aname` takes the name of a generated newtype
+%% helper of the program (FFI validation finds every helper among the defined functions); returns t otherwise.
+% -spec xae_t21a_chk_extern_name(any(), any()) -> boolean().
+xae_t21a_chk_extern_name(Aname, Smap) ->
+    case al_truthy(xae_t21a_helper_of_p(string:lowercase(al_str(Aname)), al_map_get_or(Smap, '__nt_names', nil), Smap)) of
+        true -> xae_raise(("FFI error: extern-c binding " ++ al_str(Aname) ++ " collides with a defined function"));
+        false -> true
+    end.
+
+%% True when lowercase name `h` is a generated helper of one of the newtype names `nms`.
+% local
+% -spec xae_t21a_helper_of_p(string(), any(), any()) -> boolean().
+xae_t21a_helper_of_p(H, Nms, Smap) ->
+    case (is_list(Nms) andalso Nms =/= []) of
+        true ->
+            case xae_t21a_str_in_p(H, xae_t21a_helper_names(al_car(Nms), Smap)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xae_t21a_helper_of_p(H, al_cdr(Nms), Smap)
+            end;
+        false -> nil
+    end.
+
+%% True when string `s` is an element of list `xs`.
+% local
+% -spec xae_t21a_str_in_p(string(), any()) -> boolean().
+xae_t21a_str_in_p(S, Xs) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true ->
+            case (al_car(Xs) =:= S) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xae_t21a_str_in_p(S, al_cdr(Xs))
+            end;
+        false -> nil
+    end.
 
 %% Alien semantics helpers
 

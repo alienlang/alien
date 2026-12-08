@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 51 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 69 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -707,43 +707,79 @@ fn xae_t21a_check_one_cycle(nm: String, path: XaeStrList, smap: Val) -> bool {
     }
 }
 
-/// True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype).
+/// True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype), following newtype chains with the
+/// type aliases of each base expanded as the compiler expands them before it collects newtype bases.
 // local
 fn xae_t21a_base_affine_p(ty: Val, tpset: Val, smap: Val, depth: i64) -> bool {
     if (depth > 32) {
         None
-    } else if (symbolp(ty) && (!ty.is_none())) {
-        al_or(
-            xae_sym_bang_p(ty),
-            || {
-                let s = string_downcase(ty.to_string());
-                if tpset.contains_key(s) {
-                    None
-                } else {
-                    let rec = smap.get(string_to_symbol(concat("__nt_base:", s)));
-                    if rec.is_none() {
-                        None
-                    } else {
-                        xae_t21a_base_affine_p(al_at(rec, 1), xae_tparam_set(al_at(rec, 0), HashMap::new()), smap, al_wrap((depth + 1)))
-                    }
-                }
-            }
-        )
-    } else if (pairp(ty) && symbolp(head(ty)) && (!head(ty).is_none())) {
-        al_or(
-            xae_sym_bang_p(head(ty)),
-            || {
-                let hs = string_downcase(head(ty).to_string());
-                let rec = smap.get(string_to_symbol(concat("__nt_base:", hs)));
-                if rec.is_none() {
-                    None
-                } else {
-                    xae_t21a_base_affine_p(al_at(rec, 1), xae_tparam_set(al_at(rec, 0), HashMap::new()), smap, al_wrap((depth + 1)))
-                }
-            }
-        )
     } else {
-        None
+        let ex = xae_t21a_ta_exp(ty, tpset, HashMap::new(), None, smap, 0);
+        let hd = (if (symbolp(ex) && (!ex.is_none())) { ex } else { (if (pairp(ex) && symbolp(head(ex)) && (!head(ex).is_none())) { head(ex) } else { None }) });
+        let s = (if hd.is_none() { "" } else { string_downcase(hd.to_string()) });
+        if hd.is_none() {
+            None
+        } else if al_truthy(&(xae_sym_bang_p(hd))) {
+            true
+        } else if (symbolp(ex) && tpset.contains_key(s)) {
+            None
+        } else if smap.contains_key(string_to_symbol(concat("__nt_base:", s))) {
+            let rec = smap.get(string_to_symbol(concat("__nt_base:", s)));
+            xae_t21a_base_affine_p(al_at(rec, 1), xae_tparam_set(al_at(rec, 0), HashMap::new()), smap, al_wrap((depth + 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Type `ty` with its aliases expanded like the compiler's `xa-ta-exp-eval`: an alias becomes its target with the
+/// (already expanded) arguments substituted (`sub`), the header parameters `tpset` shadow aliases, and inside an alias
+/// body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes `(struct Name)`, so an alias that names a
+/// newtype directly stands for its carrier struct, not for the newtype's chain.
+// local
+fn xae_t21a_ta_exp(ty: Val, tpset: Val, sub: Val, inbody: bool, smap: Val, depth: i64) -> Val {
+    if (depth > 32) {
+        ty
+    } else if (symbolp(ty) && (!ty.is_none())) {
+        let s = string_downcase(ty.to_string());
+        let ar = (if (sub.contains_key(s) || tpset.contains_key(s)) { None } else { xae_lookup_alias(s, smap) });
+        if sub.contains_key(s) {
+            sub.get(s)
+        } else if tpset.contains_key(s) {
+            ty
+        } else if ((!ar.is_none()) && (al_at(ar, 0)).is_none()) {
+            xae_t21a_ta_exp(al_at(ar, 1), HashMap::new(), HashMap::new(), true, smap, al_wrap((depth + 1)))
+        } else if (al_truthy(&(inbody)) && ar.is_none() && (xae_lookup_tdecl_arity(s, smap) == 0)) {
+            vec![sym("struct"), ty]
+        } else {
+            ty
+        }
+    } else if (pairp(ty) && al_truthy(&(xae_proper_list_p(ty))) && symbolp(head(ty)) && (!head(ty).is_none())) {
+        let hs = string_downcase(head(ty).to_string());
+        if ((hs == "struct") || (hs == "quote")) {
+            ty
+        } else {
+            let ar = xae_lookup_alias(hs, smap);
+            let args = xae_t21a_ta_exp_list(tail(ty), tpset, sub, inbody, smap, depth, None);
+            if ((!ar.is_none()) &&
+                (xae_proper_list_len_loop(al_at(ar, 0), 0) == xae_proper_list_len_loop(args, 0))) {
+                xae_t21a_ta_exp(al_at(ar, 1), HashMap::new(), xae_t15r_zip_map(al_at(ar, 0), args, HashMap::new()), true, smap, al_wrap((depth + 1)))
+            } else {
+                cons(head(ty), args)
+            }
+        }
+    } else {
+        ty
+    }
+}
+
+/// Each element of type list `ts` expanded by `xae-t21a-ta-exp`, in order.
+// local
+fn xae_t21a_ta_exp_list(ts: Val, tpset: Val, sub: Val, inbody: bool, smap: Val, depth: i64, acc: Val) -> Val {
+    if (!pairp(ts)) {
+        reverse(acc)
+    } else {
+        xae_t21a_ta_exp_list(tail(ts), tpset, sub, inbody, smap, depth, cons(xae_t21a_ta_exp(head(ts), tpset, sub, inbody, smap, al_wrap((depth + 1))), acc))
     }
 }
 
@@ -1141,5 +1177,228 @@ pub fn xae_t21a_eval_newtype(args: Val, genv: Val) -> Val {
         )
     };
     (sname, g5)
+}
+
+/// Generated helper names of newtype `nm` in the finalized prescan `smap`: `make-<n>`, `<n>-p` (not for an affine
+/// newtype), `<n>-<field>` and `<n>-with-<field>`, exactly the globals `xae-t21a-eval-newtype` binds.
+// local
+fn xae_t21a_helper_names(nm: String, smap: Val) -> Val {
+    let rec = smap.get(string_to_symbol(concat("__nt_base:", nm)));
+    if rec.is_none() {
+        None
+    } else {
+        let fstr = string_downcase((al_at(rec, 2)).to_string());
+        let mp = xae_split_mod_prefix(nm);
+        let tl = vec![concat(nm, "-", fstr), concat(nm, "-with-", fstr)];
+        cons(
+            concat(head(mp), "make-", tail(mp)),
+            if al_truthy(&(smap.get(string_to_symbol(concat("__nt_affine:", nm))))) {
+                tl
+            } else {
+                cons(concat(nm, "-p"), tl)
+            }
+        )
+    }
+}
+
+/// Raises the helper collision diagnostic the compiler raises for generated name `h` of newtype `nm`.
+// local
+fn xae_t21a_helper_clash(h: String, nm: String) -> Val {
+    xae_raise(concat("newtype: helper ", h, " of newtype ", nm, " collides with another definition of ", h, " in this unit"))
+}
+
+/// Adds helper names `hs` of newtype `nm` to map `hm` (`helper -> newtype`); a name another newtype or an earlier helper
+/// of `nm` itself generates raises (`(newtype Make i64 make)` names its constructor and accessor `make-make`).
+// local
+fn xae_t21a_helper_put(hs: Val, nm: String, hm: Val) -> Val {
+    if (!pairp(hs)) {
+        hm
+    } else if hm.contains_key(head(hs)) {
+        xae_t21a_helper_clash(head(hs), nm)
+    } else {
+        xae_t21a_helper_put(tail(hs), nm, map_put(hm, head(hs), nm))
+    }
+}
+
+/// Helper map of the newtype names `nms` in declaration order; a repeated name (`seen`) is skipped, so a redeclared
+/// newtype is the duplicate type evaluation reports.
+// local
+fn xae_t21a_helper_map(nms: Val, smap: Val, hm: Val, seen: Val) -> Val {
+    if (!pairp(nms)) {
+        hm
+    } else if seen.contains_key(head(nms)) {
+        xae_t21a_helper_map(tail(nms), smap, hm, seen)
+    } else {
+        xae_t21a_helper_map(tail(nms), smap, xae_t21a_helper_put(xae_t21a_helper_names(head(nms), smap), head(nms), hm), map_put(seen, head(nms), true))
+    }
+}
+
+/// Lowercase name of a field or variant spec (a symbol, or the head of a list spec), or "" when it has none.
+// local
+fn xae_t21a_spec_name(spec: Val) -> String {
+    let x = (if pairp(spec) { head(spec) } else { spec });
+    if (symbolp(x) && (!x.is_none())) {
+        string_downcase(x.to_string())
+    } else {
+        ""
+    }
+}
+
+/// Accessor `<s>-<f>` and updater `<s>-with-<f>` names of struct fields `fields`, newest first onto `acc`.
+// local
+fn xae_t21a_field_names(s: String, fields: Val, acc: Val) -> Val {
+    if (!pairp(fields)) {
+        acc
+    } else {
+        let fnm = xae_t21a_spec_name(head(fields));
+        xae_t21a_field_names(s, tail(fields), (if (fnm == "") { acc } else { cons(concat(s, "-with-", fnm), cons(concat(s, "-", fnm), acc)) }))
+    }
+}
+
+/// Constructor `<v>`, predicate `<v>-p` and accessor `<v>-<field>` names of ADT variants `vars`, newest first onto `acc`.
+// local
+fn xae_t21a_variant_names(vars: Val, acc: Val) -> Val {
+    if (!pairp(vars)) {
+        acc
+    } else {
+        let v = head(vars);
+        let vn = xae_t21a_spec_name(v);
+        xae_t21a_variant_names(tail(vars), if (vn == "") {
+            acc
+        } else {
+            xae_t21a_vfield_names(vn, (if pairp(v) { tail(v) } else { None }), cons(concat(vn, "-p"), cons(vn, acc)))
+        })
+    }
+}
+
+/// Accessor names `<v>-<field>` of one variant's fields, newest first onto `acc`.
+// local
+fn xae_t21a_vfield_names(v: String, fields: Val, acc: Val) -> Val {
+    if (!pairp(fields)) {
+        acc
+    } else {
+        let fnm = xae_t21a_spec_name(head(fields));
+        xae_t21a_vfield_names(v, tail(fields), (if (fnm == "") { acc } else { cons(concat(v, "-", fnm), acc) }))
+    }
+}
+
+/// Helper names a struct or data declaration `f` (head `hn`) binds, in the compiler's emission order (struct: `make-<s>`,
+/// `<s>-p`, then each field's accessor and updater; data: `<t>-p`, then each variant's constructor, predicate and
+/// accessors), its fields read as `xae-eval-defstruct` reads them (`xae-defstruct-raw-fields` under the header's type
+/// parameters); nil for a malformed header or a type named like a newtype, whose redeclaration evaluation reports.
+// local
+fn xae_t21a_decl_names(hn: String, f: Val, smap: Val) -> Val {
+    let hdr = head(tail(f));
+    let h = xae_def_hdr_name(hdr);
+    let nm = (if h.is_none() { "" } else { string_downcase(h.to_string()) });
+    if ((nm == "") || (!(smap.get(string_to_symbol(concat("__nt_base:", nm)))).is_none())) {
+        None
+    } else if (hn == "data") {
+        reverse(xae_t21a_variant_names(tail(tail(f)), vec![concat(nm, "-p")]))
+    } else {
+        let mp = xae_split_mod_prefix(nm);
+        let tps = (if pairp(hdr) { xae_collect_sym_strs(tail(hdr), None) } else { None });
+        reverse(xae_t21a_field_names(nm, xae_defstruct_raw_fields(tail(tail(f)), xae_tparam_set(tps, HashMap::new()), smap), vec![concat(nm, "-p"), concat(head(mp), "make-", tail(mp))]))
+    }
+}
+
+/// Global names top-level form `f` (head `hn`) binds other than newtype helpers: a `def` family name, or the helpers
+/// of a struct or ADT declaration.
+// local
+fn xae_t21a_form_names(hn: String, f: Val, smap: Val) -> Val {
+    if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
+        let nm = xae_def_hdr_name(head(tail(f)));
+        if nm.is_none() {
+            None
+        } else {
+            vec![string_downcase(nm.to_string())]
+        }
+    } else if al_truthy(&(xae_t21a_carrier_p(f))) {
+        None
+    } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
+        xae_t21a_decl_names(hn, f, smap)
+    } else {
+        None
+    }
+}
+
+/// Raises when one of `names` is a generated helper of map `hm`.
+// local
+fn xae_t21a_chk_names(names: Val, hm: Val) -> bool {
+    if (!pairp(names)) {
+        true
+    } else if hm.contains_key(head(names)) {
+        xae_t21a_helper_clash(head(names), hm.get(head(names)))
+    } else {
+        xae_t21a_chk_names(tail(names), hm)
+    }
+}
+
+/// Checks every top-level form of `forms` (module wrappers removed, `progn` bodies spliced) against helper map `hm`.
+// local
+fn xae_t21a_chk_defs(forms: Val, hm: Val, smap: Val) -> bool {
+    if (!pairp(forms)) {
+        true
+    } else {
+        let f = head(forms);
+        let hn = if (pairp(f) && symbolp(head(f)) && (!head(f).is_none()) && pairp(tail(f))) {
+            string_downcase(head(f).to_string())
+        } else {
+            ""
+        };
+        if ((hn == "__xa_mod_top") && pairp(tail(tail(f)))) {
+            xae_t21a_chk_defs(cons(nth(2, f), tail(forms)), hm, smap)
+        } else if ((hn == "progn") && al_truthy(&(xae_proper_list_p(f)))) {
+            xae_t21a_chk_defs(append(tail(f), tail(forms)), hm, smap)
+        } else {
+            let _c = xae_t21a_chk_names(xae_t21a_form_names(hn, f, smap), hm);
+            xae_t21a_chk_defs(tail(forms), hm, smap)
+        }
+    }
+}
+
+/// Rejects a program in which a generated newtype helper shares its name with another top-level definition (a `def`,
+/// a struct or ADT helper, or another newtype's helper), like the compiler: compiled code erases every call of such a
+/// name to the helper while its checker would type the call with the other definition. `smap` is the finalized prescan.
+pub fn xae_t21a_chk_helper_redefs(forms: Val, smap: Val) -> bool {
+    let nms = al_map_get_or(smap, sym("__nt_names"), None);
+    if nms.is_none() {
+        true
+    } else {
+        xae_t21a_chk_defs(forms, xae_t21a_helper_map(reverse(nms), smap, HashMap::new(), HashMap::new()), smap)
+    }
+}
+
+/// Raises the compiler's `--out-obj` diagnostic when extern-c binding `aname` takes the name of a generated newtype
+/// helper of the program (FFI validation finds every helper among the defined functions); returns t otherwise.
+pub fn xae_t21a_chk_extern_name(aname: Val, smap: Val) -> bool {
+    if al_truthy(&(xae_t21a_helper_of_p(string_downcase(aname.to_string()), al_map_get_or(smap, sym("__nt_names"), None), smap))) {
+        xae_raise(concat("FFI error: extern-c binding ", aname.to_string(), " collides with a defined function"))
+    } else {
+        true
+    }
+}
+
+/// True when lowercase name `h` is a generated helper of one of the newtype names `nms`.
+// local
+fn xae_t21a_helper_of_p(h: String, nms: Val, smap: Val) -> bool {
+    if pairp(nms) {
+        al_or(
+            xae_t21a_str_in_p(h, xae_t21a_helper_names(head(nms), smap)),
+            || xae_t21a_helper_of_p(h, tail(nms), smap)
+        )
+    } else {
+        None
+    }
+}
+
+/// True when string `s` is an element of list `xs`.
+// local
+fn xae_t21a_str_in_p(s: String, xs: Val) -> bool {
+    if pairp(xs) {
+        (if (head(xs) == s) { true } else { xae_t21a_str_in_p(s, tail(xs)) })
+    } else {
+        None
+    }
 }
 

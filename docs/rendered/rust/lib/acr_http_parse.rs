@@ -433,7 +433,8 @@ pub mod acr_http_parse {
                 "HTTP/1.1 503 Service Unavailable\r\n"
             }
             _ => {
-                concat("HTTP/1.1 ", code.to_string(), " ", status_reason(code), "\r\n")
+                let c = (if ((code >= 100) && (code <= 999)) { code } else { 200 });
+                concat("HTTP/1.1 ", c.to_string(), " ", status_reason(c), "\r\n")
             }
         }
     }

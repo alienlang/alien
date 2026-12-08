@@ -1348,7 +1348,7 @@ xae_eval_catch_return_d(Args, Lenv, Genv, D) ->
 
 %% Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
 %% name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
-%% under `__xae_ffi:<name>`.
+%% under `__xae_ffi:<name>`, and may not take a generated newtype helper's name.
 % local
 xae_eval_extern_c(Args, Genv) ->
     case (not ((is_list(Args) andalso Args =/= []) andalso
@@ -1384,6 +1384,7 @@ xae_eval_extern_c(Args, Genv) ->
                 true -> true;
                 false -> xae_raise(("FFI error: duplicate extern-c binding " ++ al_str(Aname) ++ " with a different C symbol or signature"))
             end,
+            _Nth = xae_t21a_chk_extern_name(Aname, xae_genv_structs(Genv)),
             Msg = ("FFI error: cannot execute extern-c function '" ++ al_str(Aname) ++ "' (\"" ++ Csym ++ "\") in alien-eval interpreter (compile with --out-obj)"),
             Clo = xae_make_clo_tr(['_ffi_args'], [[error, Msg]], nil, Genv, al_str(Aname), nil, nil, nil, nil, nil, 0),
             Ng = xae_env_define_global(Aname, Clo, Genv),
