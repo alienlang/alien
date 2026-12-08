@@ -30,7 +30,7 @@
   (or (pure-module-p p) (jose-p p) (s/starts-with p "lib/acr_") (s/starts-with p "lib/web/")
       (s/starts-with p "lib/mvc/") (s/starts-with p "lib/db/")
       (s/starts-with p "lib/os") (s/starts-with p "lib/crypto")
-      (member p '("lib/ml/serve_gpu.aln" "lib/websocket.aln" "lib/scram.aln"
+      (member p '("lib/ml/serve_gpu.aln" "lib/websocket.aln"
                   "lib/touch/dev_server.aln"))))
 ;; Recognize known auth operands and MAC producers without matching public ETags, JWT algs or key IDs.
 (def- auth-name-p ((n str)) -> bool
@@ -60,7 +60,7 @@
 ;; These comparison helpers use generic local names, so guard the function itself.
 (def- compare-helper-p ((p str) (fnm str)) -> bool
   (or (member fnm '("ct-eq" "ct-eq-loop" "bytes-ct-eq" "bytes-ct-eq-loop" "secret-ct-eq" "secret-ct-eq-bytes"
-                    "auth-ct-eq" "tls-finished-ok" "scram-verify-server-final" "has-path-resp" "hs-cli-fin" "hs-srv-fin"
+                    "auth-ct-eq" "tls-finished-ok" "has-path-resp" "hs-cli-fin" "hs-srv-fin"
                     "bearer-hdr-matches-p"))
       (and (equal p "lib/acr_quic.aln") (s/contains fnm "path-response"))
       (and (equal p "lib/ml/serve_gpu.aln") (s/contains fnm "shutdown"))))
@@ -72,8 +72,6 @@
            (equal (name (arg (arg x 2) 0)) "unhex"))
       (and (equal p "lib/ml/serve_gpu.aln") (equal fnm "shutdown-route") (equal x '(equal method "POST")))
       ;; Public wire prefixes, encoding labels, and local transaction/cancellation counters.
-      (and (equal p "lib/crypto_scram.aln") (equal fnm "scram-verify-server-final")
-           (member x '((string-eq-at got 0 "v=") (string-eq-at expected 0 "v="))))
       (and (equal p "lib/mvc/telemetry_core.aln") (equal fnm "bearer-hdr-matches-p") (equal x '(string-eq-at trimmed 0 "Bearer ")))
       (and (equal p "lib/acr_grpc.aln")
            (or (and (member fnm '("gs-cancel-pull" "gs-cancel-emit")) (equal x '(fx= (cdr w) token)))
@@ -141,8 +139,6 @@
     ;; Explicit X.509 legacy support, disabled by default; SHA-1 also parses historical OIDs and computes SKI.
     ((member p '("lib/x509.aln" "lib/x509_crypto.aln" "lib/x509_verify.aln"))
      (member n '("sha1" "rsa-sha1" "allow-sha1" "verifyopts-allow-sha1-leaf")))
-    ;; SSH public key blob type, also used by modern rsa-sha2-* signatures; not a signature algorithm here.
-    ((equal p "lib/ssh_key.aln") (and (equal fnm "ssh-parse-public-key-blob") (equal n "ssh-rsa")))
     ;; Existing PostgreSQL compatibility debt. Do not allow other weak algorithms here.
     ((equal p "lib/acr_pg.aln")
      (or (and (equal fnm "pg-startup-loop") (equal n "pg-md5-password"))
@@ -375,11 +371,11 @@
 
 ;; Discover the pure crypto family automatically; SecretBuf adapters intentionally need capabilities.
 (def- pure-module-p ((p str)) -> bool
-  (and (not (member p '("lib/crypto_secret.aln" "lib/crypto_secret_ops.aln")))
+  (and (not (equal p "lib/crypto_secret.aln"))
        (or (member p '("lib/ct.aln" "lib/crypto.aln" "lib/asn1.aln" "lib/argon2.aln" "lib/noise.aln" "lib/age.aln" "lib/webauth.aln" "lib/x509.aln"))
            (s/starts-with p "lib/crypto_") (s/starts-with p "lib/x509_")
            (s/starts-with p "lib/webauth_") (s/starts-with p "lib/asn1_") (s/starts-with p "lib/noise_")
-           (s/starts-with p "lib/age_") (s/starts-with p "lib/ssh_") (equal p "lib/ssh.aln"))))
+           (s/starts-with p "lib/age_"))))
 
 ;; Import each module so one compiler invocation checks every definition and transitive dependency.
 (def- imports ((files (list str)) (i i64) (acc (list str))) -> (pair i64 str)

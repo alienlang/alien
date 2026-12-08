@@ -57,12 +57,12 @@ VERIFY_JOBS=12 make verify-crypto-lean
 
 ## 4. Capability-Isolated Parsers, CVE Fuzzing & Static Footgun Linting
 
-- **Static zero-capability isolation (`--caps none`):** **30** pure cryptographic and parser modules (ASN.1/DER, X.509, PEM, SSH keys, JWT/JWKS, AEAD, ECC, PQC, `crypto_safe`) compile under `--caps none --strict-types` -- the compiler statically rejects any filesystem, network, process, or FFI call inside them.
-- **Hostile-input CVE-class red-team suite:** [`tests/crypto/adversarial_cve_suite.aln`](../tests/crypto/adversarial_cve_suite.aln) runs **202** targeted CVE-class checks (DER/X.509/PEM/SSH/JWKS/TLS/QUIC parser abuse, algorithm confusion, IP-literal hostname rejection, negative timestamp fail-closed checks, Bleichenbacher padding, low-order points) plus **3,200** deterministic fuzz mutations across `-O1`, `-O2`, and 64 KiB GC stress.
-- **Repo-wide static crypto footgun linter:** [`tests/crypto/crypto_footgun_audit.aln`](../tests/crypto/crypto_footgun_audit.aln) scans the repository for non-CT equality on auth tags/secrets, weak/legacy algorithms, clock-seeded RNG, `alg=none` bypasses, and unpinned TLS, while enforcing the 30-module `--caps none` invariant and Web Live binary-size budget (`705,088 <= 819,200 B`).
+- **Static zero-capability isolation (`--caps none`):** **26** pure cryptographic and parser modules (ASN.1/DER, X.509, PEM, JWT/JWKS, AEAD, ECC, PQC, `crypto_safe`) compile under `--caps none --strict-types` -- the compiler statically rejects any filesystem, network, process, or FFI call inside them.
+- **Hostile-input CVE-class red-team suite:** [`tests/crypto/adversarial_cve_suite.aln`](../tests/crypto/adversarial_cve_suite.aln) runs **190** targeted CVE-class checks (DER/X.509/PEM/JWKS/TLS/QUIC parser abuse, algorithm confusion, IP-literal hostname rejection, negative timestamp fail-closed checks, Bleichenbacher padding, low-order points) plus **2,800** deterministic fuzz mutations across `-O1`, `-O2`, and 64 KiB GC stress.
+- **Repo-wide static crypto footgun linter:** [`tests/crypto/crypto_footgun_audit.aln`](../tests/crypto/crypto_footgun_audit.aln) scans the repository for non-CT equality on auth tags/secrets, weak/legacy algorithms, clock-seeded RNG, `alg=none` bypasses, and unpinned TLS, while enforcing the 26-module `--caps none` invariant and Web Live binary-size budget (`705,088 <= 819,200 B`).
 
 ```bash
-# Run the repo-wide static crypto footgun audit + 30-module --caps none check:
+# Run the repo-wide static crypto footgun audit + 26-module --caps none check:
 build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 ```
 
@@ -70,11 +70,11 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 
 ## 5. Post-Quantum by Default at Native Speed (+ Compact Wasm32)
 
-- **Hybrid post-quantum defaults:** TLS 1.3 and QUIC negotiate `X25519MLKEM768` (`0x11EC`) by default with ML-DSA-44/65/87 certificate support and live OpenSSL 3.5.9 / OpenSSH `mlkem768x25519-sha256` interop verified on both x86-64 and AArch64 (`qemu-aarch64`).
+- **Hybrid post-quantum defaults:** TLS 1.3 and QUIC negotiate `X25519MLKEM768` (`0x11EC`) by default with ML-DSA-44/65/87 certificate support and live OpenSSL 3.5.9 interop verified on both x86-64 and AArch64 (`qemu-aarch64`).
 - **Native throughput vs OpenSSL 3.5.9 & Go 1.27.3** (single-source [`bench/crypto/results.json`](../bench/crypto/results.json), 16/16 SHA-256 output digest parity verified before timing on AMD EPYC Genoa x86-64):
   - **5/5 PQC `#1` over both OpenSSL and Go:** `mlkem768_encaps` **2.24x** OpenSSL / **4.55x** Go; `mlkem768_decaps` **2.13x** / **2.75x**; `mlkem768_keygen` **1.77x** / **2.34x**; `mldsa65_verify` **3.32x** / **3.77x**; `mldsa65_sign` **1.82x** / **1.33x**.
   - **Classical ECC & symmetric:** `x25519` **#1** over both (**1.11x** OpenSSL / **1.47x** Go); `ed25519_sign` **1.13x** OpenSSL; `ed25519_verify` **1.37x** OpenSSL; `aes128gcm_16k` & `aes256gcm_16k` **2.47x / 2.45x** Go; `sha256_64k` **1.00x** parity with both.
-- **Zero-bloat opt-in Wasm32 parity:** [`tests/crypto/wasm32_crypto_test.aln`](../tests/crypto/wasm32_crypto_test.aln) verifies bit-exact SHA-256 and 17 crypto transcript digests across native x86-64, `wasm32-web`, and `wasm32-wasi` (Node 24 and Bun 1.3.11) with tree-shaken minimal `.wasm` footprints of **109-147 KB** and zero PQC/X.509/TLS transitive pull-in unless imported.
+- **Zero-bloat opt-in Wasm32 parity:** [`tests/crypto/wasm32_crypto_test.aln`](../tests/crypto/wasm32_crypto_test.aln) verifies bit-exact SHA-256 and 15 crypto transcript digests across native x86-64, `wasm32-web`, and `wasm32-wasi` (Node 24 and Bun 1.3.11) with tree-shaken minimal `.wasm` footprints of **109-147 KB** and zero PQC/X.509/TLS transitive pull-in unless imported.
 
 ---
 
