@@ -13,6 +13,12 @@
 ;;; Supports both bf16 and f16 (FP32 accumulation) and both W_nk [N, K] (tb = t) and W_kn [K, N] (tb = nil).
 ;;; Safety: zero thread-divergent bra.uni (plain bra only), 0 stack frame, 0 register spills, 0 warnings
 ;;; under ptxas -v on sm_80/86/90/100, and fail-closed dtype/shape/index/kernel-id guards.
+;;; Launch safety: every kernel loads each slice's element count and traps fail-closed before touching global
+;;; memory unless blockDim.x matches (128 fast, 256 otherwise), M, N and K are below 2^30, and every slice
+;;; holds its documented element count. A fast kernel runs its cp.async / ldmatrix / mma.sync tile only when
+;;; N % 8 == 0, K % 8 == 0 and every base is 16-byte aligned; otherwise each CTA computes its tile with
+;;; scalar loads (same grid), so element-aligned caller buffers stay correct. The vec2 bwd-prep likewise
+;;; falls back to scalar column pairs for odd N or bases that are not 4-byte aligned.
 
 (module ml.cuda_dcn_tc_gemm
   (export DcnTcCfg make-dcntccfg dcntccfg-p dcntccfg-b dcntccfg-d dcntccfg-layers dcntccfg-prec
@@ -115,7 +121,9 @@
   (def dcn-tc-general-grid-x ((n i64)) -> i64 (ceil-div n 16))
 
   ;; Grid Y for the arbitrary-shape fallback kernel (16x16 tiles).
-  (def dcn-tc-general-grid-y ((m i64)) -> i64 (ceil-div m 16))
+  ;; Capped at the CUDA grid-y limit 65535: the kernel strides its row tiles by nctaid.y, so any batch size runs.
+  (def dcn-tc-general-grid-y ((m i64)) -> i64
+    (let ((g (ceil-div m 16))) (cond ((fx> g 65535) 65535) ((fx< g 1) 1) (t g))))
 
   ;; Block size for the arbitrary-shape fallback kernel (16x16 = 256 threads).
   (def dcn-tc-general-block () -> i64 256)
@@ -268,12 +276,72 @@
             (list ".maxntid 128, 1, 1"
                   ".minnctapersm 2"
                   "{"
-                  "  .reg .pred %p<18>;"
+                  "  .reg .pred %p<24>;"
                   "  .reg .b16 %h<4>;"
                   "  .reg .b32 %r<152>;"
-                  "  .reg .b64 %rd<28>;"
+                  "  .reg .b64 %rd<36>;"
                   "  .reg .f32 %f<148>;"
                   "  .shared .align 16 .b8 smem[49152];")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fail-Closed Launch Guard & Alignment Dispatch (shared by every kernel)
+  ;; ---------------------------------------------------------------------------
+
+  ;; (slice . factor scalars) of every slice of a GEMM kernel mode, from the documented layouts: A is [M, K], op(W)
+  ;; holds N * K elements in either layout, the bias has N, and x0 / res / res2 / out / yb are [M, N].
+  (def- gemm-slices ((mode sym)) -> (list (list str))
+    (let ((mk (list "a" "m" "k")) (nk (list "b" "n" "k")) (res (list "res" "m" "n")) (out (list "out" "m" "n")))
+      (cond
+        ((eq mode 'fwd) (list mk nk (list "bias" "n") (list "x0" "m" "n") res out))
+        ((eq mode 'fwd-train) (list mk nk (list "bias" "n") (list "x0" "m" "n") res out (list "yb" "m" "n")))
+        ((eq mode 'bwd-dx) (list mk nk res out))
+        (t (list mk nk res (list "res2" "m" "n") out)))))
+
+  ;; (slice . factor scalars) of every slice of the backward prep kernel.
+  (def- prep-slices () -> (list (list str))
+    (list (list "dout" "m" "n") (list "x0" "m" "n") (list "yb" "m" "n") (list "dy" "m" "n") (list "dx0" "m" "n")
+          (list "db" "n")))
+
+  ;; Guard register holding scalar parameter s ("m", "n" or "k").
+  (def- greg ((s str)) -> str
+    (cond ((equal s "m") "%r144") ((equal s "n") "%r145") (t "%r146")))
+
+  ;; Loads each scalar dimension into its guard register and or-s %p18 unless it is below 2^30.
+  (def- dim-lines ((dims (list str))) -> (list str)
+    (if (null dims) nil
+      (append (list (ins (cat "ld.param.u32 " (greg (car dims)) ", [p_" (car dims) "]"))
+                    (ins (cat "setp.gt.u32 %p19, " (greg (car dims)) ", 1073741823"))
+                    (ins "or.pred %p18, %p18, %p19"))
+              (dim-lines (cdr dims)))))
+
+  ;; Or-s %p18 unless slice (name . factors) holds the exact 64-bit product of its factors (each < 2^30).
+  (def- slice-lines ((sls (list (list str)))) -> (list str)
+    (if (null sls) nil
+      (let ((x (car (car sls))) (fs (cdr (car sls))))
+        (append (list (ins (cat "ld.param.u64 %rd30, [p_" x "_len]")))
+                (if (null (cdr fs))
+                  (list (ins (cat "cvt.u64.u32 %rd31, " (greg (car fs)))))
+                  (list (ins (cat "mul.wide.u32 %rd31, " (greg (car fs)) ", " (greg (car (cdr fs)))))))
+                (list (ins "setp.lt.u64 %p19, %rd30, %rd31") (ins "or.pred %p18, %p18, %p19"))
+                (slice-lines (cdr sls))))))
+
+  ;; Fail-closed launch guard (the pk-guard contract of ml.cuda_split_row_vec8): traps unless blockDim.x is block (the
+  ;; strides every kernel hard-codes), every dimension is below 2^30 (the dcn-tc-index-ok-p bound, so tile, stripe and
+  ;; column math never wraps) and every slice holds its documented element count. The predicate reads only parameters
+  ;; and %ntid.x, so the trap is CTA-uniform and precedes every global access and barrier.
+  (def- dcn-guard ((block i64) (dims (list str)) (sls (list (list str)))) -> (list str)
+    (append (list (ins "mov.u32 %r147, %ntid.x") (ins (cat "setp.ne.u32 %p18, %r147, " (str block))))
+            (dim-lines dims)
+            (slice-lines sls)
+            (list (ins "@%p18 trap"))))
+
+  ;; Or-s %p20 (take the scalar path) when any pointer parameter of sls is not mask-aligned: element-aligned caller
+  ;; buffers (DLPack views, offset weights) stay correct instead of faulting on a vector or cp.async access.
+  (def- align-lines ((sls (list (list str))) (mask str)) -> (list str)
+    (if (null sls) nil
+      (append (list (ins (cat "ld.param.u64 %rd32, [p_" (car (car sls)) "]")) (ins (cat "and.b64 %rd32, %rd32, " mask))
+                    (ins "setp.ne.u64 %p21, %rd32, 0") (ins "or.pred %p20, %p20, %p21"))
+              (align-lines (cdr sls) mask))))
 
   ;; Loads mainloop parameters only (epilogue ptrs are loaded after L_kloop to keep <= 255 regs/thread, 0 spills)
   ;; and computes Group-M=16 L2-swizzled CTA tile origin (r10=m0, r11=n0).
@@ -286,8 +354,13 @@
             (ins "add.u32 %r5, %r1, 127") (ins "shr.u32 %r5, %r5, 7")
             (ins "add.u32 %r6, %r2, 127") (ins "shr.u32 %r6, %r6, 7")
             (ins "add.u32 %r7, %r3, 31") (ins "shr.u32 %r7, %r7, 5")
-            ;; Group-M = 16 CTA swizzle from 1D %ctaid.x.
+            ;; CTAs past the grid_m * grid_n tiles of an oversized grid have no tile (and would divide by zero below).
+            (ins "mul.wide.u32 %rd33, %r5, %r6")
             (ins "mov.u32 %r8, %ctaid.x")
+            (ins "cvt.u64.u32 %rd32, %r8")
+            (ins "setp.ge.u64 %p21, %rd32, %rd33")
+            (ins "@%p21 bra L_tc_sdone")
+            ;; Group-M = 16 CTA swizzle from 1D %ctaid.x.
             (ins "shl.b32 %r9, %r6, 4")
             (ins "div.u32 %r12, %r8, %r9")
             (ins "rem.u32 %r13, %r8, %r9")
@@ -814,12 +887,37 @@
        (tc-epilogue-pass dt mode 1)
        (tc-epilogue-pass dt mode 2)
        (tc-epilogue-pass dt mode 3)
-       (list (ins "ret") "}" ""))))
+       (list (ins "ret")))))
 
-  ;; Emits a complete fast 128x128x32 TensorCore kernel entry for (dt, tb, mode, bdt).
+  ;; Element-aligned (or N, K not multiples of 8) fallback of a fast kernel: thread t computes column n0 + t of the
+  ;; CTA's 128 x 128 tile with scalar loads, FP32 accumulation and the general kernel's epilogue (same coverage).
+  (def- tc-fallback ((dt sym) (tb bool) (mode sym) (bdt sym)) -> (list str)
+    (append
+     (list "L_tc_scalar:")
+     (ep-load-ptrs mode)
+     (list (ins "add.u32 %r6, %r11, %r4") (ins "setp.ge.u32 %p0, %r6, %r2") (ins "@%p0 bra L_tc_sdone")
+           (ins "mov.u32 %r20, 0")
+           "L_tc_srow:"
+           (ins "add.u32 %r5, %r10, %r20") (ins "setp.ge.u32 %p0, %r5, %r1") (ins "@%p0 bra L_tc_sdone"))
+     (gen-elem-body dt tb mode bdt "tcs")
+     (list (ins "add.u32 %r20, %r20, 1") (ins "setp.lt.u32 %p0, %r20, 128") (ins "@%p0 bra L_tc_srow")
+           "L_tc_sdone:" (ins "ret"))))
+
+  ;; Emits a complete fast 128x128x32 TensorCore kernel entry for (dt, tb, mode, bdt): the launch guard, then the
+  ;; cp.async / ldmatrix / mma.sync tile when N % 8 == 0, K % 8 == 0 and every base is 16-byte aligned, else the
+  ;; scalar tile fallback.
   (def- tc-kernel-entry ((name str) (dt sym) (tb bool) (mode sym) (bdt sym)) -> (list str)
-    (append (tc-head name mode) (tc-prologue mode) (tc-setup-ptrs tb)
-            (tc-mainloop dt tb) (tc-epilogue dt mode bdt)))
+    (let ((sls (gemm-slices mode)))
+      (append (tc-head name mode)
+              (dcn-guard 128 (list "m" "n" "k") sls)
+              (list (ins "setp.ne.u32 %p20, 0, 0") (ins "or.b32 %r147, %r145, %r146") (ins "and.b32 %r147, %r147, 7")
+                    (ins "setp.ne.u32 %p21, %r147, 0") (ins "or.pred %p20, %p20, %p21"))
+              (align-lines sls "15")
+              (tc-prologue mode)
+              (list (ins "@%p20 bra L_tc_scalar"))
+              (tc-setup-ptrs tb) (tc-mainloop dt tb) (tc-epilogue dt mode bdt)
+              (tc-fallback dt tb mode bdt)
+              (list "}" ""))))
 
   ;; Emits the PTX entry lines for fused infer DCN-V2 cross GEMM: out = x0 * (x @ op(W) + b) + res.
   ;; Launch precondition: callers must satisfy dcn-tc-fast-p (N % 8 == 0, K % 8 == 0, 32-bit index bounds).
@@ -840,73 +938,100 @@
   ;; Fast Coalesced Backward Prep Kernel (dy, dx0, db in one HBM pass)
   ;; ---------------------------------------------------------------------------
 
+  ;; Vec2 row loop of the backward prep kernel: columns %r8 and %r8 + 1 of rows [%r5, %r6) through 32-bit accesses,
+  ;; then both column sums into db.
+  (def- prep-vec2-body ((dt sym) (accum-dx0 bool)) -> (list str)
+    (append
+     (list (ins "mov.f32 %f0, 0f00000000") (ins "mov.f32 %f1, 0f00000000")
+           (ins "mov.u32 %r9, %r5")
+           "L_bp_loop:"
+           (ins "setp.ge.u32 %p1, %r9, %r6") (ins "@%p1 bra L_bp_reduce")
+           (ins "mul.wide.u32 %rd8, %r9, %r2") (ins "cvt.u64.u32 %rd9, %r8")
+           (ins "add.u64 %rd8, %rd8, %rd9") (ins "shl.b64 %rd8, %rd8, 1")
+           (ins "add.u64 %rd10, %rd1, %rd8") (ins "ld.global.b32 %r10, [%rd10]")
+           (ins "add.u64 %rd10, %rd2, %rd8") (ins "ld.global.b32 %r11, [%rd10]")
+           (ins "add.u64 %rd10, %rd3, %rd8") (ins "ld.global.b32 %r12, [%rd10]"))
+     (unpack2-to-f32 dt "%r10" "%f2" "%f3")
+     (unpack2-to-f32 dt "%r11" "%f4" "%f5")
+     (unpack2-to-f32 dt "%r12" "%f6" "%f7")
+     (list (ins "mul.f32 %f8, %f2, %f4") (ins "mul.f32 %f9, %f3, %f5")
+           (ins "add.f32 %f0, %f0, %f8") (ins "add.f32 %f1, %f1, %f9"))
+     (pack2-from-f32 dt "%r13" "%f8" "%f9")
+     (list (ins "add.u64 %rd10, %rd4, %rd8") (ins "st.global.b32 [%rd10], %r13"))
+     (if accum-dx0
+       (append (list (ins "add.u64 %rd10, %rd5, %rd8") (ins "ld.global.b32 %r14, [%rd10]"))
+               (unpack2-to-f32 dt "%r14" "%f10" "%f11")
+               (list (ins "fma.rn.f32 %f10, %f2, %f6, %f10")
+                     (ins "fma.rn.f32 %f11, %f3, %f7, %f11")))
+       (list (ins "mul.f32 %f10, %f2, %f6") (ins "mul.f32 %f11, %f3, %f7")))
+     (pack2-from-f32 dt "%r14" "%f10" "%f11")
+     (list (ins "add.u64 %rd10, %rd5, %rd8") (ins "st.global.b32 [%rd10], %r14")
+           (ins "add.u32 %r9, %r9, 1") (ins "bra L_bp_loop")
+           "L_bp_reduce:"
+           (ins "mul.wide.u32 %rd11, %r8, 4") (ins "add.u64 %rd11, %rd6, %rd11")
+           (ins "red.global.add.f32 [%rd11], %f0")
+           (ins "red.global.add.f32 [%rd11+4], %f1"))))
+
+  ;; Scalar row loop of the backward prep kernel for one column %r7 (< N) of rows [%r5, %r6), then its column sum into
+  ;; db; sfx keeps labels unique.
+  (def- prep-s1-col ((dt sym) (accum-dx0 bool) (sfx str)) -> (list str)
+    (append
+     (list (ins "mov.f32 %f0, 0f00000000") (ins "mov.u32 %r9, %r5")
+           (cat "L_" sfx "_loop:")
+           (ins "setp.ge.u32 %p1, %r9, %r6") (ins (cat "@%p1 bra L_" sfx "_reduce"))
+           (ins "mul.wide.u32 %rd8, %r9, %r2") (ins "cvt.u64.u32 %rd9, %r7")
+           (ins "add.u64 %rd8, %rd8, %rd9") (ins "shl.b64 %rd8, %rd8, 1")
+           (ins "add.u64 %rd10, %rd1, %rd8") (ins "ld.global.b16 %h0, [%rd10]")
+           (ins "add.u64 %rd10, %rd2, %rd8") (ins "ld.global.b16 %h1, [%rd10]")
+           (ins "add.u64 %rd10, %rd3, %rd8") (ins "ld.global.b16 %h2, [%rd10]"))
+     (half-to-f32 dt "%f2" "%h0")
+     (half-to-f32 dt "%f4" "%h1")
+     (half-to-f32 dt "%f6" "%h2")
+     (list (ins "mul.f32 %f8, %f2, %f4") (ins "add.f32 %f0, %f0, %f8")
+           (f32-to-half dt "%h3" "%f8")
+           (ins "add.u64 %rd10, %rd4, %rd8") (ins "st.global.b16 [%rd10], %h3"))
+     (if accum-dx0
+       (append (list (ins "add.u64 %rd10, %rd5, %rd8") (ins "ld.global.b16 %h3, [%rd10]"))
+               (half-to-f32 dt "%f10" "%h3")
+               (list (ins "fma.rn.f32 %f10, %f2, %f6, %f10")))
+       (list (ins "mul.f32 %f10, %f2, %f6")))
+     (list (f32-to-half dt "%h3" "%f10")
+           (ins "add.u64 %rd10, %rd5, %rd8") (ins "st.global.b16 [%rd10], %h3")
+           (ins "add.u32 %r9, %r9, 1") (ins (cat "bra L_" sfx "_loop"))
+           (cat "L_" sfx "_reduce:")
+           (ins "mul.wide.u32 %rd11, %r7, 4") (ins "add.u64 %rd11, %rd6, %rd11")
+           (ins "red.global.add.f32 [%rd11], %f0"))))
+
+  ;; Body of the vec2 prep kernel: 32-bit accesses when N is even and the five 16-bit slices are 4-byte aligned, else
+  ;; columns 2t and 2t + 1 through the scalar loop (same coverage, element-aligned buffers and odd N stay correct).
+  (def- prep-vec2-entry-body ((dt sym) (accum-dx0 bool)) -> (list str)
+    (append
+     (list (ins "shl.b32 %r8, %r7, 1") (ins "setp.ge.u32 %p0, %r8, %r2")
+           (ins "@%p0 bra L_bp_done")
+           (ins "@%p20 bra L_bp_pair"))
+     (prep-vec2-body dt accum-dx0)
+     (list (ins "bra L_bp_done")
+           "L_bp_pair:"
+           (ins "mov.u32 %r7, %r8") (ins "mov.u32 %r15, 0")
+           "L_bp_pj:"
+           (ins "setp.ge.u32 %p0, %r7, %r2") (ins "@%p0 bra L_bp_done"))
+     (prep-s1-col dt accum-dx0 "bpp")
+     (list (ins "add.u32 %r7, %r7, 1") (ins "add.u32 %r15, %r15, 1")
+           (ins "setp.lt.u32 %p0, %r15, 2") (ins "@%p0 bra L_bp_pj")
+           "L_bp_done:")))
+
   ;; Emits the vec2 (2 halves/thread, even N) or scalar (odd N) backward prep kernel.
   ;; Each CTA reduces a stripe of rows for 256 (or 512) contiguous columns and adds db atomically to f32 db.
   (def dcn-tc-bwd-prep-ptx ((dt sym) (accum-dx0 bool) (vec2 bool)) -> (list str)
     (let* ((name (dcn-tc-bwd-prep-name dt accum-dx0 vec2))
+           (sls (prep-slices))
            (body
             (if vec2
+              (prep-vec2-entry-body dt accum-dx0)
               (append
-               (list (ins "shl.b32 %r8, %r7, 1") (ins "setp.ge.u32 %p0, %r8, %r2")
-                     (ins "@%p0 bra L_bp_done")
-                     (ins "mov.f32 %f0, 0f00000000") (ins "mov.f32 %f1, 0f00000000")
-                     (ins "mov.u32 %r9, %r5")
-                     "L_bp_loop:"
-                     (ins "setp.ge.u32 %p1, %r9, %r6") (ins "@%p1 bra L_bp_reduce")
-                     (ins "mul.wide.u32 %rd8, %r9, %r2") (ins "cvt.u64.u32 %rd9, %r8")
-                     (ins "add.u64 %rd8, %rd8, %rd9") (ins "shl.b64 %rd8, %rd8, 1")
-                     (ins "add.u64 %rd10, %rd1, %rd8") (ins "ld.global.b32 %r10, [%rd10]")
-                     (ins "add.u64 %rd10, %rd2, %rd8") (ins "ld.global.b32 %r11, [%rd10]")
-                     (ins "add.u64 %rd10, %rd3, %rd8") (ins "ld.global.b32 %r12, [%rd10]"))
-               (unpack2-to-f32 dt "%r10" "%f2" "%f3")
-               (unpack2-to-f32 dt "%r11" "%f4" "%f5")
-               (unpack2-to-f32 dt "%r12" "%f6" "%f7")
-               (list (ins "mul.f32 %f8, %f2, %f4") (ins "mul.f32 %f9, %f3, %f5")
-                     (ins "add.f32 %f0, %f0, %f8") (ins "add.f32 %f1, %f1, %f9"))
-               (pack2-from-f32 dt "%r13" "%f8" "%f9")
-               (list (ins "add.u64 %rd10, %rd4, %rd8") (ins "st.global.b32 [%rd10], %r13"))
-               (if accum-dx0
-                 (append (list (ins "add.u64 %rd10, %rd5, %rd8") (ins "ld.global.b32 %r14, [%rd10]"))
-                         (unpack2-to-f32 dt "%r14" "%f10" "%f11")
-                         (list (ins "fma.rn.f32 %f10, %f2, %f6, %f10")
-                               (ins "fma.rn.f32 %f11, %f3, %f7, %f11")))
-                 (list (ins "mul.f32 %f10, %f2, %f6") (ins "mul.f32 %f11, %f3, %f7")))
-               (pack2-from-f32 dt "%r14" "%f10" "%f11")
-               (list (ins "add.u64 %rd10, %rd5, %rd8") (ins "st.global.b32 [%rd10], %r14")
-                     (ins "add.u32 %r9, %r9, 1") (ins "bra L_bp_loop")
-                     "L_bp_reduce:"
-                     (ins "mul.wide.u32 %rd11, %r8, 4") (ins "add.u64 %rd11, %rd6, %rd11")
-                     (ins "red.global.add.f32 [%rd11], %f0")
-                     (ins "red.global.add.f32 [%rd11+4], %f1")
-                     "L_bp_done:"))
-              (append
-               (list (ins "setp.ge.u32 %p0, %r7, %r2") (ins "@%p0 bra L_bp_done")
-                     (ins "mov.f32 %f0, 0f00000000") (ins "mov.u32 %r9, %r5")
-                     "L_bp_loop:"
-                     (ins "setp.ge.u32 %p1, %r9, %r6") (ins "@%p1 bra L_bp_reduce")
-                     (ins "mul.wide.u32 %rd8, %r9, %r2") (ins "cvt.u64.u32 %rd9, %r7")
-                     (ins "add.u64 %rd8, %rd8, %rd9") (ins "shl.b64 %rd8, %rd8, 1")
-                     (ins "add.u64 %rd10, %rd1, %rd8") (ins "ld.global.b16 %h0, [%rd10]")
-                     (ins "add.u64 %rd10, %rd2, %rd8") (ins "ld.global.b16 %h1, [%rd10]")
-                     (ins "add.u64 %rd10, %rd3, %rd8") (ins "ld.global.b16 %h2, [%rd10]"))
-               (half-to-f32 dt "%f2" "%h0")
-               (half-to-f32 dt "%f4" "%h1")
-               (half-to-f32 dt "%f6" "%h2")
-               (list (ins "mul.f32 %f8, %f2, %f4") (ins "add.f32 %f0, %f0, %f8")
-                     (f32-to-half dt "%h3" "%f8")
-                     (ins "add.u64 %rd10, %rd4, %rd8") (ins "st.global.b16 [%rd10], %h3"))
-               (if accum-dx0
-                 (append (list (ins "add.u64 %rd10, %rd5, %rd8") (ins "ld.global.b16 %h3, [%rd10]"))
-                         (half-to-f32 dt "%f10" "%h3")
-                         (list (ins "fma.rn.f32 %f10, %f2, %f6, %f10")))
-                 (list (ins "mul.f32 %f10, %f2, %f6")))
-               (list (f32-to-half dt "%h3" "%f10")
-                     (ins "add.u64 %rd10, %rd5, %rd8") (ins "st.global.b16 [%rd10], %h3")
-                     (ins "add.u32 %r9, %r9, 1") (ins "bra L_bp_loop")
-                     "L_bp_reduce:"
-                     (ins "mul.wide.u32 %rd11, %r7, 4") (ins "add.u64 %rd11, %rd6, %rd11")
-                     (ins "red.global.add.f32 [%rd11], %f0")
-                     "L_bp_done:")))))
+               (list (ins "setp.ge.u32 %p0, %r7, %r2") (ins "@%p0 bra L_bp_done"))
+               (prep-s1-col dt accum-dx0 "bp")
+               (list "L_bp_done:")))))
       (append
        (list (cat ".visible .entry " name "(")
              "  .param .u64 p_dout, .param .u64 p_dout_len, .param .u64 p_x0, .param .u64 p_x0_len,"
@@ -915,19 +1040,28 @@
              "  .param .u32 p_m, .param .u32 p_n)"
              ".maxntid 256, 1, 1"
              "{"
-             "  .reg .pred %p<4>;"
+             "  .reg .pred %p<24>;"
              "  .reg .b16 %h<4>;"
-             "  .reg .b32 %r<60>;"
-             "  .reg .b64 %rd<12>;"
-             "  .reg .f32 %f<14>;"
-             (ins "ld.param.u64 %rd1, [p_dout]") (ins "ld.param.u64 %rd2, [p_x0]")
+             "  .reg .b32 %r<148>;"
+             "  .reg .b64 %rd<34>;"
+             "  .reg .f32 %f<14>;")
+       (dcn-guard 256 (list "m" "n") sls)
+       (if vec2
+         (append (list (ins "setp.ne.u32 %p20, 0, 0") (ins "and.b32 %r147, %r145, 1")
+                       (ins "setp.ne.u32 %p21, %r147, 0") (ins "or.pred %p20, %p20, %p21"))
+                 (align-lines (list (car sls) (cadr sls) (nth 2 sls) (nth 3 sls) (nth 4 sls)) "3"))
+         nil)
+       (list (ins "ld.param.u64 %rd1, [p_dout]") (ins "ld.param.u64 %rd2, [p_x0]")
              (ins "ld.param.u64 %rd3, [p_yb]") (ins "ld.param.u64 %rd4, [p_dy]")
              (ins "ld.param.u64 %rd5, [p_dx0]") (ins "ld.param.u64 %rd6, [p_db]")
              (ins "cvta.to.global.u64 %rd1, %rd1") (ins "cvta.to.global.u64 %rd2, %rd2")
              (ins "cvta.to.global.u64 %rd3, %rd3") (ins "cvta.to.global.u64 %rd4, %rd4")
              (ins "cvta.to.global.u64 %rd5, %rd5") (ins "cvta.to.global.u64 %rd6, %rd6")
              (ins "ld.param.u32 %r1, [p_m]") (ins "ld.param.u32 %r2, [p_n]")
-             (ins "mov.u32 %r3, %ctaid.x") (ins "shl.b32 %r3, %r3, 8")
+             (ins "mov.u32 %r3, %ctaid.x")
+             ;; ctaid.x >= 2^22 owns no column (col >= 2^30 > N); exiting keeps the column math from wrapping.
+             (ins "setp.gt.u32 %p3, %r3, 4194303") (ins "@%p3 bra L_bp_done")
+             (ins "shl.b32 %r3, %r3, 8")
              (ins "mov.u32 %r4, %tid.x") (ins "add.u32 %r7, %r3, %r4")
              ;; Row stripe for this CTA y: rows [r5, r6).
              (ins "mov.u32 %r3, %nctaid.y")
@@ -947,98 +1081,100 @@
             (gemm-param-lines mode)
             (list ".maxntid 256, 1, 1"
                   "{"
-                  "  .reg .pred %p<4>;"
+                  "  .reg .pred %p<24>;"
                   "  .reg .b16 %h<4>;"
-                  "  .reg .b32 %r<60>;"
-                  "  .reg .b64 %rd<14>;"
+                  "  .reg .b32 %r<148>;"
+                  "  .reg .b64 %rd<34>;"
                   "  .reg .f32 %f<10>;")))
 
-  ;; Emits a simple predicated 16x16-tiled FP32-accumulating fallback kernel for any M, N, K >= 1.
+  ;; Mode epilogue of one output element at byte offset %rd10 (row %r5, column %r6) from the FP32 dot %f0.
+  (def- gen-elem-ep ((dt sym) (mode sym) (bdt sym)) -> (list str)
+    (cond
+      ((or (eq mode 'fwd) (eq mode 'fwd-train))
+       (append
+        (if (eq bdt 'f32)
+          (list (ins "mul.wide.u32 %rd11, %r6, 4") (ins "add.u64 %rd11, %rd3, %rd11")
+                (ins "ld.global.f32 %f3, [%rd11]"))
+          (append (list (ins "mul.wide.u32 %rd11, %r6, 2") (ins "add.u64 %rd11, %rd3, %rd11")
+                        (ins "ld.global.b16 %h2, [%rd11]"))
+                  (half-to-f32 dt "%f3" "%h2")))
+        (list (ins "add.u64 %rd11, %rd4, %rd10") (ins "ld.global.b16 %h0, [%rd11]")
+              (ins "add.u64 %rd11, %rd5, %rd10") (ins "ld.global.b16 %h1, [%rd11]"))
+        (half-to-f32 dt "%f4" "%h0")
+        (half-to-f32 dt "%f5" "%h1")
+        (list (ins "add.f32 %f6, %f0, %f3")
+              (ins "fma.rn.f32 %f7, %f4, %f6, %f5")
+              (f32-to-half dt "%h3" "%f7")
+              (ins "add.u64 %rd11, %rd6, %rd10") (ins "st.global.b16 [%rd11], %h3"))
+        (if (eq mode 'fwd-train)
+          (list (f32-to-half dt "%h3" "%f6")
+                (ins "add.u64 %rd11, %rd7, %rd10") (ins "st.global.b16 [%rd11], %h3"))
+          nil)))
+      ((eq mode 'bwd-dx)
+       (append
+        (list (ins "add.u64 %rd11, %rd5, %rd10") (ins "ld.global.b16 %h1, [%rd11]"))
+        (half-to-f32 dt "%f5" "%h1")
+        (list (ins "add.f32 %f7, %f0, %f5")
+              (f32-to-half dt "%h3" "%f7")
+              (ins "add.u64 %rd11, %rd6, %rd10") (ins "st.global.b16 [%rd11], %h3"))))
+      (t
+       (append
+        (list (ins "add.u64 %rd11, %rd5, %rd10") (ins "ld.global.b16 %h0, [%rd11]")
+              (ins "add.u64 %rd11, %rd7, %rd10") (ins "ld.global.b16 %h1, [%rd11]"))
+        (half-to-f32 dt "%f4" "%h0")
+        (half-to-f32 dt "%f5" "%h1")
+        (list (ins "add.f32 %f7, %f0, %f4") (ins "add.f32 %f7, %f7, %f5")
+              (f32-to-half dt "%h3" "%f7")
+              (ins "add.u64 %rd11, %rd6, %rd10") (ins "st.global.b16 [%rd11], %h3"))))))
+
+  ;; One output element (row %r5, column %r6): scalar FP32-accumulated dot of A row with op(B) column over K (%r3), then
+  ;; the mode epilogue (shared by the general kernels and the fast kernels' scalar fallback); sfx keeps labels unique.
+  (def- gen-elem-body ((dt sym) (tb bool) (mode sym) (bdt sym) (sfx str)) -> (list str)
+    (append
+     (list (ins "mov.f32 %f0, 0f00000000") (ins "mov.u32 %r7, 0")
+           (cat "L_" sfx "_k:")
+           (ins "setp.ge.u32 %p2, %r7, %r3") (ins (cat "@%p2 bra L_" sfx "_ep"))
+           (ins "mul.wide.u32 %rd10, %r5, %r3") (ins "cvt.u64.u32 %rd12, %r7")
+           (ins "add.u64 %rd10, %rd10, %rd12") (ins "shl.b64 %rd10, %rd10, 1")
+           (ins "add.u64 %rd10, %rd1, %rd10") (ins "ld.global.b16 %h0, [%rd10]"))
+     (if tb
+       (list (ins "mul.wide.u32 %rd11, %r6, %r3") (ins "cvt.u64.u32 %rd12, %r7")
+             (ins "add.u64 %rd11, %rd11, %rd12") (ins "shl.b64 %rd11, %rd11, 1"))
+       (list (ins "mul.wide.u32 %rd11, %r7, %r2") (ins "cvt.u64.u32 %rd12, %r6")
+             (ins "add.u64 %rd11, %rd11, %rd12") (ins "shl.b64 %rd11, %rd11, 1")))
+     (list (ins "add.u64 %rd11, %rd2, %rd11") (ins "ld.global.b16 %h1, [%rd11]"))
+     (half-to-f32 dt "%f1" "%h0")
+     (half-to-f32 dt "%f2" "%h1")
+     (list (ins "fma.rn.f32 %f0, %f1, %f2, %f0")
+           (ins "add.u32 %r7, %r7, 1") (ins (cat "bra L_" sfx "_k"))
+           (cat "L_" sfx "_ep:")
+           (ins "mul.wide.u32 %rd10, %r5, %r2") (ins "cvt.u64.u32 %rd12, %r6")
+           (ins "add.u64 %rd10, %rd10, %rd12") (ins "shl.b64 %rd10, %rd10, 1"))
+     (gen-elem-ep dt mode bdt)))
+
+  ;; Emits a simple predicated 16x16-tiled FP32-accumulating fallback kernel for any M, N, K: the launch guard, then
+  ;; column tile ctaid.x and row tiles ctaid.y, ctaid.y + nctaid.y, ... (grid-y is capped at 65535).
   (def- general-gemm-kernel ((name str) (dt sym) (tb bool) (mode sym) (bdt sym)) -> (list str)
-    (let* ((has-bias (or (eq mode 'fwd) (eq mode 'fwd-train)))
-           (b-idx (if tb
-                    (list (ins "mul.wide.u32 %rd11, %r6, %r3") (ins "cvt.u64.u32 %rd12, %r7")
-                          (ins "add.u64 %rd11, %rd11, %rd12") (ins "shl.b64 %rd11, %rd11, 1"))
-                    (list (ins "mul.wide.u32 %rd11, %r7, %r2") (ins "cvt.u64.u32 %rd12, %r6")
-                          (ins "add.u64 %rd11, %rd11, %rd12") (ins "shl.b64 %rd11, %rd11, 1"))))
-           (ep (cond
-                 ((or (eq mode 'fwd) (eq mode 'fwd-train))
-                  (append
-                   (if (eq bdt 'f32)
-                     (list (ins "mul.wide.u32 %rd11, %r6, 4") (ins "add.u64 %rd11, %rd3, %rd11")
-                           (ins "ld.global.f32 %f3, [%rd11]"))
-                     (append (list (ins "mul.wide.u32 %rd11, %r6, 2") (ins "add.u64 %rd11, %rd3, %rd11")
-                                   (ins "ld.global.b16 %h2, [%rd11]"))
-                             (half-to-f32 dt "%f3" "%h2")))
-                   (list (ins "add.u64 %rd11, %rd4, %rd10") (ins "ld.global.b16 %h0, [%rd11]")
-                         (ins "add.u64 %rd11, %rd5, %rd10") (ins "ld.global.b16 %h1, [%rd11]"))
-                   (half-to-f32 dt "%f4" "%h0")
-                   (half-to-f32 dt "%f5" "%h1")
-                   (list (ins "add.f32 %f6, %f0, %f3")
-                         (ins "fma.rn.f32 %f7, %f4, %f6, %f5")
-                         (f32-to-half dt "%h3" "%f7")
-                         (ins "add.u64 %rd11, %rd6, %rd10") (ins "st.global.b16 [%rd11], %h3"))
-                   (if (eq mode 'fwd-train)
-                     (list (f32-to-half dt "%h3" "%f6")
-                           (ins "add.u64 %rd11, %rd7, %rd10") (ins "st.global.b16 [%rd11], %h3"))
-                     nil)))
-                 ((eq mode 'bwd-dx)
-                  (append
-                   (list (ins "add.u64 %rd11, %rd5, %rd10") (ins "ld.global.b16 %h1, [%rd11]"))
-                   (half-to-f32 dt "%f5" "%h1")
-                   (list (ins "add.f32 %f7, %f0, %f5")
-                         (f32-to-half dt "%h3" "%f7")
-                         (ins "add.u64 %rd11, %rd6, %rd10") (ins "st.global.b16 [%rd11], %h3"))))
-                 (t
-                  (append
-                   (list (ins "add.u64 %rd11, %rd5, %rd10") (ins "ld.global.b16 %h0, [%rd11]")
-                         (ins "add.u64 %rd11, %rd7, %rd10") (ins "ld.global.b16 %h1, [%rd11]"))
-                   (half-to-f32 dt "%f4" "%h0")
-                   (half-to-f32 dt "%f5" "%h1")
-                   (list (ins "add.f32 %f7, %f0, %f4") (ins "add.f32 %f7, %f7, %f5")
-                         (f32-to-half dt "%h3" "%f7")
-                         (ins "add.u64 %rd11, %rd6, %rd10") (ins "st.global.b16 [%rd11], %h3")))))))
-      (append
-       (gen-head name mode)
-       (list (ins "ld.param.u64 %rd1, [p_a]") (ins "ld.param.u64 %rd2, [p_b]")
-             (ins "cvta.to.global.u64 %rd1, %rd1") (ins "cvta.to.global.u64 %rd2, %rd2")
-             (ins "ld.param.u32 %r1, [p_m]") (ins "ld.param.u32 %r2, [p_n]") (ins "ld.param.u32 %r3, [p_k]"))
-       (if has-bias
-         (append (list (ins "ld.param.u64 %rd3, [p_bias]") (ins "ld.param.u64 %rd4, [p_x0]")
-                       (ins "ld.param.u64 %rd5, [p_res]") (ins "ld.param.u64 %rd6, [p_out]")
-                       (ins "cvta.to.global.u64 %rd3, %rd3") (ins "cvta.to.global.u64 %rd4, %rd4")
-                       (ins "cvta.to.global.u64 %rd5, %rd5") (ins "cvta.to.global.u64 %rd6, %rd6"))
-                 (if (eq mode 'fwd-train)
-                   (list (ins "ld.param.u64 %rd7, [p_yb]") (ins "cvta.to.global.u64 %rd7, %rd7"))
-                   nil))
-         (append (list (ins "ld.param.u64 %rd5, [p_res]") (ins "ld.param.u64 %rd6, [p_out]")
-                       (ins "cvta.to.global.u64 %rd5, %rd5") (ins "cvta.to.global.u64 %rd6, %rd6"))
-                 (if (eq mode 'bwd-dx-add2)
-                   (list (ins "ld.param.u64 %rd7, [p_res2]") (ins "cvta.to.global.u64 %rd7, %rd7"))
-                   nil)))
-       (list (ins "mov.u32 %r4, %tid.x")
-             (ins "shr.u32 %r5, %r4, 4") (ins "and.b32 %r6, %r4, 15")
-             (ins "mov.u32 %r8, %ctaid.y") (ins "shl.b32 %r8, %r8, 4") (ins "add.u32 %r5, %r5, %r8")
-             (ins "mov.u32 %r8, %ctaid.x") (ins "shl.b32 %r8, %r8, 4") (ins "add.u32 %r6, %r6, %r8")
-             (ins "setp.ge.u32 %p0, %r5, %r1") (ins "setp.ge.u32 %p1, %r6, %r2")
-             (ins "or.pred %p0, %p0, %p1") (ins "@%p0 bra L_gen_done")
-             (ins "mov.f32 %f0, 0f00000000") (ins "mov.u32 %r7, 0")
-             "L_gen_k:"
-             (ins "setp.ge.u32 %p2, %r7, %r3") (ins "@%p2 bra L_gen_ep")
-             (ins "mul.wide.u32 %rd10, %r5, %r3") (ins "cvt.u64.u32 %rd12, %r7")
-             (ins "add.u64 %rd10, %rd10, %rd12") (ins "shl.b64 %rd10, %rd10, 1")
-             (ins "add.u64 %rd10, %rd1, %rd10") (ins "ld.global.b16 %h0, [%rd10]"))
-       b-idx
-       (list (ins "add.u64 %rd11, %rd2, %rd11") (ins "ld.global.b16 %h1, [%rd11]"))
-       (half-to-f32 dt "%f1" "%h0")
-       (half-to-f32 dt "%f2" "%h1")
-       (list (ins "fma.rn.f32 %f0, %f1, %f2, %f0")
-             (ins "add.u32 %r7, %r7, 1") (ins "bra L_gen_k")
-             "L_gen_ep:"
-             (ins "mul.wide.u32 %rd10, %r5, %r2") (ins "cvt.u64.u32 %rd12, %r6")
-             (ins "add.u64 %rd10, %rd10, %rd12") (ins "shl.b64 %rd10, %rd10, 1"))
-       ep
-       (list "L_gen_done:" (ins "ret") "}" ""))))
+    (append
+     (gen-head name mode)
+     (dcn-guard 256 (list "m" "n" "k") (gemm-slices mode))
+     (list (ins "ld.param.u64 %rd1, [p_a]") (ins "ld.param.u64 %rd2, [p_b]")
+           (ins "cvta.to.global.u64 %rd1, %rd1") (ins "cvta.to.global.u64 %rd2, %rd2")
+           (ins "ld.param.u32 %r1, [p_m]") (ins "ld.param.u32 %r2, [p_n]") (ins "ld.param.u32 %r3, [p_k]"))
+     (ep-load-ptrs mode)
+     (list (ins "mov.u32 %r4, %tid.x")
+           (ins "shr.u32 %r20, %r4, 4") (ins "and.b32 %r6, %r4, 15")
+           ;; ctaid.x >= 2^26 owns no column (col >= 2^30 > N); exiting keeps the column math from wrapping.
+           (ins "mov.u32 %r8, %ctaid.x") (ins "setp.gt.u32 %p1, %r8, 67108863") (ins "@%p1 bra L_gen_done")
+           (ins "shl.b32 %r8, %r8, 4") (ins "add.u32 %r6, %r6, %r8")
+           (ins "setp.ge.u32 %p1, %r6, %r2") (ins "@%p1 bra L_gen_done")
+           (ins "mov.u32 %r21, %ctaid.y")
+           "L_gen_row:"
+           (ins "shl.b32 %r5, %r21, 4") (ins "add.u32 %r5, %r5, %r20")
+           (ins "setp.ge.u32 %p0, %r5, %r1") (ins "@%p0 bra L_gen_done"))
+     (gen-elem-body dt tb mode bdt "gen")
+     (list (ins "mov.u32 %r8, %nctaid.y") (ins "add.u32 %r21, %r21, %r8") (ins "bra L_gen_row")
+           "L_gen_done:" (ins "ret") "}" "")))
 
   ;; Emits the arbitrary-shape fallback forward DCN cross GEMM kernel entry.
   (def dcn-tc-general-fwd-ptx ((dt sym) (tb bool) (bdt sym) (save-yb bool)) -> (list str)
