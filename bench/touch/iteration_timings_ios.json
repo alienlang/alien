@@ -2,24 +2,24 @@
   "platform": "Apple Silicon M1 iOS Simulator (iPhone 17 Pro / iOS 26.2)",
   "app": "AlienPic Editorial 10,000-Photo Journal (240 Unique Alien Photos + 12 Portraits: 60 FPS Scroll + Pinch + Heart + Live Light->Dark Hot Reload)",
   "alien": {
-    "compile_ambc_ms": 5.91,
-    "device_apply_ms": 48.29,
-    "edit_to_patch_ms": 54.2,
-    "poll_roundtrip_ms": 89.2,
+    "compile_ambc_ms": 8.31,
+    "device_apply_ms": 31.66,
+    "edit_to_patch_ms": 39.97,
+    "poll_roundtrip_ms": 74.97,
     "scroll_frames": 128,
-    "scroll_p50_us": 245.0,
-    "scroll_max_us": 4528.6,
-    "gesture_frames": 194,
-    "gesture_p50_us": 188.6,
-    "gesture_max_us": 1997.4,
+    "scroll_p50_us": 238.2,
+    "scroll_max_us": 4007.8,
+    "gesture_frames": 192,
+    "gesture_p50_us": 183.8,
+    "gesture_max_us": 985.8,
     "ambc_bytes": 10800,
     "state_preserved": true
   },
   "swiftui": {
-    "swiftc_warm_ms": 1541.4,
-    "simctl_install_ms": 319.6,
-    "cold_launch_ms": 963.8,
-    "total_ms": 2824.8,
+    "swiftc_warm_ms": 1433.6,
+    "simctl_install_ms": 307.1,
+    "cold_launch_ms": 958.8,
+    "total_ms": 2699.5,
     "state_preserved": false
   }
 }

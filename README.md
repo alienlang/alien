@@ -110,8 +110,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 
 - **Alternative to:** SwiftUI, Android SDK/Compose, React Native ([Details, code & live GIF](#4-mobile-alientouch) · [Guide](docs/TOUCH.md) · [Examples](examples/touch/README.md))
 - **Highlights:**
-  - **0.19 ms** iOS / **0.34 ms** Android touch-to-frame (**44x** / **24x** under the **8.33 ms** 120 Hz budget).
-  - **52x** faster iOS & **259x** faster Android live edits with preserved 2.4x pinch-zoom & likes.
+  - **0.18 ms** iOS / **0.30 ms** Android touch-to-frame (**45x** / **28x** under the **8.33 ms** 120 Hz budget).
+  - **68x** faster iOS & **651x** faster Android live diff edits (**0.82 ms** on-device) with preserved 2.4x pinch-zoom & likes.
 
 <br>
 
@@ -590,11 +590,11 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 - **Sub-millisecond 120 Hz frames & stateful live edits:**
   - **iOS 26.2 (`AlienPic`, iPhone 17 Pro):**
-    - **0.19 ms** gesture p50 (**44x** under **8.33 ms** 120 Hz) and **0.25 ms** 10K scroll
-    - **54.2 ms** live edit-to-patch (**52x** faster than warm `swiftc` at `2.82 s`)
+    - **0.18 ms** gesture p50 (**45x** under **8.33 ms** 120 Hz) and **0.24 ms** 10K scroll
+    - **40.0 ms** live diff edit-to-patch (**68x** faster than warm `swiftc` at `2.70 s`)
   - **Android 15 (`AlienPic`, SDK 35):**
-    - **0.34 ms** gesture p50 (**24x** under **8.33 ms** 120 Hz) and **0.61 ms** 10K scroll
-    - **23.5 ms** live edit-to-patch (**31.7 ms** over `adb`, **259x** faster than Android SDK at `6.09 s`)
+    - **0.30 ms** gesture p50 (**28x** under **8.33 ms** 120 Hz) and **0.44 ms** 10K scroll
+    - **9.1 ms** live diff edit-to-patch (**0.82 ms** on-device, **17.3 ms** over `adb`, **651x** faster than Android SDK at `5.95 s`)
 - **Compact, deterministic & safe:**
   - **<= 512 KiB** widget slab, integer fixed-point flexbox, zero JS bridge, and checked `--strict-types --caps none` frontend.
   - Fuel-bounded `AMBC v1` bytecode for instant stateful hot reload (preserves zoom & likes, zero W^X JIT), plus C11 and [Direct ARM64 AOT](docs/TOUCH-WAVE3.md).
