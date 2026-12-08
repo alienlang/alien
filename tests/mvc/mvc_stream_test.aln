@@ -703,6 +703,79 @@
 (def main-mbox () -> i64 (!io !fs-ro !actors !try)
   (if (test-full-reply) (progn (print "MVC STREAM FULL-MAILBOX TEST PASSED!") 42) 1))
 
+;; Control notices from the A3-M2 attach gate proxy and revoker to the test driver.
+(data GateNotice
+  (GatePaused (ref i64) (reply (pid ms/StreamReply)) (v (res/Result i64 str)))
+  (GateRevDone (ok bool)))
+
+;; One-shot StreamReply relay forwarding the broker's RepAttach to parent (pausing sse-loop right after attach).
+(def- attach-reply-relay ((parent (pid GateNotice)) (orig-ref i64) (orig-reply (pid ms/StreamReply))) -> bool !actors
+  (recv-match
+    ((ms/RepAttach _ v) (send parent (GatePaused orig-ref orig-reply v)) t)
+    ((:after 5000) nil)))
+
+;; Transparent StreamCmd proxy that pauses the first StreamAttach reply via attach-reply-relay and forwards all
+;; subsequent broker commands (including StreamLiveRevokedAck and StreamDetach) straight to brk.
+(def- attach-gate-proxy ((brk ms/StreamBroker) (parent (pid GateNotice)) (paused bool)) -> bool !actors
+  (recv-match
+    ((ms/StreamAttach ref rq spid reply)
+     (if paused
+       (progn (send brk (ms/StreamAttach ref rq spid reply)) (attach-gate-proxy brk parent t))
+       (let (((rel (pid ms/StreamReply)) (spawn (lambda () -> bool (attach-reply-relay parent ref reply)) nil)))
+         (send brk (ms/StreamAttach ref rq spid rel))
+         (attach-gate-proxy brk parent t))))
+    ((ms/StreamStop) t)
+    (cmd (send brk cmd) (attach-gate-proxy brk parent paused))
+    ((:after 5000) t)))
+
+;; Read all bytes from fd until EOF or max-reads chunks time out.
+(def- read-all-eof ((fd i64) (acc str) (tries i64)) -> str !io
+  (if (fx<= tries 0) acc
+    (let ((r (net/acr-tcp-read-opt fd 65536 300)))
+      (if (or (null r) (fx= (len r) 0)) acc (read-all-eof fd (cat acc r) (fx- tries 1))))))
+
+;; A3-M2 regression: a queued SubOp ahead of SubRevoked in the generic SSE writer's mailbox is NOT written, and
+;; StreamRevoke waits for writer confirmation before returning RevokeAck.
+(def- test-revoke-priority-ack () -> bool (!io !actors !try)
+  (let* ((brk (ms/stream-broker-start 8 64))
+         (lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) (chk "a3-m2: listen" nil)
+      (let* ((lfd (car lp)) (port (cdr lp))
+             (_m (mint brk 52 12 1 "sl-prio" "rvprio" 0 100))
+             ((me-g (pid GateNotice)) (self))
+             ((me-s (pid SrvMsg)) (self))
+             ((proxy (pid ms/StreamCmd)) (spawn (lambda () -> bool (attach-gate-proxy brk me-g nil)) nil))
+             (_srv (spawn (lambda () -> bool (sse-server lfd proxy me-s 12 1 "sl-prio")) nil))
+             (fd0 (net/acr-tcp-connect-opt "127.0.0.1" port 2000))
+             (cfd (if (null fd0) (error "FAIL: a3-m2 connect") fd0))
+             (wire (cat "GET /mvc/stream?grant=" (tok 52) "&channel=rvprio HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))
+             (_w (net/acr-tcp-write-opt cfd wire 2000))
+             (paused (recv-match ((GatePaused r rp v) (vec r rp v)) ((:after 3000) nil))))
+        (if (null paused)
+          (progn (net/acr-tcp-close cfd) (net/acr-tcp-close lfd) (ms/stream-broker-stop brk) (chk "a3-m2: gate paused" nil))
+          (let* ((sub-id (ok-id "a3-m2 attach" (at paused 2)))
+                 (secret-op (match (mt/stream-op-make "rvprio" 1 (mt/StreamAppend) "u-list" (frag "SECRET-QUEUED-BEFORE-REVOKE"))
+                              ((res/Ok o) o) ((res/Err e) (error e))))
+                 (_pub (ms/stream-publish brk secret-op))
+                 (_bar (info brk "rvprio" sub-id))
+                 (_rev (spawn (lambda () -> bool (progn (send me-g (GateRevDone (ms/stream-revoke brk 12 2 nil 0))) t)) nil))
+                 (early (recv-match ((GateRevDone _) t) ((:after 60) nil)))
+                 (_rel (send (at paused 1) (ms/RepAttach (at paused 0) (at paused 2))))
+                 (rev-ok (recv-match ((GateRevDone ok) ok) ((:after 3000) nil)))
+                 (out (read-all-eof cfd "" 20))
+                 (done (srv-done 3000))
+                 (_cc (net/acr-tcp-close cfd))
+                 (_cl (net/acr-tcp-close lfd))
+                 (_sp (send proxy (ms/StreamStop)))
+                 (_sb (ms/stream-broker-stop brk)))
+            (and (chk "a3-m2: StreamRevoke waits for writer confirmation before RevokeAck" (not early))
+                 (chk "a3-m2: StreamRevoke acknowledges once writer confirms" rev-ok)
+                 (chk "a3-m2: writer emitted SSE head and mvc-revoked frame"
+                   (and (has-p out "HTTP/1.1 200 OK") (has-p out "event: mvc-revoked")))
+                 (chk "a3-m2: queued SubOp behind SubRevoked was NOT written to socket"
+                   (and (not (has-p out "SECRET-QUEUED-BEFORE-REVOKE")) (not (has-p out "event: mvc-op"))))
+                 (chk "a3-m2: generic SSE writer exited cleanly" (equal done t)))))))))
+
 (def main () -> i64 (!io !fs-ro !actors !try)
   (if (and (test-headers)
            (test-query)
@@ -714,6 +787,7 @@
            (test-gap-sweep)
            (test-revoke)
            (test-grants-caps)
-           (test-live-sse))
+           (test-live-sse)
+           (test-revoke-priority-ack))
     (progn (print "ALL MVC STREAM TESTS PASSED!") 42)
     1))

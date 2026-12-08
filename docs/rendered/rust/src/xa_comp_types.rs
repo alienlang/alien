@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 184 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -188,10 +188,15 @@ pub fn xa_typ_f64_test_vars(stk: Val, env: Val, funs: Val, mset: Val, acc: Val) 
 /// or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
 /// `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
 /// A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
-/// narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
+/// narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`. A newtype is read through
+/// its erased base (`xa-typ-pred-refine-nt`).
 pub fn xa_typ_pred_refine_one(tp: Val, tgt: Val) -> Val {
     if (al_truthy(&(xa_sym_lit_p(tgt))) || (pairp(tgt) && al_eq(head(tgt), sym("sym-not")))) {
         xa_sym_mono_refine(tp, tgt)
+    } else if al_truthy(&(xa_nt_code_p(tp))) {
+        xa_typ_pred_refine_nt(tp, tgt)
+    } else if (al_truthy(&(xa_typ_is_opt_p(tp))) && al_truthy(&(xa_nt_code_p(xa_typ_opt_inner(tp))))) {
+        xa_typ_pred_refine_nt(xa_typ_opt_inner(tp), tgt)
     } else if (tgt == "f64") {
         if ((tp == 1) ||
             (stringp(tp) &&
@@ -221,6 +226,30 @@ pub fn xa_typ_pred_refine_one(tp: Val, tgt: Val) -> Val {
             1
         } else if al_truthy(&(xa_str_in(tp, "int", "num", "opt:int", "opt:num", "any", "__err__"))) {
             1
+        } else {
+            sym("dead")
+        }
+    }
+}
+
+/// Refined mono descriptor of a newtype local (nominal code `c`, a nullable one without its `opt:`) once a scalar
+/// predicate proving `tgt` holds: the newtype is erased to its base, so `(fixnump uid)` holds for every `UserId`. It
+/// stays itself (never the bare scalar, which would drop its identity) when its representation class
+/// (`xa-nt-code-cls`: `f` for `f64`, `i` for `i64`, `o` for any other base) may pass the test, and the path is dead
+/// only when the class cannot.
+pub fn xa_typ_pred_refine_nt(c: Val, tgt: Val) -> Val {
+    let cls = xa_nt_code_cls(c);
+    if (cls == "o") {
+        c
+    } else if (tgt == "f64") {
+        if (cls == "f") {
+            c
+        } else {
+            sym("dead")
+        }
+    } else {
+        if (cls == "i") {
+            c
         } else {
             sym("dead")
         }

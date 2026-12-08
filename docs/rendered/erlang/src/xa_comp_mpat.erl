@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 170 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mpat_hn/1, xa_mpat_rec_p/1, xa_mpat_ty_p/1, xa_mpat_many/1, xa_mpat_mark/2, xa_mpat_rec_items/2, xa_mpat_bad_field/1, xa_mpat_tnil_p/1, xa_mpat_tnil_err/3, xa_mpat_parse_dflt/2, xa_mpat_parse_field/1, xa_mpat_parse_fields/3, xa_mpat_parse_rec/1, xa_mpat_parse_ty/1, xa_mpat_field_subs/2, xa_mpat_has_dflt_p/1, xa_mpat_kids/1, xa_mpat_push_kids/3, xa_mpat_validate_loop/2, xa_mpat_chk_var_binders/2, xa_mpat_has_loop/2, xa_mpat_rich_p/1, xa_mpat_has_rec_p/1, xa_mpat_view_eval/3, xa_mpat_view_list/4, xa_mpat_view_cont/3, xa_mpat_view_scls/3, xa_mpat_binders/3, xa_mpat_field_item/2, xa_mpat_field_items/3, xa_mpat_decompose/1, xa_mpat_recompose/2, xa_mpat_cross_one/3, xa_mpat_cross/3, xa_mpat_recompose_all/3, xa_mpat_alts_eval/2, xa_mpat_alts_cont/2, xa_mpat_untestable/1, xa_mpat_fix_test/1, xa_mpat_tt_prim/2, xa_mpat_wilds/2, xa_mpat_tt_variants/5, xa_mpat_tt_nominal/4, xa_mpat_tt_name/4, xa_mpat_refine_form_p/1, xa_mpat_tt_rec_start/5, xa_mpat_tt_rec_next/4, xa_mpat_tt_rec_done/1, xa_mpat_count_expr/2, xa_mpat_tt_eval/5, xa_mpat_tt_cont/4, xa_mpat_type_test/4, xa_mpat_wild_p/1, xa_mpat_fsdx/4, xa_mpat_pc_slots/9, xa_mpat_vref_reads/4, xa_mpat_var_sds/7, xa_mpat_rev_items/2, xa_mpat_pc_nominal/7, xa_mpat_nom_in_stbl_p/2, xa_mpat_rawt_nonnil_loop/3, xa_mpat_rawt_nonnil_p/2, xa_mpat_rejects_nil_p/3, xa_mpat_srt_fields_loop/2, xa_mpat_srt_rec/1, xa_mpat_field_hkind/4, xa_mpat_pc_fields/10, xa_mpat_pc_record/8, xa_mpat_pc_field/6, xa_mpat_pc_pat/6, xa_mpat_pc_loop/6, xa_mpat_pc_dflts/5, xa_mpat_probe/4, xa_mpat_fold/3, xa_mpat_out_of/2, xa_mpat_outs_for/4, xa_mpat_succ/2, xa_mpat_fail/1, xa_mpat_alt_codes/7, xa_mpat_gensyms/3, xa_mpat_chain_alts/4, xa_mpat_msrc/3, xa_mpat_member_equal_p/2, xa_mpat_site_binds/5, xa_mpat_pk_slots/4, xa_mpat_syms_in/2, xa_mpat_needed_binds/3, xa_mpat_let_star_/2, xa_mpat_simple_arm/8, xa_mpat_trivial_fail_p/1, xa_mpat_count_tests/2, xa_mpat_small_expr_loop/3, xa_mpat_small_expr_p/2, xa_mpat_direct_rec_arm/6, xa_mpat_mv_wrap/9, xa_mpat_rich_arm/7, xa_mpat_mv_arm/9, xa_mpat_irref_p/3, xa_mpat_all_irref_p/3, xa_mpat_sum_atom/1, xa_mpat_sum_nominal/4, xa_mpat_sum_eval/4, xa_mpat_sum_cont/4, xa_mpat_summary/3, xa_mpat_sum_data/1, xa_mpat_sum_data_loop/2, xa_mpat_sum_datas/2, xa_mpat_data_scls/4, xa_mpat_missing_vars/5, xa_mpat_vnames/2, xa_mpat_adt_info/5, xa_mpat_syn_p/1, xa_mpat_top_data/2, xa_mpat_top_alts/3, xa_mpat_scan_scls/6, xa_mpat_scan_alts/7, xa_mpat_match_kind/2, xa_mpat_desyn_clauses/2, xa_mpat_rich_loop/9, xa_mpat_priors/4, xa_mpat_typed_arm/11, xa_mpat_typed_loop/11, xa_mpat_count_rec_fields/5, xa_mpat_run_key_stats/5, xa_mpat_select_hoist/5, xa_mpat_alloc_fcache/6, xa_mpat_chunk_arms/7, xa_mpat_flush_run/4, xa_mpat_compile_rec_run/8, xa_mpat_compile_chunks/8, xa_mpat_summaries/4, xa_mpat_mexh_arms/5, xa_mpat_syn_split/1, xa_mpat_expand_match/5, xa_mpat_validate_all/2, xa_mpat_bform_name_p/1, xa_mpat_var_ok_p/1, xa_mpat_bnd_ok_p/1, xa_mpat_bnds_ok_p/1, xa_mpat_some_bnds/2, xa_mpat_bnd_as/2, xa_mpat_some_binds/3, xa_mpat_some_chain/5, xa_mpat_if_some/5, xa_mpat_binding_form/3, xa_mpat_pslots_p/1, xa_mpat_push_items/2, xa_mpat_pslot_item/3, xa_mpat_pslots_loop/3, xa_mpat_pslots/1, xa_mpat_pslots_full/1, xa_mpat_pfill_item/3, xa_mpat_pfill_items/4, xa_mpat_pfill_eval/4, xa_mpat_pfill_cont/4, xa_mpat_pfill/2, xa_mpat_pfill_full/2, xa_mpat_dflt_exprs/1, xa_mpat_dflt_exprs_loop/2, xa_mpat_slot_vals/2, xa_mpat_ref_mark_slots/3, xa_mpat_names_refined_p/2, xa_mpat_ref_mark_eval/3, xa_mpat_ref_mark_cont/3, xa_mpat_ref_unsentinel/1, xa_mpat_ref_mark_cls/3, xa_mpat_ref_mark/2, xa_mpat_alias_defs/3, xa_mpat_ref_closure/3, xa_mpat_ref_closure_step/3]).
+-export([xa_mpat_hn/1, xa_mpat_rec_p/1, xa_mpat_ty_p/1, xa_mpat_many/1, xa_mpat_mark/2, xa_mpat_rec_items/2, xa_mpat_bad_field/1, xa_mpat_tnil_p/1, xa_mpat_tnil_err/3, xa_mpat_parse_dflt/2, xa_mpat_parse_field/1, xa_mpat_parse_fields/3, xa_mpat_parse_rec/1, xa_mpat_parse_ty/1, xa_mpat_field_subs/2, xa_mpat_has_dflt_p/1, xa_mpat_kids/1, xa_mpat_push_kids/3, xa_mpat_validate_loop/2, xa_mpat_chk_var_binders/2, xa_mpat_has_loop/2, xa_mpat_rich_p/1, xa_mpat_has_rec_p/1, xa_mpat_view_eval/3, xa_mpat_view_list/4, xa_mpat_view_cont/3, xa_mpat_view_scls/3, xa_mpat_binders/3, xa_mpat_field_item/2, xa_mpat_field_items/3, xa_mpat_decompose/1, xa_mpat_recompose/2, xa_mpat_cross_one/3, xa_mpat_cross/3, xa_mpat_recompose_all/3, xa_mpat_alts_eval/2, xa_mpat_alts_cont/2, xa_mpat_untestable/1, xa_mpat_fix_test/1, xa_mpat_tt_prim/2, xa_mpat_wilds/2, xa_mpat_tt_variants/5, xa_mpat_tt_nominal/4, xa_mpat_tt_name/4, xa_mpat_refine_form_p/1, xa_mpat_tt_rec_start/5, xa_mpat_tt_rec_next/4, xa_mpat_tt_rec_done/1, xa_mpat_count_expr/2, xa_mpat_tt_eval/5, xa_mpat_tt_cont/4, xa_mpat_type_test/4, xa_mpat_wild_p/1, xa_mpat_fsdx/4, xa_mpat_pc_slots/9, xa_mpat_vref_reads/4, xa_mpat_var_sds/7, xa_mpat_rev_items/2, xa_mpat_pc_nominal/8, xa_mpat_nom_in_stbl_p/2, xa_mpat_rawt_nonnil_loop/3, xa_mpat_rawt_nonnil_p/2, xa_mpat_rejects_nil_p/3, xa_mpat_srt_fields_loop/2, xa_mpat_srt_rec/1, xa_mpat_field_hkind/4, xa_mpat_pc_fields/10, xa_mpat_pc_record/8, xa_mpat_pc_field/6, xa_mpat_pc_pat/6, xa_mpat_pc_loop/6, xa_mpat_pc_dflts/5, xa_mpat_probe/4, xa_mpat_fold/3, xa_mpat_out_of/2, xa_mpat_outs_for/4, xa_mpat_succ/2, xa_mpat_fail/1, xa_mpat_alt_codes/7, xa_mpat_gensyms/3, xa_mpat_chain_alts/4, xa_mpat_msrc/3, xa_mpat_member_equal_p/2, xa_mpat_site_binds/5, xa_mpat_pk_slots/4, xa_mpat_syms_in/2, xa_mpat_needed_binds/3, xa_mpat_let_star_/2, xa_mpat_simple_arm/8, xa_mpat_trivial_fail_p/1, xa_mpat_count_tests/2, xa_mpat_small_expr_loop/3, xa_mpat_small_expr_p/2, xa_mpat_direct_rec_arm/6, xa_mpat_mv_wrap/9, xa_mpat_rich_arm/7, xa_mpat_mv_arm/9, xa_mpat_irref_p/3, xa_mpat_all_irref_p/3, xa_mpat_sum_atom/1, xa_mpat_sum_nominal/4, xa_mpat_sum_eval/4, xa_mpat_sum_cont/4, xa_mpat_summary/3, xa_mpat_sum_data/1, xa_mpat_sum_data_loop/2, xa_mpat_sum_datas/2, xa_mpat_data_scls/4, xa_mpat_missing_vars/5, xa_mpat_vnames/2, xa_mpat_adt_info/5, xa_mpat_syn_p/1, xa_mpat_top_data/2, xa_mpat_top_alts/3, xa_mpat_scan_scls/6, xa_mpat_scan_alts/7, xa_mpat_match_kind/2, xa_mpat_desyn_clauses/2, xa_mpat_rich_loop/9, xa_mpat_priors/4, xa_mpat_typed_arm/11, xa_mpat_typed_loop/11, xa_mpat_count_rec_fields/5, xa_mpat_run_key_stats/5, xa_mpat_select_hoist/5, xa_mpat_alloc_fcache/6, xa_mpat_chunk_arms/7, xa_mpat_flush_run/4, xa_mpat_compile_rec_run/8, xa_mpat_compile_chunks/8, xa_mpat_summaries/4, xa_mpat_mexh_arms/5, xa_mpat_syn_split/1, xa_mpat_expand_match/5, xa_mpat_validate_all/2, xa_mpat_bform_name_p/1, xa_mpat_var_ok_p/1, xa_mpat_bnd_ok_p/1, xa_mpat_bnds_ok_p/1, xa_mpat_some_bnds/2, xa_mpat_bnd_as/2, xa_mpat_some_binds/3, xa_mpat_some_chain/5, xa_mpat_if_some/5, xa_mpat_binding_form/3, xa_mpat_pslots_p/1, xa_mpat_push_items/2, xa_mpat_pslot_item/3, xa_mpat_pslots_loop/3, xa_mpat_pslots/1, xa_mpat_pslots_full/1, xa_mpat_pfill_item/3, xa_mpat_pfill_items/4, xa_mpat_pfill_eval/4, xa_mpat_pfill_cont/4, xa_mpat_pfill/2, xa_mpat_pfill_full/2, xa_mpat_dflt_exprs/1, xa_mpat_dflt_exprs_loop/2, xa_mpat_slot_vals/2, xa_mpat_ref_mark_slots/3, xa_mpat_names_refined_p/2, xa_mpat_ref_mark_eval/3, xa_mpat_ref_mark_cont/3, xa_mpat_ref_unsentinel/1, xa_mpat_ref_mark_cls/3, xa_mpat_ref_mark/2, xa_mpat_alias_defs/3, xa_mpat_ref_closure/3, xa_mpat_ref_closure_step/3]).
 
 %% Lowercased head name of a compound pattern, or "" for an atom or a non-symbol head.
 xa_mpat_hn(P) ->
@@ -930,8 +930,11 @@ xa_mpat_rev_items(Stk0, Stk) ->
         false -> xa_mpat_rev_items(al_cdr(Stk0), al_cons(al_car(Stk0), Stk))
     end.
 
-%% Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field.
-xa_mpat_pc_nominal(P, V, Sdx, Rem, Steps, Gid, Ctx) ->
+%% Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field. The fields read a
+%% value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
+%% checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
+%% newtype over the nominal); a struct's fields then read that narrowed value.
+xa_mpat_pc_nominal(P, V, Sdx, Apri, Rem, Steps, Gid, Ctx) ->
     Stbl = al_nth(3, Ctx),
     Hn = xa_mpat_hn(P),
     Args = al_cdr(P),
@@ -965,12 +968,18 @@ xa_mpat_pc_nominal(P, V, Sdx, Rem, Steps, Gid, Ctx) ->
                         Nf,
                         1,
                         al_car(Gp),
-                        xa_mpat_mark(Sdx, ['__xa_mty', al_sym(al_nth(0, Vrec)), nil, variant]),
+                        xa_mpat_mark(Sdx, ['__xa_mty', al_sym(al_nth(0, Vrec)), nil, variant, al_sym(Hn), Apri]),
                         Hn,
                         Stbl,
                         nil
                     );
-                false -> xa_mpat_vref_reads(Nf, 1, Sdx, nil)
+                false ->
+                    xa_mpat_vref_reads(
+                        Nf,
+                        1,
+                        xa_mpat_mark(Sdx, ['__xa_mty', al_sym(Hn), nil, struct, al_sym(Hn), Apri]),
+                        nil
+                    )
             end,
             R = xa_mpat_pc_slots(Args, 1, V, Sdx, Rds, Sds, nil, Steps1, al_cdr(Gp)),
             [xa_mpat_rev_items(al_nth(0, R), Rem), al_nth(1, R), al_nth(2, R)]
@@ -1506,7 +1515,19 @@ xa_mpat_pc_pat(It, Rem, Steps, Outs, Gid, Ctx) ->
                                     ];
                                     false -> case (Hn =:= "or") of
                                         true -> error("Match error: internal: or pattern reached the probe compiler");
-                                        false -> R_3 = xa_mpat_pc_nominal(P, V, Sdx, Rem, Steps, Gid, Ctx),
+                                        false -> R_3 = xa_mpat_pc_nominal(
+                                            P,
+                                            V,
+                                            Sdx,
+                                            case al_truthy(Top) of
+                                                true -> al_nth(1, Ctx);
+                                                false -> nil
+                                            end,
+                                            Rem,
+                                            Steps,
+                                            Gid,
+                                            Ctx
+                                        ),
                                         [al_nth(0, R_3), al_nth(1, R_3), Outs, al_nth(2, R_3)]
                                     end
                                 end

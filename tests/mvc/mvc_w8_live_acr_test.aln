@@ -131,9 +131,13 @@
     (mvc/make-mvcresp (mvc/mvcresp-web (ctl/redirect-to "/")) (mvc/make-sessiondata (mvc/sessiondata-sid s) uid 1 (mvc/sessiondata-abs-exp s) (mvc/FlashNone) nil)
       (mvc/FlashNone))))
 
-;; :init that raises when x-init-boom: 1 is sent (verifies immediate reservation release).
-(def- ctx-init ((_svc app/MvcServices) (ctx mvc/MvcCtx)) -> (res/Result Board str)
-  (if (equal (wt/req-header-get (mvc/mvcctx-req ctx) "x-init-boom") "1") (error "init boom") (res/Ok (make-board nil))))
+;; :init that raises when x-init-boom: 1 is sent (verifies immediate reservation release) and sleeps 160 ms when
+;; x-slow-init: 1 is sent (used to test A3-M1 in-flight :init fencing on live revocation).
+(def- ctx-init ((_svc app/MvcServices) (ctx mvc/MvcCtx)) -> (res/Result Board str) !actors
+  (cond
+    ((equal (wt/req-header-get (mvc/mvcctx-req ctx) "x-init-boom") "1") (error "init boom"))
+    ((equal (wt/req-header-get (mvc/mvcctx-req ctx) "x-slow-init") "1") (sleep-ms 160) (res/Ok (make-board (list "slow"))))
+    (t (res/Ok (make-board nil)))))
 
 ;; Services accessor sharing the :deps binder name ctx (pins deflive gensym deps hygiene).
 (def- ctx ((d AppDeps)) -> app/MvcServices (appdeps-svc d))
@@ -153,11 +157,40 @@
 ;; Handler for CtxLive.
 (def- ctx-handle ((_rc lc/LiveReqCtx) (s Board) (_ev CtxLiveEv)) -> (res/Result Board str) (res/Ok s))
 
-;; Routes: home, login and a scoped :live mount plus the hygienic CtxLive mount.
+;; Parameterized project view state: captured project id and independent counter (A3-M3).
+(struct ProjSt (pid str) (n i64))
+
+;; :init reading the captured :id route parameter into ProjSt.
+(def- proj-init ((_svc app/MvcServices) (ctx mvc/MvcCtx)) -> (res/Result ProjSt str)
+  (res/Ok (make-projst (or (mvc/ctx-path-param ctx "id") "") 0)))
+
+;; :handle incrementing the project counter.
+(def- proj-handle ((_rc lc/LiveReqCtx) (s ProjSt) (_ev ProjLiveEv)) -> (res/Result ProjSt str)
+  (res/Ok (make-projst (projst-pid s) (fx+ (projst-n s) 1))))
+
+;; :render displaying the captured project id and counter.
+(def- proj-render ((s ProjSt)) -> lc/LiveTree
+  (lc/make-livetree (list (lc/make-liveregion "proj" 'div nil
+    (list (lc/make-livefragment "val" 'span nil (text (cat "proj=" (projst-pid s) " n=" (str (projst-n s))))))))))
+
+;; Parameterized :live view mounted under /projects/:id/view (A3-M3 mount identity isolation).
+(live/deflive ProjLive
+  (:deps (d AppDeps))
+  (:services appdeps-svc)
+  (:registry appdeps-live)
+  (:before require-login)
+  (:state ProjSt)
+  (:init proj-init)
+  (:events (bump ()))
+  (:handle proj-handle)
+  (:render proj-render))
+
+;; Routes: home, login, scoped :live mounts, and parameterized /projects/:id :live mount.
 (rt/defroutes probe-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro !fs)
   (:get "/" home :as home)
   (:post "/login" login :as login)
-  (:scope "/w" (:live "/board" BoardLive :as board) (:live "/ctx" CtxLive :as ctxlive)))
+  (:scope "/w" (:live "/board" BoardLive :as board) (:live "/ctx" CtxLive :as ctxlive))
+  (:scope "/projects/:id" (:live "/view" ProjLive :as proj)))
 
 ;; The channel MAC key.
 (def- key32 () -> str (crypto/sha256 "w8-live-acr-test-key"))
@@ -257,6 +290,8 @@
     (test-incremental-diff port)
     (test-tabs-and-prune port (lr/liveregistry-lane (cdr hr)))
     (test-render-raise port)
+    (test-r3-param-isolation port)
+    (test-r3-http-init-fence port (cdr hr))
     (test-init-raise-and-params port)
     (live/boot-cell-stop cell)
     (lr/live-registry-drain (cdr hr) 3000)
@@ -929,6 +964,110 @@
     (ms/stream-broker-stop brk)
     t))
 
+;; Logged-in client for uid (CSRF ready).
+(def- login-client ((port i64) (uid i64)) -> http/MvcHttpClient !io
+  (let* ((c0 (http/httpreply-client (http/http-request (http/http-client port) "GET" "/" nil "")))
+         (c1 (http/httpreply-client (http/http-post-form c0 "/login" (list (cons "uid" (str uid)))))))
+    (http/httpreply-client (http/http-request c1 "GET" "/" nil ""))))
+
+;; A3-M3 regression: mounting parameterized /projects/:id/view for id=1 and id=2 isolates registry sessions,
+;; state, renders, and events completely (cross-project incarnation rejected 404, reload reuses own session).
+(def- test-r3-param-isolation ((port i64)) -> bool !io
+  (let* ((c (login-client port 93))
+         (m1 (http/http-request c "GET" "/projects/1/view" nil ""))
+         (c1 (http/httpreply-client m1)) (pc1 (page-cfg (http/httpreply-body m1)))
+         (b1 (car pc1)) (i1 (car (cdr pc1))) (ch1 (car (cdr (cdr pc1))))
+         (m2 (http/http-request c1 "GET" "/projects/2/view" nil ""))
+         (c2 (http/httpreply-client m2)) (pc2 (page-cfg (http/httpreply-body m2)))
+         (b2 (car pc2)) (i2 (car (cdr pc2))) (ch2 (car (cdr (cdr pc2))))
+         (ev1 (event c2 b1 i1 (aid 931) 1 "bump" nil nil))
+         (r1 (http/http-request c2 "GET" (cat b1 "/render?inst=" i1) (list (cons "Sec-Fetch-Site" "same-origin")) ""))
+         (r2 (http/http-request c2 "GET" (cat b2 "/render?inst=" i2) (list (cons "Sec-Fetch-Site" "same-origin")) ""))
+         (cross (event c2 b2 i1 (aid 932) 1 "bump" nil nil))
+         (ev2 (event c2 b2 i2 (aid 933) 1 "bump" nil nil))
+         (r2b (http/http-request c2 "GET" (cat b2 "/render?inst=" i2) (list (cons "Sec-Fetch-Site" "same-origin")) ""))
+         (r1b (http/http-request c2 "GET" (cat b1 "/render?inst=" i1) (list (cons "Sec-Fetch-Site" "same-origin")) ""))
+         (re1 (http/http-request c2 "GET" "/projects/1/view" nil ""))
+         (re1-inst (car (cdr (page-cfg (http/httpreply-body re1))))))
+    (chk "a3-m3: both parameterized /projects/:id mounts succeed with distinct bases, insts and channels"
+      (and (fx= (http/httpreply-status m1) 200) (fx= (http/httpreply-status m2) 200)
+           (equal b1 "/projects/1/_live/projlive") (equal b2 "/projects/2/_live/projlive")
+           (not (equal i1 i2)) (not (equal ch1 ch2))
+           (has-p (http/httpreply-body m1) "proj=1 n=0") (has-p (http/httpreply-body m2) "proj=2 n=0")))
+    (chk "a3-m3: event on project 1 updates only project 1 (project 2 untouched)"
+      (and (fx= (http/httpreply-status ev1) 200)
+           (fx= (http/httpreply-status r1) 200) (has-p (http/httpreply-body r1) "proj=1 n=1")
+           (fx= (http/httpreply-status r2) 200) (has-p (http/httpreply-body r2) "proj=2 n=0")))
+    (chk "a3-m3: cross-project event with project 1 inst on project 2 URL rejected 404"
+      (fx= (http/httpreply-status cross) 404))
+    (chk "a3-m3: event on project 2 updates only project 2 (project 1 stays at n=1)"
+      (and (fx= (http/httpreply-status ev2) 200)
+           (fx= (http/httpreply-status r2b) 200) (has-p (http/httpreply-body r2b) "proj=2 n=1")
+           (fx= (http/httpreply-status r1b) 200) (has-p (http/httpreply-body r1b) "proj=1 n=1")))
+    (chk "a3-m3: reloading /projects/1/view reuses project 1 session" (equal re1-inst i1))))
+
+;; Outcome of a background HTTP mount probe.
+(data HttpMountDone (MountRes (status i64)))
+
+;; A3-M1 HTTP regression: registry-only revoke-uid fences an active in-flight :init (waiting until :init completes
+;; and discarding the mount as 404, never 200 OK), and rejects any post-revocation mount 404 BEFORE :init runs.
+(def- test-r3-http-init-fence ((port i64) (reg lr/LiveRegistry)) -> bool (!io !actors !try)
+  (let* ((c (login-client port 97))
+         ((me (pid HttpMountDone)) (self))
+         (_bg (spawn (lambda () -> bool
+                       (let ((r (http/http-request c "GET" "/w/ctx" (list (cons "x-slow-init" "1")) "")))
+                         (send me (MountRes (http/httpreply-status r))) t))
+                nil))
+         (_w (sleep-ms 40))
+         (t0 (net/acr-monotonic-ns))
+         (rv (lr/live-registry-revoke-uid! reg 97 2))
+         (rev-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+         (st-inflight (recv-match ((MountRes s) s) ((:after 3000) -1)))
+         (t1 (net/acr-monotonic-ns))
+         (post-r (http/http-request c "GET" "/w/ctx" (list (cons "x-slow-init" "1")) ""))
+         (post-ms (fx/ (fx- (net/acr-monotonic-ns) t1) 1000000)))
+    (chk "a3-m1 http: registry-only revoke-uid fences in-flight :init and returns t after :init finishes"
+      (and rv (fx>= rev-ms 80)))
+    (chk "a3-m1 http: revoked in-flight mount is discarded with 404 (never 200 OK)" (fx= st-inflight 404))
+    (chk "a3-m1 http: post-revocation mount is rejected 404 BEFORE slow :init runs"
+      (and (fx= (http/httpreply-status post-r) 404) (fx< post-ms 120)))))
+
+;; A3-M1 registry-level regression: registry-only revoke-sid and revoke-uid populate the bounded admission ledger,
+;; reject post-revocation LrReserve 404 before reserving, preserve fresher epochs, and fence in-flight reservations
+;; so LrBind returns 404 and settles the revocation.
+(def- test-r3-revoke-ledger () -> bool (!io !actors !try !fs-ro)
+  (let* ((br (reg-start (lr/live-cfg-default (key32)))) (brk (car br)) (reg (cdr br))
+         (rs1 (lr/live-registry-revoke-sid! reg "s-r3-pre"))
+         (r-sid (reserve reg 94 "s-r3-pre" "t1" 300000))
+         (ru1 (lr/live-registry-revoke-uid! reg 95 3))
+         (r-old (reserve-ep reg 95 "s-r3-u" "t1" 2 300000))
+         (r-new (reserve-ep reg 95 "s-r3-u2" "t1" 3 300000))
+         ((me (pid FenceLog)) (self))
+         (_bg (spawn (lambda () -> bool
+                       (match (reserve reg 96 "s-r3-res" "t1" 300000)
+                         ((lr/LrReserved _ g)
+                          (send me (FenceAt 1 1 (net/acr-monotonic-ns)))
+                          (sleep-ms 150)
+                          (let (((sp (pid lr/LsMsg)) (spawn (lambda () -> bool (fake-session (lr/liveregistry-core reg) (lr/live-key 96 "s-r3-res" "m") 0 t)) nil)))
+                            (send me (FenceAt 2 (bind-gen reg (lr/live-key 96 "s-r3-res" "m") g sp) (net/acr-monotonic-ns))) t))
+                         (other (send me (FenceAt 1 (status other) (net/acr-monotonic-ns))) t)))
+                nil))
+         (started (fence-logs 1 nil))
+         (t0 (net/acr-monotonic-ns))
+         (rs2 (lr/live-registry-revoke-sid! reg "s-r3-res"))
+         (rev-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+         (bound-log (fence-logs 1 nil))
+         (st-end (lr/live-registry-stats reg)))
+    (chk "a3-m1 reg: registry-only revoke-sid rejects subsequent LrReserve 404" (and rs1 (fx= (status r-sid) 404)))
+    (chk "a3-m1 reg: registry-only revoke-uid rejects stale epoch 404 and admits fresh epoch"
+      (and ru1 (fx= (status r-old) 404) (fx= (status r-new) 1)))
+    (chk "a3-m1 reg: revoke-sid fences active 'reserved entry until LrBind and rejects bind 404"
+      (and (fx= (log-status started 1) 1) rs2 (fx>= rev-ms 100) (fx= (log-status bound-log 2) 404)
+           (not (null st-end)) (fx= (lr/livestats-sessions st-end) 1)))
+    (lr/live-registry-stop reg)
+    (ms/stream-broker-stop brk)
+    t))
+
 ;; Run every section; 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (test-cfg)
@@ -944,5 +1083,6 @@
   (test-hardening)
   (test-hardening-extra)
   (test-r2-registry)
+  (test-r3-revoke-ledger)
   (print "ALL MVC W8 LIVE ACR TESTS PASSED!")
   42)

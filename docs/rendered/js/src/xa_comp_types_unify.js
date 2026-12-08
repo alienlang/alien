@@ -395,7 +395,8 @@ function xaGtypAbsorbDeepLoop(stk, subst, n) {
 
 /**
  * Name of the user nominal a resolved term refers to: the `"struct:<name>"` string a struct or ADT evaluates to
- * (`"data:"` / `"adt:"` too) or the head of a `("g" name args)` application; else nil.
+ * (`"data:"` / `"adt:"` too), the nominal code `"nt:<name>:<rk>"` of a newtype, or the head of a `("g" name args)`
+ * application; else nil.
  */
 function xaGtypClaimNomName(t0) {
   if (stringp(t0)) {
@@ -406,6 +407,8 @@ function xaGtypClaimNomName(t0) {
       return al_sub(t0, 5n, n);
     } else if (((n > 4n) && al_truthy(stringEqAt(t0, 0n, "adt:")))) {
       return al_sub(t0, 4n, n);
+    } else if (al_truthy(xaNtCodeP(t0))) {
+      return xaNtCodeName(t0);
     } else {
       return null;
     }
@@ -739,15 +742,18 @@ function xaGtypWithClaimNoms(keys, st0) {
  * (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
  * `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
  * for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
- * to a joint fixpoint over the finite set of declarations.
+ * to a joint fixpoint over the finite set of declarations. A refined newtype claims positively from the start
+ * (`xa-nt-refined-claims`): its predicate is erased like an effect, so no unknown value may be cast into it, and
+ * every nominal, generic instantiation or function type holding one inherits the claim through the same guards.
  */
 function xaGtypClaimNoms(keys, st0) {
   const decls = xaGtypClaimDecls(keys, st0, null);
   const tvtbl = xaSbGetVal(" ?tvar", st0);
+  const rtbl = (al_truthy(xaSbHasP(" ?nt", st0)) ? xaNtRefinedClaims(keys, st0, null) : null);
   if ((decls === null)) {
-    return cons(null, null);
+    return cons(rtbl, null);
   } else {
-    return xaGtypClaimFix(decls, null, null, tvtbl);
+    return xaGtypClaimFix(decls, rtbl, null, tvtbl);
   }
 }
 
@@ -3146,7 +3152,9 @@ function xaGtypUnifyOne(t1, t2, dyn) {
  * Directionally checks that actual type `ta` satisfies expected type `tk`: scalar/safe-struct refined rigid parameters
  * upcast to `rk`, polymorphic container refinements (`pair`/`vec`/`map`/`pvec`/`future`) unify through an opaque
  * rigid-element structural view (preventing `any` erasure and concrete element forging), and `"fn"` matches only bare
- * `"fn"`, never unifying in reverse or letting a concrete value forge `a`.
+ * `"fn"`, never unifying in reverse or letting a concrete value forge `a`. A container or callable refinement whose
+ * instance owes a negative effect obligation (a generic re-check marks it) meets neither: a bare `fn`, a bare container
+ * or one of `any` elements would drop the obligation.
  */
 function xaGtypCompatOne(ta, tk, dyn) {
   const subst = head(dyn);
@@ -3165,6 +3173,8 @@ function xaGtypCompatOne(ta, tk, dyn) {
       return ur;
     } else if (al_truthy(xaGtypTpScalarRefP(rk))) {
       return xaGtypUnifyOne(rk, dk, dyn);
+    } else if (al_truthy(xaGtypEffClaimNegP(da, subst))) {
+      return cons(null, dyn);
     } else if (al_equal(rk, "fn")) {
       if (al_equal(dk0, "fn")) {
         return cons(true, dyn);

@@ -1097,8 +1097,11 @@ func xaMpatRevItems(stk0 any, stk any) any {
 	}
 }
 
-// Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field.
-func xaMpatPcNominal(p any, v any, sdx any, rem any, steps any, gid any, ctx any) any {
+// Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field. The fields read a
+// value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
+// checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
+// newtype over the nominal); a struct's fields then read that narrowed value.
+func xaMpatPcNominal(p any, v any, sdx any, apri any, rem any, steps any, gid any, ctx any) any {
 	stbl := nth(3, ctx)
 	hn := xaMpatHn(p)
 	args := alTail(p)
@@ -1127,13 +1130,21 @@ func xaMpatPcNominal(p any, v any, sdx any, rem any, steps any, gid any, ctx any
 					nf,
 					1,
 					alHead(gp),
-					xaMpatMark(sdx, []any{alSym("__xa_mty"), alSym(nth(0, vrec)), nil, alSym("variant")}),
+					xaMpatMark(
+						sdx,
+						[]any{alSym("__xa_mty"), alSym(nth(0, vrec)), nil, alSym("variant"), alSym(hn), apri},
+					),
 					hn,
 					stbl,
 					nil,
 				)
 			} else {
-				return xaMpatVrefReads(nf, 1, sdx, nil)
+				return xaMpatVrefReads(
+					nf,
+					1,
+					xaMpatMark(sdx, []any{alSym("__xa_mty"), alSym(hn), nil, alSym("struct"), alSym(hn), apri}),
+					nil,
+				)
 			}
 		}()
 		r := xaMpatPcSlots(args, 1, v, sdx, rds, sds, nil, steps1, alTail(gp))
@@ -1640,7 +1651,16 @@ func xaMpatPcPat(it any, rem any, steps any, outs any, gid any, ctx any) any {
 	} else if alEqual(hn, "or") {
 		panic("Match error: internal: or pattern reached the probe compiler")
 	} else {
-		r := xaMpatPcNominal(p, v, sdx, rem, steps, gid, ctx)
+		r := xaMpatPcNominal(
+			p,
+			v,
+			sdx,
+			func() any { if alTruthy(top) { return nth(1, ctx) }; return nil }(),
+			rem,
+			steps,
+			gid,
+			ctx,
+		)
 		return []any{nth(0, r), nth(1, r), outs, nth(2, r)}
 	}
 }

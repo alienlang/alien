@@ -1,0 +1,421 @@
+;;; examples/alienpic/mvc/alienpic_db.aln -- Lean embedded AlienDB (db.store) + ADML v1 WAL
+;;; (lib/db_mobile/log.aln) engine for standalone AlienPic across Web (Wasm32), iOS, and Android.
+;;; Zero web.*/mvc.* bloat; validated against touch.bridge.db.v1 (lib/touch/bridges.aln).
+;;; 100% pure (--caps none --strict-types), zero !dyn, zero I/O.
+
+(module alienpic_db
+  (export
+    APDB-STORE-ID APDB-SALT APDB-SEED-PHOTOS
+    APDB-TBL-PHOTOS APDB-TBL-LIKES APDB-TBL-BOOKMARKS APDB-TBL-FOLLOWS APDB-TBL-COMMENTS
+    ApDbSession make-apdbsession apdbsession-snap apdbsession-tx-seq apdbsession-wal
+    apdbsession-next-cm-id apdbsession-photo-count
+    apdb-open apdb-apply-bridge-json apdb-state-json apdb-photos-json
+    apdb-wal-hex apdb-bytes-from-hex apdb-bytes-to-hex)
+
+  (import result :as res)
+  (import json :as json)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import db_mobile.log :as adml)
+  (import touch.bridges :as br)
+
+  ;; Canonical 64-byte-safe touch.bridge.db.v1 store identifier (ALIEN-DB-MOBILE-STORAGE-DESIGN §10).
+  (def APDB-STORE-ID () -> str "alienpic_main")
+
+  ;; Fixed 8-byte ADML v1 log salt for deterministic replay across restarts.
+  (def APDB-SALT () -> str "ALNPIC01")
+
+  ;; Initial seeded catalog count in AlienDB (on-demand upsert covers all 10,000 photo IDs 0..9999).
+  (def APDB-SEED-PHOTOS () -> i64 24)
+
+  ;; AlienDB table IDs (10..15).
+  (def APDB-TBL-PHOTOS () -> i64 10)
+  (def APDB-TBL-COMMENTS () -> i64 11)
+  (def APDB-TBL-LIKES () -> i64 12)
+  (def APDB-TBL-FOLLOWS () -> i64 13)
+  (def APDB-TBL-BOOKMARKS () -> i64 15)
+
+  (struct ApDbSession
+    (snap st/DbSnap)
+    (tx-seq i64)
+    (wal str)
+    (next-cm-id i64)
+    (photo-count i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. World / Creator Metadata & Hex Codec (Zero External Deps)
+  ;; ---------------------------------------------------------------------------
+
+  (def- world-name ((w i64)) -> str
+    (at (vec "Europa" "Mars" "Kepler" "Pandora" "Titan" "Gliese") (fxmod w 6)))
+
+  (def- creator-name ((u i64)) -> str
+    (at (vec "Zorp" "Xen" "Nova" "Lux" "Krix" "Vix" "Luma" "Kira" "Dex" "Syla" "Talo" "Mira") (fxmod u 12)))
+
+  (def- hex-byte ((n i64)) -> i64
+    (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  (def- hex-nibble ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
+      ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
+      (t -1)))
+
+  (def- join-strs-loop ((xs (list str)) (sep str) (first bool) (acc str)) -> str
+    (if (null xs) acc
+      (join-strs-loop (cdr xs) sep nil (if first (car xs) (cat acc sep (car xs))))))
+
+  (def- join-strs ((xs (list str)) (sep str)) -> str
+    (join-strs-loop xs sep t ""))
+
+  (def- bytes-to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (bytes-to-hex-loop s (fx+ i 1) n
+          (strbuf-push-byte! (strbuf-push-byte! sb (hex-byte (fxshr b 4))) (hex-byte (fxand b 15)))))))
+
+  (def apdb-bytes-to-hex ((s str)) -> str
+    (bytes-to-hex-loop s 0 (len s) (strbuf-new (fx* (len s) 2))))
+
+  (def- hex-to-bytes-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+    (if (fx>= i n)
+      (res/Ok (strbuf-to-str sb))
+      (let ((hi (hex-nibble (byte h i)))
+            (lo (hex-nibble (byte h (fx+ i 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          (res/Err "invalid hex byte")
+          (hex-to-bytes-loop h (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
+
+  (def apdb-bytes-from-hex ((h str)) -> (res/Result str str)
+    (let ((n (len h)))
+      (if (not (fx= (fxand n 1) 0))
+        (res/Err "odd hex length")
+        (hex-to-bytes-loop h 0 n (strbuf-new (fxshr n 1))))))
+
+  (def apdb-wal-hex ((sess ApDbSession)) -> str
+    (apdb-bytes-to-hex (apdbsession-wal sess)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. AlienDB Table Schemas & Row Codecs (photos, likes, bookmarks, follows, comments)
+  ;; ---------------------------------------------------------------------------
+
+  (def- photos-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (APDB-TBL-PHOTOS) "photos" 1 "id"
+      (list (dbt/make-coldef "id" 'i64 nil "")
+            (dbt/make-coldef "world" 'i64 nil "")
+            (dbt/make-coldef "creator" 'i64 nil "")
+            (dbt/make-coldef "title" 'str nil "")
+            (dbt/make-coldef "likes" 'i64 nil ""))
+      (list (dbt/make-indexdef "idx_world" "world" nil))
+      'none))
+
+  (def- flag-schema ((tid i64) (name str)) -> dbt/TableSchema
+    (dbt/make-tableschema tid name 1 "id"
+      (list (dbt/make-coldef "id" 'i64 nil "")
+            (dbt/make-coldef "active" 'bool nil ""))
+      nil 'none))
+
+  (def- comments-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (APDB-TBL-COMMENTS) "comments" 1 "id"
+      (list (dbt/make-coldef "id" 'i64 nil "")
+            (dbt/make-coldef "photo_id" 'i64 nil "")
+            (dbt/make-coldef "body" 'str nil ""))
+      (list (dbt/make-indexdef "idx_cm_photo" "photo_id" nil))
+      'none))
+
+  (def- make-photo-row ((ui-pid i64) (likes i64)) -> dbt/DbRow
+    (let* ((w (fxmod ui-pid 6))
+           (u (fxmod ui-pid 12))
+           (title (cat (world-name w) " Vista #" (str ui-pid))))
+      (dbt/make-dbrow ui-pid
+        (vec (dbt/DbInt ui-pid) (dbt/DbInt w) (dbt/DbInt u) (dbt/DbText title) (dbt/DbInt likes)))))
+
+  (def- flag-row ((id i64) (active bool)) -> dbt/DbRow
+    (dbt/make-dbrow id (vec (dbt/DbInt id) (dbt/DbBool active))))
+
+  (def- flag-active? ((row dbt/DbRow)) -> bool
+    (let ((vs (dbt/dbrow-vals row)))
+      (if (fx< (len vs) 2) nil
+        (match (at vs 1)
+          ((dbt/DbBool b) b)
+          (_ nil)))))
+
+  (def- comment-row ((cm-id i64) (ui-pid i64) (body str)) -> dbt/DbRow
+    (dbt/make-dbrow cm-id (vec (dbt/DbInt cm-id) (dbt/DbInt ui-pid) (dbt/DbText body))))
+
+  (def- row-int-at ((row dbt/DbRow) (idx i64) (defv i64)) -> i64
+    (let ((vs (dbt/dbrow-vals row)))
+      (if (or (fx< idx 0) (fx>= idx (len vs))) defv
+        (match (at vs idx)
+          ((dbt/DbInt n) n)
+          (_ defv)))))
+
+  (def- row-str-at ((row dbt/DbRow) (idx i64) (defv str)) -> str
+    (let ((vs (dbt/dbrow-vals row)))
+      (if (or (fx< idx 0) (fx>= idx (len vs))) defv
+        (match (at vs idx)
+          ((dbt/DbText s) s)
+          (_ defv)))))
+
+  (def- seed-photos-loop ((tx st/DbTxn) (i i64) (n i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (fx>= i n)
+      (res/Ok tx)
+      (let ((base-likes (fx+ 1280 (fxmod (fx* i 17) 300))))
+        (match (st/db-txn-put tx (APDB-TBL-PHOTOS) (make-photo-row i base-likes))
+          ((res/Err e) (res/Err e))
+          ((res/Ok t1) (seed-photos-loop t1 (fx+ i 1) n))))))
+
+  (def- seed-base-snap () -> (res/Result st/DbSnap str)
+    (let ((eng0 (st/db-empty-engine "alienpic-db-v1" 100000)))
+      (match (st/db-exec-txn eng0
+               (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                 (match (st/db-txn-create-table tx (photos-schema))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok t1)
+                    (match (st/db-txn-create-table t1 (flag-schema (APDB-TBL-LIKES) "likes"))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok t2)
+                       (match (st/db-txn-create-table t2 (flag-schema (APDB-TBL-BOOKMARKS) "bookmarks"))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok t3)
+                          (match (st/db-txn-create-table t3 (flag-schema (APDB-TBL-FOLLOWS) "follows"))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok t4)
+                             (match (st/db-txn-create-table t4 (comments-schema))
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok t5)
+                                (match (seed-photos-loop t5 0 (APDB-SEED-PHOTOS))
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok t6) (res/Ok (cons t6 t))))))))))))))))
+        ((res/Err e) (res/Err (dbt/db-err-msg e)))
+        ((res/Ok tup) (res/Ok (st/dbengine-snap (at tup 0)))))))
+
+  ;; Ensure AlienDB contains photo row ui-pid (0..9999) before mutating.
+  (def- ensure-photo-tx ((tx st/DbTxn) (ui-pid i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (or (fx< ui-pid 0) (fx>= ui-pid 10000))
+      (res/Err (dbt/DbErrConstraint "photo id out of 0..9999 bounds"))
+      (match (st/db-txn-get tx (APDB-TBL-PHOTOS) ui-pid)
+        ((res/Err (dbt/DbErrNotFound _))
+         (st/db-txn-put tx (APDB-TBL-PHOTOS)
+           (make-photo-row ui-pid (fx+ 1280 (fxmod (fx* ui-pid 17) 300)))))
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let ((t1 (car pr)) (prow (cdr pr)))
+           (if (not (null prow))
+             (res/Ok t1)
+             (st/db-txn-put t1 (APDB-TBL-PHOTOS)
+               (make-photo-row ui-pid (fx+ 1280 (fxmod (fx* ui-pid 17) 300))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Transactional Mutations ("like:pid:0|1", "save:pid:0|1", "follow:uid:0|1", "comment:pid:body")
+  ;; ---------------------------------------------------------------------------
+
+  (def- find-byte ((s str) (ch i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) ch) i)
+      (t (find-byte s ch (fx+ i 1) n))))
+
+  (def- parse-nonneg-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57)) -1
+          (let ((nxt (fx+ (fx* acc 10) (fx- c 48))))
+            (if (fx> nxt 1000000000) -1 (parse-nonneg-loop s (fx+ i 1) n nxt)))))))
+
+  (def- parse-nonneg ((s str)) -> i64
+    (if (fx= (len s) 0) -1 (parse-nonneg-loop s 0 (len s) 0)))
+
+  (def- apply-payload-to-snap ((snap st/DbSnap) (payload str) (cm-id i64))
+      -> (res/Result (pair st/DbSnap i64) str)
+    (let* ((n (len payload))
+           (c1 (find-byte payload 58 0 n)))
+      (if (fx<= c1 0)
+        (if (equal payload "sync") (res/Ok (cons snap cm-id)) (res/Err "unknown db query"))
+        (let* ((op (sub payload 0 c1))
+               (rest1 (sub payload (fx+ c1 1) n))
+               (c2 (find-byte rest1 58 0 (len rest1))))
+          (if (fx<= c2 0)
+            (res/Err "malformed db mutation payload")
+            (let* ((id (parse-nonneg (sub rest1 0 c2)))
+                   (val (sub rest1 (fx+ c2 1) (len rest1)))
+                   (eng (st/make-dbengine snap nil 0 (map) 1 nil 100000)))
+              (cond
+                ((fx< id 0) (res/Err "negative target id"))
+                ((equal op "like")
+                 (let ((act (equal val "1")))
+                   (match (st/db-exec-txn eng
+                            (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                              (match (ensure-photo-tx tx id)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok t0)
+                                 (match (st/db-txn-put t0 (APDB-TBL-LIKES) (flag-row id act))
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok t1) (res/Ok (cons t1 t))))))))
+                     ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                     ((res/Ok tup) (res/Ok (cons (st/dbengine-snap (at tup 0)) cm-id))))))
+                ((equal op "save")
+                 (let ((act (equal val "1")))
+                   (match (st/db-exec-txn eng
+                            (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                              (match (ensure-photo-tx tx id)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok t0)
+                                 (match (st/db-txn-put t0 (APDB-TBL-BOOKMARKS) (flag-row id act))
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok t1) (res/Ok (cons t1 t))))))))
+                     ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                     ((res/Ok tup) (res/Ok (cons (st/dbengine-snap (at tup 0)) cm-id))))))
+                ((equal op "follow")
+                 (if (fx>= id 12)
+                   (res/Err "creator id out of 0..11 bounds")
+                   (let ((act (equal val "1")))
+                     (match (st/db-exec-txn eng
+                              (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                                (match (st/db-txn-put tx (APDB-TBL-FOLLOWS) (flag-row id act))
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok t1) (res/Ok (cons t1 t))))))
+                       ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                       ((res/Ok tup) (res/Ok (cons (st/dbengine-snap (at tup 0)) cm-id)))))))
+                ((equal op "comment")
+                 (if (or (fx= (len val) 0) (fx> (len val) 280))
+                   (res/Err "comment length out of 1..280 bounds")
+                   (match (st/db-exec-txn eng
+                            (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                              (match (ensure-photo-tx tx id)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok t0)
+                                 (match (st/db-txn-put t0 (APDB-TBL-COMMENTS) (comment-row cm-id id val))
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok t1) (res/Ok (cons t1 t))))))))
+                     ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                     ((res/Ok tup) (res/Ok (cons (st/dbengine-snap (at tup 0)) (fx+ cm-id 1)))))))
+                (t (res/Err (cat "unsupported db op: " op))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. ADML v1 Log Replay (Open) & Durable Append (Commit)
+  ;; ---------------------------------------------------------------------------
+
+  (def- replay-frames ((raw str) (frs (list adml/Frame)) (snap st/DbSnap) (cm-id i64))
+      -> (res/Result (pair st/DbSnap i64) str)
+    (if (null frs)
+      (res/Ok (cons snap cm-id))
+      (let ((fr (car frs)))
+        (if (not (fx= (adml/frame-opcode fr) (adml/ADML-OP-WRITE)))
+          (replay-frames raw (cdr frs) snap cm-id)
+          (match (apply-payload-to-snap snap (adml/adml-frame-payload raw fr) cm-id)
+            ((res/Err e) (res/Err e))
+            ((res/Ok pr) (replay-frames raw (cdr frs) (car pr) (cdr pr))))))))
+
+  ;; Open AlienPic AlienDB session, seeding catalog tables and replaying any ADML v1 WAL bytes.
+  (def apdb-open ((wal-raw str)) -> (res/Result ApDbSession str)
+    (match (seed-base-snap)
+      ((res/Err e) (res/Err e))
+      ((res/Ok snap0)
+       (if (fx= (len wal-raw) 0)
+         (match (adml/adml-header-encode 1 (APDB-SALT) 1)
+           ((res/Err e) (res/Err e))
+           ((res/Ok hdr)
+            (res/Ok (make-apdbsession snap0 0 hdr 1 (APDB-SEED-PHOTOS)))))
+         (match (adml/adml-scan wal-raw 1 (APDB-SALT) 1 0 0 -1 nil 4096)
+           ((res/Err le) (res/Err (adml/log-err-msg le)))
+           ((res/Ok sc)
+            (let ((trimmed (sub wal-raw 0 (adml/scan-end-offset sc))))
+              (match (replay-frames trimmed (adml/scan-frames sc) snap0 1)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr)
+                 (let* ((snap1 (car pr))
+                        (cm1 (cdr pr))
+                        (photos (len (st/db-pk-range snap1 (APDB-TBL-PHOTOS) 0 4503599627370495 200))))
+                   (res/Ok (make-apdbsession snap1 (adml/scan-last-lsn sc) trimmed cm1 photos))))))))))))
+
+  ;; Apply one touch.bridge.db.v1 flat JSON request, updating AlienDB and appending an ADML v1 frame.
+  (def apdb-apply-bridge-json ((sess ApDbSession) (req-json str)) -> (res/Result ApDbSession str)
+    (let ((pr (json/parse-unique req-json)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        (res/Err "invalid bridge json")
+        (let* ((obj (cdr pr))
+               (st-id (json/json-get-str obj "store" ""))
+               (mode (json/json-get-str obj "mode" ""))
+               (query (json/json-get-str obj "query" "")))
+          (cond
+            ((not (fx= (br/bridge-valid-id? st-id) (br/BRIDGE-OK)))
+             (res/Err "invalid touch.bridge.db.v1 store id"))
+            ((not (equal st-id (APDB-STORE-ID)))
+             (res/Err "unknown store id"))
+            ((not (equal mode "aql"))
+             (res/Err "unsupported query mode"))
+            ((equal query "sync") (res/Ok sess))
+            (t
+             (let ((next-lsn (fx+ (apdbsession-tx-seq sess) 1)))
+               (match (apply-payload-to-snap (apdbsession-snap sess) query (apdbsession-next-cm-id sess))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pr1)
+                  (match (adml/adml-frame-encode (APDB-SALT) (adml/ADML-OP-WRITE) next-lsn query)
+                    ((res/Err fe) (res/Err fe))
+                    ((res/Ok frame)
+                     (let* ((snap1 (car pr1))
+                            (cm1 (cdr pr1))
+                            (photos (len (st/db-pk-range snap1 (APDB-TBL-PHOTOS) 0 4503599627370495 200))))
+                       (res/Ok (make-apdbsession snap1 next-lsn (cat (apdbsession-wal sess) frame) cm1 photos))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Live AlienDB Snapshot Queries -> Compact Hydration JSON for AlienPic UI
+  ;; ---------------------------------------------------------------------------
+
+  (def- collect-flags-loop ((rows (list dbt/DbRow)) (want bool) (acc (list i64))) -> (list i64)
+    (if (null rows)
+      (reverse acc)
+      (let ((r (car rows)))
+        (if (eq (flag-active? r) want)
+          (collect-flags-loop (cdr rows) want (cons (dbt/dbrow-pk r) acc))
+          (collect-flags-loop (cdr rows) want acc)))))
+
+  (def- collect-comments-loop ((rows (list dbt/DbRow)) (acc (list str))) -> (list str)
+    (if (null rows)
+      (reverse acc)
+      (let* ((r (car rows))
+             (item (cat "{\"pid\":" (str (row-int-at r 1 0))
+                        ",\"body\":" (json/quote-str (row-str-at r 2 "")) "}")))
+        (collect-comments-loop (cdr rows) (cons item acc)))))
+
+  (def- collect-photos-loop ((rows (list dbt/DbRow)) (acc (list str))) -> (list str)
+    (if (null rows)
+      (reverse acc)
+      (let* ((r (car rows))
+             (item (cat "{\"id\":" (str (dbt/dbrow-pk r))
+                        ",\"world\":" (str (row-int-at r 1 0))
+                        ",\"creator\":" (str (row-int-at r 2 0))
+                        ",\"title\":" (json/quote-str (row-str-at r 3 ""))
+                        ",\"likes\":" (str (row-int-at r 4 0)) "}")))
+        (collect-photos-loop (cdr rows) (cons item acc)))))
+
+  (def- ints->json-arr ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs)
+      (cat "[" (join-strs (reverse acc) ",") "]")
+      (ints->json-arr (cdr xs) (cons (str (car xs)) acc))))
+
+  (def apdb-state-json ((sess ApDbSession)) -> str
+    (let* ((snap (apdbsession-snap sess))
+           (like-rows (st/db-pk-range snap (APDB-TBL-LIKES) 0 4503599627370495 256))
+           (likes (collect-flags-loop like-rows t nil))
+           (unlikes (collect-flags-loop like-rows nil nil))
+           (saved (collect-flags-loop (st/db-pk-range snap (APDB-TBL-BOOKMARKS) 0 4503599627370495 256) t nil))
+           (follows (collect-flags-loop (st/db-pk-range snap (APDB-TBL-FOLLOWS) 0 4503599627370495 64) t nil))
+           (cm-js (collect-comments-loop (st/db-pk-range snap (APDB-TBL-COMMENTS) 0 4503599627370495 64) nil)))
+      (cat "{\"ok\":true,\"store\":" (json/quote-str (APDB-STORE-ID))
+           ",\"tx\":" (str (apdbsession-tx-seq sess))
+           ",\"wal_bytes\":" (str (len (apdbsession-wal sess)))
+           ",\"photos\":" (str (apdbsession-photo-count sess))
+           ",\"likes\":" (ints->json-arr likes nil)
+           ",\"unlikes\":" (ints->json-arr unlikes nil)
+           ",\"saved\":" (ints->json-arr saved nil)
+           ",\"follows\":" (ints->json-arr follows nil)
+           ",\"comments\":[" (join-strs cm-js ",") "]}")))
+
+  (def apdb-photos-json ((sess ApDbSession) (after-pk i64) (limit i64)) -> str
+    (let* ((lim (cond ((fx> limit 200) 200) ((fx< limit 1) 1) (t limit)))
+           (rows (st/db-pk-range (apdbsession-snap sess) (APDB-TBL-PHOTOS) after-pk 4503599627370495 lim)))
+      (cat "[" (join-strs (collect-photos-loop rows nil) ",") "]"))))
