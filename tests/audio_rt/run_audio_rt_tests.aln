@@ -25,7 +25,7 @@
 ;; Pure suites run with --caps none --strict-types -O2; effect suites invoke host toolchains.
 (def- pure-suites () -> (list str)
   (list "cert_test.aln" "ir_test.aln" "layout_test.aln" "bounds_test.aln" "check_test.aln" "work_test.aln"
-        "f32_exact_test.aln" "eval_test.aln" "sched_test.aln" "c11_test.aln"))
+        "f32_exact_test.aln" "eval_test.aln" "sched_test.aln" "c11_test.aln" "lower_test.aln"))
 
 ;; Effectful suites (toolchain audits and differential oracles).
 (def- effect-suites () -> (list str)
@@ -193,6 +193,8 @@
      (gate-fail (cat "a kernel section breaks a source rule: " (car (sections-violations (cert/cert-kernel-sections) nil)))))
     ((not (null (cert/cert-missing-required model)))
      (gate-fail (cat "AdspModel.lean.in lacks required theorem " (car (cert/cert-missing-required model)))))
+    ((not (null (cert/cert-missing-kernel-required committed)))
+     (gate-fail (cat "AdspCertificates.lean lacks required kernel theorem " (car (cert/cert-missing-kernel-required committed)))))
     ((not (equal (cert/cert-spec model) contract))
      (gate-fail (cat "the model's statements or definitions differ from " (cert/cert-contract-path)
                      "; review the change and update the contract with gen_certs.aln --print-contract")))
