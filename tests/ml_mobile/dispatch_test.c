@@ -30,6 +30,24 @@ static int expect_tier(const char *what, const ampk_tier *got, const char *want)
     return 1;
 }
 
+/* Every entry of every compiled-in tier table points at that tier's own function, so a table slot wired to
+ * another tier's kernel (which would still produce the right bits) fails here. Returns the mismatch count. */
+static int check_tables(void) {
+    int bad = 0;
+    const ampk_tier *s = &ampk_tier_scalar;
+    bad += s->quant_a8_32 != ampk_quant_a8_32_scalar || s->dot_q8_0 != ampk_dot_q8_0_a8_32_scalar ||
+           s->dot_q4_0 != ampk_dot_q4_0_a8_32_scalar || s->dot_f32 != ampk_dot_f32_scalar;
+#if defined(__aarch64__)
+    const ampk_tier *n = &ampk_tier_neon, *d = &ampk_tier_dotprod;
+    bad += n->quant_a8_32 != ampk_quant_a8_32_neon || n->dot_q8_0 != ampk_dot_q8_0_a8_32_neon ||
+           n->dot_q4_0 != ampk_dot_q4_0_a8_32_neon || n->dot_f32 != ampk_dot_f32_neon;
+    bad += d->quant_a8_32 != ampk_quant_a8_32_dotprod || d->dot_q8_0 != ampk_dot_q8_0_a8_32_dotprod ||
+           d->dot_q4_0 != ampk_dot_q4_0_a8_32_dotprod || d->dot_f32 != ampk_dot_f32_dotprod;
+#endif
+    if (bad != 0) hx_puts(2, "[FAIL] dispatch: a tier table entry points at another tier's function\n");
+    return bad;
+}
+
 /* Run every entry point of tier t on fixed inputs and compare with the scalar tier; returns the mismatch count. */
 static int run_tier(const ampk_tier *t) {
     static float x[64], y[64];
@@ -89,10 +107,11 @@ int hx_main(int argc, char **argv) {
     bad += expect_tier("forced mask: DotProd and I8MM",
                        ampk_select_tier(ampk_cpu_from_hwcap(AMPK_HWCAP_ASIMDDP, AMPK_HWCAP2_I8MM)), both);
     bad += expect_tier("registry lookup", ampk_find_tier(argv[1]), argv[1]);
+    bad += check_tables();
     if (bad == 0) bad += run_tier(ampk_select_tier(ampk_cpu_detect()));
     if (bad != 0) return 1;
     hx_puts(1, "[PASS] dispatch selects ");
     hx_puts(1, argv[1]);
-    hx_puts(1, " on this CPU and its kernels run and match the scalar tier; the forced masks select their tiers\n");
+    hx_puts(1, " on this CPU and its kernels run and match the scalar tier; every table entry is its tier's own function; the forced masks select their tiers\n");
     return 0;
 }
