@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2737,6 +2737,132 @@ pub fn xa_air_h2l_f64_bin_lop(rtn: Val) -> Val {
     }
 }
 
+/// Find a contractible product used exactly once, counting edge arguments and terminators too.
+pub fn xa_air_h2l_contract_mul(a: Val, uses: Val, fn_: Val) -> Val {
+    if (al_eq(xa_air_v_op_tag(a), sym("var")) && (uses.get(nth(1, a)) == 1)) {
+        let site = xa_air_opt_licm_site(nth(1, a), xa_air_fn_valtbl(fn_), xa_air_fn_blocks(fn_));
+        let ins = nth(1, site);
+        if (al_truthy(&(ins)) && (xa_air_inst_op(ins).to_string() == "l.fmul")) {
+            xa_air_inst_args(ins)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Replace only add or subtract of a single-use product. FMSUB is c - a*b, never a*b - c.
+pub fn xa_air_h2l_contract_inst(ins: Val, uses: Val, fn_: Val) -> Val {
+    let op = xa_air_inst_op(ins).to_string();
+    if ((op == "l.fadd") || (op == "l.fsub")) {
+        let as_ = xa_air_inst_args(ins);
+        let a = head(as_);
+        let b = nth(1, as_);
+        let left = (if (op == "l.fadd") { xa_air_h2l_contract_mul(a, uses, fn_) } else { None });
+        let right = (if al_truthy(&(left)) { None } else { xa_air_h2l_contract_mul(b, uses, fn_) });
+        let mp = (if al_truthy(&(left)) { left } else { right });
+        if al_truthy(&(mp)) {
+            xa_air_mk_inst(
+                xa_air_inst_dsts(ins),
+                (if (op == "l.fadd") { "l.fma" } else { "l.fmsub" }),
+                vec![nth(0, mp), nth(1, mp), (if al_truthy(&(left)) { b } else { a })],
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            )
+        } else {
+            ins
+        }
+    } else {
+        ins
+    }
+}
+
+/// Rewrite arithmetic sites in one block using the original SSA graph and use counts.
+pub fn xa_air_h2l_contract_insts(is: Val, i: i64, n: i64, uses: Val, fn_: Val, acc: Val) -> Val {
+    if (i == n) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        xa_air_h2l_contract_insts(is, al_wrap((i + 1)), n, uses, fn_, cons(xa_air_h2l_contract_inst(al_vec_ref(is, i), uses, fn_), acc))
+    }
+}
+
+/// Keep CFG and block parameters unchanged while contracting arithmetic sites.
+pub fn xa_air_h2l_contract_blks(bs: Val, i: i64, n: i64, uses: Val, fn_: Val, acc: Val) -> Val {
+    if (i == n) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let b = al_vec_ref(bs, i);
+        let is = xa_air_blk_insts(b);
+        xa_air_h2l_contract_blks(bs, al_wrap((i + 1)), n, uses, fn_, cons(
+            xa_air_mk_blk(
+                i,
+                xa_air_blk_name(b),
+                xa_air_blk_params(b),
+                xa_air_h2l_contract_insts(is, 0, is.len(), uses, fn_, None),
+                xa_air_blk_term(b),
+                xa_air_blk_attrs(b)
+            ),
+            acc
+        ))
+    }
+}
+
+/// Contract before AIR-L optimization, so the scalar remainder and optimized vector lanes agree.
+pub fn xa_air_h2l_contract_fn(fn_: Val) -> Val {
+    if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "fp-contract-fast"))) {
+        let bs = xa_air_fn_blocks(fn_);
+        let n = bs.len();
+        let uses = xa_air_opt_count_uses_blks(bs, 0, n, HashMap::new());
+        xa_air_opt_rebuild_fn_bi(
+            fn_,
+            xa_air_h2l_contract_blks(bs, 0, n, uses, fn_, None),
+            xa_air_fn_blkidx(fn_)
+        )
+    } else {
+        fn_
+    }
+}
+
+/// A typed FMA call can inline without changing runtime coercions or type errors.
+pub fn xa_air_h2l_fma_inline_p(cname: Val, args: Val, orig: Val, kmap: Val) -> Val {
+    if ((cname == "rt_b_f64_fma") || (cname == "rt_b_f32_fma")) {
+        if (xa_list_len(args) == 4) {
+            xa_air_h2l_fma_known_p(tail(args), tail(orig), kmap)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Check both the original and substituted names for the f64 proofs used by the raw FMA path.
+pub fn xa_air_h2l_fma_known_p(args: Val, orig: Val, kmap: Val) -> Val {
+    if args.is_none() {
+        true
+    } else {
+        if al_truthy(&(al_or(
+                xa_air_h2l_op_is_kind_p(head(orig), kmap, "f64"),
+                || xa_air_h2l_op_is_kind_p(head(args), kmap, "f64")
+            ))) {
+            xa_air_h2l_fma_known_p(tail(args), tail(orig), kmap)
+        } else {
+            None
+        }
+    }
+}
+
+/// Let each proven float input reach an inline FMA unboxed where its raw definition dominates.
+pub fn xa_air_h2l_mark_fma_args(args: Val, orig: Val, b: Val, def_blk: Val, kmap: Val, pbox: Val, must_box: Val) -> Val {
+    if args.is_none() {
+        must_box
+    } else {
+        xa_air_h2l_mark_fma_args(tail(args), tail(orig), b, def_blk, kmap, pbox, xa_air_h2l_mark_f64_arg(head(args), head(orig), b, None, None, None, def_blk, kmap, pbox, must_box))
+    }
+}
+
 /// Map f64 comparison runtime builtin names (`rt_b_f64_{lt,gt,eq}`) to ordered `l.fcmp` predicates
 /// (`olt`/`ogt`/`oeq`).
 pub fn xa_air_h2l_f64_cmp_pred(rtn: Val) -> Val {
@@ -3987,11 +4113,105 @@ fn xa_air_h2l_lower_rt_skip_ws(orig_args: Val, args: Val, valtbl: Val, blocks: V
     xa_air_h2l_emit_skip_ws(a0, a1, ks, kf, dst, st0)
 }
 
+/// Unbox an explicit FP operation's operand, retaining the checked runtime conversion for unknown numeric values.
+// local
+fn xa_air_h2l_fpx_arg(op: Val, single: Val, orig: Val, kmap: Val, st: Val) -> Val {
+    let known = al_or(
+        xa_air_h2l_op_is_kind_p(op, kmap, "f64"),
+        || al_or(
+            xa_air_h2l_op_is_kind_p(orig, kmap, "f64"),
+            || (!(xa_air_h2l_lookup_unboxed_f64(op, st)).is_none())
+        )
+    );
+    let raw = if al_truthy(&(known)) {
+        xa_air_h2l_unbox_f64_chk(op, true, None, xa_air_h2l_st_src(st), st)
+    } else {
+        xa_air_h2l_emit_fresh("f64", "call.rt", vec![vec![sym("imm-sym"), "rt_f64_unbox"], op], st)
+    };
+    if al_truthy(&(single)) {
+        xa_air_h2l_emit_fresh("f32", "l.cvt.f32.f64", vec![vec![sym("var"), head(raw)]], tail(raw))
+    } else {
+        raw
+    }
+}
+
+/// Emit one explicitly fused operation; binary32 rounds operands first and widens only the result for boxing.
+// local
+fn xa_air_h2l_fpx_fma(single: Val, args: Val, orig: Val, kmap: Val, dst: Val, facts: Val, attrs: Val, st: Val) -> Val {
+    let a = xa_air_h2l_fpx_arg(nth(1, args), single, nth(1, orig), kmap, st);
+    let b = xa_air_h2l_fpx_arg(nth(2, args), single, nth(2, orig), kmap, tail(a));
+    let c = xa_air_h2l_fpx_arg(nth(3, args), single, nth(3, orig), kmap, tail(b));
+    let f = xa_air_h2l_emit_fresh(
+        (if al_truthy(&(single)) { "f32" } else { "f64" }),
+        "l.fma",
+        vec![vec![sym("var"), head(a)], vec![sym("var"), head(b)], vec![sym("var"), head(c)]],
+        tail(c)
+    );
+    let r = if al_truthy(&(single)) {
+        xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", vec![vec![sym("var"), head(f)]], tail(f))
+    } else {
+        f
+    };
+    tail(xa_air_h2l_box_f64_to(head(r), dst, facts, attrs, tail(r)))
+}
+
+/// Convert a checked integer's low 16 bits and box the widened result without intervening arithmetic.
+// local
+fn xa_air_h2l_fpx_widen(op: Val, known: Val, dst: Val, facts: Val, attrs: Val, st: Val) -> Val {
+    let w = if al_truthy(&(known)) {
+        xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![op], st)
+    } else {
+        xa_air_h2l_emit_fresh("i64", "call.rt", vec![vec![sym("imm-sym"), "rt_val_to_i64"], op], st)
+    };
+    let i = if al_truthy(&(known)) {
+        xa_air_h2l_emit_fresh(
+            "i64",
+            "l.sar",
+            vec![vec![sym("var"), head(w)], vec![sym("imm-i"), 3]],
+            tail(w)
+        )
+    } else {
+        w
+    };
+    let f = xa_air_h2l_emit_fresh("f32", "l.f16.widen", vec![vec![sym("var"), head(i)]], tail(i));
+    let r = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", vec![vec![sym("var"), head(f)]], tail(f));
+    tail(xa_air_h2l_box_f64_to(head(r), dst, facts, attrs, tail(r)))
+}
+
+/// The narrowed unsigned 16-bit pattern always fits in a fixnum, so no integer allocation is needed.
+// local
+fn xa_air_h2l_fpx_narrow(op: Val, orig: Val, kmap: Val, dst: Val, st: Val) -> Val {
+    let f = xa_air_h2l_fpx_arg(op, true, orig, kmap, st);
+    let h = xa_air_h2l_emit_fresh("i64", "l.f16.narrow", vec![vec![sym("var"), head(f)]], tail(f));
+    let w = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.shl",
+        vec![vec![sym("var"), head(h)], vec![sym("imm-i"), 3]],
+        tail(h)
+    );
+    xa_air_h2l_emit_dst(
+        dst,
+        "val",
+        "l.fix.word",
+        vec![vec![sym("var"), head(w)]],
+        vec![vec!["tag0", true]],
+        tail(w)
+    )
+}
+
 /// Specialize numeric runtime calls when operand facts justify a fast path.
 /// Otherwise preserve the original call with its rewritten operands.
 // local
 fn xa_air_h2l_lower_rt_number(ins: Val, dsts: Val, orig_args: Val, args: Val, facts: Val, src: Val, attrs: Val, valtbl: Val, blocks: Val, st0: Val, kmap: Val, dst: Val, ak1: Val, cname: Val, blop: Val, cpred: Val) -> Val {
-    if (al_truthy(&(xa_air_h2l_f2i_p(cname, args, valtbl, dst))) &&
+    if (al_truthy(&(dst)) &&
+        al_truthy(&(xa_str_in(cname, "rt_b_f64_fma", "rt_b_f32_fma"))) &&
+        (xa_list_len(args) == 4)) {
+        xa_air_h2l_fpx_fma((cname == "rt_b_f32_fma"), args, orig_args, kmap, dst, facts, attrs, st0)
+    } else if (al_truthy(&(dst)) && (cname == "rt_b_f16_bits_to_f32") && (xa_list_len(args) == 2)) {
+        xa_air_h2l_fpx_widen(nth(1, args), xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks), dst, facts, attrs, st0)
+    } else if (al_truthy(&(dst)) && (cname == "rt_b_f32_to_f16_bits") && (xa_list_len(args) == 2)) {
+        xa_air_h2l_fpx_narrow(nth(1, args), nth(1, orig_args), kmap, dst, st0)
+    } else if (al_truthy(&(xa_air_h2l_f2i_p(cname, args, valtbl, dst))) &&
         ((cname == "rt_b_f64_to_int") ||
             (!(xa_air_h2l_lookup_unboxed_f64(nth(1, args), st0)).is_none()) ||
             al_truthy(&(xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64"))))) {

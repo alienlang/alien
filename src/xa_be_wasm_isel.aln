@@ -1506,26 +1506,6 @@
          (r2 (xa-be-wasm-op (nth 0 args) 127 nil fx (cdr r1) (car r1))))
     (cons (xa-be-wasm-set dn vt fx (xa-obj-wasm-select (car r2))) (cdr r2))))
 
-;; Lower l.fma (`neg-b-p = nil`) or l.fmsub (`neg-b-p = t`, `c - a*b` via `f64.neg` on `b`) through `rt_wasm_fma`.
-(def xa-be-wasm-emit-fma-ex (ins neg-b-p fx mc acc)
-  (let* ((args (xa-air-inst-args ins))
-         (d (car (xa-air-inst-dsts ins)))
-         (f32p (equal (xa-be-wasm-tyname (xa-air-v-dst-type d)) "f32"))
-         (vt (if f32p 125 124))
-         (r0 (xa-be-wasm-op (nth 0 args) vt nil fx mc acc))
-         (a0 (if f32p (cons 187 (car r0)) (car r0)))
-         (r1 (xa-be-wasm-op (nth 1 args) vt nil fx (cdr r0) a0))
-         (a1a (if f32p (cons 187 (car r1)) (car r1)))
-         (a1 (if neg-b-p (cons 154 a1a) a1a))
-         (r2 (xa-be-wasm-op (nth 2 args) vt nil fx (cdr r1) a1))
-         (a2 (if f32p (cons 187 (car r2)) (car r2)))
-         (a3 (xa-obj-wasm-call (nth 0 (xa-be-wasm-fn-info "rt_wasm_fma" mc)) a2)))
-    (cons (xa-be-wasm-set (xa-air-v-dst-name d) vt fx (if f32p (cons 182 a3) a3)) (cdr r2))))
-
-;; Lower l.fma a b c through the software fused multiply-add helper (f32 via exact f64 product).
-(def xa-be-wasm-emit-fma (ins fx mc acc)
-  (xa-be-wasm-emit-fma-ex ins nil fx mc acc))
-
 ;; Lower l.sym.addr: function symbols become closure-thunk table slots, data symbols their linear address.
 (def xa-be-wasm-emit-sym-addr (ins fx mc acc)
   (let* ((lbl (str (xa-air-v-op-arg1 (car (xa-air-inst-args ins)))))
@@ -1639,8 +1619,10 @@
       ("l.fsub" (xa-be-wasm-fbin ins 161 147 fx mc acc))
       ("l.fmul" (xa-be-wasm-fbin ins 162 148 fx mc acc))
       ("l.fdiv" (xa-be-wasm-fbin ins 163 149 fx mc acc))
-      ("l.fma" (xa-be-wasm-emit-fma ins fx mc acc))
-      ("l.fmsub" (xa-be-wasm-emit-fma-ex ins t fx mc acc))
+      ("l.fma" (xa-be-wasm-emit-fma ins nil fx mc acc))
+      ("l.fmsub" (xa-be-wasm-emit-fma ins t fx mc acc))
+      ("l.f16.widen" (xa-be-wasm-emit-f16 ins t fx mc acc))
+      ("l.f16.narrow" (xa-be-wasm-emit-f16 ins nil fx mc acc))
       ("l.fcmp" (xa-be-wasm-fcmp ins fx mc acc))
       (("l.fmin" "l.fmax") (xa-be-wasm-fminmax ins fx mc acc))
       (("l.zext" "l.sext" "l.trunc" "l.bitcast" "l.not" "l.neg" "l.clz" "l.ctz" "l.popcnt" "l.bswap"
@@ -1671,6 +1653,9 @@
        (xa-be-wasm-emit-vbin ins op fx mc acc))
       ("v.sqrt" (xa-be-wasm-emit-vsqrt ins fx mc acc))
       ("v.fma" (xa-be-wasm-emit-vfma ins fx mc acc))
+      ("v.f16.widen" (xa-be-wasm-emit-vf16 ins t fx mc acc))
+      ("v.f16.narrow" (xa-be-wasm-emit-vf16 ins nil fx mc acc))
+      ("v.sdot" (xa-be-wasm-emit-vsdot ins fx mc acc))
       ("v.broadcast" (xa-be-wasm-emit-vbcast ins fx mc acc))
       ("v.extract" (xa-be-wasm-emit-vextract ins fx mc acc))
       ("v.movemask" (xa-be-wasm-emit-vmovemask ins fx mc acc))
@@ -2777,35 +2762,6 @@
             (else (xa-obj-wasm-simd-lane 29 k (car r))))
           (cdr r))))
 
-;; Rebuild the float v.fma result on the stack lane by lane: replace_lane k with rt_wasm_fma(a[k], b[k], c[k])
-;; (always fused like l.fma; f32 lanes through the exact f64 product and one final rounding).
-(def xa-be-wasm-vfma-lanes (args ety k n fx mc acc)
-  (if (fx>= k n)
-    (cons acc mc)
-    (let* ((f32p (equal ety "f32"))
-           (ra (xa-be-wasm-vlane-f64 (nth 0 args) ety k fx mc acc))
-           (rb (xa-be-wasm-vlane-f64 (nth 1 args) ety k fx (cdr ra) (car ra)))
-           (rc (xa-be-wasm-vlane-f64 (nth 2 args) ety k fx (cdr rb) (car rb)))
-           (a1 (xa-obj-wasm-call (nth 0 (xa-be-wasm-fn-info "rt_wasm_fma" (cdr rc))) (car rc)))
-           (a2 (xa-obj-wasm-simd-lane (if f32p 32 34) k (if f32p (cons 182 a1) a1))))
-      (xa-be-wasm-vfma-lanes args ety (fx+ k 1) n fx (cdr rc) a2))))
-
-;; Lower v.fma a b c (a*b + c): integer lanes as a wrapping multiply then add, float lanes fused per lane.
-(def xa-be-wasm-emit-vfma (ins fx mc acc)
-  (let* ((args (xa-air-inst-args ins))
-         (d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins))))
-         (vi (xa-be-wasm-vinfo (xa-be-wasm-vop-ty (nth 0 args) fx)))
-         (ety (nth 0 vi))
-         (r (if (xa-be-wasm-vfl-p ety)
-              (let ((r0 (xa-be-wasm-op (nth 0 args) 123 nil fx mc acc)))
-                (xa-be-wasm-vfma-lanes args ety 0 (nth 1 vi) fx (cdr r0) (car r0)))
-              (let* ((r0 (if (equal ety "i8")
-                           (xa-be-wasm-emit-v-i8mul (nth 0 args) (nth 1 args) fx mc acc)
-                           (xa-be-wasm-vpush2 (nth 0 args) (nth 1 args) (xa-be-wasm-vbin-code "v.mul" ety) fx mc acc)))
-                     (r1 (xa-be-wasm-op (nth 2 args) 123 nil fx (cdr r0) (car r0))))
-                (cons (xa-obj-wasm-simd (xa-be-wasm-vbin-code "v.add" ety) (car r1)) (cdr r1))))))
-    (cons (xa-be-wasm-set d0 123 fx (car r)) (cdr r))))
-
 ;; Prepend n lanes of the eb-byte little-endian two's-complement image of integer v (v128.const immediate bytes).
 (def xa-be-wasm-vconst-rep (v eb n acc)
   (if (fx<= n 0) acc (xa-be-wasm-vconst-rep v eb (fx- n 1) (xa-obj-wasm-le v eb acc))))
@@ -2957,8 +2913,9 @@
 (def xa-be-wasm-simd-op-p (op)
   (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.min") (equal op "v.max")
       (equal op "v.and") (equal op "v.or") (equal op "v.xor") (equal op "v.cmpeq") (equal op "v.cmpgt")
-      (equal op "v.fma") (equal op "v.broadcast") (equal op "v.extract") (equal op "v.movemask")
-      (equal op "v.widen") (equal op "v.reduce") (equal op "v.div") (equal op "v.sqrt")))
+      (equal op "v.fma") (equal op "v.sdot") (equal op "v.broadcast") (equal op "v.extract") (equal op "v.movemask")
+      (equal op "v.widen") (equal op "v.reduce") (equal op "v.div") (equal op "v.sqrt")
+      (equal op "v.f16.widen") (equal op "v.f16.narrow")))
 
 ;; Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).
 (def xa-be-wasm-vop-p (op)

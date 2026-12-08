@@ -843,7 +843,7 @@ func xaBeA64PeepLeafUnsafeP(ins any) any {
 					)
 				},
 			)
-		case alSym("fmov-di"), alSym("v-movi0"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("fmov-dd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fmov-ss"), alSym("fcvt-ds"), alSym("fcvt-sd"):
+		case alSym("fmov-di"), alSym("v-movi0"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("fmov-dd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fmov-ss"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("fcvt-sh"), alSym("fcvt-hs"):
 			return nil
 		case alSym("ldr-d"), alSym("ldur-d"), alSym("str-d"), alSym("stur-d"), alSym("ldr-s"), alSym("ldur-s"), alSym("str-s"), alSym("stur-s"), alSym("ldr-q"), alSym("ldur-q"), alSym("str-q"), alSym("stur-q"):
 			return (alEqual(nth(2, ins), 29) || alEqual(nth(2, ins), 30))

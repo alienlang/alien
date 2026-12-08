@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 197 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 196 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([make_xa_cmod/27, xa_cmod_with_v/2, xa_cmod_xcmcode/1, xa_cmod_xcmcold/1, xa_cmod_xcmid/1, xa_cmod_xcmfuns/1, xa_cmod_xcmfunord/1, xa_cmod_xcmglobs/1, xa_cmod_xcmglobord/1, xa_cmod_xcmtops/1, xa_cmod_xcmlams/1, xa_cmod_xcmsyms/1, xa_cmod_xcmsymord/1, xa_cmod_xcmstrs/1, xa_cmod_xcmstrord/1, xa_cmod_xcmbigs/1, xa_cmod_xcmbigord/1, xa_cmod_xcmquos/1, xa_cmod_xcmdata/1, xa_cmod_xcminline/1, xa_cmod_xcmlocals/1, xa_cmod_xcmexports/1, xa_cmod_xcmfixparams/1, xa_cmod_xcmprof/1, xa_cmod_xcmobjpfx/1, xa_cmod_xcmpure/1, xa_cmod_xcmo2/1, xa_cmod_o2_p/1, xa_cmod_lintbl/1, xa_cmod_typtbl/1, xa_cmod_cflags/1, xa_cmod_contracts_p/1, xa_cmod_caps/1, xa_cmod_sandbox_p/1, xa_cmod_trace_fn/1, xa_trace_std_helper_p/1, xa_trace_matches_p/2, xa_nth_safe/2, xa_check_strict_notc_conflict/1, xa_cmod_retguard/1, xa_cmod_extra/1, xa_cmod_set_o2/2, xa_cmod_set_lintbl/2, xa_cmod_set_typtbl/2, xa_cmod_set_cflags/2, xa_cmod_set_extra/2, xa_cmod_utbl/1, xa_cmod_set_utbl/2, xa_cmod_fncaps/1, xa_cmod_set_fncaps/2, xa_cmod_ffi/1, xa_cmod_set_ffi/2, make_xa_fnctx/14, xa_fnctx_xfcfn/1, xa_fnctx_xfcbodylbl/1, xa_fnctx_xfcenv/1, xa_fnctx_xfcparlocs/1, xa_fnctx_xfcslot/1, xa_fnctx_xfcmaxslot/1, xa_fnctx_xfcboxed/1, xa_fnctx_xfccapt/1, xa_fnctx_xfcparams/1, xa_fnctx_xfcmut/1, xa_fnctx_xfcleaf/1, xa_fnctx_xfcfreeregs/1, xa_fnctx_xfcinlinedepth/1, xa_fnctx_xfcfix/1, xa_upd_assoc_get/2, xa_upd_parse_kvs/3, xa_upd_build_args/4, xa_cmod_fields_alist/0, xa_fnctx_fields_alist/0, xa_cmod_new/0, xa_cmod_next_id/1, xa_cmod_label/2, xa_cmod_emit/2, xa_cmod_emit_data/2, xa_cmod_intern_sym/2, xa_cmod_intern_str/2, xa_cmod_intern_big/2, xa_cmod_add_quote/2, xa_fixnum_fits/1, xa_builtin_info_a/1, xa_builtin_info_b/1, xa_builtin_info_c/1, xa_builtin_info_e/1, xa_builtin_info_fx/1, xa_builtin_info_f64/1, xa_builtin_info_f32/1, xa_builtin_info_ffi/1, xa_builtin_info_f/1, xa_builtin_info_fd/1, xa_builtin_info_m/1, xa_builtin_info_n/1, xa_builtin_info_p/1, xa_builtin_info_r/1, xa_builtin_info_st/1, xa_builtin_info_sy/1, xa_builtin_info_sl/1, xa_builtin_info_s/1, xa_builtin_info_v/1, xa_builtin_info_i32/1, xa_builtin_info_i/1, xa_builtin_info_u8/1, xa_builtin_info_u/1, xa_builtin_info_under/1, xa_w13_fp_builtin_reserved_p/1, xa_builtin_info/1, xa_builtin_arity_range/2, xa_arity_error/3, xa_arity_check/3, xa_type_fbip_base_p/1, xa_type_is_unique_p/1, xa_type_unique_base/1, xa_builtin_type_ctor_p/1, xa_numeric_type_name_p/1, xa_builtin_type_name_p/1, xa_num_prim_name_p/1, xa_prim_type_name_p/1, xa_tdecl_any_p/2, xa_prim_type_name_in_p/3, xa_split_mod_prefix_loop/3, xa_split_mod_prefix/1, xa_str_list_to_avl/2, xa_proper_list_p/1, xa_parse_tparams_loop/4, xa_parse_tparams_ord_loop/5, xa_hdr_tparams_only/2, xa_hdr_effparams_only/2, xa_decl_name_bad_p/1, xa_parse_type_hdr/2, xa_tr_cnames_ok_p/1, xa_tr_hdr_param_sym/2, xa_hdr_kw_class/1, xa_parse_fn_tparams_loop/6, xa_parse_fn_hdr/2, xa_fn_eff_list_syntax_p/1, xa_eff_token_name/1, xa_fn_eff_syntax_p/1, xa_parse_fn_type_eff_list/6, xa_parse_fn_type_eff/3, xa_mac_assoc_arity/3, xa_lookup_tdecl_info/3, xa_or_nonnil_args/2, xa_or_nil_members_as_type/2, xa_all_tparams_has_p/3, xa_tparam_shadowed_p/3, xa_all_tparams_type_p/3, xa_push_targs_tag/3, xa_ret_mentions_result_loop/1, xa_ret_mentions_result_p/1, xa_eff_list_targ_p/1, xa_is_type_expr_loop/6, xa_norm_type_validate_loop/5, xa_norm_type_validate_core/7, xa_norm_type_validate_app/9, xa_norm_type_validate_rec/9, xa_norm_type_val_in/5, xa_norm_opt_type_in/5, xa_norm_or_desc_p/1, xa_norm_or_trivial_p/1, xa_norm_desc_member_p/2, xa_norm_or_add/2, xa_norm_or_add_list/2, xa_norm_or_fin/2, xa_norm_or_members/6, xa_norm_or_type_in/5, xa_norm_own_tparam_p/2, xa_norm_type_in/5, xa_norm_sym_type/1, xa_typ_name/1, xa_typ_desc_name/1, xa_typ_name_join/2, xa_typ_is_struct_p/1, xa_typ_is_opt_p/1, xa_typ_opt_inner/1, xa_typ_is_tup_p/1, xa_typ_num_widen_ok_p/2, xa_typ_compat_core_p/2, xa_typ_compat_p/2, xa_typ_struct_rec/2, xa_typ_data_rec/2, xa_typ_struct_nf/2, xa_typ_all_f64_fields_loop/2, xa_typ_all_f64_fields_p/1, xa_typ_stypes_generic_p/2, xa_typ_struct_generic_p/2, xa_typ_struct_all_f64_p/2, xa_typ_all_i64_fields_loop/2, xa_typ_all_i64_fields_p/1, xa_typ_struct_all_i64_p/2, xa_typ_builtin_ret_fix/2, xa_typ_builtin_ret_bool/2, xa_typ_builtin_ret_str/2, xa_typ_builtin_ret/2]).
+-export([make_xa_cmod/27, xa_cmod_with_v/2, xa_cmod_xcmcode/1, xa_cmod_xcmcold/1, xa_cmod_xcmid/1, xa_cmod_xcmfuns/1, xa_cmod_xcmfunord/1, xa_cmod_xcmglobs/1, xa_cmod_xcmglobord/1, xa_cmod_xcmtops/1, xa_cmod_xcmlams/1, xa_cmod_xcmsyms/1, xa_cmod_xcmsymord/1, xa_cmod_xcmstrs/1, xa_cmod_xcmstrord/1, xa_cmod_xcmbigs/1, xa_cmod_xcmbigord/1, xa_cmod_xcmquos/1, xa_cmod_xcmdata/1, xa_cmod_xcminline/1, xa_cmod_xcmlocals/1, xa_cmod_xcmexports/1, xa_cmod_xcmfixparams/1, xa_cmod_xcmprof/1, xa_cmod_xcmobjpfx/1, xa_cmod_xcmpure/1, xa_cmod_xcmo2/1, xa_cmod_o2_p/1, xa_cmod_lintbl/1, xa_cmod_typtbl/1, xa_cmod_cflags/1, xa_cmod_contracts_p/1, xa_cmod_caps/1, xa_cmod_sandbox_p/1, xa_cmod_trace_fn/1, xa_trace_std_helper_p/1, xa_trace_matches_p/2, xa_nth_safe/2, xa_check_strict_notc_conflict/1, xa_cmod_retguard/1, xa_cmod_extra/1, xa_cmod_set_o2/2, xa_cmod_set_lintbl/2, xa_cmod_set_typtbl/2, xa_cmod_set_cflags/2, xa_cmod_set_extra/2, xa_cmod_utbl/1, xa_cmod_set_utbl/2, xa_cmod_fncaps/1, xa_cmod_set_fncaps/2, xa_cmod_ffi/1, xa_cmod_set_ffi/2, make_xa_fnctx/14, xa_fnctx_xfcfn/1, xa_fnctx_xfcbodylbl/1, xa_fnctx_xfcenv/1, xa_fnctx_xfcparlocs/1, xa_fnctx_xfcslot/1, xa_fnctx_xfcmaxslot/1, xa_fnctx_xfcboxed/1, xa_fnctx_xfccapt/1, xa_fnctx_xfcparams/1, xa_fnctx_xfcmut/1, xa_fnctx_xfcleaf/1, xa_fnctx_xfcfreeregs/1, xa_fnctx_xfcinlinedepth/1, xa_fnctx_xfcfix/1, xa_upd_assoc_get/2, xa_upd_parse_kvs/3, xa_upd_build_args/4, xa_cmod_fields_alist/0, xa_fnctx_fields_alist/0, xa_cmod_new/0, xa_cmod_next_id/1, xa_cmod_label/2, xa_cmod_emit/2, xa_cmod_emit_data/2, xa_cmod_intern_sym/2, xa_cmod_intern_str/2, xa_cmod_intern_big/2, xa_cmod_add_quote/2, xa_fixnum_fits/1, xa_builtin_info_a/1, xa_builtin_info_b/1, xa_builtin_info_c/1, xa_builtin_info_e/1, xa_builtin_info_fx/1, xa_builtin_info_f64/1, xa_builtin_info_f32/1, xa_builtin_info_ffi/1, xa_builtin_info_f/1, xa_builtin_info_fd/1, xa_builtin_info_m/1, xa_builtin_info_n/1, xa_builtin_info_p/1, xa_builtin_info_r/1, xa_builtin_info_st/1, xa_builtin_info_sy/1, xa_builtin_info_sl/1, xa_builtin_info_s/1, xa_builtin_info_v/1, xa_builtin_info_i32/1, xa_builtin_info_i/1, xa_builtin_info_u8/1, xa_builtin_info_u/1, xa_builtin_info_under/1, xa_builtin_info/1, xa_builtin_arity_range/2, xa_arity_error/3, xa_arity_check/3, xa_type_fbip_base_p/1, xa_type_is_unique_p/1, xa_type_unique_base/1, xa_builtin_type_ctor_p/1, xa_numeric_type_name_p/1, xa_builtin_type_name_p/1, xa_num_prim_name_p/1, xa_prim_type_name_p/1, xa_tdecl_any_p/2, xa_prim_type_name_in_p/3, xa_split_mod_prefix_loop/3, xa_split_mod_prefix/1, xa_str_list_to_avl/2, xa_proper_list_p/1, xa_parse_tparams_loop/4, xa_parse_tparams_ord_loop/5, xa_hdr_tparams_only/2, xa_hdr_effparams_only/2, xa_decl_name_bad_p/1, xa_parse_type_hdr/2, xa_tr_cnames_ok_p/1, xa_tr_hdr_param_sym/2, xa_hdr_kw_class/1, xa_parse_fn_tparams_loop/6, xa_parse_fn_hdr/2, xa_fn_eff_list_syntax_p/1, xa_eff_token_name/1, xa_fn_eff_syntax_p/1, xa_parse_fn_type_eff_list/6, xa_parse_fn_type_eff/3, xa_mac_assoc_arity/3, xa_lookup_tdecl_info/3, xa_or_nonnil_args/2, xa_or_nil_members_as_type/2, xa_all_tparams_has_p/3, xa_tparam_shadowed_p/3, xa_all_tparams_type_p/3, xa_push_targs_tag/3, xa_ret_mentions_result_loop/1, xa_ret_mentions_result_p/1, xa_eff_list_targ_p/1, xa_is_type_expr_loop/6, xa_norm_type_validate_loop/5, xa_norm_type_validate_core/7, xa_norm_type_validate_app/9, xa_norm_type_validate_rec/9, xa_norm_type_val_in/5, xa_norm_opt_type_in/5, xa_norm_or_desc_p/1, xa_norm_or_trivial_p/1, xa_norm_desc_member_p/2, xa_norm_or_add/2, xa_norm_or_add_list/2, xa_norm_or_fin/2, xa_norm_or_members/6, xa_norm_or_type_in/5, xa_norm_own_tparam_p/2, xa_norm_type_in/5, xa_norm_sym_type/1, xa_typ_name/1, xa_typ_desc_name/1, xa_typ_name_join/2, xa_typ_is_struct_p/1, xa_typ_is_opt_p/1, xa_typ_opt_inner/1, xa_typ_is_tup_p/1, xa_typ_num_widen_ok_p/2, xa_typ_compat_core_p/2, xa_typ_compat_p/2, xa_typ_struct_rec/2, xa_typ_data_rec/2, xa_typ_struct_nf/2, xa_typ_all_f64_fields_loop/2, xa_typ_all_f64_fields_p/1, xa_typ_stypes_generic_p/2, xa_typ_struct_generic_p/2, xa_typ_struct_all_f64_p/2, xa_typ_all_i64_fields_loop/2, xa_typ_all_i64_fields_p/1, xa_typ_struct_all_i64_p/2, xa_typ_builtin_ret_fix/2, xa_typ_builtin_ret_bool/2, xa_typ_builtin_ret_str/2, xa_typ_builtin_ret/2]).
 -export_type([xa_comp_ana_str_list/0, xa_comp_ana_str_pair/0, xa_comp_ana_pair_list/2]).
 
 %% List of strings used in compiler-analysis symbol and binding passes.
@@ -1015,41 +1015,44 @@ xa_builtin_info_f64(Name) ->
                                                                     true -> [2, "rt_b_f64_div", "rt_clo_f64_div"];
                                                                     false -> case (Name =:= "f64sqrt") of
                                                                         true -> [1, "rt_b_f64_sqrt", "rt_clo_f64_sqrt"];
-                                                                        false -> case (Name =:= "f64<") of
-                                                                            true -> [2, "rt_b_f64_lt", "rt_clo_f64_lt"];
-                                                                            false -> case (Name =:= "f64>") of
-                                                                                true -> [2, "rt_b_f64_gt", "rt_clo_f64_gt"];
-                                                                                false -> case (Name =:= "f64=") of
-                                                                                    true -> [2, "rt_b_f64_eq", "rt_clo_f64_eq"];
-                                                                                    false -> case (Name =:= "f64-vec-axpy") of
-                                                                                        true -> [3, "rt_b_f64_vec_axpy", "rt_clo_f64_vec_axpy"];
-                                                                                        false -> case (Name =:= "f64-vec-set") of
-                                                                                            true -> [3, "rt_b_f64_vec_set", "rt_clo_f64_vec_set"];
-                                                                                            false -> case (Name =:= "f64-vecp") of
-                                                                                                true -> [1, "rt_b_f64_vecp", "rt_clo_f64_vecp"];
-                                                                                                false -> case (Name =:= "f64-vec-filter-sel") of
-                                                                                                    true -> [5, "rt_b_f64_vec_filter_sel", "rt_clo_f64_vec_filter_sel"];
-                                                                                                    false -> case (Name =:= "f64-vec-scatter-add") of
-                                                                                                        true -> [5, "rt_b_f64_vec_scatter_add", "rt_clo_f64_vec_scatter_add"];
-                                                                                                        false -> case (Name =:= "f64-vec-mul-add1") of
-                                                                                                            true -> [3, "rt_b_f64_vec_mul_add1", "rt_clo_f64_vec_mul_add1"];
-                                                                                                            false -> case (Name =:= "f64-vec-scatter-add2") of
-                                                                                                                true -> [6, "rt_b_f64_vec_scatter_add2", "rt_clo_f64_vec_scatter_add2"];
-                                                                                                                false -> case (Name =:= "f64-vec-dot-sel") of
-                                                                                                                    true -> [3, "rt_b_f64_vec_dot_sel", "rt_clo_f64_vec_dot_sel"];
-                                                                                                                    false -> case (Name =:= "f64-vec-mask-filter") of
-                                                                                                                        true -> [6, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"];
-                                                                                                                        false -> case (Name =:= "f64-vec-mask-dot") of
-                                                                                                                            true -> [4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"];
-                                                                                                                            false -> case (Name =:= "f64-beam-reset") of
-                                                                                                                                true -> [4, "rt_b_f64_beam_reset", "rt_clo_f64_beam_reset"];
-                                                                                                                                false -> case (Name =:= "f64-beam-merge") of
-                                                                                                                                    true -> [7, "rt_b_f64_beam_merge", "rt_clo_f64_beam_merge"];
-                                                                                                                                    false -> case (Name =:= "f64-beam-pop") of
-                                                                                                                                        true -> [2, "rt_b_f64_beam_pop", "rt_clo_f64_beam_pop"];
-                                                                                                                                        false -> case (Name =:= "f64-beam-sort") of
-                                                                                                                                            true -> [3, "rt_b_f64_beam_sort", "rt_clo_f64_beam_sort"];
-                                                                                                                                            false -> xa_word_builtin_info(Name)
+                                                                        false -> case (Name =:= "f64-fma") of
+                                                                            true -> [3, "rt_b_f64_fma", "rt_clo_f64_fma"];
+                                                                            false -> case (Name =:= "f64<") of
+                                                                                true -> [2, "rt_b_f64_lt", "rt_clo_f64_lt"];
+                                                                                false -> case (Name =:= "f64>") of
+                                                                                    true -> [2, "rt_b_f64_gt", "rt_clo_f64_gt"];
+                                                                                    false -> case (Name =:= "f64=") of
+                                                                                        true -> [2, "rt_b_f64_eq", "rt_clo_f64_eq"];
+                                                                                        false -> case (Name =:= "f64-vec-axpy") of
+                                                                                            true -> [3, "rt_b_f64_vec_axpy", "rt_clo_f64_vec_axpy"];
+                                                                                            false -> case (Name =:= "f64-vec-set") of
+                                                                                                true -> [3, "rt_b_f64_vec_set", "rt_clo_f64_vec_set"];
+                                                                                                false -> case (Name =:= "f64-vecp") of
+                                                                                                    true -> [1, "rt_b_f64_vecp", "rt_clo_f64_vecp"];
+                                                                                                    false -> case (Name =:= "f64-vec-filter-sel") of
+                                                                                                        true -> [5, "rt_b_f64_vec_filter_sel", "rt_clo_f64_vec_filter_sel"];
+                                                                                                        false -> case (Name =:= "f64-vec-scatter-add") of
+                                                                                                            true -> [5, "rt_b_f64_vec_scatter_add", "rt_clo_f64_vec_scatter_add"];
+                                                                                                            false -> case (Name =:= "f64-vec-mul-add1") of
+                                                                                                                true -> [3, "rt_b_f64_vec_mul_add1", "rt_clo_f64_vec_mul_add1"];
+                                                                                                                false -> case (Name =:= "f64-vec-scatter-add2") of
+                                                                                                                    true -> [6, "rt_b_f64_vec_scatter_add2", "rt_clo_f64_vec_scatter_add2"];
+                                                                                                                    false -> case (Name =:= "f64-vec-dot-sel") of
+                                                                                                                        true -> [3, "rt_b_f64_vec_dot_sel", "rt_clo_f64_vec_dot_sel"];
+                                                                                                                        false -> case (Name =:= "f64-vec-mask-filter") of
+                                                                                                                            true -> [6, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"];
+                                                                                                                            false -> case (Name =:= "f64-vec-mask-dot") of
+                                                                                                                                true -> [4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"];
+                                                                                                                                false -> case (Name =:= "f64-beam-reset") of
+                                                                                                                                    true -> [4, "rt_b_f64_beam_reset", "rt_clo_f64_beam_reset"];
+                                                                                                                                    false -> case (Name =:= "f64-beam-merge") of
+                                                                                                                                        true -> [7, "rt_b_f64_beam_merge", "rt_clo_f64_beam_merge"];
+                                                                                                                                        false -> case (Name =:= "f64-beam-pop") of
+                                                                                                                                            true -> [2, "rt_b_f64_beam_pop", "rt_clo_f64_beam_pop"];
+                                                                                                                                            false -> case (Name =:= "f64-beam-sort") of
+                                                                                                                                                true -> [3, "rt_b_f64_beam_sort", "rt_clo_f64_beam_sort"];
+                                                                                                                                                false -> xa_word_builtin_info(Name)
+                                                                                                                                            end
                                                                                                                                         end
                                                                                                                                     end
                                                                                                                                 end
@@ -1085,41 +1088,44 @@ xa_builtin_info_f64(Name) ->
         end
     end.
 
-%% Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions.
+%% Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations.
 xa_builtin_info_f32(Name) ->
-    case (Name =:= "f32-vec-make") of
-        true -> [2, "rt_b_f32_vec_make", "rt_clo_f32_vec_make"];
-        false -> case (Name =:= "f32-vec-from-list") of
-            true -> [1, "rt_b_f32_vec_from_list", "rt_clo_f32_vec_from_list"];
-            false -> case (Name =:= "f32-vecp") of
-                true -> [1, "rt_b_f32_vecp", "rt_clo_f32_vecp"];
-                false -> case (Name =:= "f32-vec-len") of
-                    true -> [1, "rt_b_f32_vec_len", "rt_clo_f32_vec_len"];
-                    false -> case (Name =:= "f32-vec-ref") of
-                        true -> [2, "rt_b_f32_vec_ref", "rt_clo_f32_vec_ref"];
-                        false -> case (Name =:= "f32-vec-set") of
-                            true -> [3, "rt_b_f32_vec_set", "rt_clo_f32_vec_set"];
-                            false -> case (Name =:= "f32-vec-dot") of
-                                true -> [2, "rt_b_f32_vec_dot", "rt_clo_f32_vec_dot"];
-                                false -> case (Name =:= "f32-vec-add") of
-                                    true -> [2, "rt_b_f32_vec_add", "rt_clo_f32_vec_add"];
-                                    false -> case (Name =:= "f32-vec-scale") of
-                                        true -> [2, "rt_b_f32_vec_scale", "rt_clo_f32_vec_scale"];
-                                        false -> case (Name =:= "f32-vec-sum") of
-                                            true -> [1, "rt_b_f32_vec_sum", "rt_clo_f32_vec_sum"];
-                                            false -> case (Name =:= "f32-vec-dot-batch") of
-                                                true -> [8, "rt_b_f32_vec_dot_batch", "rt_clo_f32_vec_dot_batch"];
-                                                false -> case (Name =:= "f32-vec-dot-rows") of
-                                                    true -> [7, "rt_b_f32_vec_dot_rows", "rt_clo_f32_vec_dot_rows"];
-                                                    false -> case (Name =:= "f32-vec-dot-at") of
-                                                        true -> [5, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"];
-                                                        false -> case (Name =:= "f32-beam-step") of
-                                                            true -> [10, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"];
-                                                            false -> case (Name =:= "f32-beam-search") of
-                                                                true -> [10, "rt_b_f32_beam_search", "rt_clo_f32_beam_search"];
-                                                                false -> case (Name =:= "f32-vec-rng-select") of
-                                                                    true -> [10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"];
-                                                                    false -> nil
+    case (Name =:= "f32-fma") of
+        true -> [3, "rt_b_f32_fma", "rt_clo_f32_fma"];
+        false -> case (Name =:= "f32-vec-make") of
+            true -> [2, "rt_b_f32_vec_make", "rt_clo_f32_vec_make"];
+            false -> case (Name =:= "f32-vec-from-list") of
+                true -> [1, "rt_b_f32_vec_from_list", "rt_clo_f32_vec_from_list"];
+                false -> case (Name =:= "f32-vecp") of
+                    true -> [1, "rt_b_f32_vecp", "rt_clo_f32_vecp"];
+                    false -> case (Name =:= "f32-vec-len") of
+                        true -> [1, "rt_b_f32_vec_len", "rt_clo_f32_vec_len"];
+                        false -> case (Name =:= "f32-vec-ref") of
+                            true -> [2, "rt_b_f32_vec_ref", "rt_clo_f32_vec_ref"];
+                            false -> case (Name =:= "f32-vec-set") of
+                                true -> [3, "rt_b_f32_vec_set", "rt_clo_f32_vec_set"];
+                                false -> case (Name =:= "f32-vec-dot") of
+                                    true -> [2, "rt_b_f32_vec_dot", "rt_clo_f32_vec_dot"];
+                                    false -> case (Name =:= "f32-vec-add") of
+                                        true -> [2, "rt_b_f32_vec_add", "rt_clo_f32_vec_add"];
+                                        false -> case (Name =:= "f32-vec-scale") of
+                                            true -> [2, "rt_b_f32_vec_scale", "rt_clo_f32_vec_scale"];
+                                            false -> case (Name =:= "f32-vec-sum") of
+                                                true -> [1, "rt_b_f32_vec_sum", "rt_clo_f32_vec_sum"];
+                                                false -> case (Name =:= "f32-vec-dot-batch") of
+                                                    true -> [8, "rt_b_f32_vec_dot_batch", "rt_clo_f32_vec_dot_batch"];
+                                                    false -> case (Name =:= "f32-vec-dot-rows") of
+                                                        true -> [7, "rt_b_f32_vec_dot_rows", "rt_clo_f32_vec_dot_rows"];
+                                                        false -> case (Name =:= "f32-vec-dot-at") of
+                                                            true -> [5, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"];
+                                                            false -> case (Name =:= "f32-beam-step") of
+                                                                true -> [10, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"];
+                                                                false -> case (Name =:= "f32-beam-search") of
+                                                                    true -> [10, "rt_b_f32_beam_search", "rt_clo_f32_beam_search"];
+                                                                    false -> case (Name =:= "f32-vec-rng-select") of
+                                                                        true -> [10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"];
+                                                                        false -> xa_word_builtin_info(Name)
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -1313,6 +1319,7 @@ xa_builtin_info_f(Name) ->
                 120 -> xa_builtin_info_fx(Name);
                 54 -> xa_builtin_info_f64(Name);
                 51 -> xa_builtin_info_f32(Name);
+                49 -> xa_word_builtin_info(Name);
                 117 -> case (Name =:= "functionp") of
                     true -> [1, "rt_b_functionp", "rt_clo_functionp"];
                     false -> case (Name =:= "funcall") of
@@ -2021,15 +2028,6 @@ xa_builtin_info_under(Name) ->
             end
         end
     end.
-
-%% Exact float builtin names reserved for W13-D (`f64-fma`, `f32-fma`, `f16-bits->f32`, `f32->f16-bits`): until their
-%% runtime lands they are not builtins, and a call that resolves to no user function reports them as unavailable.
-% -spec xa_w13_fp_builtin_reserved_p(any()) -> boolean().
-xa_w13_fp_builtin_reserved_p(Nm) ->
-    ((Nm =:= "f64-fma") orelse
-        (Nm =:= "f32-fma") orelse
-        (Nm =:= "f16-bits->f32") orelse
-        (Nm =:= "f32->f16-bits")).
 
 %% First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
 xa_builtin_info(Name) ->

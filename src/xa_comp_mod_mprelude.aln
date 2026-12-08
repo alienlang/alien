@@ -1550,7 +1550,8 @@
 
 ;; Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 (def xa-air-prep-cmod-opts (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p) (!jit !io !try)
-  (xa-air-prep-cmod-tc forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p (xa-air-cli-tc-mode) nil))
+  (xa-xao-cmod-fp-contract
+    (xa-air-prep-cmod-tc forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p (xa-air-cli-tc-mode) nil)))
 
 ;; `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
 ;; instead of reading process argv (so it needs no `!io`), and a non-nil `pre-p` for pre-macro-expanded forms: `t`, or
@@ -2288,21 +2289,35 @@
   (let ((r (xa-try f)))
     (and (not (eq (at r 0) 'ok)) (xa-w13-st-has-p (str (at r 1)) needle))))
 
-;; Failing check labels of the backend rejections, MIR opcode reservation and the ABI layout stub, onto `bad`.
+;; Checks that the W13-D instruction shapes reach the size table, encoder and GAS printer.
+(def xa-w13-st-mir-forms-p (forms)
+  (if (null forms)
+    t
+    (let ((ins (car forms)))
+      (and (null (xa-be-x64-chk-one-inst ins 0 nil))
+           (fx> (xa-inst-size ins 0) 0)
+           (pairp (xa-enc-inst-raw ins 0 (map) nil))
+           (fx> (len (xa-gas-inst ins)) 0)
+           (xa-w13-st-mir-forms-p (cdr forms))))))
+
+;; Check MIR integration and ABI layouts; lowered FP16 and signed dot are covered by the end-to-end fixture.
 (def xa-w13-st-be-checks (bad) (!io !try)
-  (let* ((lmod (cdr (xa-air-parse-str (xa-w13-st-src 0))))
-         (b0 (if (xa-w13-st-raises-p (lambda () (xa-be-x64-compile-mod-opts lmod (map) (xa-cmod-new) nil t))
-                   "Unsupported AIR-L instruction") bad (cons 'x64-reject bad)))
-         (b1 (if (xa-w13-st-raises-p (lambda () (xa-be-a64-compile-mod-opts lmod (map) (xa-cmod-new) nil t))
-                   "Unsupported AIR-L instruction") b0 (cons 'a64-reject b0)))
-         (b2 (if (and (equal (xa-op-id "vfnmadd231sd-xxx") 215) (equal (xa-op-id "pmaddwd-xx") 217)
+  (let* ((b2 (if (and (equal (xa-op-id "vfnmadd231sd-xxx") 215) (equal (xa-op-id "pmaddwd-xx") 217)
                       (equal (xa-op-id "shufps-xxi") 221) (equal (xa-op-id "cmpps-xxi") 223)
                       (equal (xa-op-id "vcvtps2ph-xxi") 226))
-               b1 (cons 'mir-names b1)))
-         (b3 (if (and (xa-w13-st-raises-p (lambda () (xa-inst-size (list 217 0 1) 0)) "reserved for W13-D")
-                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 226 0 1 0) 0 (map) nil)) "reserved for W13-D")
-                      (xa-w13-st-raises-p (lambda () (xa-gas-inst (list 215 0 1 2))) "reserved for W13-D"))
-               b2 (cons 'mir-reject b2)))
+               bad (cons 'mir-names bad)))
+         (forms '((215 15 8 2) (216 2 9 12) (217 10 1) (218 11 3) (219 2 12) (220 13 8)
+                  (221 0 15 221) (222 15 14) (223 8 9 3) (224 9 15) (225 10 2) (226 15 8 0)))
+         (b3 (if (and (xa-w13-st-mir-forms-p forms)
+                      (pairp (xa-be-x64-chk-one-inst '(215 0 1) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(217 0 16) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(220 0 256) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(221 0 1 -1) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(223 0 1 3 4) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(225 0 . 1) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(226 0 1 1) 0 nil))
+                      (pairp (xa-be-x64-chk-one-inst '(227 0 1) 0 nil)))
+               b2 (cons 'mir-shapes b2)))
          (b4 (if (and (xa-w13-st-raises-p (lambda () (xa-inst-size (list 227 0 1) 0)) "Unknown x86-64 MIR opcode: 227")
                       (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 227 0 1 0) 0 (map) nil)) "Unknown x86-64 MIR opcode")
                       (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 146 0 1) 0 (map) nil)) "Unknown x86-64 MIR opcode")
@@ -2374,9 +2389,9 @@
 (def xa-w13-st-nils (n acc)
   (if (fx<= n 0) acc (xa-w13-st-nils (fx- n 1) (cons nil acc))))
 
-;; W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
-;; clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, an unassigned MIR opcode fails
-;; closed, and the ABI layout stub reproduces today's conventions. Returns t or raises with the failing labels.
+;; W13 scaffolding selftest: check AIR typing, fail-closed parsing, x86-64 MIR
+;; opcode integration, unknown-opcode rejection, and legacy ABI layout conventions.
+;; Returns t or raises with the failing labels.
 (def xa-w13-scaffold-selftest () (!io !try)
   (let ((bad (xa-w13-st-be-checks (xa-w13-st-air-checks nil))))
     (if (null bad) t (error (cat "W13-0 scaffold selftest failed: " (format-sexp (reverse bad)))))))

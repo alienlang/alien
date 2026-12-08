@@ -3615,8 +3615,8 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) || (op > 214) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-            cons(concat("opcode out of range 0..214 at #", idx.to_string()), errs)
+        } else if ((op < 0) || (op > 226) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+            cons(concat("opcode out of range 0..226 at #", idx.to_string()), errs)
         } else if (op == 191) {
             if (tail(ins).is_none() ||
                 (tail(tail(ins)).is_none() &&
@@ -3832,6 +3832,42 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
             errs
         } else {
             cons(concat("invalid reg operand at #", idx.to_string()), errs)
+        }
+    } else if ((op >= 215) && (op <= 226)) {
+        if (al_truthy(&(xa_proper_list_p(ins))) &&
+            (xa_list_len(ins) == {
+                match op {
+                    215 | 216 | 221 | 223 | 226 => {
+                        4
+                    }
+                    _ => {
+                        3
+                    }
+                }
+            }) &&
+            (!(f64p(nth(1, ins)))) &&
+            al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
+            ((op == 220) || ((!(f64p(nth(2, ins)))) && al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins)))))) &&
+            al_truthy(&({
+                match op {
+                    215 | 216 => {
+                        (if (!(f64p(nth(3, ins)))) { xa_be_x64_chk_reg_p(nth(3, ins)) } else { None })
+                    }
+                    220 | 221 | 223 => {
+                        let imm = nth((if (op == 220) { 2 } else { 3 }), ins);
+                        (numberp(imm) && ((!f64p(imm)) && ((imm >= 0) && (imm <= 255))))
+                    }
+                    226 => {
+                        (nth(3, ins) == 0)
+                    }
+                    _ => {
+                        true
+                    }
+                }
+            }))) {
+            errs
+        } else {
+            cons(concat("invalid FMA/dot/FP16 operand at #", idx.to_string()), errs)
         }
     } else if ((op == 155) || (op == 157)) {
         if (al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&

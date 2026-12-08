@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 247 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 249 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4215,8 +4215,43 @@ func xaBeX64CompileFnRaSvTdNhr(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 	)
 }
 
-// xa-be-x64-compile-fn-ra-sv-td-nhr with interprocedural clobber masks `ipra-m` for raw leaf calls (or nil).
+// Attach internal proof metadata once per module compilation, never under a user function's string key.
+func xaBeX64FpxLabelMap(labels any) any {
+	m := func() any { if (labels == nil) { return map[any]any{} }; return labels }()
+	if alHas(m, alSym("xa-fpx-preconditions")) {
+		return m
+	} else {
+		return alPut(m, alSym("xa-fpx-preconditions"), xaBeX64FpxUserTable())
+	}
+}
+
+// Legalize before RA. Only the private full-runtime XAO label map carries the trusted proof key.
 func xaBeX64CompileFnRaSvTdIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target0 any, svM any, td any, nogcFns any, nhrCtx any, ipraM any) any {
+	rt := alAnd(fnLblMap, func() any { return alGet(fnLblMap, alSym("xa-fpx-runtime-preconditions")) })
+	p := alOr(
+		rt,
+		func() any {
+			return alAnd(fnLblMap, func() any { return alGet(fnLblMap, alSym("xa-fpx-preconditions")) })
+		},
+	)
+	return xaBeX64CompileFnLegalized(
+		xaBeX64LegalizeFpx(airLFn0, p, (!(rt == nil))),
+		fnLblMap,
+		dataMap,
+		cmod,
+		fastRaP,
+		checkP,
+		target0,
+		svM,
+		td,
+		nogcFns,
+		nhrCtx,
+		ipraM,
+	)
+}
+
+// Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
+func xaBeX64CompileFnLegalized(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target0 any, svM any, td any, nogcFns any, nhrCtx any, ipraM any) any {
 	fn0Name := xaAirFnName(airLFn0)
 	nhrTag := func() any { if pairp(nhrCtx) { return alHead(nhrCtx) }; return nhrCtx }()
 	nhrTgt := func() any { if pairp(nhrCtx) { return alTail(nhrCtx) }; return nil }()
@@ -4521,7 +4556,7 @@ func xaBeX64CompileModLoopTgtSv(funcs any, fnLblMap any, dataMap any, cmod any, 
 	nhrCtx := xaBeX64MkNhrCtx(funcs, target)
 	return xaBeX64CompileModLoopFacts(
 		funcs,
-		fnLblMap,
+		xaBeX64FpxLabelMap(fnLblMap),
 		dataMap,
 		cmod,
 		fastRaP,
@@ -4602,7 +4637,8 @@ func xaBeX64NogcFixtureCli() any {
 // Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
 func xaBeX64EmitAirRawElf(forms any) any {
 	pr := xaAirParseMod(alHead(forms))
-	cr := func() any { if alTruthy(alHead(pr)) { return xaBeX64CompileModOpts(alTail(pr), map[any]any{}, xaCmodNew(), nil, true) }; return xaAirErr(alCat("parse: ", alStr(alTail(pr)))) }()
+	unit := func() any { if (alTruthy(alHead(pr)) && alTruthy(nth(3, forms))) { return xaAirRtLinkFixture(alTail(pr)) }; return alCons(alTail(pr), map[any]any{}) }()
+	cr := func() any { if alTruthy(alHead(pr)) { return xaBeX64CompileModOpts(alHead(unit), alTail(unit), xaCmodNew(), nil, true) }; return xaAirErr(alCat("parse: ", alStr(alTail(pr)))) }()
 	if alTruthy(xaAirErrP(cr)) {
 		panic(alCat("xa-be-x64-emit-air-raw-elf: ", alStr(alTail(cr))))
 	} else {

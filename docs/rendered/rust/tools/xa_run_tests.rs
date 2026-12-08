@@ -2916,6 +2916,34 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             xrt_aln_script(repo, "tests/compiler/w13c_abi_entry_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "w13d-sdot", "", vec![
+            repo,
+            need_cd,
+            "w13dsdot",
+            xrt_aln_script(repo, "tests/compiler/w13d_sdot_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "w13d-builtins", "", vec![
+            repo,
+            need_cd,
+            "w13dbi",
+            xrt_aln_script(repo, "tests/compiler/w13d_builtins_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "w13d-contract", "", vec![
+            repo,
+            need_cd,
+            "w13dfpc",
+            xrt_aln_script(repo, "tests/compiler/w13d_contract_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "w13d-fpre-verify", "", vec![
+            repo,
+            need_cd,
+            "w13dfpre",
+            xrt_aln_script(repo, "tests/compiler/w13d_fpre_verify_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "p12-typefacts", "", vec![
             repo,
             need_cd,

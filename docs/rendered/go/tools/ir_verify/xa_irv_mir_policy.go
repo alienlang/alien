@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 117 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -213,6 +213,16 @@ func xavRtStrictUnprivP(rtTbls []any) bool {
 // Construct `rt-tbls` with optional Tier B `--strict-unpriv` capability-free policy enabled (slot 5 = placeholder mir-nhr).
 func xavMakeRtTablesOpts(strictUnpriv bool) []any {
 	return append(xavMakeRtTables(), []any{map[any]any{}, strictUnpriv})
+}
+
+// Construct `rt-tbls` for linked-image `--image` mode (slot 7 = t allows byte-grounded FMA/F16C MIR ops 215/216/225/226).
+func xavMakeRtTablesImage() []any {
+	return append(xavMakeRtTables(), []any{map[any]any{}, nil, true})
+}
+
+// Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
+func xavRtImageFpxP(rtTbls []any) bool {
+	return (!(xavRtTbl(rtTbls, 7, nil) == nil))
 }
 
 // Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.
@@ -630,7 +640,17 @@ func xavAmirRtCoreAllowP(lbl string) bool {
 				alEqual(lbl, "rt_f64_box") ||
 				alEqual(lbl, "rt_f64_box_slow") ||
 				alEqual(lbl, "rt_f64_to_str_raw") ||
-				alEqual(lbl, "rt_f64_unbox"))
+				alEqual(lbl, "rt_f64_unbox") ||
+				alEqual(lbl, "rt_fma_soft_f64") ||
+				alEqual(lbl, "rt_fma_soft_f32") ||
+				alEqual(lbl, "rt_fmsub_soft_f64") ||
+				alEqual(lbl, "rt_fmsub_soft_f32") ||
+				alEqual(lbl, "rt_fma_soft_v2f64") ||
+				alEqual(lbl, "rt_fma_soft_v4f32") ||
+				alEqual(lbl, "rt_f16_to_f32") ||
+				alEqual(lbl, "rt_f32_to_f16") ||
+				alEqual(lbl, "rt_f16_widen_v") ||
+				alEqual(lbl, "rt_f16_narrow_v"))
 		case 103:
 			return alEqual(lbl, "rt_gc_oom")
 		case 105:
@@ -1991,7 +2011,16 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_freeze_const_globals") ||
 		alEqual(tgt, "rt_gc_entry") ||
 		alEqual(tgt, "rt_prim_oob") ||
-		alEqual(tgt, "rt_prim_oob_val")) {
+		alEqual(tgt, "rt_prim_oob_val") ||
+		alEqual(tgt, "rt_fma_soft_f64") ||
+		alEqual(tgt, "rt_fma_soft_f32") ||
+		alEqual(tgt, "rt_fmsub_soft_f64") ||
+		alEqual(tgt, "rt_fmsub_soft_f32") ||
+		alEqual(tgt, "rt_fma_soft_v2f64") ||
+		alEqual(tgt, "rt_fma_soft_v4f32") ||
+		alEqual(tgt, "rt_f32_to_f16") ||
+		alEqual(tgt, "rt_f16_widen_v") ||
+		alEqual(tgt, "rt_f16_narrow_v")) {
 		return 0
 	} else if (alEqual(tgt, "rt_alloc") ||
 		alEqual(tgt, "rt_alloc_slow") ||
@@ -2008,6 +2037,7 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_val_to_i64") ||
 		alEqual(tgt, "rt_val_to_raw_i64") ||
 		alEqual(tgt, "rt_neg") ||
+		alEqual(tgt, "rt_f16_to_f32") ||
 		alEqual(tgt, "rt_fbip_reverse") ||
 		alEqual(tgt, "rt_sb_longjmp") ||
 		alEqual(tgt, "rt_aead_hw_probe") ||

@@ -1037,6 +1037,7 @@ xa_be_a64_inst_word_g2(PcVaddr, Lbls, Op, A1, A2, A3, A4) ->
 xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
     case Op of
         'v-fmla' -> xa_be_a64_dproc2_word((237030400 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
+        'v-fmls' -> xa_be_a64_dproc2_word((245419008 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
         'v-fcmeq' -> xa_be_a64_dproc2_word((237036544 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
         'v-cmgt' -> xa_be_a64_dproc2_word((236991488 bor xa_be_a64_v_arr_bits(A1, true)), A2, A3, A4);
         'v-fcmgt' -> xa_be_a64_dproc2_word((782296064 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
@@ -1184,7 +1185,7 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         _ -> xa_be_a64_inst_word_pq(Op, A1, A2, A3, A4)
     end.
 
-%% Integer NEON encodings for the two-lane PQC arithmetic.
+%% Extended integer NEON and binary16 conversion encodings.
 % local
 xa_be_a64_inst_word_pq(Op, A1, A2, A3, A4) ->
     case Op of
@@ -1193,6 +1194,17 @@ xa_be_a64_inst_word_pq(Op, A1, A2, A3, A4) ->
         'v-addp-s4' -> xa_be_a64_dproc2_word(1319156736, A1, A2, A3);
         'v-umull-s2' -> xa_be_a64_dproc2_word(782286848, A1, A2, A3);
         'v-smull-s2' -> xa_be_a64_dproc2_word(245415936, A1, A2, A3);
+        'v-smull-s4' -> xa_be_a64_dproc2_word(241221632, A1, A2, A3);
+        'v-smull2-s4' -> xa_be_a64_dproc2_word(1314963456, A1, A2, A3);
+        'v-smull-h8' -> xa_be_a64_dproc2_word(237027328, A1, A2, A3);
+        'v-smull2-h8' -> xa_be_a64_dproc2_word(1310769152, A1, A2, A3);
+        'v-saddlp-s4' -> xa_be_a64_dproc2_word(1314924544, A1, A2, 0);
+        'fcvt-sh' -> xa_be_a64_dproc2_word(518144000, A1, A2, 0);
+        'fcvt-hs' -> xa_be_a64_dproc2_word(505659392, A1, A2, 0);
+        'v-fcvtl-h' -> xa_be_a64_dproc2_word(237074432, A1, A2, 0);
+        'v-fcvtl2-h' -> xa_be_a64_dproc2_word(1310816256, A1, A2, 0);
+        'v-fcvtn-h' -> xa_be_a64_dproc2_word(237070336, A1, A2, 0);
+        'v-fcvtn2-h' -> xa_be_a64_dproc2_word(1310812160, A1, A2, 0);
         'v-shll-s2' -> xa_be_a64_dproc2_word(782317568, A1, A2, 0);
         'v-sshr' -> xa_be_a64_v_shr_word(251659264, A1, A2, A3, A4);
         'v-shl-d2' -> xa_be_a64_dproc2_word(

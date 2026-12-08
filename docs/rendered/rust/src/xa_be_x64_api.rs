@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 247 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 249 fns, 0 structs | 4 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3695,8 +3695,33 @@ pub fn xa_be_x64_compile_fn_ra_sv_td_nhr(air_l_fn0: Val, fn_lbl_map: Val, data_m
     xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, None)
 }
 
-/// xa-be-x64-compile-fn-ra-sv-td-nhr with interprocedural clobber masks `ipra-m` for raw leaf calls (or nil).
+/// Attach internal proof metadata once per module compilation, never under a user function's string key.
+pub fn xa_be_x64_fpx_label_map(labels: Val) -> Val {
+    let m = (if labels.is_none() { HashMap::new() } else { labels });
+    if m.contains_key(sym("xa-fpx-preconditions")) {
+        m
+    } else {
+        map_put(m, sym("xa-fpx-preconditions"), xa_be_x64_fpx_user_table())
+    }
+}
+
+/// Legalize before RA. Only the private full-runtime XAO label map carries the trusted proof key.
 pub fn xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target0: Val, sv_m: Val, td: Val, nogc_fns: Val, nhr_ctx: Val, ipra_m: Val) -> Val {
+    let rt = if al_truthy(&(fn_lbl_map)) {
+        fn_lbl_map.get(sym("xa-fpx-runtime-preconditions"))
+    } else {
+        None
+    };
+    let p = if al_truthy(&(rt)) {
+        rt
+    } else {
+        (if al_truthy(&(fn_lbl_map)) { fn_lbl_map.get(sym("xa-fpx-preconditions")) } else { None })
+    };
+    xa_be_x64_compile_fn_legalized(xa_be_x64_legalize_fpx(air_l_fn0, p, (!rt.is_none())), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, ipra_m)
+}
+
+/// Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
+pub fn xa_be_x64_compile_fn_legalized(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target0: Val, sv_m: Val, td: Val, nogc_fns: Val, nhr_ctx: Val, ipra_m: Val) -> Val {
     let fn0_name = xa_air_fn_name(air_l_fn0);
     let nhr_tag = (if pairp(nhr_ctx) { head(nhr_ctx) } else { nhr_ctx });
     let nhr_tgt = (if pairp(nhr_ctx) { tail(nhr_ctx) } else { None });
@@ -3926,7 +3951,7 @@ pub fn xa_be_x64_ipra_align(ipra: Val, fn_: Val, ir: Val) -> Val {
 /// Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 pub fn xa_be_x64_compile_mod_loop_tgt_sv(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, acc: Val) -> Val {
     let nhr_ctx = xa_be_x64_mk_nhr_ctx(funcs, target);
-    xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, xa_be_x64_compute_nogc_fns(funcs), nhr_ctx, (if al_truthy(&(fast_ra_p)) { None } else { xa_be_x64_ipra_init(funcs, nhr_ctx) }), acc)
+    xa_be_x64_compile_mod_loop_facts(funcs, xa_be_x64_fpx_label_map(fn_lbl_map), data_map, cmod, fast_ra_p, check_p, target, sv_m, xa_be_x64_compute_nogc_fns(funcs), nhr_ctx, (if al_truthy(&(fast_ra_p)) { None } else { xa_be_x64_ipra_init(funcs, nhr_ctx) }), acc)
 }
 
 /// Compile every function in an AIR-L module sequentially using a hoisted target descriptor.
@@ -3990,8 +4015,13 @@ pub fn xa_be_x64_nogc_fixture_cli() -> Val {
 /// Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
 pub fn xa_be_x64_emit_air_raw_elf(forms: Val) -> Val {
     let pr = xa_air_parse_mod(head(forms));
+    let unit = if (al_truthy(&(head(pr))) && al_truthy(&(nth(3, forms)))) {
+        xa_air_rt_link_fixture(tail(pr))
+    } else {
+        cons(tail(pr), HashMap::new())
+    };
     let cr = if al_truthy(&(head(pr))) {
-        xa_be_x64_compile_mod_opts(tail(pr), HashMap::new(), xa_cmod_new(), None, true)
+        xa_be_x64_compile_mod_opts(head(unit), tail(unit), xa_cmod_new(), None, true)
     } else {
         xa_air_err(concat("parse: ", tail(pr).to_string()))
     };

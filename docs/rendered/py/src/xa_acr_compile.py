@@ -2273,7 +2273,7 @@ def xa_acr_compile_x64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
             rt_dm = xa_air_build_data_map_loop(rt_mod_data, {})
             cmod0r = xa_air_preintern_data_loop(rt_mod_data, cmod0c)
             pswap = xa_obj_x64_android_pthread_swap(True, xa_air_mod_funcs(rt_mod))
-            rr = xa_obj_x64_compile_fns_td(head(pswap), rt_lbl_map, rt_dm, cmod0r, ra_tgt, td1, None)
+            rr = xa_obj_x64_compile_rt_td(head(pswap), rt_lbl_map, rt_dm, cmod0r, ra_tgt, td1)
             cmod1 = head(rr)
             rt_irs = tail(rr)
             opt_dm = xa_air_build_data_map_loop(opt_data, {})

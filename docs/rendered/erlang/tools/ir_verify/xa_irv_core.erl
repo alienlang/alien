@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 111 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 112 fns, 0 structs | 13 effectful]
 % effects: sys-exec=4
 -module(alien_mod).
--export([xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union/2, xav_set_eq_p/2, xav_rs_get/2, xav_rs_put/3, xav_rs_del/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/4, xav_rslots_eq_p/2, xav_rslots_merge/2, xav_rs_word_bad_p/5, xav_rs_word_drop_fx/3, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_rt_variadic_name_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_amir_nhr_hdr_meta/1, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_rt_tbl/3, xav_bit/1, xav_norm_callee_fn/1, xav_mv_user_call_p/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_is_term_inst_p/1, xav_index_fn_loop/11, xav_index_fn/1, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_x64_lower_edges/0, xav_x64_lower_edge_non_edges/0, xav_x64_lower_edge_data_syms/0, xav_x64_lower_edges_err/1, xav_x64_lower_edge_names/2]).
+-export([xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union/2, xav_set_eq_p/2, xav_rs_get/2, xav_rs_put/3, xav_rs_del/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/4, xav_rslots_eq_p/2, xav_rslots_merge/2, xav_rs_word_bad_p/5, xav_rs_word_drop_fx/3, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_rt_variadic_name_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_amir_nhr_hdr_meta/1, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_rt_tbl/3, xav_bit/1, xav_norm_callee_fn/1, xav_mv_user_call_p/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_check_fpx_inst/5, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_is_term_inst_p/1, xav_index_fn_loop/11, xav_index_fn/1, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_x64_lower_edges/0, xav_x64_lower_edge_non_edges/0, xav_x64_lower_edge_data_syms/0, xav_x64_lower_edges_err/1, xav_x64_lower_edge_names/2]).
 -export_type([xai_str_list/0, xai_int_list/0, xai_str_set/0, xai_int_set/0, xai_str_int_map/0, xai_blk_meta_map/0, xai_int_int_map/0, xai_int_list_map/0, xai_jtbl_map/0, xai_fp_map/0, xai_dom_map/0, xai_str_str_map/0, xai_str_pair/0, xai_str_pair_list/0, xai_int_pair/0, xai_int_pair_list/0, xai_rslots_map/0, xai_rslots_ov/0, xai_blk_vec/0, xai_inst_map/0, xai_inst_vec/0, xai_amir_st/0, xai_state_map/0, xai_cfg_map/0, xai_sym_cache/0, xai_p1_state/0, xai_p1_state_map/0, xai_rpo_frame/0, xai_edge/0, xai_edge_list/0, xai_pred/1, xai_neg_checker/0, xai_neg_case_list/0]).
 
 %% Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
@@ -1936,6 +1936,51 @@ xav_i64_ok_p(X) ->
         (X >= -9223372036854775808) andalso
         (X =< 18446744073709551615)).
 
+%% Check exact arity and register/immediate classes for the W13-D numeric MIR forms.
+% -spec xav_check_fpx_inst(any(), string(), integer(), integer(), integer()) -> string() | nil.
+xav_check_fpx_inst(Ins, FnName, Idx, Op, Alen) ->
+    S = xav_i2(Ins),
+    U = xav_i3(Ins),
+    Ok = case al_truthy(xav_reg_ok_p(xav_i1(Ins))) of
+        true ->
+            case Op of
+                AlCase_1 when AlCase_1 =:= 215; AlCase_1 =:= 216 -> case (Alen =:= 4) of
+                    true ->
+                        case al_truthy(xav_reg_ok_p(S)) of true -> xav_reg_ok_p(U); false -> nil end;
+                    false -> nil
+                end;
+                220 -> case (Alen =:= 3) of
+                    true ->
+                        case al_truthy(fixnump(S)) of true -> ((S >= 0) andalso (S =< 255)); false -> nil end;
+                    false -> nil
+                end;
+                AlCase_2 when AlCase_2 =:= 221; AlCase_2 =:= 223 -> case (Alen =:= 4) of
+                    true ->
+                        case al_truthy(xav_reg_ok_p(S)) of
+                            true ->
+                                case al_truthy(fixnump(U)) of true -> ((U >= 0) andalso (U =< 255)); false -> nil end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+                226 -> case (Alen =:= 4) of
+                    true ->
+                        case al_truthy(xav_reg_ok_p(S)) of
+                            true ->
+                                case al_truthy(fixnump(U)) of true -> (U =:= 0); false -> nil end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+                _ -> case (Alen =:= 3) of true -> xav_reg_ok_p(S); false -> nil end
+            end;
+        false -> nil
+    end,
+    case al_truthy(Ok) of
+        true -> nil;
+        false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid numeric SIMD operand in op " ++ al_str(Op))
+    end.
+
 %% Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
 % -spec xav_lbl_operand_ok_p(any()) -> boolean().
 xav_lbl_operand_ok_p(X) ->
@@ -2653,7 +2698,7 @@ xav_x64_lower_edge_non_edges() ->
 %% RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
 % -spec xav_x64_lower_edge_data_syms() -> list().
 xav_x64_lower_edge_data_syms() ->
-    ["rt_has_fsgsbase", "rt_has_avx2_fma"].
+    ["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"].
 
 %% True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
 % local

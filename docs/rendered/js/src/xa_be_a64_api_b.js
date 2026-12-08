@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 177 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4017,13 +4017,190 @@ function xaBeA64PostPeep(ir, callUseM, singleRetP) {
   }
 }
 
+/** Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape. */
+// local
+function xaBeA64FmlsLane(is, i, k, ety, dst, off, uses) {
+  const ia = al_vec_ref(is, i);
+  const ib = al_vec_ref(is, al_wrap((i + 1n)));
+  const ic = al_vec_ref(is, al_wrap((i + 2n)));
+  const f = al_vec_ref(is, al_wrap((i + 3n)));
+  const st = al_vec_ref(is, al_wrap((i + 4n)));
+  const a = xaBeA64FmlsExtract(ia, k, ety, uses);
+  const b = xaBeA64FmlsExtract(ib, k, ety, uses);
+  const c = xaBeA64FmlsExtract(ic, k, ety, uses);
+  const sd = xaBeA64FmlsSingleDst(f, ety, uses);
+  const delta = al_wrap((k * (al_equal(ety, "f64") ? 8n : 4n)));
+  if ((al_truthy(a) &&
+    al_truthy(b) &&
+    al_truthy(c) &&
+    al_truthy(sd) &&
+    al_equal(xaAirInstOp(f), "l.fmsub") &&
+    al_equal(xaAirInstArgs(f), [tail(a), tail(b), tail(c)]) &&
+    al_equal(xaAirInstOp(st), "l.storex") &&
+    (xaAirInstAttrs(st) === null) &&
+    al_equal(xaAirInstArgs(st), [[sym("imm-type"), ety], dst, off, [sym("imm-i"), 1n], [sym("imm-i"), delta], sd]))) {
+    return [head(a), head(b), head(c)];
+  } else {
+    return null;
+  }
+}
+
+/** Match one scalar destination consumed exactly once, so deleting or retyping it cannot affect another use. */
+// local
+function xaBeA64FmlsSingleDst(ins, ety, uses) {
+  const ds = xaAirInstDsts(ins);
+  const nm = xaAirVDstName(head(ds));
+  if ((pairp(ds) &&
+    (tail(ds) === null) &&
+    al_equal(xaAirVDstType(head(ds)), ety) &&
+    al_equal((uses.get(nm) ?? null), 1n))) {
+    return [sym("var"), nm];
+  } else {
+    return null;
+  }
+}
+
+/** Match a lane extraction precisely; using bitcasts or a different lane number is not equivalent. */
+// local
+function xaBeA64FmlsExtract(ins, k, ety, uses) {
+  if (al_equal(xaAirInstOp(ins), "v.extract")) {
+    const as = xaAirInstArgs(ins);
+    const v = nth(1n, as);
+    const d = xaBeA64FmlsSingleDst(ins, ety, uses);
+    if ((al_truthy(d) &&
+      al_eq(xaAirVOpTag(v), sym("var")) &&
+      al_equal(as, [[sym("imm-type"), ety], v, [sym("imm-i"), k]]))) {
+      return cons(v, d);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Require the same ordered inputs, base and offset for all contiguous lane stores. */
+// local
+function xaBeA64FmlsLanesP(is, i, k, n, ety, dst, off, uses, args) {
+  return (
+    (k === n)
+      ? true
+      : (
+        al_equal(xaBeA64FmlsLane(is, i, k, ety, dst, off, uses), args)
+          ? xaBeA64FmlsLanesP(is, al_wrap((i + 5n)), al_wrap((k + 1n)), n, ety, dst, off, uses, args)
+          : null
+      )
+  );
+}
+
+/** Keep the portable AIR scalarized. AArch64 can combine exactly 16 bytes into FMLS + STR Q on an Alien vector. */
+// local
+function xaBeA64FmlsGroup(is, i, vt, uses) {
+  const f = al_vec_ref(is, al_wrap((i + 3n)));
+  const st = al_vec_ref(is, al_wrap((i + 4n)));
+  const sa = xaAirInstArgs(st);
+  const ety = xaAirVDstType(head(xaAirInstDsts(f)));
+  const n = (al_equal(ety, "f64") ? 2n : (al_equal(ety, "f32") ? 4n : 0n));
+  const ty = [sym("vec"), ety, n];
+  const dst = nth(1n, sa);
+  const off = nth(2n, sa);
+  const as = (
+    ((n > 0n) &&
+      (al_wrap((i + al_wrap((n * 5n)))) <= al_len(is)) &&
+      al_truthy(xaAirVTypeIsP(xaAirVOpType(dst, vt), "val")) &&
+      al_truthy(xaAirVTypeIsP(xaAirVOpType(off, vt), "i64")))
+      ? xaBeA64FmlsLane(is, i, 0n, ety, dst, off, uses)
+      : null
+  );
+  if ((al_truthy(as) &&
+    al_truthy(xaAirTypeEqP(xaAirVOpType(nth(0n, as), vt), ty)) &&
+    al_truthy(xaAirTypeEqP(xaAirVOpType(nth(1n, as), vt), ty)) &&
+    al_truthy(xaAirTypeEqP(xaAirVOpType(nth(2n, as), vt), ty)) &&
+    al_truthy(xaBeA64FmlsLanesP(is, al_wrap((i + 5n)), 1n, n, ety, dst, off, uses, as)))) {
+    const nm = xaAirVDstName(head(xaAirInstDsts(f)));
+    const op = xaAirMkInst([[nm, ty]], "v.a64.fmls", as, null, xaAirInstSrc(f), null);
+    const ss = xaAirMkInst(null, "v.store", [[sym("imm-type"), ty], dst, off, [sym("var"), nm]], null, null, null);
+    return [al_wrap((n * 5n)), op, ss];
+  } else {
+    return null;
+  }
+}
+
+/** Cheap prefilter for the first lane; exact validation happens before the backend changes any instruction. */
+// local
+function xaBeA64FmlsCandidateP(is, i) {
+  return (
+    al_bool((al_wrap((i + 10n)) <= al_len(is))) &&
+    (
+      al_equal(xaAirInstOp(al_vec_ref(is, i)), "v.extract") &&
+      al_equal(xaAirInstOp(al_vec_ref(is, al_wrap((i + 3n)))), "l.fmsub")
+    )
+  );
+}
+
+/** Rebuild only changed blocks, and compute function-wide use counts lazily on the first candidate. */
+// local
+function xaBeA64FmlsWalk(bs, b, i, vt, uses, changed) {
+  if ((b === al_len(bs))) {
+    if (al_truthy(changed)) {
+      return bs;
+    } else {
+      return null;
+    }
+  } else {
+    const blk = al_vec_ref(bs, b);
+    const is = xaAirBlkInsts(blk);
+    if ((i === al_len(is))) {
+      return xaBeA64FmlsWalk(bs, al_wrap((b + 1n)), 0n, vt, uses, changed);
+    } else if ((!(al_truthy(xaBeA64FmlsCandidateP(is, i))))) {
+      return xaBeA64FmlsWalk(bs, b, al_wrap((i + 1n)), vt, uses, changed);
+    } else {
+      const um = (al_truthy(uses) ? uses : xaAirOptCountUsesBlks(bs, 0n, al_len(bs), new Map()));
+      const r = xaBeA64FmlsGroup(is, i, vt, um);
+      if ((r === null)) {
+        return xaBeA64FmlsWalk(bs, b, al_wrap((i + 1n)), vt, um, changed);
+      } else {
+        const out = xaBeA64FmlsReplace(is, i, r);
+        const bb = xaAirMkBlk(b, xaAirBlkName(blk), xaAirBlkParams(blk), out, xaAirBlkTerm(blk), xaAirBlkAttrs(blk));
+        return xaBeA64FmlsWalk(vecSet(bs, b, bb), b, al_wrap((i + 2n)), vt, um, true);
+      }
+    }
+  }
+}
+
+/** Replace the verified run and retain the surrounding instruction order. */
+// local
+function xaBeA64FmlsReplace(is, i, r) {
+  return xaAirListToVec(
+    xaRevPrepend(
+      xaAirOptVecToRevList(is, 0n, i, null),
+      cons(
+        nth(1n, r),
+        cons(nth(2n, r), reverse(xaAirOptVecToRevList(is, al_wrap((i + head(r))), al_len(is), null)))
+      )
+    )
+  );
+}
+
+/** Run the combine before allocation so all three packed inputs and any spilled result get correct live ranges. */
+// local
+function xaBeA64FmlsCombine(fn) {
+  const bs = xaAirFnBlocks(fn);
+  const out = xaBeA64FmlsWalk(bs, 0n, 0n, xaAirFnValtbl(fn), null, null);
+  if (al_truthy(out)) {
+    return xaAirOptRebuildFnBi(fn, out, xaAirFnBlkidx(fn));
+  } else {
+    return fn;
+  }
+}
+
 /**
  * MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
  * after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
  * vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
  */
 function xaBeA64RaRematNhrIpra(airFn00, fastRaP, checkP, target, fnLblMap, nhrM, ipraM) {
-  const airFn0 = xaAirLR1wFn(xaAirOptLvAvx2StripFn(airFn00));
+  const airFn0 = xaBeA64FmlsCombine(xaAirLR1wFn(xaAirOptLvAvx2StripFn(airFn00)));
   const airFn = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
   const mir0 = xaBeA64IpraApply(xaBeA64BuildMirWithScanNhr(airFn, target, fnLblMap, nhrM), airFn, ipraM);
   const ra0 = (

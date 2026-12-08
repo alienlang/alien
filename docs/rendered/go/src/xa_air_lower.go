@@ -3332,8 +3332,7 @@ func xaAirLTernaryHOp(hn any) any {
 	}
 }
 
-// AIR-H name-map rows the W13-D float builtins will take, `(list min-args max-args rt-name cap-or-nil)`; inert until
-// W13-D routes xa-air-l-rt-builtin through them (xa-w13-fp-builtin-reserved-p answers "not available" meanwhile).
+// Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points.
 func xaAirLW13FpBuiltin(hn any) any {
 	if alEqual(hn, "f64-fma") {
 		return []any{3, 3, "rt_b_f64_fma", nil}
@@ -3613,7 +3612,7 @@ func xaAirLRtBuiltinLo(hn any) any {
 	} else if alEqual(hn, "__xa_str_range_eq") {
 		return []any{4, 4, "rt_str_range_eq", nil}
 	} else {
-		return nil
+		return xaAirLW13FpBuiltin(hn)
 	}
 }
 

@@ -55,6 +55,24 @@
 (defmacro xae-def-b (fname bname op &rest kinds)
   (xae-bmac-build fname bname nil op kinds `a# `g#))
 
+;; Normalize only FMA NaNs so the source and AIR evaluators model the portable Wasm result.
+(def- xae-fma-result ((x f64)) -> f64
+  (if (f64= x x) x (bits->f64 9221120237041090560)))
+
+;; Delegate to the native exact fallback or fused instruction, not a multiply and add.
+(def- xae-fma64 ((a f64) (b f64) (c f64)) -> f64
+  (xae-fma-result (f64-fma a b c)))
+
+;; Round inputs and result at binary32 precision through the public builtin.
+(def- xae-fma32 ((a f64) (b f64) (c f64)) -> f64
+  (xae-fma-result (f32-fma a b c)))
+
+;; Expose exact fused operations and half conversions to interpreted programs.
+(xae-def-b xae-b-f64-fma "f64-fma" xae-fma64 f64num-f64 f64num-f64 f64num-f64)
+(xae-def-b xae-b-f32-fma "f32-fma" xae-fma32 f64num-f64 f64num-f64 f64num-f64)
+(xae-def-b xae-b-f16-widen "f16-bits->f32" f16-bits->f32 int)
+(xae-def-b xae-b-f16-narrow "f32->f16-bits" f32->f16-bits f64num-f64)
+
 ;; Defines a capability-annotated 0-to-3-arg builtin handler delegating to a native Alien primitive.
 (defmacro xae-def-b-cap (fname bname caps op &rest kinds)
   (xae-bmac-build fname bname caps op kinds `a# `g#))

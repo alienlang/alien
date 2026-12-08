@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 159 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 160 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_lv_u_rel/2, xa_air_opt_lv_u_xside/3, xa_air_opt_lv_u_guard/2, xa_air_opt_lv_u_disj_p/3, xa_air_opt_lv_u_rec/3, xa_air_opt_lv_u_iv/3, xa_air_opt_lv_u_res/3, xa_air_opt_lv_u_lenld_p/3, xa_air_opt_lv_u_class/3, xa_air_opt_lv_u_ws/3, xa_air_opt_lv_u_inst/4, xa_air_opt_lv_u_insts/5, xa_air_opt_lv_u_chk/3, xa_air_opt_lv_u_next/3, xa_air_opt_lv_u_bind/3, xa_air_opt_lv_u_args/4, xa_air_opt_lv_u_walk/5, xa_air_opt_lv_u_run/5, xa_air_opt_lv_u_hinv/5, xa_air_opt_lv_ev/6, xa_air_opt_lv_ev_var/6, xa_air_opt_lv_ev_ins/6, xa_air_opt_lv_ev_args/10, xa_air_opt_lv_ev_factor/3, xa_air_opt_lv_ev_op/10, xa_air_opt_lv_u_noflags/4, xa_air_opt_lv_sk/3, xa_air_opt_lv_sks/4, xa_air_opt_lv_small/1, xa_air_opt_lv_u_bkey/2, xa_air_opt_lv_u_bgroups/4, xa_air_opt_lv_u_bidx/7, xa_air_opt_lv_u_bconds/8, xa_air_opt_lv_u_ults/5, xa_air_opt_lv_u_wchks/5, xa_air_opt_lv_u_hoist/5, xa_air_opt_lv_cn/3, xa_air_opt_lv_cn_var/3, xa_air_opt_lv_cn_comb/3, xa_air_opt_lv_cn_sar/2, xa_air_opt_lv_m8_p/2, xa_air_opt_lv_bpos/3, xa_air_opt_lv_mem/2, xa_air_opt_lv_vt/5, xa_air_opt_lv_vt_op/5, xa_air_opt_lv_vt_eq/2, xa_air_opt_lv_vt_leaves/3, xa_air_opt_lv_slp_ents/3, xa_air_opt_lv_slp_min/2, xa_air_opt_lv_slp_lanes/5, xa_air_opt_lv_slp_trees/8, xa_air_opt_lv_slp_unwritten_p/3, xa_air_opt_lv_ms_same_p/4, xa_air_opt_lv_pair_plus_/3, xa_air_opt_lv_ms_x/5, xa_air_opt_lv_ms_alias/9, xa_air_opt_lv_ms_gpairs/3, xa_air_opt_lv_ms_trees/2, xa_air_opt_lv_ms_ld_p/2, xa_air_opt_lv_ms_early/3, xa_air_opt_lv_nn_scan/2, xa_air_opt_lv_ms_plan/8, xa_air_opt_lv_slp_chk/3, xa_air_opt_lv_slp_st_chk_p/2, xa_air_opt_lv_mem_op_p/2, xa_air_opt_lv_slp_part/3, xa_air_opt_lv_slp_part_out/3, xa_air_opt_lv_slp_gbuild/5, xa_air_opt_lv_slp_plan/2, xa_air_opt_lv_sv_boff/7, xa_air_opt_lv_sv/8, xa_air_opt_lv_sv_op/8, xa_air_opt_lv_sv_comm_p/5, xa_air_opt_lv_sv_rebc/6, xa_air_opt_lv_slp_keep/3, xa_air_opt_lv_uses_any_p/2, xa_air_opt_lv_put_ds/2, xa_air_opt_lv_slp_pre/8, xa_air_opt_lv_slp_groups/9, xa_air_opt_lv_slp_gk/10, xa_air_opt_lv_slp_stores/5, xa_air_opt_lv_u_addk/1, xa_air_opt_lv_u_fold_idx/5, xa_air_opt_lv_u_items/2, xa_air_opt_lv_u_fold/3, xa_air_opt_lv_u_body/8, xa_air_opt_lv_u_sink/2, xa_air_opt_lv_u_sink_names/2, xa_air_opt_lv_u_sink_scan/4, xa_air_opt_lv_u_sink_op_p/1, xa_air_opt_lv_u_sink_pick/4, xa_air_opt_lv_u_d1/5, xa_air_opt_lv_u_route/5, xa_air_opt_lv_u_routes/7, xa_air_opt_lv_u_rsel/8, xa_air_opt_lv_u_env_plus_/3, xa_air_opt_lv_u_pfx/6, xa_air_opt_lv_u_d2/8, xa_air_opt_lv_u_build/9, xa_air_opt_lv_slp_nn/6, xa_air_opt_lv_u_arm/14, xa_air_opt_lv_u_dual_names/3, xa_air_opt_lv_u_dual/10, xa_air_opt_lv_u_dual_asm/10, xa_air_opt_lv_mark_wfh/1, xa_air_opt_lv_u_has_w_p/1, xa_air_opt_lv_u_slp/9, xa_air_opt_lv_w4_plan/1, xa_air_opt_lv_w4_ety_p/2, xa_air_opt_lv_w4_ops_p/1, xa_air_opt_lv_w4_gs_p/1, xa_air_opt_lv_press_ok_p/6, xa_air_opt_lv_press/4, xa_air_opt_lv_press_gvn/6, xa_air_opt_lv_press_scan/7, xa_air_opt_lv_press_live_p/2, xa_air_opt_lv_press_use/6, xa_air_opt_lv_press_kill/2, xa_air_opt_lv_ps_set/3, xa_air_opt_lv_press_dnames/2, xa_air_opt_lv_press_defs/4, xa_air_opt_lv_press_ds/2, xa_air_opt_lv_press_of/5, xa_air_opt_lv_press_cls/1, xa_air_opt_lv_dv/4, xa_air_opt_lv_dv1/4, xa_air_opt_lv_dv2/4, xa_air_opt_lv_s_gbuild/7, xa_air_opt_lv_s_plan/4, xa_air_opt_lv_s_try/4, xa_air_opt_lv_u_facc_p/4, xa_air_opt_lv_u_try/3, xa_air_opt_lv_st_ptr_src/0, xa_air_opt_lv_st_warm/3, xa_air_opt_lv_st_wrem/0, xa_air_opt_lv_st_w4/0, xa_air_opt_lv_st_ms_fn/2, xa_air_opt_lv_st_bc_fn/3, xa_air_opt_lv_st_mw2/0, xa_air_opt_lv_st_ms_src/0, xa_air_opt_lv_st_bc_scan/6, xa_air_opt_lv_st_comm_n/2, xa_air_opt_lv_st_unforced/2, xa_air_opt_lv_st_stripped/2, xa_air_opt_lv_st_dual_ok/4, xa_air_opt_lv_st_unforce_ok/2, xa_air_opt_lv_selftest/0, xa_air_opt_loop_ffi_cold_p/2, xa_air_opt_loop_ffi_check/4, xa_air_opt_loop_ffi_checks/5, xa_air_opt_loop_ffi_fmap/2, xa_air_opt_loop_ffi_force/4, xa_air_opt_loop_ffi_conds/8]).
+-export([xa_air_opt_lv_u_rel/2, xa_air_opt_lv_u_xside/3, xa_air_opt_lv_u_guard/2, xa_air_opt_lv_u_disj_p/3, xa_air_opt_lv_u_rec/3, xa_air_opt_lv_u_iv/3, xa_air_opt_lv_u_res/3, xa_air_opt_lv_u_lenld_p/3, xa_air_opt_lv_u_class/3, xa_air_opt_lv_u_ws/3, xa_air_opt_lv_u_inst/4, xa_air_opt_lv_u_insts/5, xa_air_opt_lv_u_chk/3, xa_air_opt_lv_u_next/3, xa_air_opt_lv_u_bind/3, xa_air_opt_lv_u_args/4, xa_air_opt_lv_u_walk/5, xa_air_opt_lv_u_run/5, xa_air_opt_lv_u_hinv/5, xa_air_opt_lv_ev/6, xa_air_opt_lv_ev_var/6, xa_air_opt_lv_ev_ins/6, xa_air_opt_lv_ev_args/10, xa_air_opt_lv_ev_factor/3, xa_air_opt_lv_ev_op/10, xa_air_opt_lv_u_noflags/4, xa_air_opt_lv_sk/3, xa_air_opt_lv_sks/4, xa_air_opt_lv_small/1, xa_air_opt_lv_u_bkey/2, xa_air_opt_lv_u_bgroups/4, xa_air_opt_lv_u_bidx/7, xa_air_opt_lv_u_bconds/8, xa_air_opt_lv_u_ults/5, xa_air_opt_lv_u_wchks/5, xa_air_opt_lv_u_hoist/5, xa_air_opt_lv_cn/3, xa_air_opt_lv_cn_var/3, xa_air_opt_lv_cn_comb/3, xa_air_opt_lv_cn_sar/2, xa_air_opt_lv_m8_p/2, xa_air_opt_lv_bpos/3, xa_air_opt_lv_mem/2, xa_air_opt_lv_vt/5, xa_air_opt_lv_vt_op/5, xa_air_opt_lv_vt_eq/2, xa_air_opt_lv_vt_leaves/3, xa_air_opt_lv_slp_ents/3, xa_air_opt_lv_slp_min/2, xa_air_opt_lv_slp_lanes/5, xa_air_opt_lv_slp_trees/8, xa_air_opt_lv_slp_unwritten_p/3, xa_air_opt_lv_ms_same_p/4, xa_air_opt_lv_pair_plus_/3, xa_air_opt_lv_ms_x/5, xa_air_opt_lv_ms_alias/9, xa_air_opt_lv_ms_gpairs/3, xa_air_opt_lv_ms_trees/2, xa_air_opt_lv_ms_ld_p/2, xa_air_opt_lv_ms_early/3, xa_air_opt_lv_nn_scan/2, xa_air_opt_lv_ms_plan/8, xa_air_opt_lv_slp_chk/3, xa_air_opt_lv_slp_st_chk_p/2, xa_air_opt_lv_mem_op_p/2, xa_air_opt_lv_slp_part/3, xa_air_opt_lv_slp_part_out/3, xa_air_opt_lv_slp_gbuild/5, xa_air_opt_lv_slp_plan/2, xa_air_opt_lv_sv_boff/7, xa_air_opt_lv_sv/8, xa_air_opt_lv_sv_op/8, xa_air_opt_lv_sv_fmsub/8, xa_air_opt_lv_sv_comm_p/5, xa_air_opt_lv_sv_rebc/6, xa_air_opt_lv_slp_keep/3, xa_air_opt_lv_uses_any_p/2, xa_air_opt_lv_put_ds/2, xa_air_opt_lv_slp_pre/8, xa_air_opt_lv_slp_groups/9, xa_air_opt_lv_slp_gk/10, xa_air_opt_lv_slp_stores/5, xa_air_opt_lv_u_addk/1, xa_air_opt_lv_u_fold_idx/5, xa_air_opt_lv_u_items/2, xa_air_opt_lv_u_fold/3, xa_air_opt_lv_u_body/8, xa_air_opt_lv_u_sink/2, xa_air_opt_lv_u_sink_names/2, xa_air_opt_lv_u_sink_scan/4, xa_air_opt_lv_u_sink_op_p/1, xa_air_opt_lv_u_sink_pick/4, xa_air_opt_lv_u_d1/5, xa_air_opt_lv_u_route/5, xa_air_opt_lv_u_routes/7, xa_air_opt_lv_u_rsel/8, xa_air_opt_lv_u_env_plus_/3, xa_air_opt_lv_u_pfx/6, xa_air_opt_lv_u_d2/8, xa_air_opt_lv_u_build/9, xa_air_opt_lv_slp_nn/6, xa_air_opt_lv_u_arm/14, xa_air_opt_lv_u_dual_names/3, xa_air_opt_lv_u_dual/10, xa_air_opt_lv_u_dual_asm/10, xa_air_opt_lv_mark_wfh/1, xa_air_opt_lv_u_has_w_p/1, xa_air_opt_lv_u_slp/9, xa_air_opt_lv_w4_plan/1, xa_air_opt_lv_w4_ety_p/2, xa_air_opt_lv_w4_ops_p/1, xa_air_opt_lv_w4_gs_p/1, xa_air_opt_lv_press_ok_p/6, xa_air_opt_lv_press/4, xa_air_opt_lv_press_gvn/6, xa_air_opt_lv_press_scan/7, xa_air_opt_lv_press_live_p/2, xa_air_opt_lv_press_use/6, xa_air_opt_lv_press_kill/2, xa_air_opt_lv_ps_set/3, xa_air_opt_lv_press_dnames/2, xa_air_opt_lv_press_defs/4, xa_air_opt_lv_press_ds/2, xa_air_opt_lv_press_of/5, xa_air_opt_lv_press_cls/1, xa_air_opt_lv_dv/4, xa_air_opt_lv_dv1/4, xa_air_opt_lv_dv2/4, xa_air_opt_lv_s_gbuild/7, xa_air_opt_lv_s_plan/4, xa_air_opt_lv_s_try/4, xa_air_opt_lv_u_facc_p/4, xa_air_opt_lv_u_try/3, xa_air_opt_lv_st_ptr_src/0, xa_air_opt_lv_st_warm/3, xa_air_opt_lv_st_wrem/0, xa_air_opt_lv_st_w4/0, xa_air_opt_lv_st_ms_fn/2, xa_air_opt_lv_st_bc_fn/3, xa_air_opt_lv_st_mw2/0, xa_air_opt_lv_st_ms_src/0, xa_air_opt_lv_st_bc_scan/6, xa_air_opt_lv_st_comm_n/2, xa_air_opt_lv_st_unforced/2, xa_air_opt_lv_st_stripped/2, xa_air_opt_lv_st_dual_ok/4, xa_air_opt_lv_st_unforce_ok/2, xa_air_opt_lv_selftest/0, xa_air_opt_loop_ffi_cold_p/2, xa_air_opt_loop_ffi_check/4, xa_air_opt_loop_ffi_checks/5, xa_air_opt_loop_ffi_fmap/2, xa_air_opt_loop_ffi_force/4, xa_air_opt_loop_ffi_conds/8]).
 
 %% Normalized relation (rel . t-on-true) of a header comparison `cop` read as `A rel B` with A its first operand, or
 %% its second when `swapped` (`(l.lt B A)` is `not (A <= B)`); nil for any other opcode.
@@ -1521,7 +1521,7 @@ end),
 
 %% Value tree of lane operand `a` for SLP matching over element type `ety`: ('i a) for an IV-free operand of that type
 %% the dispatch can materialize, ('l vterm root cb sc off pos idx) for a trace load (byte position root + cb), ('o vop
-%% x y) for a binary op with a vector form, ('u vop x) for a unary one (`v.sqrt`), else nil.
+%% x y) for a binary op, ('u vop x) for square root, ('f vop x y z) for an already fused op, else nil.
 % -spec xa_air_opt_lv_vt(any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_lv_vt(A, Cx, Ety, Lds, D) ->
     R = xa_air_opt_lv_u_res(A, al_at(Cx, 3), 0),
@@ -1570,7 +1570,7 @@ xa_air_opt_lv_vt(A, Cx, Ety, Lds, D) ->
         end
     end.
 
-%% Unary- and binary-op case of xa-air-opt-lv-vt.
+%% Arithmetic node case of xa-air-opt-lv-vt. A negative product can only feed a store because it is emitted per lane.
 % -spec xa_air_opt_lv_vt_op(any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_lv_vt_op(R, Cx, Ety, Lds, D) ->
     Ins = xa_air_opt_loop_def(al_nth(1, R), al_at(Cx, 1)),
@@ -1582,13 +1582,20 @@ xa_air_opt_lv_vt_op(R, Cx, Ety, Lds, D) ->
         true -> nil;
         false -> xa_air_inst_args(Ins)
     end,
-    Vop = xa_air_opt_lv_map_vop(Op, Ety),
+    Vop = case ((Ety =:= "f64") andalso (Op =:= "l.fmsub") andalso (D =:= 0)) of
+        true -> "l.fmsub";
+        false -> xa_air_opt_lv_map_vop(Op, Ety)
+    end,
     Un = (Vop =:= "v.sqrt"),
+    Ternary = ((Vop =:= "v.fma") orelse (Vop =:= "l.fmsub")),
     Site = xa_air_opt_licm_site(al_nth(1, R), al_at(al_at(Cx, 1), 2), al_at(al_at(Cx, 1), 0)),
     case ((Vop =:= nil orelse Vop =:= []) orelse
         (not (xa_list_len(Args) =:= case al_truthy(Un) of
             true -> 1;
-            false -> 2
+            false -> case al_truthy(Ternary) of
+                true -> 3;
+                false -> 2
+            end
         end)) orelse
         (Site =:= nil orelse Site =:= []) orelse
         (not maps:is_key(al_nth(0, Site), al_at(al_at(Cx, 0), 1)))) of
@@ -1599,13 +1606,23 @@ xa_air_opt_lv_vt_op(R, Cx, Ety, Lds, D) ->
                 true -> nil;
                 false -> xa_air_opt_lv_vt(al_nth(1, Args), Cx, Ety, Lds, al_wrap((D + 1)))
             end,
+            Z = case al_truthy(Ternary) of
+                true -> xa_air_opt_lv_vt(al_nth(2, Args), Cx, Ety, Lds, al_wrap((D + 1)));
+                false -> nil
+            end,
             case (X =:= nil orelse X =:= []) of
                 true -> nil;
                 false -> case al_truthy(Un) of
                     true -> [u, Vop, X];
                     false -> case (Y =:= nil orelse Y =:= []) of
                         true -> nil;
-                        false -> [o, Vop, X, Y]
+                        false -> case al_truthy(Ternary) of
+                            true -> case (Z =:= nil orelse Z =:= []) of
+                                true -> nil;
+                                false -> [f, Vop, X, Y, Z]
+                            end;
+                            false -> [o, Vop, X, Y]
+                        end
                     end
                 end
             end
@@ -1638,11 +1655,15 @@ xa_air_opt_lv_vt_eq(Wl, L) ->
                             true -> xa_air_opt_lv_vt_eq(al_cdr(Wl), L);
                             false -> nil
                         end;
-                        false -> case (al_car(X) =:= o) of
+                        false -> case ((al_car(X) =:= o) orelse (al_car(X) =:= f)) of
                             true -> case (al_nth(1, X) =:= al_nth(1, Y)) of
                                 true ->
+                                    Rest = case (al_car(X) =:= f) of
+                                        true -> al_cons(al_cons(al_nth(4, X), al_nth(4, Y)), al_cdr(Wl));
+                                        false -> al_cdr(Wl)
+                                    end,
                                     xa_air_opt_lv_vt_eq(
-                                        [al_cons(al_nth(2, X), al_nth(2, Y)) | al_cons(al_cons(al_nth(3, X), al_nth(3, Y)), al_cdr(Wl))],
+                                        [al_cons(al_nth(2, X), al_nth(2, Y)) | al_cons(al_cons(al_nth(3, X), al_nth(3, Y)), Rest)],
                                         L
                                     );
                                 false -> nil
@@ -1671,11 +1692,14 @@ xa_air_opt_lv_vt_leaves(Wl, Lds, Invs) ->
                 true -> xa_air_opt_lv_vt_leaves(al_cdr(Wl), al_cons(al_car(Wl), Lds), Invs);
                 false -> case (al_car(al_car(Wl)) =:= i) of
                     true -> xa_air_opt_lv_vt_leaves(al_cdr(Wl), Lds, al_cons(al_nth(1, al_car(Wl)), Invs));
-                    false -> xa_air_opt_lv_vt_leaves(
-                        [al_nth(2, al_car(Wl)) | al_cons(al_nth(3, al_car(Wl)), al_cdr(Wl))],
-                        Lds,
-                        Invs
-                    )
+                    false -> case (al_car(al_car(Wl)) =:= f) of
+                        true -> xa_air_opt_lv_vt_leaves((al_cdr(al_cdr(al_car(Wl))) ++ al_cdr(Wl)), Lds, Invs);
+                        false -> xa_air_opt_lv_vt_leaves(
+                            [al_nth(2, al_car(Wl)) | al_cons(al_nth(3, al_car(Wl)), al_cdr(Wl))],
+                            Lds,
+                            Invs
+                        )
+                    end
                 end
             end
         end
@@ -2160,21 +2184,32 @@ xa_air_opt_lv_sv_op(R, Cx, Env, Bm, Lds, Vty, Ms, D) ->
         false -> xa_air_opt_lv_map_vop(xa_air_opt_licm_opstr(xa_air_inst_op(Ins)), al_nth(1, Vty))
     end,
     Un = (Vop =:= "v.sqrt"),
+    Ternary = (Vop =:= "v.fma"),
     Ok = ((not (Vop =:= nil orelse Vop =:= [])) andalso
         (xa_list_len(Args) =:= case al_truthy(Un) of
             true -> 1;
-            false -> 2
+            false -> case al_truthy(Ternary) of
+                true -> 3;
+                false -> 2
+            end
         end)),
     Cm = case al_truthy(Ok) of
         true ->
             case (not al_truthy(Un)) of
                 true ->
-                    xa_air_opt_lv_sv_comm_p(al_nth(0, Args), Vop, Cx, Bm, Vty);
+                    case (not al_truthy(Ternary)) of
+                        true ->
+                            xa_air_opt_lv_sv_comm_p(al_nth(0, Args), Vop, Cx, Bm, Vty);
+                        false -> nil
+                    end;
                 false -> nil
             end;
         false -> nil
     end,
-    Rb = case (al_truthy(Ok) andalso (not al_truthy(Un)) andalso (not al_truthy(Cm))) of
+    Rb = case (al_truthy(Ok) andalso
+        (not al_truthy(Un)) andalso
+        (not al_truthy(Ternary)) andalso
+        (not al_truthy(Cm))) of
         true -> xa_air_opt_lv_sv_rebc(al_nth(0, Args), Cx, Env, Bm, Vty, Ms);
         false -> nil
     end,
@@ -2195,20 +2230,39 @@ xa_air_opt_lv_sv_op(R, Cx, Env, Bm, Lds, Vty, Ms, D) ->
             false -> xa_air_opt_lv_sv(al_nth(1, Args), Cx, Env, Bm, Lds, Vty, al_cdr(X), al_wrap((D + 1)))
         end
     end,
-    case (Y =:= nil orelse Y =:= []) of
+    Z = case (al_truthy(Ternary) andalso al_truthy(Y)) of
+        true -> xa_air_opt_lv_sv(al_nth(2, Args), Cx, Env, Bm, Lds, Vty, al_cdr(Y), al_wrap((D + 1)));
+        false -> Y
+    end,
+    case (Z =:= nil orelse Z =:= []) of
         true -> nil;
         false ->
             xa_air_opt_loop_emit(
-                al_cdr(Y),
+                al_cdr(Z),
                 "lv_vo",
                 Vty,
                 Vop,
                 case al_truthy(Un) of
                     true -> [al_car(X)];
-                    false -> [al_car(X), al_car(Y)]
+                    false -> case al_truthy(Ternary) of
+                        true -> [al_car(X), al_car(Y), al_car(Z)];
+                        false -> [al_car(X), al_car(Y)]
+                    end
                 end,
                 al_at(Cx, 1)
             )
+    end.
+
+%% Pack the three vector inputs of a store-root FMSUB for ordered, fused lane stores.
+xa_air_opt_lv_sv_fmsub(Args, Cx, Env, Bm, Lds, Vty, Ms, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> al_cons(al_cons(fmsub, lists:reverse(Acc)), Ms);
+        false ->
+            R = xa_air_opt_lv_sv(al_car(Args), Cx, Env, Bm, Lds, Vty, Ms, 1),
+            case (R =:= nil orelse R =:= []) of
+                true -> nil;
+                false -> xa_air_opt_lv_sv_fmsub(al_cdr(Args), Cx, Env, Bm, Lds, Vty, al_cdr(R), al_cons(al_car(R), Acc))
+            end
     end.
 
 %% True when the body may compute `a vop b` as `b vop a` with the hoisted broadcast of the invariant `a` (in `bm`, whose
@@ -2430,7 +2484,12 @@ xa_air_opt_lv_slp_gk(Gs, K, Cx, Env, Bm, Lds, Vty, Ms, Acc, Any) ->
         false -> case (al_wrap((K * W)) >= al_at(al_car(Gs), 0)) of
             true -> xa_air_opt_lv_slp_gk(al_cdr(Gs), K, Cx, Env, Bm, Lds, Vty, Ms, Acc, Any);
             false -> E = maps:get(al_wrap((K * W)), al_at(al_car(Gs), 1), nil),
-            V = xa_air_opt_lv_sv(al_nth(8, E), Cx, Env, Bm, Lds, Vty, Ms, 0),
+            A = xa_air_opt_lv_u_res(al_nth(8, E), al_at(Cx, 3), 0),
+            Fx = al_at(Cx, 1),
+            V = case (xa_air_opt_loop_def_op(A, Fx) =:= "l.fmsub") of
+                true -> xa_air_opt_lv_sv_fmsub(xa_air_opt_loop_def_args(A, Fx), Cx, Env, Bm, Lds, Vty, Ms, nil);
+                false -> xa_air_opt_lv_sv(A, Cx, Env, Bm, Lds, Vty, Ms, 0)
+            end,
             case (V =:= nil orelse V =:= []) of
                 true -> nil;
                 false -> case al_truthy(al_at(al_car(Gs), 7)) of
@@ -2480,22 +2539,15 @@ xa_air_opt_lv_slp_stores(Evs, Cx, Env, Vty, Ms) ->
                 al_at(Cx, 1)
             ),
             Db = xa_air_opt_subst_op(xa_air_opt_lv_u_res(al_nth(1, Args), al_at(Cx, 3), 0), Env),
-            Si = xa_air_mk_inst(
-                nil,
-                "v.store",
-                [['imm-type', Vty], Db, al_car(Bo), al_cdr(al_car(Evs))],
-                nil,
-                nil,
-                nil
-            ),
+            V = al_cdr(al_car(Evs)),
             M1 = al_cdr(Bo),
-            xa_air_opt_lv_slp_stores(
-                al_cdr(Evs),
-                Cx,
-                Env,
-                Vty,
-                al_vec([al_cons(Si, al_at(M1, 0)), al_at(M1, 1), al_at(M1, 2)])
-            )
+            M2 = case (al_car(V) =:= fmsub) of
+                true -> xa_air_opt_lv_fmsub_stores(al_cdr(V), Db, al_car(Bo), Vty, 0, M1, al_at(Cx, 1));
+                false ->
+                    Si = xa_air_mk_inst(nil, "v.store", [['imm-type', Vty], Db, al_car(Bo), V], nil, nil, nil),
+                    al_vec([al_cons(Si, al_at(M1, 0)), al_at(M1, 1), al_at(M1, 2)])
+            end,
+            xa_air_opt_lv_slp_stores(al_cdr(Evs), Cx, Env, Vty, M2)
     end.
 
 %% Constant addend (y . c) of a trace instruction `(l.add y (i c))`, `(l.add (i c) y)` or `(l.sub y (i c))` with an `i64`

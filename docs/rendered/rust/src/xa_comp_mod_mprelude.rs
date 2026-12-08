@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 172 fns, 0 structs | 32 effectful]
+// [Alien pure view (rust) | 173 fns, 0 structs | 32 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2212,7 +2212,7 @@ pub fn xa_air_cli_tc_mode() -> Val {
 /// Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 // !caps: (!jit !io !try)
 pub fn xa_air_prep_cmod_opts(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val, no_std_hooks_p: Val) -> Val {
-    xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, xa_air_cli_tc_mode(), None)
+    xa_xao_cmod_fp_contract(xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, xa_air_cli_tc_mode(), None))
 }
 
 /// `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
@@ -3232,45 +3232,66 @@ pub fn xa_w13_st_raises_p(f: Val, needle: String) -> Val {
     }
 }
 
-/// Failing check labels of the backend rejections, MIR opcode reservation and the ABI layout stub, onto `bad`.
+/// Checks that the W13-D instruction shapes reach the size table, encoder and GAS printer.
+pub fn xa_w13_st_mir_forms_p(forms: Val) -> Val {
+    if forms.is_none() {
+        true
+    } else {
+        let ins = head(forms);
+        if (xa_be_x64_chk_one_inst(ins, 0, None)).is_none() {
+            if (xa_inst_size(ins, 0) > 0) {
+                if pairp(xa_enc_inst_raw(ins, 0, HashMap::new(), None)) {
+                    (if (xa_gas_inst(ins).len() > 0) { xa_w13_st_mir_forms_p(tail(forms)) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Check MIR integration and ABI layouts; lowered FP16 and signed dot are covered by the end-to-end fixture.
 // !caps: (!io !try)
 pub fn xa_w13_st_be_checks(bad: Val) -> Val {
-    let lmod = tail(xa_air_parse_str(xa_w13_st_src(0)));
-    let b0 = if al_truthy(&(xa_w13_st_raises_p((|| {
-            xa_be_x64_compile_mod_opts(lmod, HashMap::new(), xa_cmod_new(), None, true)
-        }), "Unsupported AIR-L instruction"))) {
-        bad
-    } else {
-        cons(sym("x64-reject"), bad)
-    };
-    let b1 = if al_truthy(&(xa_w13_st_raises_p((|| {
-            xa_be_a64_compile_mod_opts(lmod, HashMap::new(), xa_cmod_new(), None, true)
-        }), "Unsupported AIR-L instruction"))) {
-        b0
-    } else {
-        cons(sym("a64-reject"), b0)
-    };
     let b2 = if ((xa_op_id("vfnmadd231sd-xxx") == 215) &&
             (xa_op_id("pmaddwd-xx") == 217) &&
             (xa_op_id("shufps-xxi") == 221) &&
             (xa_op_id("cmpps-xxi") == 223) &&
             (xa_op_id("vcvtps2ph-xxi") == 226)) {
-        b1
+        bad
     } else {
-        cons(sym("mir-names"), b1)
+        cons(sym("mir-names"), bad)
     };
-    let b3 = if (al_truthy(&(xa_w13_st_raises_p((|| {
-                xa_inst_size(vec![217, 0, 1], 0)
-            }), "reserved for W13-D"))) &&
-            al_truthy(&(xa_w13_st_raises_p((|| {
-                xa_enc_inst_raw(vec![226, 0, 1, 0], 0, HashMap::new(), None)
-            }), "reserved for W13-D"))) &&
-            al_truthy(&(xa_w13_st_raises_p((|| {
-                xa_gas_inst(vec![215, 0, 1, 2])
-            }), "reserved for W13-D")))) {
+    let forms = vec![
+        vec![215, 15, 8, 2],
+        vec![216, 2, 9, 12],
+        vec![217, 10, 1],
+        vec![218, 11, 3],
+        vec![219, 2, 12],
+        vec![220, 13, 8],
+        vec![221, 0, 15, 221],
+        vec![222, 15, 14],
+        vec![223, 8, 9, 3],
+        vec![224, 9, 15],
+        vec![225, 10, 2],
+        vec![226, 15, 8, 0]
+    ];
+    let b3 = if (al_truthy(&(xa_w13_st_mir_forms_p(forms))) &&
+            pairp(xa_be_x64_chk_one_inst(vec![215, 0, 1], 0, None)) &&
+            pairp(xa_be_x64_chk_one_inst(vec![217, 0, 16], 0, None)) &&
+            pairp(xa_be_x64_chk_one_inst(vec![220, 0, 256], 0, None)) &&
+            pairp(xa_be_x64_chk_one_inst(vec![221, 0, 1, -1], 0, None)) &&
+            pairp(xa_be_x64_chk_one_inst(vec![223, 0, 1, 3, 4], 0, None)) &&
+            pairp(xa_be_x64_chk_one_inst(cons(225, cons(0, 1)), 0, None)) &&
+            pairp(xa_be_x64_chk_one_inst(vec![226, 0, 1, 1], 0, None)) &&
+            pairp(xa_be_x64_chk_one_inst(vec![227, 0, 1], 0, None))) {
         b2
     } else {
-        cons(sym("mir-reject"), b2)
+        cons(sym("mir-shapes"), b2)
     };
     let b4 = if (al_truthy(&(xa_w13_st_raises_p((|| {
                 xa_inst_size(vec![227, 0, 1], 0)
@@ -3514,9 +3535,9 @@ pub fn xa_w13_st_nils(n: Val, acc: Val) -> Val {
     }
 }
 
-/// W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
-/// clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, an unassigned MIR opcode fails
-/// closed, and the ABI layout stub reproduces today's conventions. Returns t or raises with the failing labels.
+/// W13 scaffolding selftest: check AIR typing, fail-closed parsing, x86-64 MIR
+/// opcode integration, unknown-opcode rejection, and legacy ABI layout conventions.
+/// Returns t or raises with the failing labels.
 // !caps: (!io !try)
 pub fn xa_w13_scaffold_selftest() -> Val {
     let bad = xa_w13_st_be_checks(xa_w13_st_air_checks(None));

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 60 fns, 0 structs | 10 effectful]
+// [Alien pure view (go) | 62 fns, 0 structs | 11 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -657,8 +657,30 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 		},
 		__th_38,
 	)
-	__th_40 := xavGenCross(177, []any{regs16}, __th_39)
-	return xavGenCross(178, []any{regs16}, __th_40)
+	__th_40 := xavGenFpxOps(__th_39)
+	__th_41 := xavGenCross(177, []any{regs16}, __th_40)
+	return xavGenCross(178, []any{regs16}, __th_41)
+}
+
+// Exercise both REX/VEX extension bits and each VEX.vvvv extension independently.
+// local
+func xavGenFpxOps(acc []any) []any {
+	r := []any{0, 7, 8, 15}
+	rr := []any{r, r}
+	rrr := []any{r, r, r}
+	__th_1 := acc
+	__th_2 := xavGenCross(215, rrr, __th_1)
+	__th_3 := xavGenCross(216, rrr, __th_2)
+	__th_4 := xavGenCross(217, rr, __th_3)
+	__th_5 := xavGenCross(218, rr, __th_4)
+	__th_6 := xavGenCross(219, rr, __th_5)
+	__th_7 := xavGenCross(220, []any{r, []any{0, 8, 15}}, __th_6)
+	__th_8 := xavGenCross(221, []any{r, r, []any{0, 136, 221, 255}}, __th_7)
+	__th_9 := xavGenCross(222, rr, __th_8)
+	__th_10 := xavGenCross(223, []any{r, r, []any{0, 3, 7}}, __th_9)
+	__th_11 := xavGenCross(224, rr, __th_10)
+	__th_12 := xavGenCross(225, rr, __th_11)
+	return xavGenCross(226, []any{r, r, []any{0}}, __th_12)
 }
 
 // Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
@@ -770,7 +792,7 @@ func xavBuildEncCodeIr() []any {
 	a_50 := xavGenSseMem(107, xregs, mBases, mDisps, a_49)
 	a_51 := xavPushInsts(a_50, 108(0, 7, 8), 108(8, 12, 15), 108(15, 0, 12))
 	a_52 := xavPushInsts(a_51, 109(0, 7, 8), 109(12, 15, 0), 109(8, 8, 15))
-	a_53 := xavPushInsts(a_52, 110(0, 7, 8), 110(8, 12, 15), 110(15, 8, 0))
+	a_53 := xavPushInsts(a_52, 110(0, 7, 8), 110(8, 12, 15), 110(15, 8, 0), 110(15, 8, 12, 0))
 	a_54 := xavGenSseMem(111, xregs, mBases, mDisps, a_53)
 	a_55 := xavPushInsts(a_54, 112(0, 7, 0), 112(0, 7, 1), 112(8, 15, 0), 112(15, 12, 1))
 	a_56 := xavPushInsts(a_55, 113(0, 0, 0), 113(8, 12, 15), 113(15, 15, 15))
@@ -803,7 +825,7 @@ func xavBuildEncCodeIr() []any {
 	a_71 := xavGenSseMem(122, xregs, mBases, mDisps, a_70)
 	a_72 := xavPushInsts(a_71, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12))
 	a_73 := xavPushInsts(a_72, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15))
-	a_74 := xavPushInsts(a_73, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0))
+	a_74 := xavPushInsts(a_73, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0), 125(0, 15, 8, 0))
 	a_75 := xavGenSseMem(126, xregs, mBases, mDisps, a_74)
 	a_76 := xavGenSseMem(127, xregs, mBases, mDisps, a_75)
 	a_77 := xavGenSseMem(128, xregs, mBases, mDisps, a_76)
@@ -1383,18 +1405,46 @@ func xavRunCheckEncVsGasQuiet(comp string, td string) (any, any, any) {
 	}
 }
 
-// Check code size before the disassembly comparison, even on hosts without assembler tools.
+// Pin every W13-D opcode against independently assembled bytes, including reversed F16C narrow ModRM operands.
+// local
+// !caps: (!fs !exec)
+func xavCheckFpxEncoding(comp string, td string) (bool, string) {
+	path := xavPathJoin(td, "enc_fpx.elf")
+	args := alCat("(((0 \"_start\") (215 15 8 12) (216 0 15 8) (217 15 8) (218 0 15) (219 8 0) (220 15 8) ", "(221 8 15 136) (222 12 0) (223 15 8 3) (224 0 8) (225 15 8) (226 15 0 0) ", "(110 15 8 12 0) (125 0 15 8 0) (21)) ((46 1)) 0)")
+	hex := alCat("c442b9bdfcc4c201bdc066450ff5f866410f60c766440f68c066410f71e708", "450fc6c78866440f6be0450fc2f80366410fdfc0c4427913f8c4c3791dc700c442b9b8fcc4c201b8c0c3")
+	ok, msg := xavRunCmd(
+	[]any{comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", path},
+	"numeric SIMD x86 encoder fixture",
+)
+	if (ok == nil) {
+		return nil, msg
+	} else {
+		raw := readFile(path)
+		if ((alLen(raw) >= 255) && alTruthy(xavEncHexAtP(raw, 192, hex, 0))) {
+			return true, "fpx_bytes=OK"
+		} else {
+			return nil, "numeric SIMD x86 fixture: text bytes differ"
+		}
+	}
+}
+
+// Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
 // !caps: (!fs !exec)
 func xavRunCheckEncoderQuiet(comp string, td string) (any, any, any) {
 	ok, msg := xavCheckCompactEncoding(comp, td)
 	if (ok == nil) {
 		return nil, msg, nil
 	} else {
-		okG, gasMsg, skipMsg := xavRunCheckEncVsGasQuiet(comp, td)
-		if alTruthy(okG) {
-			return true, alCat(msg, " ", gasMsg), skipMsg
+		okF, fpxMsg := xavCheckFpxEncoding(comp, td)
+		if (okF == nil) {
+			return nil, fpxMsg, nil
 		} else {
-			return nil, gasMsg, skipMsg
+			okG, gasMsg, skipMsg := xavRunCheckEncVsGasQuiet(comp, td)
+			if alTruthy(okG) {
+				return true, alCat(msg, " ", fpxMsg, " ", gasMsg), skipMsg
+			} else {
+				return nil, gasMsg, skipMsg
+			}
 		}
 	}
 }

@@ -1840,8 +1840,7 @@
     ((equal hn "map-put") "h.map.put")
     (t nil)))
 
-;; AIR-H name-map rows the W13-D float builtins will take, `(list min-args max-args rt-name cap-or-nil)`; inert until
-;; W13-D routes xa-air-l-rt-builtin through them (xa-w13-fp-builtin-reserved-p answers "not available" meanwhile).
+;; Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points.
 (def xa-air-l-w13-fp-builtin (hn)
   (cond
     ((equal hn "f64-fma")       (list 3 3 "rt_b_f64_fma" nil))
@@ -1984,7 +1983,7 @@
     ((equal hn "__xa_str_range_to_sym")  (list 3 3 "rt_str_range_to_sym" nil))
     ((equal hn "__xa_map_get_str_range") (list 4 4 "rt_map_get_str_range" nil))
     ((equal hn "__xa_str_range_eq")      (list 4 4 "rt_str_range_eq" nil))
-    (t nil)))
+    (t (xa-air-l-w13-fp-builtin hn))))
 
 ;; Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte in `109..114` (`m`..`r`), else nil.
 (def xa-air-l-rt-builtin-mid (hn)

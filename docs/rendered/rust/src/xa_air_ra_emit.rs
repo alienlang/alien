@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 140 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1509,6 +1509,32 @@ pub fn xa_air_ra_chk_precise_blks(ord: Val, blks: Val, blk_spans: Val, live_in: 
     }
 }
 
+/// Map each cold-safepoint instruction position in block `minsts` to `t` if GC-capable (bit 1 set) or `nil` if nogc.
+pub fn xa_air_ra_chk_csp_insts(minsts: Val, i: Val, n: Val, blk_start: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        let fl = (al_vec_ref(minsts, i))[4];
+        xa_air_ra_chk_csp_insts(minsts, al_wrap((i + 1)), n, blk_start, if ((fl & 256) == 0) {
+            m
+        } else {
+            map_put(m, al_wrap((blk_start + al_wrap((2 * al_wrap((i + 1)))))), (!((fl & 1) == 0)))
+        })
+    }
+}
+
+/// Build `pos -> gc-capable-p` map over all cold-safepoint instructions of `mfn`.
+pub fn xa_air_ra_chk_csp_map(ord: Val, blks: Val, blk_spans: Val, m: Val) -> Val {
+    if ord.is_none() {
+        m
+    } else {
+        let bid = head(ord);
+        let bs = blk_spans.get(bid);
+        let minsts = (al_vec_ref(blks, bid))[4];
+        xa_air_ra_chk_csp_map(tail(ord), blks, blk_spans, (if bs.is_none() { m } else { xa_air_ra_chk_csp_insts(minsts, 0, minsts.len(), head(bs), m) }))
+    }
+}
+
 /// Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
 /// (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
 /// two saves of one position, every saved register caller-saved.
@@ -1518,14 +1544,15 @@ pub fn xa_air_ra_chk_save_plan(plan: Val, prev: Val, csp_m: Val, gc_floor: Val, 
     } else {
         let ent = head(plan);
         let pos = head(ent);
+        let gc_cap_p = csp_m.get(pos);
         let __th_1 = (if (pos <= prev) { cons(concat("save plan position out of order: ", pos.to_string()), errs) } else { (if (!csp_m.contains_key(pos)) { cons(concat("save plan position is no cold safepoint: ", pos.to_string()), errs) } else { errs }) });
-        let __th_2 = xa_air_ra_chk_save_slots(tail(ent), gc_floor, n_gc_slots, owned_m, target, HashMap::new(), pos, __th_1);
+        let __th_2 = xa_air_ra_chk_save_slots(tail(ent), gc_floor, n_gc_slots, gc_cap_p, owned_m, target, HashMap::new(), pos, __th_1);
         xa_air_ra_chk_save_plan(tail(plan), pos, csp_m, gc_floor, n_gc_slots, owned_m, target, __th_2)
     }
 }
 
 /// Checks one position's `(reg save-loc rk)` pairs (see xa-air-ra-chk-save-plan).
-pub fn xa_air_ra_chk_save_slots(pairs: Val, gc_floor: Val, n_gc_slots: Val, owned_m: Val, target: Val, seen: Val, pos: Val, errs: Val) -> Val {
+pub fn xa_air_ra_chk_save_slots(pairs: Val, gc_floor: Val, n_gc_slots: Val, gc_cap_p: Val, owned_m: Val, target: Val, seen: Val, pos: Val, errs: Val) -> Val {
     if pairs.is_none() {
         errs
     } else {
@@ -1534,12 +1561,12 @@ pub fn xa_air_ra_chk_save_slots(pairs: Val, gc_floor: Val, n_gc_slots: Val, owne
         let rk = nth(2, head(pairs));
         let bad = (if (!(stringp(reg) &&
             (al_truthy(&(xa_air_ra_tgt_is_scratch_p(target, reg))) ||
-                al_truthy(&(xa_air_ra_tgt_is_fp_p(target, reg)))))) { "saved register not caller-saved" } else { (if seen.contains_key(sl) { "shared save slot" } else { (if owned_m.contains_key(sl) { "save slot owned by a vreg" } else { (if al_eq(rk, sym("val")) { if (al_truthy(&(xa_air_ra_gc_slot_p(sl))) && (nth(1, sl) >= gc_floor) && (nth(1, sl) < n_gc_slots)) {
+                al_truthy(&(xa_air_ra_tgt_is_fp_p(target, reg)))))) { "saved register not caller-saved" } else { (if seen.contains_key(sl) { "shared save slot" } else { (if owned_m.contains_key(sl) { "save slot owned by a vreg" } else { (if (al_eq(rk, sym("val")) && (al_truthy(&(gc_cap_p)) || (n_gc_slots > 0))) { if (al_truthy(&(xa_air_ra_gc_slot_p(sl))) && (nth(1, sl) >= gc_floor) && (nth(1, sl) < n_gc_slots)) {
             None
         } else {
             "val save outside the GC save area"
         } } else { (if (al_truthy(&(xa_air_ra_raw_slot_p(sl))) && (nth(1, sl) >= 0)) { None } else { "raw save not in a raw slot" }) }) }) }) });
-        xa_air_ra_chk_save_slots(tail(pairs), gc_floor, n_gc_slots, owned_m, target, map_put(seen, sl, true), pos, if bad.is_none() {
+        xa_air_ra_chk_save_slots(tail(pairs), gc_floor, n_gc_slots, gc_cap_p, owned_m, target, map_put(seen, sl, true), pos, if bad.is_none() {
             errs
         } else {
             cons(concat(bad, concat(" at pos ", pos.to_string())), errs)
@@ -1652,11 +1679,7 @@ pub fn xa_air_ra_check_result_core(mfn: Val, target: Val, res: Val, pr: Val) -> 
     let has_sp = if (!mfn[4].is_none()) {
         true
     } else {
-        if (!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) {
-            true
-        } else {
-            (if (!xa_air_ra_ivinfo_csps(ivinfo).is_none()) { true } else { has_catch })
-        }
+        (if (!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) { true } else { has_catch })
     };
     let errs1 = (if al_truthy(&(counted_p)) { xa_air_ra_chk_saved_root_slots_order(saved_roots, 0, errs0) } else { (if (!(n_gc_slots == 0)) { cons("uncounted frame must have n-gc-slots = 0", errs0) } else { errs0 }) });
     let errs2 = if (al_truthy(&(has_sp)) && (!al_truthy(&(counted_p)))) {
@@ -1740,10 +1763,7 @@ pub fn xa_air_ra_check_result_core(mfn: Val, target: Val, res: Val, pr: Val) -> 
     } else {
         xa_air_ra_chk_arena_cfg_blks(order, xa_air_ra_mfn_blks(mfn), xa_air_ra_mfn_blks(mfn).len(), acfg_id_map, acfg_arena_in, acfg_cstk_in, errs16a)
     };
-    let errs18 = xa_air_ra_chk_save_plan(plan, -1, xa_air_ra_wl_set_loop(
-        xa_air_ra_csp_positions(order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo), None),
-        HashMap::new()
-    ), gc_floor, n_gc_slots, owned_m, target, errs16);
+    let errs18 = xa_air_ra_chk_save_plan(plan, -1, xa_air_ra_chk_csp_map(order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo), HashMap::new()), gc_floor, n_gc_slots, owned_m, target, errs16);
     let final_errs = reverse(errs18);
     vec![final_errs.is_none(), final_errs]
 }

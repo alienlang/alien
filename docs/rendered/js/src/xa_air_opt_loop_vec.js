@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 161 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1440,6 +1440,8 @@ function xaAirOptLvMapVop(op, ety) {
       return "v.min";
     } else if (al_equal(op, "l.fmax")) {
       return "v.max";
+    } else if (al_equal(op, "l.fma")) {
+      return "v.fma";
     } else {
       return null;
     }
@@ -1535,9 +1537,44 @@ function xaAirOptLvMapLeaf(a, ety, kind, sc, tagP, lp, iv, fx) {
   }
 }
 
+/** Sole argument of an exact typed conversion `a`, or nil; this checks the SSA destination type as well as the opcode. */
+function xaAirOptLvCvtArg(a, op, ty, fx) {
+  const args = (
+    (al_truthy(xaAirOptLicmVarP(a)) &&
+      al_equal(xaAirOptLicmTypeOf(nth(1n, a), al_vec_ref(fx, 2n)), ty) &&
+      al_equal(xaAirOptLoopDefOp(a, fx), op))
+      ? xaAirOptLoopDefArgs(a, fx)
+      : null
+  );
+  if ((pairp(args) && (xaListLen(args) === 1n))) {
+    return head(args);
+  } else {
+    return null;
+  }
+}
+
 /**
- * Matches an elementwise map expression tree (depth <= 2, e.g. `a[i] op b[i]` or `alpha * a[i] + b[i]`): returns
- * `('bin vop lhs rhs)` or `('axpy a-vec b-vec alpha-sc mul-swap add-swap)`, or nil.
+ * Peel only the H2L store chain `f32(f64(f32 FMA/FMSUB))`, returning the fused value or nil. The widening is exact
+ * and the narrowing returns that f32 lane, with NaNs already quiet by the FMA. No instruction is changed or deleted.
+ */
+function xaAirOptLvF32FusedRoot(a, lp, fx) {
+  const w0 = xaAirOptLvCvtArg(a, "l.cvt.f32.f64", "f32", fx);
+  const w = (al_truthy(w0) ? xaAirOptLvFollow1pred(w0, lp, fx) : null);
+  const f0 = (al_truthy(w) ? xaAirOptLvCvtArg(w, "l.cvt.f64.f32", "f64", fx) : null);
+  const f = (al_truthy(f0) ? xaAirOptLvFollow1pred(f0, lp, fx) : null);
+  if ((al_truthy(f) &&
+    al_truthy(xaAirOptLicmVarP(f)) &&
+    al_equal(xaAirOptLicmTypeOf(nth(1n, f), al_vec_ref(fx, 2n)), "f32") &&
+    (al_equal(xaAirOptLoopDefOp(f, fx), "l.fma") || al_equal(xaAirOptLoopDefOp(f, fx), "l.fmsub")))) {
+    return f;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Matches an elementwise map expression tree: a binary op, unfused axpy, or an already fused ternary op.
+ * A fused op comes from an explicit builtin or fast H2L contraction, never from an unfused vector expression.
  */
 /** @param {bigint} sc */
 function xaAirOptLvMapExpr(val, ety, kind, sc, lp, iv, fx) {
@@ -1557,11 +1594,18 @@ function xaAirOptLvMapExpr(val, ety, kind, sc, lp, iv, fx) {
       )
       : null
   );
-  const v0 = (al_truthy(tagP) ? nth(0n, xaAirOptLoopDefArgs(ta, fx)) : ta);
+  const fw = (al_truthy(cvP) ? xaAirOptLvF32FusedRoot(v1, lp, fx) : null);
+  const v0 = (al_truthy(fw) ? fw : (al_truthy(tagP) ? nth(0n, xaAirOptLoopDefArgs(ta, fx)) : ta));
   const op = xaAirOptLoopDefOp(v0, fx);
   const vop = xaAirOptLvMapVop(op, ety);
   const args = xaAirOptLoopDefArgs(v0, fx);
-  if (((vop === null) || (!(xaListLen(args) === 2n)))) {
+  if (((al_equal(op, "l.fma") || al_equal(op, "l.fmsub")) &&
+    (xaListLen(args) === 3n) &&
+    (al_equal(ety, "f64") || (al_equal(ety, "f32") && ((!al_truthy(cvP)) || al_truthy(fw)))) &&
+    al_truthy(xaAirOptLicmVarP(v0)) &&
+    al_equal(xaAirOptLicmTypeOf(nth(1n, v0), al_vec_ref(fx, 2n)), ety))) {
+    return xaAirOptLvMapFused(op, args, ety, kind, sc, lp, iv, fx);
+  } else if (((vop === null) || (!(xaListLen(args) === 2n)))) {
     return null;
   } else if ((al_equal(ety, "i32") && al_equal(op, "l.mul") && al_truthy(tagP))) {
     return xaAirOptLvMatchI32Mul(nth(0n, args), nth(1n, args), lp, iv, fx);
@@ -1585,6 +1629,84 @@ function xaAirOptLvMapExpr(val, ety, kind, sc, lp, iv, fx) {
     } else {
       return null;
     }
+  }
+}
+
+/** Recognize three ordered scalar lanes, requiring at least one contiguous load. */
+/** @param {bigint} sc */
+function xaAirOptLvMapFused(op, args, ety, kind, sc, lp, iv, fx) {
+  const ls = xaAirOptLvMapFusedLeaves(args, ety, kind, sc, lp, iv, fx, null);
+  if ((pairp(ls) && pairp(xaAirOptLvFusedBases(ls, null)))) {
+    return [sym("fused"), op, ls];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Load base under the exact H2L f32 operand chain `f32(f64(l.loadx f32))`, or nil.
+ * A peeled lane must still quiet a signaling NaN before FMA's operand selection.
+ */
+/** @param {bigint} sc */
+function xaAirOptLvF32FusedLoad(a, kind, sc, lp, iv, fx) {
+  const w0 = xaAirOptLvCvtArg(a, "l.cvt.f32.f64", "f32", fx);
+  const w = (al_truthy(w0) ? xaAirOptLvFollow1pred(w0, lp, fx) : null);
+  const r0 = (al_truthy(w) ? xaAirOptLvCvtArg(w, "l.cvt.f64.f32", "f64", fx) : null);
+  const r = (al_truthy(r0) ? xaAirOptLvFollow1pred(r0, lp, fx) : null);
+  if (al_truthy(r)) {
+    return xaAirOptLvLoadxOp(r, "f32", sc, 11n, kind, lp, iv, fx);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * One f32 fused leaf: a raw or exact-chain load, or an invariant f32 value retained as is (so an invariant
+ * `l.cvt.f32.f64` keeps scalar rounding and NaN quieting, and is materialized only if its input is invariant).
+ */
+/** @param {bigint} sc */
+function xaAirOptLvF32FusedLeaf(a, kind, sc, lp, iv, fx) {
+  const base = xaAirOptLvLoadxOp(a, "f32", sc, 11n, kind, lp, iv, fx);
+  const quietBase = (al_truthy(base) ? null : xaAirOptLvF32FusedLoad(a, kind, sc, lp, iv, fx));
+  if (al_truthy(base)) {
+    return [sym("vec"), base];
+  } else if (al_truthy(quietBase)) {
+    return [sym("vec"), quietBase, true];
+  } else if ((al_truthy(xaAirOptLicmVarP(a)) &&
+    al_equal(xaAirOptLicmTypeOf(nth(1n, a), al_vec_ref(fx, 2n)), "f32") &&
+    al_truthy(xaAirOptLoopInvP(a, lp, fx)))) {
+    return [sym("sc"), a, null];
+  } else {
+    return null;
+  }
+}
+
+/** Resolve the operands of an FMA map at its true lane width, preserving operand order. */
+/** @param {bigint} sc */
+function xaAirOptLvMapFusedLeaves(args, ety, kind, sc, lp, iv, fx, acc) {
+  if ((args === null)) {
+    return reverse(acc);
+  } else {
+    const a = xaAirOptLvFollow1pred(head(args), lp, fx);
+    const l = (
+      al_equal(ety, "f32")
+        ? xaAirOptLvF32FusedLeaf(a, kind, sc, lp, iv, fx)
+        : xaAirOptLvMapLeaf(a, ety, kind, sc, null, lp, iv, fx)
+    );
+    if ((l === null)) {
+      return null;
+    } else {
+      return xaAirOptLvMapFusedLeaves(tail(args), ety, kind, sc, lp, iv, fx, cons(l, acc));
+    }
+  }
+}
+
+/** Collect fused map load bases in operand order for the ordinary range and alias checks. */
+function xaAirOptLvFusedBases(ls, acc) {
+  if ((ls === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirOptLvFusedBases(tail(ls), (al_eq(head(head(ls)), sym("vec")) ? cons(nth(1n, head(ls)), acc) : acc));
   }
 }
 
@@ -2119,6 +2241,8 @@ function xaAirOptLvSafeMapInstsP(insts, i, n) {
 function xaAirOptLvExprVecs(expr) {
   if (al_eq(head(expr), sym("axpy"))) {
     return [nth(1n, expr), nth(2n, expr)];
+  } else if (al_eq(head(expr), sym("fused"))) {
+    return xaAirOptLvFusedBases(nth(2n, expr), null);
   } else if (al_eq(head(expr), sym("mmt"))) {
     return xaAirOptLvMmtBases(xaAirOptLvMmtLeaves(nth(1n, expr), sym("vec"), null), null);
   } else {
@@ -2346,10 +2470,10 @@ function xaAirOptLvEmitMapBuild(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds
 /**
  * Lanes of the 256-bit arm of a family 3 map, or 0 for a 128-bit-only map: every lane of the vector op must be exactly
  * the scalar op and have a register-resident AVX2 form (xa-be-x64-v-binop-opc). `f64` takes 4 lanes for an add, sub,
- * mul, div or axpy (`min`/`max` keep the 2-lane form), `f32` 8 lanes for an add or mul (vaddps / vmulps, each lane
- * correctly rounded like the scalar op it replaces), `i64` 4 lanes for a wrapping add, xor or or, and `i32` 8 or `i8`
- * 32 lanes for an xor or or. An `i32` add, sub or mul, whose overflow tracking needs per-lane AND and SUB forms, keeps
- * the 128-bit loop.
+ * mul, div, axpy or fused FMA (`l.fmsub` and `min`/`max` keep the 2-lane form), `f32` 8 lanes for an add or mul
+ * (vaddps / vmulps, each lane correctly rounded like the scalar op it replaces), `i64` 4 lanes for a wrapping add, xor
+ * or or, and `i32` 8 or `i8` 32 lanes for an xor or or. An `i32` add, sub or mul, whose overflow tracking needs
+ * per-lane AND and SUB forms, keeps the 128-bit loop.
  */
 function xaAirOptLvMapWide(spec) {
   const ety = al_vec_ref(spec, 0n);
@@ -2358,6 +2482,7 @@ function xaAirOptLvMapWide(spec) {
   const bitsP = (al_equal(vop, "v.xor") || al_equal(vop, "v.or"));
   if (al_equal(ety, "f64")) {
     if ((al_eq(head(expr), sym("axpy")) ||
+      (al_eq(head(expr), sym("fused")) && al_equal(nth(1n, expr), "l.fma")) ||
       al_equal(vop, "v.add") ||
       al_equal(vop, "v.sub") ||
       al_equal(vop, "v.mul") ||
@@ -2395,6 +2520,36 @@ function xaAirOptLvMapWide(spec) {
   }
 }
 
+/** Materialize each invariant scalar leaf of a fused FMA expression once in the dispatch block. */
+// local
+function xaAirOptLvFusedMat(ls, lp, fx, am, ms, acc) {
+  if ((ls === null)) {
+    return cons(reverse(acc), ms);
+  } else if (al_eq(head(head(ls)), sym("vec"))) {
+    return xaAirOptLvFusedMat(tail(ls), lp, fx, am, ms, cons(null, acc));
+  } else {
+    const r = xaAirOptLoopMat(nth(1n, head(ls)), lp, fx, am, ms, 0n);
+    if ((r === null)) {
+      return null;
+    } else {
+      return xaAirOptLvFusedMat(tail(ls), lp, fx, am, tail(r), cons(head(r), acc));
+    }
+  }
+}
+
+/** Broadcast each materialized scalar of a fused FMA expression at width `vty` in an arm preheader. */
+// local
+function xaAirOptLvFusedBcast(scs, vty, ms, fx, acc) {
+  if ((scs === null)) {
+    return cons(reverse(acc), ms);
+  } else if ((head(scs) === null)) {
+    return xaAirOptLvFusedBcast(tail(scs), vty, ms, fx, cons(null, acc));
+  } else {
+    const b = xaAirOptLoopEmit(ms, "lv_vs", vty, "v.broadcast", [[sym("imm-type"), vty], head(scs)], fx);
+    return xaAirOptLvFusedBcast(tail(scs), vty, tail(b), fx, cons(head(b), acc));
+  }
+}
+
 /**
  * One arm of a dual-width map at `w` lanes: the vector header `X <= lim` (exit redirected to the `v.zeroupper` block
  * `vz-nm` when given), a preheader `pre-nm` broadcasting the prepared scalar `msc` (nil: none, see
@@ -2405,18 +2560,14 @@ function xaAirOptLvMapWide(spec) {
 function xaAirOptLvMapArm(fx, lp, iv, spec, w, lim, msc, mdst, msrcs, preNm, vbNm, vzNm, vhArgs, taken) {
   const vty = [sym("vec"), al_vec_ref(spec, 0n), w];
   const vh = xaAirOptLvMkVhdr(lp, iv, fx, lim, null, vbNm, null, taken);
-  const bc = (
-    (msc === null)
-      ? cons(null, xaAirOptLoopMs(nth(5n, vh)))
-      : xaAirOptLoopEmit(
-        xaAirOptLoopMs(nth(5n, vh)),
-        "lv_vs",
-        vty,
-        "v.broadcast",
-        [[sym("imm-type"), vty], msc],
-        fx
-      )
-  );
+  const bc = (al_eq(head(al_vec_ref(spec, 7n)), sym("fused")) ? xaAirOptLvFusedBcast(msc, vty, xaAirOptLoopMs(nth(5n, vh)), fx, null) : ((msc === null) ? cons(null, xaAirOptLoopMs(nth(5n, vh))) : xaAirOptLoopEmit(
+    xaAirOptLoopMs(nth(5n, vh)),
+    "lv_vs",
+    vty,
+    "v.broadcast",
+    [[sym("imm-type"), vty], msc],
+    fx
+  )));
   const spw = [
     al_vec_ref(spec, 0n),
     al_vec_ref(spec, 1n),
@@ -2454,7 +2605,19 @@ function xaAirOptLvMapArm(fx, lp, iv, spec, w, lim, msc, mdst, msrcs, preNm, vbN
  * loop. Returns (new-fn . (vh2-name vh4-name)) or nil.
  */
 function xaAirOptLvEmitMapDual(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, ms) {
-  const scv = xaAirOptLvMapScVal(al_vec_ref(spec, 0n), al_vec_ref(spec, 7n), lp, fx, al_vec_ref(dk, 2n), conds, ms);
+  const expr = al_vec_ref(spec, 7n);
+  const scv = (
+    al_eq(head(expr), sym("fused"))
+      ? (() => {
+        const fm = xaAirOptLvFusedMat(nth(2n, expr), lp, fx, al_vec_ref(dk, 2n), ms, null);
+        if ((fm === null)) {
+          return null;
+        } else {
+          return [head(fm), conds, tail(fm)];
+        }
+      })()
+      : xaAirOptLvMapScVal(al_vec_ref(spec, 0n), expr, lp, fx, al_vec_ref(dk, 2n), conds, ms)
+  );
   const wide = xaAirOptLvMapWide(spec);
   if ((scv === null)) {
     return null;
@@ -2520,7 +2683,11 @@ function xaAirOptLvEmitMapW2(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, m
   const vty = [sym("vec"), ety, lanes];
   const expr = al_vec_ref(spec, 7n);
   const ovfK = xaAirOptLvMapOvfKind(ety, expr);
-  const scp = xaAirOptLvMapPrepSc(ety, vty, expr, lp, fx, al_vec_ref(dk, 2n), conds, ms);
+  const scp = (
+    al_eq(head(expr), sym("fused"))
+      ? xaAirOptLvFusedBroadcasts(nth(2n, expr), vty, lp, fx, al_vec_ref(dk, 2n), conds, ms, null)
+      : xaAirOptLvMapPrepSc(ety, vty, expr, lp, fx, al_vec_ref(dk, 2n), conds, ms)
+  );
   if ((scp === null)) {
     return null;
   } else {
@@ -2583,6 +2750,90 @@ function xaAirOptLvEmitMapW2(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, m
   }
 }
 
+/** Materialize each invariant fused operand once, leaving a nil slot for each vector load. */
+function xaAirOptLvFusedBroadcasts(ls, vty, lp, fx, am, conds, ms, acc) {
+  if ((ls === null)) {
+    return [reverse(acc), conds, ms];
+  } else if (al_eq(head(head(ls)), sym("vec"))) {
+    return xaAirOptLvFusedBroadcasts(tail(ls), vty, lp, fx, am, conds, ms, cons(null, acc));
+  } else {
+    const r = xaAirOptLoopMat(nth(1n, head(ls)), lp, fx, am, ms, 0n);
+    if ((r === null)) {
+      return null;
+    } else {
+      const b = xaAirOptLoopEmit(tail(r), "lv_vs", vty, "v.broadcast", [[sym("imm-type"), vty], head(r)], fx);
+      return xaAirOptLvFusedBroadcasts(tail(ls), vty, lp, fx, am, conds, tail(b), cons(head(b), acc));
+    }
+  }
+}
+
+/** Multiply peeled lanes by +1 before fusion to preserve the scalar conversions' NaN quieting order. */
+// local
+function xaAirOptLvFusedQuiet(r, vty, fx) {
+  const one = xaAirOptLoopEmit(
+    tail(r),
+    "lv_f1",
+    vty,
+    "v.broadcast",
+    [[sym("imm-type"), vty], [sym("imm-f"), "1.0"]],
+    fx
+  );
+  return xaAirOptLoopEmit(tail(one), "lv_fq", vty, "v.mul", [head(r), head(one)], fx);
+}
+
+/** Assemble ordered FMA operands from vector loads and preheader broadcasts. */
+function xaAirOptLvFusedLoads(srcs, scs, leaves, off, vty, ms, fx, acc) {
+  if ((scs === null)) {
+    return cons(reverse(acc), ms);
+  } else if (al_truthy(head(scs))) {
+    return xaAirOptLvFusedLoads(srcs, tail(scs), tail(leaves), off, vty, ms, fx, cons(head(scs), acc));
+  } else {
+    const r = xaAirOptLoopEmit(ms, "lv_fl", vty, "v.load", [[sym("imm-type"), vty], head(srcs), off], fx);
+    const q = (al_truthy(nth(2n, head(leaves))) ? xaAirOptLvFusedQuiet(r, vty, fx) : r);
+    return xaAirOptLvFusedLoads(tail(srcs), tail(scs), tail(leaves), off, vty, tail(q), fx, cons(head(q), acc));
+  }
+}
+
+/** Lower a fused negative product per lane: no portable vector FMSUB, and negating a multiplicand changes NaN bits. */
+/** @param {bigint} k */
+function xaAirOptLvFmsubStores(args, dst, off, vty, k, ms, fx) {
+  if ((k === nth(2n, vty))) {
+    return ms;
+  } else {
+    const ety = nth(1n, vty);
+    const ty = [sym("imm-type"), ety];
+    const ix = [sym("imm-i"), k];
+    const a = xaAirOptLoopEmit(ms, "lv_fa", ety, "v.extract", [ty, nth(0n, args), ix], fx);
+    const b = xaAirOptLoopEmit(tail(a), "lv_fb", ety, "v.extract", [ty, nth(1n, args), ix], fx);
+    const c = xaAirOptLoopEmit(tail(b), "lv_fc", ety, "v.extract", [ty, nth(2n, args), ix], fx);
+    const r = xaAirOptLoopEmit(tail(c), "lv_fs", ety, "l.fmsub", [head(a), head(b), head(c)], fx);
+    const delta = al_wrap((k * (al_equal(ety, "f64") ? 8n : 4n)));
+    const st = xaAirMkInst(
+      null,
+      "l.storex",
+      [ty, dst, off, [sym("imm-i"), 1n], [sym("imm-i"), delta], head(r)],
+      null,
+      null,
+      null
+    );
+    const m = tail(r);
+    return xaAirOptLvFmsubStores(args, dst, off, vty, al_wrap((k + 1n)), [cons(st, al_vec_ref(m, 0n)), al_vec_ref(m, 1n), al_vec_ref(m, 2n)], fx);
+  }
+}
+
+/** Emit a fused map body after alias and bounds proofs, without changing the scalar epilogue. */
+function xaAirOptLvFusedMapStore(expr, msrcs, vsc, mdst, off, vty, fx) {
+  const r = xaAirOptLvFusedLoads(msrcs, vsc, nth(2n, expr), head(off), vty, tail(off), fx, null);
+  if (al_equal(nth(1n, expr), "l.fmsub")) {
+    return xaAirOptLvFmsubStores(head(r), mdst, head(off), vty, 0n, tail(r), fx);
+  } else {
+    const v = xaAirOptLoopEmit(tail(r), "lv_fm", vty, "v.fma", head(r), fx);
+    const st = xaAirMkInst(null, "v.store", [[sym("imm-type"), vty], mdst, head(off), head(v)], null, null, null);
+    const m = tail(v);
+    return [cons(st, al_vec_ref(m, 0n)), al_vec_ref(m, 1n), al_vec_ref(m, 2n)];
+  }
+}
+
 /** Updates `v_ovf` in `i32-vec` add/sub/mul map bodies: returns `(vo2 . state)`. */
 function xaAirOptLvMapOvfStep(ovfK, vo, o0, o1, res, v32k, vty, ms, fx) {
   if (al_eq(ovfK, sym("add"))) {
@@ -2610,69 +2861,71 @@ function xaAirOptLvMapBody(vbNm, vhNm, hvars, evars, xv, mdst, msrcs, vsc, v32k,
   const lanes = al_vec_ref(spec, 3n);
   const off = xaAirOptLvByteOff(xv, iv, sc, 11n, ms0, fx);
   const expr = al_vec_ref(spec, 7n);
-  const comp = (
-    al_eq(head(expr), sym("axpy"))
-      ? (() => {
-        const la = xaAirOptLoopEmit(
+  const comp = (al_eq(head(expr), sym("fused")) ? null : (al_eq(head(expr), sym("axpy")) ? (() => {
+    const la = xaAirOptLoopEmit(
+      tail(off),
+      "lv_la",
+      vty,
+      "v.load",
+      [[sym("imm-type"), vty], nth(0n, msrcs), head(off)],
+      fx
+    );
+    const lb = xaAirOptLoopEmit(
+      tail(la),
+      "lv_lb",
+      vty,
+      "v.load",
+      [[sym("imm-type"), vty], nth(1n, msrcs), head(off)],
+      fx
+    );
+    const margs = (al_truthy(nth(4n, expr)) ? [vsc, head(la)] : [head(la), vsc]);
+    const mp = xaAirOptLoopEmit(tail(lb), "lv_mp", vty, "v.mul", margs, fx);
+    const aargs = (al_truthy(nth(5n, expr)) ? [head(lb), head(mp)] : [head(mp), head(lb)]);
+    const ad = xaAirOptLoopEmit(tail(mp), "lv_ad", vty, "v.add", aargs, fx);
+    return [head(ad), head(la), head(lb), tail(ad)];
+  })() : (() => {
+    const l0 = nth(2n, expr);
+    const l1 = nth(3n, expr);
+    const o0 = (
+      al_eq(head(l0), sym("vec"))
+        ? xaAirOptLoopEmit(
           tail(off),
           "lv_la",
           vty,
           "v.load",
           [[sym("imm-type"), vty], nth(0n, msrcs), head(off)],
           fx
-        );
-        const lb = xaAirOptLoopEmit(
-          tail(la),
-          "lv_lb",
-          vty,
-          "v.load",
-          [[sym("imm-type"), vty], nth(1n, msrcs), head(off)],
-          fx
-        );
-        const margs = (al_truthy(nth(4n, expr)) ? [vsc, head(la)] : [head(la), vsc]);
-        const mp = xaAirOptLoopEmit(tail(lb), "lv_mp", vty, "v.mul", margs, fx);
-        const aargs = (al_truthy(nth(5n, expr)) ? [head(lb), head(mp)] : [head(mp), head(lb)]);
-        const ad = xaAirOptLoopEmit(tail(mp), "lv_ad", vty, "v.add", aargs, fx);
-        return [head(ad), head(la), head(lb), tail(ad)];
-      })()
+        )
+        : cons(vsc, tail(off))
+    );
+    const s1 = (al_eq(head(l0), sym("vec")) ? nth(1n, msrcs) : nth(0n, msrcs));
+    const o1 = (
+      al_eq(head(l1), sym("vec"))
+        ? xaAirOptLoopEmit(tail(o0), "lv_lb", vty, "v.load", [[sym("imm-type"), vty], s1, head(off)], fx)
+        : cons(vsc, tail(o0))
+    );
+    const vr = xaAirOptLoopEmit(tail(o1), "lv_vr", vty, nth(1n, expr), [head(o0), head(o1)], fx);
+    return [head(vr), head(o0), head(o1), tail(vr)];
+  })()));
+  const ms1 = (
+    (comp === null)
+      ? xaAirOptLvFusedMapStore(expr, msrcs, vsc, mdst, off, vty, fx)
       : (() => {
-        const l0 = nth(2n, expr);
-        const l1 = nth(3n, expr);
-        const o0 = (
-          al_eq(head(l0), sym("vec"))
-            ? xaAirOptLoopEmit(
-              tail(off),
-              "lv_la",
-              vty,
-              "v.load",
-              [[sym("imm-type"), vty], nth(0n, msrcs), head(off)],
-              fx
-            )
-            : cons(vsc, tail(off))
+        const stIns = xaAirMkInst(
+          null,
+          "v.store",
+          [[sym("imm-type"), vty], mdst, head(off), nth(0n, comp)],
+          null,
+          null,
+          null
         );
-        const s1 = (al_eq(head(l0), sym("vec")) ? nth(1n, msrcs) : nth(0n, msrcs));
-        const o1 = (
-          al_eq(head(l1), sym("vec"))
-            ? xaAirOptLoopEmit(tail(o0), "lv_lb", vty, "v.load", [[sym("imm-type"), vty], s1, head(off)], fx)
-            : cons(vsc, tail(o0))
-        );
-        const vr = xaAirOptLoopEmit(tail(o1), "lv_vr", vty, nth(1n, expr), [head(o0), head(o1)], fx);
-        return [head(vr), head(o0), head(o1), tail(vr)];
+        return [
+          cons(stIns, al_vec_ref(nth(3n, comp), 0n)),
+          al_vec_ref(nth(3n, comp), 1n),
+          al_vec_ref(nth(3n, comp), 2n)
+        ];
       })()
   );
-  const stIns = xaAirMkInst(
-    null,
-    "v.store",
-    [[sym("imm-type"), vty], mdst, head(off), nth(0n, comp)],
-    null,
-    null,
-    null
-  );
-  const ms1 = [
-    cons(stIns, al_vec_ref(nth(3n, comp), 0n)),
-    al_vec_ref(nth(3n, comp), 1n),
-    al_vec_ref(nth(3n, comp), 2n)
-  ];
   const vo2 = (
     (!(ovfK === null))
       ? xaAirOptLvMapOvfStep(ovfK, nth(0n, evars), nth(1n, comp), nth(2n, comp), nth(0n, comp), v32k, vty, ms1, fx)

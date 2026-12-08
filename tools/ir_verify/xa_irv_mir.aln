@@ -50,10 +50,10 @@
 (def xav-mir-dump-root-of (form (arch str)) -> any
   (let ((ri (if (pairp form) (xav-mir-dump-root-info (car form)) nil))) (if (and (pairp ri) (equal (car ri) arch)) ri nil)))
 
-;; True when dump form `form` with root info `ri` (xav-mir-dump-root-info) has a legal element count: 5, or 6 for a
-;; `-v2` root (the trailing `(rt-air-v1 ...)` section of xa-dump-air-mir-sexp-core).
+;; Constrain the root to five elements, except for the x86-64 v2 linked-image extension. Readers must bind it or reject.
 (def xav-mir-dump-len-ok-p (ri form) -> bool
-  (let ((n (xav-list-len form))) (or (fx= n 5) (and (pairp ri) (equal (nth 1 ri) 2) (fx= n 6)))))
+  (let ((n (xav-list-len form)))
+    (or (fx= n 5) (and (pairp ri) (equal (car ri) "x64") (equal (nth 1 ri) 2) (fx= n 6)))))
 
 ;; `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
 (def xav-mir-dump-form-ev-err (form (arch str)) -> (? str)
@@ -103,7 +103,7 @@
 ;; are also the only labels mov-ripr (op 17) may write.
 (def- xav-amir-rrip-raw-lbl-p (lbl (code-lbls xai-str-set)) -> bool
   (and (stringp lbl) (not (and (not (null code-lbls)) (has code-lbls lbl)))
-       (or (equal lbl "rt_has_avx2_fma") (equal lbl "rt_has_fsgsbase") (xav-str-starts-with-p lbl "xpc_"))))
+       (or (equal lbl "rt_has_avx2_fma") (equal lbl "rt_has_f16c") (equal lbl "rt_has_fsgsbase") (xav-str-starts-with-p lbl "xpc_"))))
 
 ;; True when label `lbl` names code of the M4b trampolines entered only by the runtime itself (`_start`, the `m4b_*`
 ;; helpers, `xa_init_program` and the static-quote fixups `xa_qs_*`) or a C-ABI entry the backend wraps around the
@@ -339,13 +339,13 @@
 ;; SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
 ;; probe 182); label ops route to `xav-amir-check-inst-labels`.
 (def (xav-amir-check-inst-bounds v) (ins (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set)
-                                     (code-lbls xai-str-set) (strict-p bool))
+                                     (code-lbls xai-str-set) (strict-p bool) (allow-fpx bool))
   (if (not (pairp ins))
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 214) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..214: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 226) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..226: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
            (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
@@ -362,6 +362,12 @@
           (171
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-i32-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid vpmovsxdq-ym operand in op 171")))
+          ((215 216 225 226)
+           (or (xav-check-fpx-inst ins fn-name idx op alen)
+               (if allow-fpx nil
+                 (cat fn-name "@" (str idx) ": numeric SIMD opcode requires byte-grounded CPU feature evidence"))))
+          ((217 218 219 220 221 222 223 224)
+           (xav-check-fpx-inst ins fn-name idx op alen))
           ((172 174 175 176 212 213)
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid VEX yyy operand in op " (str op))))
@@ -582,13 +588,13 @@
 
 ;; Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
 (def (xav-amir-check-bounds-loop v) ((insts list) (idx i64) (fn-name str) (local-lbls (map str v)) (fn-entries xai-str-set)
-                                     (code-lbls xai-str-set) (strict-p bool))
+                                     (code-lbls xai-str-set) (strict-p bool) (allow-fpx bool))
   (if (null insts)
     nil
-    (let ((e (xav-amir-check-inst-bounds (car insts) fn-name idx local-lbls fn-entries code-lbls strict-p)))
+    (let ((e (xav-amir-check-inst-bounds (car insts) fn-name idx local-lbls fn-entries code-lbls strict-p allow-fpx)))
       (if (not (null e))
         e
-        (xav-amir-check-bounds-loop (cdr insts) (fx+ idx 1) fn-name local-lbls fn-entries code-lbls strict-p)))))
+        (xav-amir-check-bounds-loop (cdr insts) (fx+ idx 1) fn-name local-lbls fn-entries code-lbls strict-p allow-fpx)))))
 
 ;; RW masks extending xav-inst-rw-masks for R5 opcodes 140..150 with direct O(1) handling of the top hot MIR opcodes
 ;; (avoiding a second dispatch into xav-inst-rw-masks on ~90% of instructions).
@@ -1081,7 +1087,7 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 214) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+       (if (or (not (numberp op)) (< op 0) (> op 226) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)

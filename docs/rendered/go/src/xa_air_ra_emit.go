@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2249,6 +2249,39 @@ func xaAirRaChkPreciseBlks(ord any, blks any, blkSpans any, liveIn any, liveOut 
 	}
 }
 
+// Map each cold-safepoint instruction position in block `minsts` to `t` if GC-capable (bit 1 set) or `nil` if nogc.
+func xaAirRaChkCspInsts(minsts any, i any, n any, blkStart any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		fl := alVecRef(alVecRef(minsts, i), 4)
+		return xaAirRaChkCspInsts(
+			minsts,
+			alWrap((i + 1)),
+			n,
+			blkStart,
+			func() any { if ((fl & 256) == 0) { return m }; return alPut(m, alWrap((blkStart + alWrap((2 * alWrap((i + 1)))))), (!((fl & 1) == 0))) }(),
+		)
+	}
+}
+
+// Build `pos -> gc-capable-p` map over all cold-safepoint instructions of `mfn`.
+func xaAirRaChkCspMap(ord any, blks any, blkSpans any, m any) any {
+	if (ord == nil) {
+		return m
+	} else {
+		bid := alHead(ord)
+		bs := alGet(blkSpans, bid)
+		minsts := alVecRef(alVecRef(blks, bid), 4)
+		return xaAirRaChkCspMap(
+			alTail(ord),
+			blks,
+			blkSpans,
+			func() any { if (bs == nil) { return m }; return xaAirRaChkCspInsts(minsts, 0, alLen(minsts), alHead(bs), m) }(),
+		)
+	}
+}
+
 // Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
 // (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
 // two saves of one position, every saved register caller-saved.
@@ -2258,6 +2291,7 @@ func xaAirRaChkSavePlan(plan any, prev any, cspM any, gcFloor any, nGcSlots any,
 	} else {
 		ent := alHead(plan)
 		pos := alHead(ent)
+		gcCapP := alGet(cspM, pos)
 		__th_1 := func() any {
 			if (pos <= prev) {
 				return alCons(alCat("save plan position out of order: ", alStr(pos)), errs)
@@ -2267,13 +2301,23 @@ func xaAirRaChkSavePlan(plan any, prev any, cspM any, gcFloor any, nGcSlots any,
 				return errs
 			}
 		}()
-		__th_2 := xaAirRaChkSaveSlots(alTail(ent), gcFloor, nGcSlots, ownedM, target, map[any]any{}, pos, __th_1)
+		__th_2 := xaAirRaChkSaveSlots(
+			alTail(ent),
+			gcFloor,
+			nGcSlots,
+			gcCapP,
+			ownedM,
+			target,
+			map[any]any{},
+			pos,
+			__th_1,
+		)
 		return xaAirRaChkSavePlan(alTail(plan), pos, cspM, gcFloor, nGcSlots, ownedM, target, __th_2)
 	}
 }
 
 // Checks one position's `(reg save-loc rk)` pairs (see xa-air-ra-chk-save-plan).
-func xaAirRaChkSaveSlots(pairs any, gcFloor any, nGcSlots any, ownedM any, target any, seen any, pos any, errs any) any {
+func xaAirRaChkSaveSlots(pairs any, gcFloor any, nGcSlots any, gcCapP any, ownedM any, target any, seen any, pos any, errs any) any {
 	if (pairs == nil) {
 		return errs
 	} else {
@@ -2288,7 +2332,7 @@ func xaAirRaChkSaveSlots(pairs any, gcFloor any, nGcSlots any, ownedM any, targe
 				return "shared save slot"
 			} else if alHas(ownedM, sl) {
 				return "save slot owned by a vreg"
-			} else if alEq(rk, alSym("val")) {
+			} else if (alEq(rk, alSym("val")) && (alTruthy(gcCapP) || (nGcSlots > 0))) {
 				if (alTruthy(xaAirRaGcSlotP(sl)) && (nth(1, sl) >= gcFloor) && (nth(1, sl) < nGcSlots)) {
 					return nil
 				} else {
@@ -2304,6 +2348,7 @@ func xaAirRaChkSaveSlots(pairs any, gcFloor any, nGcSlots any, ownedM any, targe
 			alTail(pairs),
 			gcFloor,
 			nGcSlots,
+			gcCapP,
 			ownedM,
 			target,
 			alPut(seen, sl, true),
@@ -2422,12 +2467,7 @@ func xaAirRaCheckResultCore(mfn any, target any, res any, pr any) any {
 	hasSp := alOr(
 		(!(alVecRef(mfn, 4) == nil)),
 		func() any {
-			return alOr(
-				(!(xaAirRaIvinfoSafepoints(ivinfo) == nil)),
-				func() any {
-					return alOr((!(xaAirRaIvinfoCsps(ivinfo) == nil)), func() any { return hasCatch })
-				},
-			)
+			return alOr((!(xaAirRaIvinfoSafepoints(ivinfo) == nil)), func() any { return hasCatch })
 		},
 	)
 	errs1 := func() any {
@@ -2551,10 +2591,7 @@ func xaAirRaCheckResultCore(mfn any, target any, res any, pr any) any {
 	errs18 := xaAirRaChkSavePlan(
 		plan,
 		-1,
-		xaAirRaWlSetLoop(
-			xaAirRaCspPositions(order, alVecRef(mfn, 3), xaAirRaIvinfoBlkSpans(ivinfo), nil),
-			map[any]any{},
-		),
+		xaAirRaChkCspMap(order, alVecRef(mfn, 3), xaAirRaIvinfoBlkSpans(ivinfo), map[any]any{}),
 		gcFloor,
 		nGcSlots,
 		ownedM,

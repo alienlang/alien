@@ -3187,12 +3187,15 @@ function xaAirLLowerDef(defItem, st) {
  * (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
  */
 function xaAirLDefFnAttrs(defItem, retcnt) {
-  const lo = ((xaListLen(defItem) > 14n) ? nth(14n, defItem) : null);
+  const tag = ((xaListLen(defItem) > 14n) ? nth(14n, defItem) : null);
+  const fast = (pairp(tag) && al_eq(head(tag), sym("fp-contract-fast")));
+  const lo = (al_truthy(fast) ? tail(tag) : tag);
   const a0 = (al_eq(lo, sym("no-vec")) ? ["loop-opt", "no-loop-vec"] : (al_eq(lo, sym("acr-preempt")) ? ["loop-opt", "acr-preempt"] : ((!(lo === null)) ? ["loop-opt"] : null)));
+  const a = (al_truthy(fast) ? cons("fp-contract-fast", a0) : a0);
   if ((retcnt < 0n)) {
-    return cons("var-results", a0);
+    return cons("var-results", a);
   } else {
-    return a0;
+    return a;
   }
 }
 

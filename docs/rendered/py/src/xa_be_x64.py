@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 166 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 215 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -349,6 +349,8 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
     if (al_len(rt_name) < 6):
         return None
     elif (al_equal(rt_name, "rt_w1d_in_nursery") or al_equal(rt_name, "rt_w1d_vec_writable")):
+        return True
+    elif al_truthy(xa_be_x64_fpx_soft_nogc_p(rt_name)):
         return True
     elif al_truthy(xa_word_rt_nogc_p(rt_name)):
         return True
@@ -1758,14 +1760,20 @@ def xa_be_x64_blk_max_stage(insts, i, n, mx):
 # so no fixed-register clobbers and no rbx save slot).
 def xa_be_x64_cpu_has_flag_p(args):
     return (
-        pairp(args) and
         (
-            pairp(head(args)) and
             (
-                stringp(xa_air_v_op_arg1(head(args))) and
-                al_equal(string_downcase(xa_air_v_op_arg1(head(args))), "avx2-fma")
+                (
+                    lambda f:
+                        (al_equal(f, "avx2-fma") or al_equal(f, "f16c"))
+                )(string_downcase(xa_air_v_op_arg1(head(args))))
+                if stringp(xa_air_v_op_arg1(head(args)))
+                else None
             )
+            if pairp(head(args))
+            else None
         )
+        if pairp(args)
+        else None
     )
 
 # Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3].
@@ -3596,7 +3604,7 @@ def xa_be_x64_mir_insts_rev(insts, i, n, vmap, vrep_m, target, all_caller_clobs,
         op = (op0 if stringp(op0) else str(op0))
         c0 = (al_at(op, 0) if (al_len(op) > 0) else 0)
         mi0 = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs, nogc_fns)
-        mi = (xa_be_x64_mir_cold_call(op, mi0) if al_num_eq((fmask & 5120), 1024) else mi0)
+        mi = (xa_be_x64_mir_cold_call(op, mi0, None) if al_num_eq((fmask & 13312), 1024) else (xa_be_x64_mir_cold_call(op, mi0, True) if al_num_eq((fmask & 13312), 9216) else mi0))
         extra = (512 if (al_num_eq(c0, 104) and al_equal(op, "h.case")) else (1024 if (al_num_eq(c0, 99) and
             al_num_eq((fmask & 3072), 0) and
             (al_equal(op, "call.rt") or al_equal(op, "call") or al_equal(op, "call.u")) and
@@ -3636,10 +3644,11 @@ def xa_be_x64_insts_open_region_p(insts, i, n):
 # A call inside a cold block (a slow path) becomes a cold safepoint (MIR flag 256) without caller-saved clobbers: values
 # live across it keep their registers through the hot path, and the backend saves and reloads the caller-saved ones
 # around the call itself (RA save plan), instead of the allocator spilling them for their whole lifetime.
-def xa_be_x64_mir_cold_call(op, mi):
+def xa_be_x64_mir_cold_call(op, mi, nogc_only_p):
     fl = xa_air_ra_minst_flags(mi)
     if ((not al_num_eq((fl & 2), 0)) and
         al_num_eq((fl & 256), 0) and
+        ((not al_truthy(nogc_only_p)) or al_num_eq((fl & 1), 0)) and
         (al_equal(op, "call.rt") or
             al_equal(op, "call") or
             al_equal(op, "call.u") or
@@ -3804,12 +3813,7 @@ def xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns):
         )
     )
     mir_vrep_m = (vrep_m if al_truthy(xa_be_x64_vregs_has_fp_p(vregs, 0, al_len(vregs))) else None)
-    csp_off = (
-        0
-        if (al_truthy(xa_air_ra_tgt_is_pinned_p(target, "r12")) and
-            al_truthy(xa_be_x64_cold_csp_ok_p(blocks, 0, nblks)))
-        else 4096
-    )
+    csp_off = (4096 if (not al_truthy(xa_be_x64_cold_csp_ok_p(blocks, 0, nblks))) else (0 if al_truthy(xa_air_ra_tgt_is_pinned_p(target, "r12")) else 8192))
     bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, None, None, None, None, csp_off, xa_air_int_fn_layout(air_fn, target))
     return [
         xa_air_ra_mk_mfn(
@@ -3830,41 +3834,966 @@ def xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns):
 def xa_be_x64_build_mir(air_fn, target):
     return xa_be_x64_build_mir_nogc(air_fn, target, None)
 
+# Map the only two reserved feature words to their cached-flag selectors.
+# local
+def xa_be_x64_fpx_feature(label):
+    if al_equal(label, "rt_has_avx2_fma"):
+        return "avx2-fma"
+    elif al_equal(label, "rt_has_f16c"):
+        return "f16c"
+    else:
+        return None
+
+# Recover the SSA name of an operand, without mistaking a symbolic immediate for a use.
+# local
+def xa_be_x64_fpx_var(op):
+    if al_eq(xa_air_v_op_tag(op), sym("var")):
+        return xa_air_v_op_arg1(op)
+    else:
+        return None
+
+# Index the two permitted intermediates in separate passes, allowing shared casts and loads after CSE.
+# local
+def xa_be_x64_fpx_chain(ins, phase, addrs, acc):
+    op = xa_air_inst_op(ins)
+    args = xa_air_inst_args(ins)
+    ds = xa_air_inst_dsts(ins)
+    d = head(ds)
+    one = (
+        pairp(ds) and
+        (al_bool((tail(ds) is None)) and (pairp(args) and al_bool((tail(args) is None))))
+    )
+    feature = ((
+        xa_be_x64_fpx_feature(xa_air_v_op_arg1(head(args)))
+        if (al_truthy(one) and
+            al_equal(op, "l.sym.addr") and
+            al_equal(xa_air_v_dst_type(d), "i64") and
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
+        else None
+    ) if al_num_eq(phase, 0) else (xa_sb_get_val(xa_be_x64_fpx_var(head(args)), addrs) if (al_truthy(one) and al_equal(op, "l.i64.to.ptr") and al_equal(xa_air_v_dst_type(d), "ptr")) else None))
+    if al_truthy(feature):
+        return xa_sb_put(xa_air_v_dst_name(d), feature, acc)
+    else:
+        return acc
+
+# Walk all definitions, including cold and unreachable blocks, so an invalid address use cannot survive selection.
+# local
+def xa_be_x64_fpx_chain_walk(bs, b, i, phase, addrs, acc):
+    if (b >= xa_air_v_nblks(bs)):
+        return acc
+    else:
+        is_ = xa_air_blk_insts(xa_air_v_blk_at(bs, b))
+        if (i >= xa_air_v_ninsts(is_)):
+            return xa_be_x64_fpx_chain_walk(bs, al_wrap((b + 1)), 0, phase, addrs, acc)
+        else:
+            return xa_be_x64_fpx_chain_walk(bs, b, al_wrap((i + 1)), phase, addrs, xa_be_x64_fpx_chain(xa_air_v_inst_at(is_, i), phase, addrs, acc))
+
+# Reject any address/cast use outside the matching chain, including nested block arguments.
+# local
+def xa_be_x64_fpx_check_uses(vars, except_, addrs, casts):
+    if (vars is None):
+        return True
+    elif ((not al_equal(head(vars), except_)) and
+        (al_truthy(xa_sb_get_val(head(vars), addrs)) or al_truthy(xa_sb_get_val(head(vars), casts)))):
+        raise RuntimeError("x64 FP feature flag address escapes its offset-zero i64 load")
+    else:
+        return xa_be_x64_fpx_check_uses(tail(vars), except_, addrs, casts)
+
+# Reserved words may not be materialized by alternate symbolic address operands either.
+# local
+def xa_be_x64_fpx_check_symbols(args):
+    if (args is None):
+        return True
+    else:
+        a = head(args)
+        tag = xa_air_v_op_tag(a)
+        if ((al_eq(tag, sym("imm-data")) or al_eq(tag, sym("imm-sym"))) and
+            al_truthy(xa_be_x64_fpx_feature(xa_air_v_op_arg1(a)))):
+            raise RuntimeError("x64 FP feature word must be read through l.sym.addr / l.i64.to.ptr / l.load")
+        elif al_eq(tag, sym("blk-ref")):
+            return xa_be_x64_fpx_check_symbols(xa_append_fast(xa_air_v_op_arg2(a), tail(args)))
+        elif al_eq(tag, sym("sw-arm")):
+            return xa_be_x64_fpx_check_symbols(cons(xa_air_v_op_arg2(a), tail(args)))
+        else:
+            return xa_be_x64_fpx_check_symbols(tail(args))
+
+# Fold every checked read to the existing cached RIP-load selector and discard its address definitions.
+# local
+def xa_be_x64_fpx_fold_inst(ins, addrs, casts):
+    op = xa_air_inst_op(ins)
+    a = xa_air_inst_args(ins)
+    ds = xa_air_inst_dsts(ins)
+    dn = (xa_air_v_dst_name(head(ds)) if pairp(ds) else None)
+    addr = (xa_sb_get_val(dn, addrs) if al_truthy(dn) else None)
+    cast = (xa_sb_get_val(dn, casts) if al_truthy(dn) else None)
+    base = xa_be_x64_fpx_var(nth(1, a))
+    load = (
+        (
+            (
+                (
+                    (
+                        (
+                            (xa_sb_get_val(base, casts) if al_equal(xa_air_v_dst_type(head(ds)), "i64") else None)
+                            if (tail(ds) is None)
+                            else None
+                        )
+                        if al_equal(nth(2, a), [sym("imm-i"), 0])
+                        else None
+                    )
+                    if al_num_eq(xa_list_len(a), 3)
+                    else None
+                )
+                if al_equal(nth(0, a), [sym("imm-type"), "i64"])
+                else None
+            )
+            if al_truthy(base)
+            else None
+        )
+        if al_equal(op, "l.load")
+        else None
+    )
+    _sym = (True if al_truthy(addr) else xa_be_x64_fpx_check_symbols(a))
+    _use = (
+        xa_be_x64_fpx_check_uses(xa_air_v_inst_vars(ins), (xa_be_x64_fpx_var(head(a)) if al_truthy(cast) else (base if al_truthy(load) else None)), addrs, casts)
+        if al_truthy(addrs)
+        else True
+    )
+    if (al_truthy(addr) or al_truthy(cast)):
+        return None
+    elif al_truthy(load):
+        return xa_air_mk_inst(ds, "l.cpu.has", [[sym("imm-sym"), load]], None, xa_air_inst_src(ins), None)
+    else:
+        return ins
+
+# Rewrite one instruction vector without retaining dead flag address vregs.
+# local
+def xa_be_x64_fpx_fold_insts(is_, i, addrs, casts, rev, changed):
+    if (i >= xa_air_v_ninsts(is_)):
+        if al_truthy(changed):
+            return xa_air_list_to_vec(reverse(rev))
+        else:
+            return is_
+    else:
+        old = xa_air_v_inst_at(is_, i)
+        new = xa_be_x64_fpx_fold_inst(old, addrs, casts)
+        return xa_be_x64_fpx_fold_insts(is_, al_wrap((i + 1)), addrs, casts, (cons(new, rev) if (al_truthy(addrs) and al_truthy(new)) else rev), (changed if al_truthy(changed) else al_bool((not al_eq(old, new)))))
+
+# Preserve block identity when nothing folded, but validate every terminator's value and symbolic operands.
+# local
+def xa_be_x64_fpx_fold_blocks(bs, b, addrs, casts, rev, changed):
+    if (b >= xa_air_v_nblks(bs)):
+        if al_truthy(changed):
+            return xa_air_list_to_vec(reverse(rev))
+        else:
+            return None
+    else:
+        blk = xa_air_v_blk_at(bs, b)
+        tm = xa_air_blk_term(blk)
+        is_ = xa_air_blk_insts(blk)
+        _sym = xa_be_x64_fpx_check_symbols(xa_air_term_args(tm))
+        _use = (
+            xa_be_x64_fpx_check_uses(xa_air_v_term_vars(tm), None, addrs, casts)
+            if al_truthy(addrs)
+            else True
+        )
+        out = xa_be_x64_fpx_fold_insts(is_, 0, addrs, casts, None, None)
+        same = al_eq(is_, out)
+        return xa_be_x64_fpx_fold_blocks(bs, al_wrap((b + 1)), addrs, casts, (
+            cons(
+                (
+                    blk
+                    if al_truthy(same)
+                    else xa_air_mk_blk(b, xa_air_blk_name(blk), xa_air_blk_params(blk), out, tm, xa_air_blk_attrs(blk))
+                ),
+                rev
+            )
+            if al_truthy(addrs)
+            else None
+        ), (changed if al_truthy(changed) else al_bool((not al_truthy(same)))))
+
+# Share the same canonical interpretation of cached feature reads between analysis and code generation.
+# local
+def xa_be_x64_fpx_fold(fn):
+    bs = xa_air_fn_blocks(fn)
+    a = xa_be_x64_fpx_chain_walk(bs, 0, 0, 0, None, None)
+    c = (xa_be_x64_fpx_chain_walk(bs, 0, 0, 1, a, None) if al_truthy(a) else None)
+    out = xa_be_x64_fpx_fold_blocks(bs, 0, a, c, None, None)
+    if al_truthy(out):
+        return xa_air_opt_rebuild_fn(fn, out)
+    else:
+        return fn
+
+# Classify FP v.fma by result width; non-FP vectors retain their legacy integer lane operations.
+# local
+def xa_be_x64_fpx_width(ins):
+    ty = xa_air_v_dst_type(head(xa_air_inst_dsts(ins)))
+    if (al_equal(xa_air_inst_op(ins), "v.fma") and
+        al_truthy(xa_air_v_vec_type_p(ty)) and
+        al_truthy(xa_air_v_float_type_p(nth(1, ty)))):
+        return al_wrap(((4 if al_equal(str(nth(1, ty)), "f32") else 8) * nth(2, ty)))
+    else:
+        return 0
+
+# Identify native operations that require a backend-generated dispatch diamond.
+# local
+def xa_be_x64_fpx_marker(op, width):
+    if (al_equal(op, "l.fma") or al_equal(op, "l.fmsub") or al_num_eq(width, 16)):
+        return "fma3"
+    elif (al_equal(op, "l.f16.widen") or
+        al_equal(op, "l.f16.narrow") or
+        al_equal(op, "v.f16.widen") or
+        al_equal(op, "v.f16.narrow")):
+        return "f16c"
+    else:
+        return None
+
+# Allocate a name guaranteed not to collide with original SSA or block names.
+# local
+def xa_be_x64_fpx_fresh(prefix, n, fn):
+    s = (prefix + str(n))
+    if (al_truthy(xa_sb_get_val(s, xa_air_fn_valtbl(fn))) or
+        al_truthy(xa_sb_get_val(s, xa_air_fn_blkidx(fn)))):
+        return xa_be_x64_fpx_fresh(prefix, al_wrap((n + 1)), fn)
+    else:
+        return cons(s, al_wrap((n + 1)))
+
+# Emit a cold vector scratch sequence; wrappers overwrite the first 16 bytes, with the half selector kept immediate.
+# local
+def xa_be_x64_fpx_scratch(ins, ds, ptr, raw, nm):
+    op = xa_air_inst_op(ins)
+    args = xa_air_inst_args(ins)
+    w = al_equal(op, "v.f16.widen")
+    f = al_equal(op, "v.fma")
+    size = (16 if al_truthy(w) else (48 if al_truthy(f) else 32))
+    ty = xa_air_v_dst_type(head(ds))
+    stype = (ty if al_truthy(f) else ([sym("vec"), "i16", 8] if al_truthy(w) else [sym("vec"), "f32", 4]))
+    p = [sym("var"), ptr]
+    r = [sym("var"), raw]
+    mt = [sym("imm-type"), stype]
+    return append(
+        [
+            xa_air_mk_inst([[ptr, "ptr"]], "l.alloca", [[sym("imm-i"), size]], None, None, None),
+            xa_air_mk_inst([[raw, "i64"]], "l.ptr.to.i64", [p], None, None, None),
+            xa_air_mk_inst(None, "v.store", [mt, p, [sym("imm-i"), 0], head(args)], None, None, None)
+        ],
+        (
+            None
+            if al_truthy(w)
+            else [xa_air_mk_inst(None, "v.store", [mt, p, [sym("imm-i"), 16], nth(1, args)], None, None, None)]
+        ),
+        (
+            [xa_air_mk_inst(None, "v.store", [mt, p, [sym("imm-i"), 32], nth(2, args)], None, None, None)]
+            if al_truthy(f)
+            else None
+        ),
+        [
+            xa_air_mk_inst(
+                None,
+                "call.rt",
+                cons([sym("imm-sym"), nm], ([r, nth(1, args)] if al_truthy(w) else [r])),
+                None,
+                xa_air_inst_src(ins),
+                [["nogc", True]]
+            ),
+            xa_air_mk_inst(ds, "v.load", [[sym("imm-type"), ty], p, [sym("imm-i"), 0]], None, None, None)
+        ]
+    )
+
+# Exact software helpers neither allocate nor use the moving heap.
+# local
+def xa_be_x64_fpx_soft_nogc_p(nm):
+    return (
+        al_equal(nm, "rt_fma_soft_f64") or
+        (
+            al_equal(nm, "rt_fma_soft_f32") or
+            (
+                al_equal(nm, "rt_fmsub_soft_f64") or
+                (
+                    al_equal(nm, "rt_fmsub_soft_f32") or
+                    (
+                        al_equal(nm, "rt_fma_soft_v2f64") or
+                        (
+                            al_equal(nm, "rt_fma_soft_v4f32") or
+                            (
+                                al_equal(nm, "rt_f16_to_f32") or
+                                (
+                                    al_equal(nm, "rt_f32_to_f16") or
+                                    (al_equal(nm, "rt_f16_widen_v") or al_equal(nm, "rt_f16_narrow_v"))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Materialize the exact fallback as a normal ABI call, not an instruction-selection side effect.
+# local
+def xa_be_x64_fpx_cold(ins, ds, ptr, raw):
+    op = xa_air_inst_op(ins)
+    ty = xa_air_v_dst_type(head(ds))
+    packed = xa_air_v_vec_type_p(ty)
+    nm = xa_air_fpx_soft_helper(
+        op,
+        (str(nth(1, ty)) if al_truthy(packed) else str(ty)),
+        (nth(2, ty) if al_truthy(packed) else 1)
+    )
+    _ok = (True if al_truthy(nm) else raise_err(("no x64 FP software helper for " + op)))
+    if al_truthy(packed):
+        return xa_be_x64_fpx_scratch(ins, ds, ptr, raw, nm)
+    else:
+        return [
+            xa_air_mk_inst(
+                ds,
+                "call.rt",
+                cons([sym("imm-sym"), nm], xa_air_inst_args(ins)),
+                None,
+                xa_air_inst_src(ins),
+                [["nogc", True]]
+            )
+        ]
+
+# Pass a dispatch-arm result to the original SSA destination, now a parameter of the join block.
+# local
+def xa_be_x64_fpx_jump(join, value):
+    return xa_air_mk_term("jump", [[sym("blk-ref"), join, [[sym("var"), value]]]], None, None)
+
+# Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata.
+# local
+def xa_be_x64_fpx_split(ins, marker, fn, n, blk, rev, out, flag):
+    r = xa_be_x64_fpx_fresh("w13f_", n, fn)
+    h = xa_be_x64_fpx_fresh("w13h_", tail(r), fn)
+    c = xa_be_x64_fpx_fresh("w13c_", tail(h), fn)
+    j = xa_be_x64_fpx_fresh("w13j_", tail(c), fn)
+    hv = xa_be_x64_fpx_fresh("w13hv_", tail(j), fn)
+    cv = xa_be_x64_fpx_fresh("w13cv_", tail(hv), fn)
+    p = xa_be_x64_fpx_fresh("w13p_", tail(cv), fn)
+    raw = xa_be_x64_fpx_fresh("w13raw_", tail(p), fn)
+    n1 = tail(raw)
+    ds = xa_air_inst_dsts(ins)
+    ty = xa_air_v_dst_type(head(ds))
+    ha = [[head(hv), ty]]
+    ca = [[head(cv), ty]]
+    src = xa_air_inst_src(ins)
+    attrs = xa_air_blk_attrs(blk)
+    test = xa_air_mk_inst([[head(r), "b1"]], "l.ne", [[sym("var"), flag], [sym("imm-i"), 0]], None, None, None)
+    tm = xa_air_mk_term(
+        "br",
+        [[sym("var"), head(r)], [sym("blk-ref"), head(h), None], [sym("blk-ref"), head(c), None]],
+        src,
+        None
+    )
+    entry = xa_air_mk_blk(
+        -1,
+        xa_air_blk_name(blk),
+        xa_air_blk_params(blk),
+        xa_air_list_to_vec(reverse(cons(test, rev))),
+        tm,
+        attrs
+    )
+    hot = xa_air_mk_blk(
+        -1,
+        head(h),
+        None,
+        [xa_air_mk_inst(ha, xa_air_inst_op(ins), xa_air_inst_args(ins), None, src, [[marker]])],
+        xa_be_x64_fpx_jump(head(j), head(hv)),
+        None
+    )
+    cold = xa_air_mk_blk(
+        -1,
+        head(c),
+        None,
+        xa_air_list_to_vec(xa_be_x64_fpx_cold(ins, ca, head(p), head(raw))),
+        xa_be_x64_fpx_jump(head(j), head(cv)),
+        ["cold"]
+    )
+    join = xa_air_mk_blk(
+        -1,
+        head(j),
+        ds,
+        None,
+        xa_air_blk_term(blk),
+        (["cold"] if al_truthy(xa_air_v_has_attr_p(attrs, "cold")) else None)
+    )
+    return [join, n1, cons(cold, cons(hot, cons(entry, out)))]
+
+# Scalarize sub-128-bit FP vectors through a padded frame slot, exposing each fused lane to legalization.
+# local
+def xa_be_x64_fpx_lanes(ins, fn, lane, ety, nb, p, n, rev):
+    if (al_wrap((lane * nb)) >= xa_be_x64_fpx_width(ins)):
+        return cons(n, rev)
+    else:
+        a = xa_be_x64_fpx_fresh("w13a_", n, fn)
+        b = xa_be_x64_fpx_fresh("w13b_", tail(a), fn)
+        c = xa_be_x64_fpx_fresh("w13d_", tail(b), fn)
+        r = xa_be_x64_fpx_fresh("w13r_", tail(c), fn)
+        args = xa_air_inst_args(ins)
+        ty = [sym("imm-type"), ety]
+        idx = [sym("imm-i"), lane]
+        ia = xa_air_mk_inst([[head(a), ety]], "v.extract", [ty, head(args), idx], None, None, None)
+        ib = xa_air_mk_inst([[head(b), ety]], "v.extract", [ty, nth(1, args), idx], None, None, None)
+        ic = xa_air_mk_inst([[head(c), ety]], "v.extract", [ty, nth(2, args), idx], None, None, None)
+        rv = [sym("var"), head(r)]
+        f = xa_air_mk_inst(
+            [[head(r), ety]],
+            "l.fma",
+            [[sym("var"), head(a)], [sym("var"), head(b)], [sym("var"), head(c)]],
+            None,
+            xa_air_inst_src(ins),
+            None
+        )
+        s = xa_air_mk_inst(None, "l.store", [ty, p, [sym("imm-i"), al_wrap((lane * nb))], rv], None, None, None)
+        return xa_be_x64_fpx_lanes(ins, fn, al_wrap((lane + 1)), ety, nb, p, tail(r), cons(s, cons(f, cons(ic, cons(ib, cons(ia, rev))))))
+
+# Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result.
+# local
+def xa_be_x64_fpx_scalarize(ins, fn, n):
+    ds = xa_air_inst_dsts(ins)
+    ty = xa_air_v_dst_type(head(ds))
+    ety = str(nth(1, ty))
+    p = xa_be_x64_fpx_fresh("w13p_", n, fn)
+    v = [sym("var"), head(p)]
+    alloc = xa_air_mk_inst([[head(p), "ptr"]], "l.alloca", [[sym("imm-i"), 16]], None, None, None)
+    r = xa_be_x64_fpx_lanes(ins, fn, 0, ety, (4 if al_equal(ety, "f32") else 8), v, tail(p), [alloc])
+    ld = xa_air_mk_inst(ds, "v.load", [[sym("imm-type"), ty], v, [sym("imm-i"), 0]], None, None, None)
+    return cons(head(r), reverse(cons(ld, tail(r))))
+
+# Consume one original block's instructions, splicing in cold calls and SSA joins as necessary.
+# local
+def xa_be_x64_fpx_rewrite(is_, fn, blk, flags, n, rev, out):
+    if (is_ is None):
+        return [
+            n,
+            cons(
+                xa_air_mk_blk(
+                    -1,
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    xa_air_list_to_vec(reverse(rev)),
+                    xa_air_blk_term(blk),
+                    xa_air_blk_attrs(blk)
+                ),
+                out
+            )
+        ]
+    else:
+        ins = head(is_)
+        op = xa_air_inst_op(ins)
+        w = xa_be_x64_fpx_width(ins)
+        marker = xa_be_x64_fpx_marker(op, w)
+        if al_truthy(marker):
+            r = xa_be_x64_fpx_split(ins, marker, fn, n, blk, rev, out, al_at(flags, (1 if al_equal(marker, "f16c") else 0)))
+            return xa_be_x64_fpx_rewrite(tail(is_), fn, al_at(r, 0), flags, al_at(r, 1), None, al_at(r, 2))
+        elif ((w > 0) and (w < 16)):
+            r = xa_be_x64_fpx_scalarize(ins, fn, n)
+            return xa_be_x64_fpx_rewrite(xa_append_fast(tail(r), tail(is_)), fn, blk, flags, head(r), rev, out)
+        elif ((w > 0) and (not al_num_eq(w, 32))):
+            raise RuntimeError("x64 FP FMA vector width is not representable")
+        else:
+            return xa_be_x64_fpx_rewrite(tail(is_), fn, blk, flags, n, cons(ins, rev), out)
+
+# Cache definitions needed to recognize both direct CPU queries and compares with a folded offset-zero load.
+# local
+def xa_be_x64_fpx_defs(bs, b, i, defs, mask):
+    if (b >= xa_air_v_nblks(bs)):
+        return cons(defs, mask)
+    else:
+        is_ = xa_air_blk_insts(xa_air_v_blk_at(bs, b))
+        if (i >= xa_air_v_ninsts(is_)):
+            return xa_be_x64_fpx_defs(bs, al_wrap((b + 1)), 0, defs, mask)
+        else:
+            in_ = xa_air_v_inst_at(is_, i)
+            op = xa_air_inst_op(in_)
+            w = xa_be_x64_fpx_width(in_)
+            marker = xa_be_x64_fpx_marker(op, w)
+            d = (
+                xa_sb_put(xa_air_v_dst_name(head(xa_air_inst_dsts(in_))), in_, defs)
+                if (al_equal(op, "l.ne") or al_equal(op, "l.eq") or al_equal(op, "l.cpu.has"))
+                else defs
+            )
+            bit = (2 if al_equal(marker, "f16c") else (1 if (al_truthy(marker) or ((w > 0) and (w < 16))) else (4 if (al_equal(op, "l.cpu.has") and al_truthy(xa_be_x64_cpu_has_flag_p(xa_air_inst_args(in_)))) else 0)))
+            return xa_be_x64_fpx_defs(bs, b, al_wrap((i + 1)), d, (mask | (bit & (mask | 7))))
+
+# Is this SSA operand the result of the canonical AVX2/FMA flag read?
+# local
+def xa_be_x64_fpx_avx_read_p(a, defs):
+    v = xa_be_x64_fpx_var(a)
+    if (v is None):
+        return None
+    else:
+        in_ = xa_sb_get_val(v, defs)
+        return (
+            (
+                (
+                    lambda f:
+                        (stringp(f) and al_equal(string_downcase(f), "avx2-fma"))
+                )(xa_air_v_op_arg1(head(xa_air_inst_args(in_))))
+                if al_equal(xa_air_inst_op(in_), "l.cpu.has")
+                else None
+            )
+            if al_truthy(in_)
+            else None
+        )
+
+# Return the proven edge's position in a branch, allowing either operand order in the zero comparison.
+# local
+def xa_be_x64_fpx_guard_edge(tm, defs):
+    a = xa_air_term_args(tm)
+    v = xa_be_x64_fpx_var(head(a))
+    if ((v is None) or (not al_equal(xa_air_term_op(tm), "br"))):
+        return None
+    else:
+        in_ = xa_sb_get_val(v, defs)
+        op = (xa_air_inst_op(in_) if al_truthy(in_) else None)
+        as_ = (xa_air_inst_args(in_) if al_truthy(in_) else None)
+        if al_truthy(xa_be_x64_fpx_avx_read_p(head(a), defs)):
+            return 1
+        elif ((al_equal(op, "l.eq") or al_equal(op, "l.ne")) and
+            ((al_equal(head(as_), [sym("imm-i"), 0]) and
+                    al_truthy(xa_be_x64_fpx_avx_read_p(nth(1, as_), defs))) or
+                (al_equal(nth(1, as_), [sym("imm-i"), 0]) and
+                    al_truthy(xa_be_x64_fpx_avx_read_p(head(as_), defs))))):
+            if al_equal(op, "l.ne"):
+                return 1
+            else:
+                return 2
+        else:
+            return None
+
+# Compute reachability after removing feature-true edges. Handler entries are independent conservative roots.
+# local
+def xa_be_x64_fpx_unproven(wl, seen, bs, bi, defs):
+    if (wl is None):
+        return seen
+    else:
+        b = head(wl)
+        if al_truthy(xa_sb_get_val(b, seen)):
+            return xa_be_x64_fpx_unproven(tail(wl), seen, bs, bi, defs)
+        else:
+            blk = xa_air_v_blk_at(bs, b)
+            tm = xa_air_blk_term(blk)
+            edge = xa_be_x64_fpx_guard_edge(tm, defs)
+            succ = (
+                (
+                    lambda r:
+                        (
+                            lambda k:
+                                (
+                                    lambda is_:
+                                        (
+                                            lambda old:
+                                                xa_air_opt_blk_succs_insts(
+                                                    is_,
+                                                    0,
+                                                    xa_air_v_ninsts(is_),
+                                                    bi,
+                                                    old,
+                                                    None,
+                                                    (1 if al_truthy(old) else 0)
+                                                )
+                                        )((None if (k is None) else [k]))
+                                )(xa_air_blk_insts(blk))
+                        )(xa_sb_get_val(xa_air_v_op_arg1(r), bi))
+                )(nth(al_wrap((3 - edge)), xa_air_term_args(tm)))
+                if al_truthy(edge)
+                else xa_air_opt_blk_succs(blk, bi)
+            )
+            return xa_be_x64_fpx_unproven(xa_append_fast(succ, tail(wl)), xa_sb_put(b, True, seen), bs, bi, defs)
+
+# Seed all exceptional entries, even if their only normal predecessor holds a proof.
+# local
+def xa_be_x64_fpx_entries(bs, b, rev):
+    if (b >= xa_air_v_nblks(bs)):
+        return rev
+    else:
+        return xa_be_x64_fpx_entries(bs, al_wrap((b + 1)), (
+            cons(b, rev)
+            if al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(bs, b)), "handler"))
+            else rev
+        ))
+
+# Record potential address references, independent of guard dominance.
+# local
+def xa_be_x64_fpx_symbol_refs(a, rev):
+    if (a is None):
+        return rev
+    else:
+        o = head(a)
+        tag = xa_air_v_op_tag(o)
+        if (al_eq(tag, sym("imm-sym")) or al_eq(tag, sym("imm-data"))):
+            return xa_be_x64_fpx_symbol_refs(tail(a), cons(xa_air_v_op_arg1(o), rev))
+        elif al_eq(tag, sym("blk-ref")):
+            return xa_be_x64_fpx_symbol_refs(xa_append_fast(xa_air_v_op_arg2(o), tail(a)), rev)
+        elif al_eq(tag, sym("sw-arm")):
+            return xa_be_x64_fpx_symbol_refs(cons(xa_air_v_op_arg2(o), tail(a)), rev)
+        else:
+            return xa_be_x64_fpx_symbol_refs(tail(a), rev)
+
+# Collect seeds, unproven direct calls, and forbidden address references from one program point.
+# local
+def xa_be_x64_fpx_summary_op(op, a, ins, unproven, runtime, r):
+    rt = (al_equal(op, "call.rt") or al_equal(op, "tailcall.rt"))
+    direct = (
+        rt
+        if al_truthy(rt)
+        else (
+            al_equal(op, "call") or
+            (al_equal(op, "call.u") or (al_equal(op, "tailcall") or al_equal(op, "tailcall.u")))
+        )
+    )
+    target = (xa_air_v_callee_name(a) if al_truthy(direct) else None)
+    seed = (
+        (al_bool(al_num_eq(xa_be_x64_fpx_width(ins), 32)) if al_truthy(ins) else None)
+        if al_truthy(unproven)
+        else None
+    )
+    cl = (
+        (target if al_truthy((rt if al_truthy(rt) else runtime)) else None)
+        if al_truthy(unproven)
+        else None
+    )
+    refs = xa_be_x64_fpx_symbol_refs((tail(a) if al_truthy(target) else a), al_at(r, 2))
+    if (al_truthy(seed) or al_truthy(cl) or (not al_eq(refs, al_at(r, 2)))):
+        return [
+            al_or(al_at(r, 0), lambda: seed),
+            (cons(target, al_at(r, 1)) if al_truthy(cl) else al_at(r, 1)),
+            refs
+        ]
+    else:
+        return r
+
+# Build the precondition summary without trusting labels, routine suffixes or already attached fpre attributes.
+# local
+def xa_be_x64_fpx_summary_walk(bs, b, i, unproven, reachable, runtime, r):
+    if (b >= xa_air_v_nblks(bs)):
+        return r
+    else:
+        blk = xa_air_v_blk_at(bs, b)
+        is_ = xa_air_blk_insts(blk)
+        u = (
+            True
+            if (reachable is None)
+            else al_or(xa_sb_get_val(b, unproven), lambda: al_bool((not al_truthy(xa_sb_get_val(b, reachable)))))
+        )
+        if (i >= xa_air_v_ninsts(is_)):
+            tm = xa_air_blk_term(blk)
+            return xa_be_x64_fpx_summary_walk(bs, al_wrap((b + 1)), 0, unproven, reachable, runtime, xa_be_x64_fpx_summary_op(xa_air_term_op(tm), xa_air_term_args(tm), None, u, runtime, r))
+        else:
+            in_ = xa_air_v_inst_at(is_, i)
+            return xa_be_x64_fpx_summary_walk(bs, b, al_wrap((i + 1)), unproven, reachable, runtime, xa_be_x64_fpx_summary_op(xa_air_inst_op(in_), xa_air_inst_args(in_), in_, u, runtime, r))
+
+# Derive a conservative feature requirement even for dead code, which is still selected and may be emitted.
+# local
+def xa_be_x64_fpx_summary(fn, info, runtime):
+    bs = xa_air_fn_blocks(fn)
+    initial = [None, None, None]
+    if al_num_eq((tail(info) & 4), 0):
+        return xa_be_x64_fpx_summary_walk(bs, 0, 0, None, None, runtime, initial)
+    else:
+        bi = xa_air_fn_blkidx(fn)
+        entries = xa_be_x64_fpx_entries(bs, 0, [0])
+        reachable = xa_be_x64_fpx_unproven(entries, {}, bs, bi, None)
+        u = xa_be_x64_fpx_unproven(entries, {}, bs, bi, head(info))
+        return xa_be_x64_fpx_summary_walk(bs, 0, 0, u, reachable, runtime, initial)
+
+# Summarize all internal runtime bodies before computing the backwards closure of unguarded calls.
+# local
+def xa_be_x64_fpx_summaries(fns, rev):
+    if (fns is None):
+        return rev
+    else:
+        orig = head(fns)
+        fn = xa_be_x64_fpx_fold(orig)
+        info = xa_be_x64_fpx_defs(xa_air_fn_blocks(fn), 0, 0, None, 0)
+        return xa_be_x64_fpx_summaries(tail(fns), cons(cons(orig, xa_be_x64_fpx_summary(fn, info, True)), rev))
+
+# Find a referenced member of the current closure, or nil.
+# local
+def xa_be_x64_fpx_member(xs, members):
+    if (xs is None):
+        return None
+    elif al_truthy(xa_sb_get_val(head(xs), members)):
+        return head(xs)
+    else:
+        return xa_be_x64_fpx_member(tail(xs), members)
+
+# One monotone pass adds direct FMA seeds and callers whose unproven paths already reach a seed.
+# local
+def xa_be_x64_fpx_grow(rows, p):
+    if (rows is None):
+        return p
+    else:
+        r = tail(head(rows))
+        nm = xa_air_fn_name(head(head(rows)))
+        return xa_be_x64_fpx_grow(tail(rows), (
+            xa_sb_put(nm, True, p)
+            if (al_truthy(al_at(r, 0)) or al_truthy(xa_be_x64_fpx_member(al_at(r, 1), p)))
+            else p
+        ))
+
+# Finish the closure; an address use or alternate/external entry invalidates a computed precondition.
+# local
+def xa_be_x64_fpx_close(rows, p):
+    next = xa_be_x64_fpx_grow(rows, p)
+    if al_num_eq(al_len(p), al_len(next)):
+        return next
+    else:
+        return xa_be_x64_fpx_close(rows, next)
+
+# Refuse any address reference to a restricted entry, including pointers held in runtime data.
+# local
+def xa_be_x64_fpx_data_check(tree, p, stk):
+    if pairp(tree):
+        return xa_be_x64_fpx_data_check(head(tree), p, cons(tail(tree), stk))
+    elif ((stringp(tree) or symbolp(tree)) and al_truthy(xa_sb_get_val(str(tree), p))):
+        raise RuntimeError(("address taken for restricted x64 runtime entry: " + str(tree)))
+    elif (stk is None):
+        return True
+    else:
+        return xa_be_x64_fpx_data_check(head(stk), p, tail(stk))
+
+# Public entry families are ineligible for a caller-only proof, even if not currently referenced by a wrapper.
+# local
+def xa_be_x64_fpx_private_label_p(nm):
+    return (
+        (
+            al_bool((not (al_truthy(string_eq_at(nm, 0, "rt_b_")) or
+                al_truthy(string_eq_at(nm, 0, "rt_fbip_")) or
+                al_truthy(string_eq_at(nm, 0, "rt_lib_")) or
+                al_truthy(string_eq_at(nm, 0, "rt_clo_")))))
+            if al_truthy(string_eq_at(nm, 0, "rt_"))
+            else None
+        )
+        if stringp(nm)
+        else None
+    )
+
+# Delay whole-runtime lookup for user functions that cannot reference any eligible internal label.
+# local
+def xa_be_x64_fpx_any_private_p(xs):
+    return (
+        al_or(xa_be_x64_fpx_private_label_p(head(xs)), lambda: xa_be_x64_fpx_any_private_p(tail(xs)))
+        if pairp(xs)
+        else None
+    )
+
+# Check alternate entry aliases and all references that could bypass the proven direct-call closure.
+# local
+def xa_be_x64_fpx_check_rows(rows, p):
+    if (rows is None):
+        return True
+    else:
+        fn = head(head(rows))
+        r = tail(head(rows))
+        attrs = xa_air_fn_attrs(fn)
+        nm = xa_air_fn_name(fn)
+        bad = xa_be_x64_fpx_member(al_at(r, 2), p)
+        if (al_truthy(bad) or
+            (al_truthy(xa_sb_get_val(nm, p)) and
+                (al_truthy(xa_air_v_has_attr_p(attrs, "entry")) or
+                    al_truthy(xa_air_v_has_attr_p(attrs, "export")) or
+                    al_truthy(xa_air_v_has_attr_p(attrs, "export-c")) or
+                    (not al_truthy(xa_be_x64_fpx_private_label_p(nm)))))):
+            raise RuntimeError(("external or address-taken restricted x64 runtime entry: " + (bad if al_truthy(bad) else nm)))
+        else:
+            return xa_be_x64_fpx_check_rows(tail(rows), p)
+
+# Compute allowed internal preconditions once over the complete lowered runtime, never one template at a time.
+def xa_be_x64_fpx_preconds(rt_mod):
+    rows = xa_be_x64_fpx_summaries(xa_air_mod_funcs(rt_mod), None)
+    p = xa_be_x64_fpx_close(rows, {})
+    root = xa_be_x64_fpx_member(xa_append_fast(xa_air_rt_shake_core_roots(), xa_air_rt_compact_lib_core_roots()), p)
+    _r = (
+        raise_err(("unguarded x64 runtime root: " + root))
+        if al_truthy(root)
+        else xa_be_x64_fpx_check_rows(rows, p)
+    )
+    _d = xa_be_x64_fpx_data_check(xa_air_mod_data(rt_mod), p, None)
+    return p
+
+# Rebuild split blocks in original order, keeping one shared SSA load per dispatch feature per function.
+# local
+def xa_be_x64_fpx_rewrite_blocks(bs, b, fn, flags, n, start, rev):
+    if (b >= xa_air_v_nblks(bs)):
+        return xa_air_list_to_vec(reverse(rev))
+    else:
+        blk = xa_air_v_blk_at(bs, b)
+        is_ = xa_air_blk_insts(blk)
+        r = xa_be_x64_fpx_rewrite(xa_be_x64_vec_to_list(is_), fn, blk, flags, n, (start if al_num_eq(b, 0) else None), rev)
+        return xa_be_x64_fpx_rewrite_blocks(bs, al_wrap((b + 1)), fn, flags, al_at(r, 0), None, al_at(r, 1))
+
+# Generate a canonical RIP read, in an internal selector shared with the folded runtime reads.
+# local
+def xa_be_x64_fpx_read(dst, feature):
+    return xa_air_mk_inst([[dst, "i64"]], "l.cpu.has", [[sym("imm-sym"), feature]], None, None, None)
+
+# Reuse the checked whole-runtime result embedded in generated shards; a template-free build derives it live.
+def xa_be_x64_fpx_user_table():
+    p = xa_air_m4b_tmpl_fpre_only(xa_air_m4b_tmpl_texts(), {})
+    if al_num_eq(al_len(p), 0):
+        return xa_air_rt_fpre_table()
+    else:
+        return p
+
+# Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
+def xa_be_x64_legalize_fpx(orig, p, runtime):
+    fn = xa_be_x64_fpx_fold(orig)
+    bs = xa_air_fn_blocks(fn)
+    d = xa_be_x64_fpx_defs(bs, 0, 0, None, 0)
+    mask = (tail(d) & 3)
+    r = xa_be_x64_fpx_summary(fn, d, runtime)
+    nm = xa_air_fn_name(fn)
+    fp = (p if (al_truthy(p) or al_truthy(runtime)) else (xa_be_x64_fpx_user_table() if (al_truthy(xa_be_x64_fpx_any_private_p(al_at(r, 1))) or
+        al_truthy(xa_be_x64_fpx_any_private_p(al_at(r, 2)))) else None))
+    own = ((xa_sb_get_val(nm, fp) if al_truthy(fp) else None) if al_truthy(runtime) else None)
+    bad = (xa_be_x64_fpx_member(al_at(r, 2), fp) if al_truthy(fp) else None)
+    need = al_or(al_at(r, 0), lambda: (xa_be_x64_fpx_member(al_at(r, 1), fp) if al_truthy(fp) else None))
+    _check = (
+        raise_err(("unproven x64 FP feature in " + nm))
+        if (al_truthy(bad) or (al_truthy(need) and (not al_truthy(own))))
+        else True
+    )
+    marked = (
+        xa_air_mk_fn(
+            nm,
+            xa_air_fn_params(fn),
+            xa_air_fn_rets(fn),
+            xa_air_fn_effects(fn),
+            xa_air_fn_caps(fn),
+            bs,
+            xa_air_fn_valtbl(fn),
+            xa_air_fn_valord(fn),
+            xa_air_fn_blkidx(fn),
+            cons(["fpre", "avx2-fma"], xa_air_fn_attrs(fn))
+        )
+        if al_truthy(own)
+        else fn
+    )
+    if al_num_eq(mask, 0):
+        return marked
+    else:
+        f = xa_be_x64_fpx_fresh("w13fma_", 0, fn)
+        h = xa_be_x64_fpx_fresh("w13f16_", 0, fn)
+        start = (None if al_num_eq((mask & 1), 0) else [xa_be_x64_fpx_read(head(f), "avx2-fma")])
+        reads = (start if al_num_eq((mask & 2), 0) else cons(xa_be_x64_fpx_read(head(h), "f16c"), start))
+        return xa_air_opt_rebuild_fn(
+            marked,
+            xa_be_x64_fpx_rewrite_blocks(bs, 0, fn, [head(f), head(h)], 1, reads, None)
+        )
+
 # Lower a scalar `l.fma` / `l.fmsub` instruction `ins` (the lower-blk-insts fast path), with the block codegen
 # context `ctx` (data map, loc map, vmap, frame), onto codegen state `st`.
 def xa_be_x64_lower_fma_op(ins, opstr, ctx, st):
     args = xa_air_inst_args(ins)
     d0 = head(xa_air_inst_dsts(ins))
     d0_xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4))
-    if al_equal(opstr, "l.fmsub"):
-        return xa_be_x64_emit_fmsub(
-            d0_xloc,
-            xa_air_v_dst_type(d0),
-            nth(0, args),
-            nth(1, args),
-            nth(2, args),
-            al_at(ctx, 2),
-            al_at(ctx, 3),
-            al_at(ctx, 4),
-            al_at(ctx, 1),
-            st
-        )
-    else:
-        return xa_be_x64_emit_fma(
-            d0_xloc,
-            xa_air_v_dst_type(d0),
-            nth(0, args),
-            nth(1, args),
-            nth(2, args),
-            al_at(ctx, 2),
-            al_at(ctx, 3),
-            al_at(ctx, 4),
-            al_at(ctx, 1),
-            st
-        )
+    xa_be_x64_fpx_require(ins, "fma3")
+    return xa_be_x64_emit_hw_fma_ex(
+        None,
+        al_equal(opstr, "l.fmsub"),
+        str(xa_air_v_dst_type(d0)),
+        d0_xloc,
+        head(args),
+        nth(1, args),
+        nth(2, args),
+        al_at(ctx, 2),
+        al_at(ctx, 3),
+        al_at(ctx, 4),
+        al_at(ctx, 1),
+        st
+    )
 
-# Text of the `(rt-air-v1 ...)` section appended to an x86-64 MIR dump of the AIR-L module `lmod` (Section 8.2): the
-# linked runtime routines, code stubs, roots and code-pointer data words. The stub appends nothing ("").
+# Fail closed if a native op reaches isel without the backend's dispatch marker.
+def xa_be_x64_fpx_require(ins, marker):
+    if al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(ins), marker)):
+        return True
+    else:
+        raise RuntimeError(("unlegalized x64 FP operation: " + xa_air_inst_op(ins)))
+
+# Widen a half of the signed-byte inputs in SSE2, then sum adjacent pairs as wrapping i32 lanes.
+# local
+def xa_be_x64_sdot_i8_half(unpack, a, b, st):
+    __th_1 = st
+    __th_2 = xa_be_x64_emit([unpack, a, a], __th_1)
+    __th_3 = xa_be_x64_emit([unpack, b, b], __th_2)
+    __th_4 = xa_be_x64_emit([220, a, 8], __th_3)
+    __th_5 = xa_be_x64_emit([220, b, 8], __th_4)
+    return xa_be_x64_emit([217, a, b], __th_5)
+
+# Regroup four signed-byte products per output lane using two cross-register shuffles.
+# local
+def xa_be_x64_sdot_i8(a, b, hi_a, hi_b, st):
+    __th_1 = st
+    __th_2 = xa_be_x64_emit([152, hi_a, a], __th_1)
+    __th_3 = xa_be_x64_emit([152, hi_b, b], __th_2)
+    __th_4 = xa_be_x64_sdot_i8_half(218, a, b, __th_3)
+    __th_5 = xa_be_x64_sdot_i8_half(219, hi_a, hi_b, __th_4)
+    __th_6 = xa_be_x64_emit([152, b, a], __th_5)
+    __th_7 = xa_be_x64_emit([221, b, hi_a, 136], __th_6)
+    __th_8 = xa_be_x64_emit([221, a, hi_a, 221], __th_7)
+    return xa_be_x64_emit([154, a, b], __th_8)
+
+# Preserve the low 128 bits of borrowed registers; legacy SSE instructions preserve their high halves.
+# local
+def xa_be_x64_sdot_save(xs, off, store_p, st):
+    if (xs is None):
+        return st
+    else:
+        return xa_be_x64_sdot_save(tail(xs), al_wrap((off + 16)), store_p, xa_be_x64_emit(([98, 4, off, head(xs)] if al_truthy(store_p) else [97, head(xs), 4, off]), st))
+
+# Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel.
+# local
+def xa_be_x64_sdot_temp(avoid):
+    return xa_be_x64_pick_temp_loop([15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], avoid)
+
+# Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator.
+def xa_be_x64_emit_vsdot(dst, args, valtbl, lm, vm, fr, dm, st):
+    acc = head(args)
+    a = nth(1, args)
+    b = nth(2, args)
+    i8_p = al_equal(nth(0, xa_be_x64_vec_info(xa_air_v_op_type(a, valtbl))), "i8")
+    avoid = [
+        xa_be_x64_op_xmm_id(dst),
+        xa_be_x64_v_op_xid(acc, lm, vm, fr),
+        xa_be_x64_v_op_xid(a, lm, vm, fr),
+        xa_be_x64_v_op_xid(b, lm, vm, fr)
+    ]
+    ra = xa_be_x64_sdot_temp(avoid)
+    rb = xa_be_x64_sdot_temp(cons(ra, avoid))
+    ha = (xa_be_x64_sdot_temp(cons(rb, cons(ra, avoid))) if al_truthy(i8_p) else None)
+    hb = (xa_be_x64_sdot_temp(cons(ha, cons(rb, cons(ra, avoid)))) if al_truthy(i8_p) else None)
+    temps = ([ra, rb, ha, hb] if al_truthy(i8_p) else [ra, rb])
+    nb = (64 if al_truthy(i8_p) else 32)
+    s0 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, __th_4)
+                            )(xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, __th_3))
+                    )(xa_be_x64_sdot_save(temps, 0, True, __th_2))
+            )(xa_be_x64_emit([12, 4, nb], __th_1))
+    )(st)
+    s1 = (
+        xa_be_x64_sdot_i8(ra, rb, ha, hb, s0)
+        if al_truthy(i8_p)
+        else xa_be_x64_emit([217, ra, rb], s0)
+    )
+    __th_1 = s1
+    __th_2 = xa_be_x64_load_op_xmm(acc, rb, lm, vm, fr, dm, __th_1)
+    __th_3 = xa_be_x64_emit([154, ra, rb], __th_2)
+    __th_4 = xa_be_x64_store_xmm(dst, ra, fr, __th_3)
+    __th_5 = xa_be_x64_sdot_save(temps, 0, None, __th_4)
+    return xa_be_x64_emit([11, 4, nb], __th_5)
+
+# Text of `(rt-air-v1 ...)` appended to an x86-64 MIR dump, or "" for dump-only mode without a linked image.
 def xa_be_x64_mir_dump_rt_air(lmod):
-    return ""
+    if (vecp(lmod) and (al_len(lmod) > 0) and al_eq(al_at(lmod, 0), sym("rt-air-ctx"))):
+        return xa_m4b_build_rt_air_v1(lmod)
+    else:
+        return ""
 
