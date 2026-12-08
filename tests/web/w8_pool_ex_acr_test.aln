@@ -93,6 +93,10 @@
         (cond
           ((equal path "/slow") (sleep-ms 4000) (net/acr-tcp-close fd))
           ((equal path "/trickle") (trickle fd "HTTP/1.1 200 OK\r\nX-Trickle: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n" 0 150) (net/acr-tcp-close fd))
+          ((equal path "/trickle-body")
+           (net/acr-tcp-write-opt fd "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n" 2000)
+           (trickle fd "0123456789012345678901234567890123456789" 0 150)
+           (net/acr-tcp-close fd))
           ((null w) (net/acr-tcp-close fd))
           ((or (equal path "/eof-body") (equal path "/partial-head") (equal path "/partial-body") (equal path "/only-interim"))
            (net/acr-tcp-write-opt fd w 2000) (net/acr-tcp-close fd))
@@ -485,6 +489,25 @@
            (has (pool/httppoolresp-headers r) "x-a")))
     (chk "read-http-response-cap unchanged" (and (not (null rc)) (equal (get rc ':body) "abcde")))))
 
+;; C2-M2: legacy http-pool-request-opts enforces absolute deadline against slow-drip headers & bodies,
+;; and keeps lowercase duplicate-joined headers and slot health intact afterwards.
+(def- test-legacy-slow-drip ((p pool/HttpPool) (port i64)) -> bool (!io !fs-ro !actors !try)
+  (let* ((t0 (net/acr-monotonic-ns))
+         (rh (pool/http-pool-request-opts p "http" "127.0.0.1" port "GET" "/trickle" (map) "" 700 nil))
+         (ms-h (since-ms t0))
+         (t1 (net/acr-monotonic-ns))
+         (rb (pool/http-pool-request-opts p "http" "127.0.0.1" port "GET" "/trickle-body" (map) "" 700 nil))
+         (ms-b (since-ms t1))
+         (ok (pool/http-pool-request-opts p "http" "127.0.0.1" port "GET" "/ok" (map) "" 3000 nil)))
+    (chk "C2-M2 legacy pool aborts slow-drip header at absolute deadline" (and (null rh) (fx< ms-h 1600)))
+    (chk "C2-M2 legacy pool aborts slow-drip body at absolute deadline" (and (null rb) (fx< ms-b 1600)))
+    (chk "C2-M2 legacy pool stays healthy and flattens duplicate headers"
+      (and (not (null ok))
+           (fx= (pool/httppoolresp-status ok) 200)
+           (equal (pool/httppoolresp-body ok) "ok")
+           (equal (get-or (pool/httppoolresp-headers ok) "x-a" "") "1, 2")
+           (equal (get-or (pool/httppoolresp-headers ok) "set-cookie" "") "a=1, b=2")))))
+
 ;; Every suite; prints the PASS marker.
 (def main () -> i64 (!io !fs-ro !actors !try)
   (let* ((lp (net/acr-tcp-listen-opt 0)) (_ (chk "listen" (not (null lp)))) (lfd (if (null lp) -1 (car lp))) (port (if (null lp) 0 (cdr lp)))
@@ -492,6 +515,7 @@
          (p (pool/http-pool-new (pool/http-pool-default-opts))))
     (spawn (lambda () -> bool (accept-loop lfd cnt)) nil)
     (test-plain p port cnt)
+    (test-legacy-slow-drip p port)
     (test-errors p port)
     (test-tls p)
     (test-noreuse-psk)
