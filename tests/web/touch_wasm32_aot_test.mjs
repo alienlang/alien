@@ -222,6 +222,20 @@ const ADVERSARIAL = [
     expr: intLabel("(/ a 8)", "(% a 8)", "(/ (- a 3) 8)", "(% (- a 3) 8)",
       "(/ a -8)", "(% a -8)", "(/ a 1024)", "(% a 1024)"),
     text: "r=-3/-5/-4/0/3/-5/0/-29" },
+  // An empty `or` is nil, as bytecode's LOAD_NIL and aot_c11 have it (an empty
+  // `and` is t), never the false a truthiness-only check cannot tell apart.
+  { name: "or_and_empty", a: 0, b: 0,
+    expr: intLabel("(if (nilp (or)) 1 0)", "(if (= (or) false) 1 0)", "(if (= (and) t) 1 0)"),
+    text: "r=1/0/1" },
+  // The VM range-checks an effect kind over all of I_MOB; the core import takes
+  // a u32, so 2^32 + 2 or -2^32 + 2 must not be truncated to LOG (2), which the
+  // declared log capability would then admit. Kind 2 itself is the benign control.
+  { name: "effect_kind_wide", a: "4294967298", b: 0, defs: "(caps log)",
+    expr: '(progn (make-effect a "x") "r=ok")', err: AM_ERR_INVALID },
+  { name: "effect_kind_wide_neg", a: "-4294967294", b: 0, defs: "(caps log)",
+    expr: '(progn (make-effect a "x") "r=ok")', err: AM_ERR_INVALID },
+  { name: "effect_kind_log", a: 2, b: 0, defs: "(caps log)",
+    expr: '(progn (make-effect a "x") "r=ok")', text: "r=ok" },
   { name: "vec_get_negative", a: -1, b: 0,
     expr: intLabel("(vec-get (vec-push (vec 10 20) 30) a)"), err: AM_ERR_INVALID },
   { name: "vec_get_at_len", a: 3, b: 0,
