@@ -60,19 +60,22 @@
           (r/Err "renewal: invalid history, Rt, or work budget")
           (let-result ((p (weights w k))) (simulate seed rt p 0 n (f64-vec-make n 0.0)))))))
 
-  ;; Natural-log Laplace-transform term; skip zero weights even when r*j overflows.
-  (def- tilt ((p f64) (rate f64) (j i64)) -> f64
-    (if (f64= p 0.0) (f64/ -1.0 0.0) (f64- (m/log p) (f64* rate (f64 (fx+ j 1))))))
+  ;; Natural-log Laplace-transform term relative to max(w), avoiding cancellation when weights are tiny or huge.
+  (def- tilt ((p f64) (wmax f64) (lmax f64) (rate f64) (j i64)) -> f64
+    (if (f64= p 0.0) (f64/ -1.0 0.0)
+      (let* ((q (f64/ p wmax))
+             (lp (if (f64> q 2.2250738585072014e-308) (m/log q) (f64- (m/log p) lmax))))
+        (f64- lp (f64* rate (f64 (fx+ j 1)))))))
 
   ;; Centers log terms before asking exp to materialize tiny tails.
-  (def- tilt-max ((w f64-vec) (rate f64) (j i64) (n i64) (mx f64)) -> f64
-    (if (fx= j n) mx (tilt-max w rate (fx+ j 1) n (oc/maxf mx (tilt (f64-vec-ref w j) rate j)))))
+  (def- tilt-max ((w f64-vec) (wmax f64) (lmax f64) (rate f64) (j i64) (n i64) (mx f64)) -> f64
+    (if (fx= j n) mx (tilt-max w wmax lmax rate (fx+ j 1) n (oc/maxf mx (tilt (f64-vec-ref w j) wmax lmax rate j)))))
 
   ;; Compensated sum of raw or exponentially tilted weights.
-  (def- tilt-sum ((w f64-vec) (rate f64) (mx f64) (j i64) (n i64) (s f64) (c f64)) -> f64
+  (def- tilt-sum ((w f64-vec) (wmax f64) (lmax f64) (rate f64) (mx f64) (j i64) (n i64) (s f64) (c f64)) -> f64
     (if (fx= j n) s
-      (let* ((v (m/exp (f64- (tilt (f64-vec-ref w j) rate j) mx))) (a (f64- v c)) (z (f64+ s a)))
-        (tilt-sum w rate mx (fx+ j 1) n z (f64- (f64- z s) a)))))
+      (let* ((v (m/exp (f64- (tilt (f64-vec-ref w j) wmax lmax rate j) mx))) (a (f64- v c)) (z (f64+ s a)))
+        (tilt-sum w wmax lmax rate mx (fx+ j 1) n z (f64- (f64- z s) a)))))
 
   ;; Computes the Wallinga-Lipsitch reciprocal transform without first underflowing the tilt.
   (def (epi-growth-to-r0 a) ((growth f64) (w f64-vec) (limits a)) -> (r/Result f64 str)
@@ -80,15 +83,15 @@
       (let ((n (f64-vec-len w)))
         (if (not (and (e/epi-finite? growth) (fx> n 0) (fx<= n (at b 0)) (fx<= n (fx/ (at b 3) 4))
                       (e/epi-scan-nonnegative? w))) (r/Err "renewal: invalid growth transform inputs")
-          (let ((base (tilt-max w 0.0 0 n (f64/ -1.0 0.0))))
-            (cond ((not (e/epi-finite? base)) (r/Err "renewal: serial-interval weights have zero mass"))
+          (let ((wmax (weight-max w 0 n 0.0)))
+            (cond ((not (f64> wmax 0.0)) (r/Err "renewal: serial-interval weights have zero mass"))
               ((f64= growth 0.0) (r/Ok 1.0))
-              (t (let ((mx (tilt-max w growth 0 n (f64/ -1.0 0.0))))
+              (t (let* ((lmax (m/log wmax)) (mx (tilt-max w wmax lmax growth 0 n (f64/ -1.0 0.0))))
                    (cond ((f64= mx (f64/ 1.0 0.0)) (r/Ok 0.0))
                      ((not (e/epi-finite? mx)) (r/Err "renewal: implied R0 overflows"))
-                     (t (let* ((shift (f64- base mx))
-                               (ratio (f64/ (tilt-sum w 0.0 base 0 n 0.0 0.0) (tilt-sum w growth mx 0 n 0.0 0.0)))
-                               (z (m/exp (f64+ shift (m/log ratio)))))
+                     (t (let* ((ratio (f64/ (tilt-sum w wmax lmax 0.0 0.0 0 n 0.0 0.0)
+                                        (tilt-sum w wmax lmax growth mx 0 n 0.0 0.0)))
+                               (z (m/exp (f64- (m/log ratio) mx))))
                           (if (e/epi-finite? z) (r/Ok z) (r/Err "renewal: implied R0 overflows")))))))))))))
 
   ;; Computes exposure once; an unexposed positive count after day zero invalidates this local-incidence model.

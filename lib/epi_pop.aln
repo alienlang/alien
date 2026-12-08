@@ -216,12 +216,29 @@
     (let ((x (m/exp (f64-vec-ref v 0))) (y (m/exp (f64-vec-ref v 1))))
       (pair-row (f64- alpha (f64* beta y)) (f64- (f64* delta x) gamma))))
 
-  ;; Rosenzweig-MacArthur uses logistic prey and attack*x/(1+attack*handling*x).
+  ;; Rosenzweig-MacArthur uses logistic prey and attack*x/(1+attack*handling*x), staying finite when attack*x overflows.
   (def- ra-flow ((v f64-vec) (growth f64) (cap f64) (attack f64) (handling f64) (eff f64) (mort f64)) -> f64-vec
-    (let* ((x (m/exp (f64-vec-ref v 0))) (y (m/exp (f64-vec-ref v 1)))
-           (a (f64* attack x)) (divisor (f64+ 1.0 (f64* handling a))))
-      (pair-row (f64- (f64* growth (f64- 1.0 (f64/ x cap))) (f64* (f64/ attack divisor) y))
-        (f64- (f64* eff (f64/ a divisor)) mort))))
+    (let* ((lx (f64-vec-ref v 0))
+           (x (m/exp lx))
+           (y (m/exp (f64-vec-ref v 1)))
+           (a (f64* attack x))
+           (divisor (f64+ 1.0 (f64* handling a))))
+      (cond
+        ((e/epi-finite? divisor)
+         (pair-row (f64- (f64* growth (f64- 1.0 (f64/ x cap))) (f64* (f64/ attack divisor) y))
+           (f64- (f64* eff (f64/ a divisor)) mort)))
+        ((and (f64> handling 0.0) (e/epi-finite? x))
+         (let ((denom (f64+ (f64/ 1.0 attack) (f64* handling x))))
+           (if (and (e/epi-finite? denom) (not (f64< denom 2.2250738585072014e-308)))
+             (pair-row (f64- (f64* growth (f64- 1.0 (f64/ x cap))) (f64* (f64/ 1.0 denom) y))
+               (f64- (f64* eff (f64/ x denom)) mort))
+             (let* ((lat (m/log attack)) (la (f64+ lat lx)) (ldiv (log-add 0.0 (f64+ (m/log handling) la)))
+                    (rate (m/exp (f64- lat ldiv))) (resp (m/exp (f64- la ldiv))))
+               (pair-row (f64- (f64* growth (f64- 1.0 (f64/ x cap))) (f64* rate y))
+                 (f64- (f64* eff resp) mort))))))
+        (t
+         (pair-row (f64- (f64* growth (f64- 1.0 (f64/ x cap))) (f64* (f64/ attack divisor) y))
+           (f64- (f64* eff (f64/ a divisor)) mort))))))
 
   ;; Returns finite original coordinates or rejects numerical overflow.
   (def- exp-rows ((v f64-vec) (j i64) (n i64) (out !f64-vec)) -> (r/Result f64-vec str)
@@ -230,10 +247,14 @@
         (if (e/epi-finite? z) (exp-rows v (fx+ j 1) n (f64-vec-set out j z))
           (r/Err "predator-prey: population overflows")))))
 
-  ;; Use a ratio only when it is normal; otherwise switch between two log-scaled forms.
+  ;; Use a ratio when normal; otherwise scale by 2^600 for x > cap or use log-scaled forms for x <= cap.
   (def- logistic-axis ((x f64) (cap f64) (decay f64)) -> f64
     (let ((e0 (m/exp (f64- 0.0 decay))) (gain (e/epi-one-minus-exp decay)))
-      (if (f64> x cap) (f64/ cap (f64+ (f64* (f64/ cap x) e0) gain))
+      (if (f64> x cap)
+        (let ((ratio (f64/ cap x)))
+          (if (not (f64< ratio 2.2250738585072014e-308)) (f64/ cap (f64+ (f64* ratio e0) gain))
+            (let* ((cs (f64* cap 4.149515568880993e180)) (rs (f64/ cs x)))
+              (f64/ cs (f64+ (f64* rs e0) (f64* gain 4.149515568880993e180))))))
         (let ((ratio (f64/ x cap)))
           (if (not (f64< ratio 2.2250738585072014e-308)) (f64/ x (f64+ e0 (f64* ratio gain)))
             (let* ((lx (m/log x)) (z (f64- (f64- (m/log cap) lx) decay)))
