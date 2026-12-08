@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 140 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 143 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xar_t18_unsupported/2, xar_t18_binding_p/1, xar_t18_forms/2, xar_t18_marker_p/1, xar_t18_predicate_p/1, xar_t18_render_operand/4, xar_t18_erl_symbol_spelling/1, xar_t18_go_let_type/4, xar_t18_swift_prelude/1, xar_t18_rust_fn_types/5, xar_t18_expr/4, xar_t18_static_expr/4]).
 
@@ -107,8 +107,8 @@ xar_t18_clear_type_keys(Acc, Name) ->
     Ns = al_str(Name),
     maps:remove(("data:" ++ Ns), maps:remove(("struct:" ++ Ns), maps:remove(("newtype:" ++ Ns), maps:remove(Name, Acc)))).
 
-%% Keep raw aliases, newtypes, and nominal declarations available before target erasure; a parameterized `data`,
-%% `struct`, or `newtype` header `(Box a)` is indexed under its constructor name so typed matches stay accurate.
+%% Keep raw aliases, newtypes, and nominal declarations available before target erasure; parameterized `data`
+%% and `struct` headers index under their constructor name, while parameterized `type` and `newtype` clear keys.
 % local
 % -spec xar_t18_aliases(any(), map()) -> map().
 xar_t18_aliases(Forms, Acc) ->
@@ -124,7 +124,10 @@ xar_t18_aliases(Forms, Acc) ->
                 true -> al_car(al_cdr(F));
                 false -> nil
             end,
-            Name = case ((is_list(Raw) andalso Raw =/= []) andalso (not (H =:= type)) andalso is_atom(al_car(Raw))) of
+            Name = case ((is_list(Raw) andalso Raw =/= []) andalso
+                (not (H =:= type)) andalso
+                (not (H =:= newtype)) andalso
+                is_atom(al_car(Raw))) of
                 true -> al_car(Raw);
                 false -> Raw
             end,
@@ -136,11 +139,14 @@ xar_t18_aliases(Forms, Acc) ->
                         true -> xar_t18_clear_type_keys(Acc, al_car(Raw));
                         false -> case ((H =:= newtype) andalso is_atom(Name) andalso al_pairp(al_cdr(al_cdr(F)))) of
                             true -> al_put(xar_t18_clear_type_keys(Acc, Name), ("newtype:" ++ al_str(Name)), al_nth(2, F));
-                            false -> case (((H =:= data) orelse (H =:= deftype)) andalso is_atom(Name)) of
-                                true -> xar_t18_variants(al_cdr(al_cdr(F)), Name, xar_t18_clear_type_keys(Acc, Name), nil);
-                                false -> case (((H =:= struct) orelse (H =:= defstruct)) andalso is_atom(Name)) of
-                                    true -> al_put(xar_t18_clear_type_keys(Acc, Name), ("struct:" ++ al_str(Name)), true);
-                                    false -> Acc
+                            false -> case ((H =:= newtype) andalso (is_list(Raw) andalso Raw =/= []) andalso is_atom(al_car(Raw))) of
+                                true -> xar_t18_clear_type_keys(Acc, al_car(Raw));
+                                false -> case (((H =:= data) orelse (H =:= deftype)) andalso is_atom(Name)) of
+                                    true -> xar_t18_variants(al_cdr(al_cdr(F)), Name, xar_t18_clear_type_keys(Acc, Name), nil);
+                                    false -> case (((H =:= struct) orelse (H =:= defstruct)) andalso is_atom(Name)) of
+                                        true -> al_put(xar_t18_clear_type_keys(Acc, Name), ("struct:" ++ al_str(Name)), true);
+                                        false -> Acc
+                                    end
                                 end
                             end
                         end
@@ -388,7 +394,7 @@ xar_t18_record_type(Fs, V, Aliases, Seen, Lang, Checks, Counts) ->
         end
     end.
 
-%% True when a normalized primitive type name is provably disjoint from `str`/`string`/`slice`.
+%% True when a normalized primitive type name is provably disjoint from `str`/`string`/`slice` and `bool`/`boolean`.
 % local
 % -spec xar_t18_str_disjoint_prim_p(string()) -> boolean().
 xar_t18_str_disjoint_prim_p(Nm) ->
@@ -401,8 +407,6 @@ xar_t18_str_disjoint_prim_p(Nm) ->
         (Nm =:= "f32") orelse
         (Nm =:= "num") orelse
         (Nm =:= "number") orelse
-        (Nm =:= "bool") orelse
-        (Nm =:= "boolean") orelse
         (Nm =:= "sym") orelse
         (Nm =:= "symbol") orelse
         (Nm =:= "i64-vec") orelse
@@ -606,12 +610,16 @@ xar_t18_narrow(Ty, V) ->
         false -> V
     end.
 
-%% Narrow a typed-pattern binder, emitting the str-disjoint symbol narrow for Swift and Kotlin when sound.
+%% Narrow a typed-pattern binder, emitting the str-disjoint symbol narrow for Swift and Kotlin only on plain binders.
 % local
 % -spec xar_t18_narrow_for(any(), any(), any(), map(), string()) -> any().
 xar_t18_narrow_for(Pat, Ty, V, Aliases, Lang) ->
     Base = xar_t18_base_type(Ty, Aliases, 24),
-    case ((not (Pat =:= true)) andalso al_truthy(xar_t18_sk_sym_disjoint_p(Base, V, Aliases, Lang))) of
+    case (is_atom(Pat) andalso
+        (not (Pat =:= nil orelse Pat =:= [])) andalso
+        (not (Pat =:= true)) andalso
+        (not (Pat =:= '_')) andalso
+        al_truthy(xar_t18_sk_sym_disjoint_p(Base, V, Aliases, Lang))) of
         true -> xar_t18_op('__xar_t18_sym_as', [V]);
         false -> xar_t18_narrow(Ty, V)
     end.
@@ -1674,11 +1682,11 @@ xar_t18_walk_bindings(Bs, Index, Used, Lang, Sequential) ->
             al_cons(Wb, xar_t18_walk_bindings(al_cdr(Bs), Next, Used, Lang, Sequential))
     end.
 
-%% Clear outer type declarations shadowed by a generic function's type parameters.
+%% Clear outer type declarations shadowed by a generic function, trait, or parameterized impl's type parameters.
 % local
 % -spec xar_t18_clear_tparams(any(), map()) -> map().
 xar_t18_clear_tparams(Tps, Index) ->
-    case (not (is_list(Tps) andalso Tps =/= [])) of
+    case ((not (is_list(Tps) andalso Tps =/= [])) orelse (al_car(Tps) =:= ':where')) of
         true -> Index;
         false ->
             Tp = al_car(Tps),
@@ -1697,17 +1705,119 @@ xar_t18_clear_tparams(Tps, Index) ->
             )
     end.
 
-%% The clause head is a pattern, not an expression; only guard and body are walked here.
+%% Clear outer value-type bindings shadowed by a list of match sub-patterns, including dotted tails.
 % local
-% -spec xar_t18_walk_clauses(any(), map(), map(), string()) -> any().
-xar_t18_walk_clauses(Cs, Index, Used, Lang) ->
+% -spec xar_t18_clear_pat_list(any(), map()) -> map().
+xar_t18_clear_pat_list(Ps, Index) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Index;
+        false -> case (is_list(Ps) andalso Ps =/= []) of
+            true -> xar_t18_clear_pat_list(al_cdr(Ps), xar_t18_clear_pat_binders(al_car(Ps), Index));
+            false -> xar_t18_clear_pat_binders(Ps, Index)
+        end
+    end.
+
+%% Clear outer value-type bindings shadowed by `(record ...)` pattern fields (puns, required, and optional).
+% local
+% -spec xar_t18_clear_rec_binders(any(), map()) -> map().
+xar_t18_clear_rec_binders(Fs, Index) ->
+    case (not (is_list(Fs) andalso Fs =/= [])) of
+        true -> Index;
+        false ->
+            F = al_car(Fs),
+            xar_t18_clear_rec_binders(
+                al_cdr(Fs),
+                case (F =:= '&open') of
+                    true -> Index;
+                    false -> case (is_atom(F) andalso (al_len(al_str(F)) > 1) andalso al_truthy(string_eq_at(al_str(F), 0, ":"))) of
+                        true -> xar_t18_clear_pat_binders(al_sym(al_sub(al_str(F), 1, al_len(al_str(F)))), Index);
+                        false -> case (is_list(F) andalso F =/= []) of
+                            true -> N = xar_proper_list_len(F),
+                            K = al_car(F),
+                            Ks = case is_atom(K) of
+                                true -> al_str(K);
+                                false -> ""
+                            end,
+                            Opt = (al_pairp(al_cdr(F)) andalso (al_car(al_cdr(F)) =:= ':opt')),
+                            case ((N =:= 1) andalso (al_len(Ks) > 1) andalso al_truthy(string_eq_at(Ks, 0, ":"))) of
+                                true -> xar_t18_clear_pat_binders(al_sym(al_sub(Ks, 1, al_len(Ks))), Index);
+                                false -> case (al_truthy(Opt) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                                    true -> xar_t18_clear_pat_binders(al_nth(2, F), Index);
+                                    false -> case ((not al_truthy(Opt)) andalso al_pairp(al_cdr(F))) of
+                                        true -> xar_t18_clear_pat_binders(al_car(al_cdr(F)), Index);
+                                        false -> Index
+                                    end
+                                end
+                            end;
+                            false -> Index
+                        end
+                    end
+                end
+            )
+    end.
+
+%% Clear outer value-type bindings shadowed by any variable binder introduced in match pattern `pat`.
+% local
+% -spec xar_t18_clear_pat_binders(any(), map()) -> map().
+xar_t18_clear_pat_binders(Pat, Index) ->
+    case ((Pat =:= nil orelse Pat =:= []) orelse
+        (Pat =:= true) orelse
+        is_number(Pat) orelse
+        is_float(Pat) orelse
+        is_list(Pat)) of
+        true -> Index;
+        false -> case is_atom(Pat) of
+            true -> S = al_str(Pat),
+            case ((S =:= "_") orelse
+                (S =:= "else") orelse
+                (S =:= "nil") orelse
+                (S =:= "t") orelse
+                (S =:= "&rest") orelse
+                (S =:= "&open") orelse
+                al_truthy(string_eq_at(S, 0, ":"))) of
+                true -> Index;
+                false -> al_put(Index, ("value:" ++ S), nil)
+            end;
+            false -> case (not (is_list(Pat) andalso Pat =/= [])) of
+                true -> Index;
+                false -> case is_atom(al_car(Pat)) of
+                    true -> H = al_car(Pat),
+                    case ((H =:= quote) orelse (H =:= quasiquote)) of
+                        true -> Index;
+                        false -> case (H =:= ':') of
+                            true -> case al_pairp(al_cdr(Pat)) of
+                                true -> xar_t18_clear_pat_binders(al_car(al_cdr(Pat)), Index);
+                                false -> Index
+                            end;
+                            false -> case (H =:= record) of
+                                true -> xar_t18_clear_rec_binders(al_cdr(Pat), Index);
+                                false -> xar_t18_clear_pat_list(al_cdr(Pat), Index)
+                            end
+                        end
+                    end;
+                    false -> xar_t18_clear_pat_list(Pat, Index)
+                end
+            end
+        end
+    end.
+
+%% Walk match/case/recv-match clauses; clear pattern binders before guard/body except for datum `case`.
+% local
+% -spec xar_t18_walk_clauses(any(), map(), map(), string(), boolean()) -> any().
+xar_t18_walk_clauses(Cs, Index, Used, Lang, BindP) ->
     case (not (is_list(Cs) andalso Cs =/= [])) of
         true -> Cs;
         false ->
-            al_cons(case al_pairp(al_car(Cs)) of
-    true -> al_cons(caar(Cs), xar_t18_walk_list(al_cdr(al_car(Cs)), Index, Used, Lang));
-    false -> al_car(Cs)
-end, xar_t18_walk_clauses(al_cdr(Cs), Index, Used, Lang))
+            C = al_car(Cs),
+            al_cons(case (is_list(C) andalso C =/= []) of
+    true ->
+        Inner = case al_truthy(BindP) of
+            true -> xar_t18_clear_pat_binders(al_car(C), Index);
+            false -> Index
+        end,
+        al_cons(al_car(C), xar_t18_walk_list(al_cdr(C), Inner, Used, Lang));
+    false -> C
+end, xar_t18_walk_clauses(al_cdr(Cs), Index, Used, Lang, BindP))
     end.
 
 %% Reattach two fixed syntax fields in front of an already-walked tail.
@@ -1755,69 +1865,97 @@ xar_t18_walk(E, Index, Used, Lang) ->
                             true -> xar_t18_check_thread(al_cdr(al_cdr(E))),
                             xar_t18_walk_list(E, Index, Used, Lang);
                             false -> case (H =:= 'recv-match') of
-                                true -> al_cons(H, xar_t18_walk_clauses(al_cdr(E), Index, Used, Lang));
-                                false -> case ((H =:= match) orelse (H =:= 'case')) of
+                                true -> al_cons(H, xar_t18_walk_clauses(al_cdr(E), Index, Used, Lang, true));
+                                false -> case (H =:= match) of
                                     true -> xar_t18_list2(
                                         H,
                                         xar_t18_walk(al_car(al_cdr(E)), Index, Used, Lang),
-                                        xar_t18_walk_clauses(al_cdr(al_cdr(E)), Index, Used, Lang)
+                                        xar_t18_walk_clauses(al_cdr(al_cdr(E)), Index, Used, Lang, true)
                                     );
-                                    false -> case (H =:= module) of
-                                        true -> Inside = xar_t18_aliases(al_cdr(al_cdr(E)), Index),
-                                        xar_t18_list2(H, al_car(al_cdr(E)), xar_t18_walk_list(al_cdr(al_cdr(E)), Inside, Used, Lang));
-                                        false -> case ((H =:= type) orelse
-                                            (H =:= struct) orelse
-                                            (H =:= defstruct) orelse
-                                            (H =:= data) orelse
-                                            (H =:= newtype) orelse
-                                            (H =:= import) orelse
-                                            (H =:= export)) of
-                                            true -> E;
-                                            false -> case ((H =:= def) orelse
-                                                (H =:= 'def-') orelse
-                                                (H =:= defun) orelse
-                                                (H =:= 'defun-local') orelse
-                                                (H =:= defmacro)) of
-                                                true -> Hdr = al_car(al_cdr(E)),
-                                                Params = al_nth(2, E),
-                                                Scoped = case (is_list(Hdr) andalso Hdr =/= []) of
-                                                    true -> xar_t18_clear_tparams(al_cdr(Hdr), Index);
-                                                    false -> Index
-                                                end,
-                                                xar_t18_list3(
-                                                    H,
-                                                    Hdr,
-                                                    Params,
-                                                    xar_t18_walk_list(al_cdr(al_cdr(al_cdr(E))), xar_t18_parameters(Params, Scoped), Used, Lang)
-                                                );
-                                                false -> case (H =:= lambda) of
-                                                    true -> xar_t18_list2(
-                                                        H,
-                                                        al_car(al_cdr(E)),
-                                                        xar_t18_walk_list(al_cdr(al_cdr(E)), xar_t18_parameters(al_car(al_cdr(E)), Index), Used, Lang)
-                                                    );
-                                                    false -> case ((H =:= 'let') orelse (H =:= 'let*') orelse (H =:= 'par-let')) of
-                                                        true -> Bs = al_car(al_cdr(E)),
-                                                        Star = (H =:= 'let*'),
-                                                        Inner = xar_t18_let_types(Bs, Index, Index, Star),
-                                                        xar_t18_list2(
+                                    false -> case (H =:= 'case') of
+                                        true -> xar_t18_list2(
+                                            H,
+                                            xar_t18_walk(al_car(al_cdr(E)), Index, Used, Lang),
+                                            xar_t18_walk_clauses(al_cdr(al_cdr(E)), Index, Used, Lang, nil)
+                                        );
+                                        false -> case (H =:= module) of
+                                            true -> Inside = xar_t18_aliases(al_cdr(al_cdr(E)), Index),
+                                            xar_t18_list2(H, al_car(al_cdr(E)), xar_t18_walk_list(al_cdr(al_cdr(E)), Inside, Used, Lang));
+                                            false -> case (H =:= impl) of
+                                                true -> case al_truthy(xar_t15_param_impl_p(E)) of
+                                                    true ->
+                                                        Scoped = xar_t18_clear_tparams(xar_impl_cons(E), Index),
+                                                        xar_t18_list3(
                                                             H,
-                                                            xar_t18_walk_bindings(Bs, Index, Used, Lang, Star),
-                                                            xar_t18_walk_list(al_cdr(al_cdr(E)), Inner, Used, Lang)
+                                                            al_car(al_cdr(E)),
+                                                            al_nth(2, E),
+                                                            xar_t18_walk_list(al_cdr(al_cdr(al_cdr(E))), Scoped, Used, Lang)
                                                         );
-                                                        false -> case ((H =:= 'mv-let') orelse (H =:= bind)) of
-                                                            true -> xar_t18_list3(
+                                                    false -> xar_t18_list2(H, al_car(al_cdr(E)), xar_t18_walk_list(al_cdr(al_cdr(E)), Index, Used, Lang))
+                                                end;
+                                                false -> case (H =:= trait) of
+                                                    true -> Hdr = al_car(al_cdr(E)),
+                                                    Scoped_1 = case (is_list(Hdr) andalso Hdr =/= []) of
+                                                        true -> xar_t18_clear_tparams(al_cdr(Hdr), Index);
+                                                        false -> Index
+                                                    end,
+                                                    xar_t18_list2(H, Hdr, xar_t18_walk_list(al_cdr(al_cdr(E)), Scoped_1, Used, Lang));
+                                                    false -> case ((H =:= type) orelse
+                                                        (H =:= struct) orelse
+                                                        (H =:= defstruct) orelse
+                                                        (H =:= data) orelse
+                                                        (H =:= newtype) orelse
+                                                        (H =:= import) orelse
+                                                        (H =:= export)) of
+                                                        true -> E;
+                                                        false -> case ((H =:= def) orelse
+                                                            (H =:= 'def-') orelse
+                                                            (H =:= defun) orelse
+                                                            (H =:= 'defun-local') orelse
+                                                            (H =:= defmacro)) of
+                                                            true -> Hdr_1 = al_car(al_cdr(E)),
+                                                            Params = al_nth(2, E),
+                                                            Scoped_2 = case (is_list(Hdr_1) andalso Hdr_1 =/= []) of
+                                                                true -> xar_t18_clear_tparams(al_cdr(Hdr_1), Index);
+                                                                false -> Index
+                                                            end,
+                                                            xar_t18_list3(
                                                                 H,
-                                                                al_car(al_cdr(E)),
-                                                                xar_t18_walk(al_nth(2, E), Index, Used, Lang),
-                                                                xar_t18_walk_list(
-                                                                    al_cdr(al_cdr(al_cdr(E))),
-                                                                    xar_t18_parameters(al_car(al_cdr(E)), Index),
-                                                                    Used,
-                                                                    Lang
-                                                                )
+                                                                Hdr_1,
+                                                                Params,
+                                                                xar_t18_walk_list(al_cdr(al_cdr(al_cdr(E))), xar_t18_parameters(Params, Scoped_2), Used, Lang)
                                                             );
-                                                            false -> xar_t18_walk_list(E, Index, Used, Lang)
+                                                            false -> case (H =:= lambda) of
+                                                                true -> xar_t18_list2(
+                                                                    H,
+                                                                    al_car(al_cdr(E)),
+                                                                    xar_t18_walk_list(al_cdr(al_cdr(E)), xar_t18_parameters(al_car(al_cdr(E)), Index), Used, Lang)
+                                                                );
+                                                                false -> case ((H =:= 'let') orelse (H =:= 'let*') orelse (H =:= 'par-let')) of
+                                                                    true -> Bs = al_car(al_cdr(E)),
+                                                                    Star = (H =:= 'let*'),
+                                                                    Inner = xar_t18_let_types(Bs, Index, Index, Star),
+                                                                    xar_t18_list2(
+                                                                        H,
+                                                                        xar_t18_walk_bindings(Bs, Index, Used, Lang, Star),
+                                                                        xar_t18_walk_list(al_cdr(al_cdr(E)), Inner, Used, Lang)
+                                                                    );
+                                                                    false -> case ((H =:= 'mv-let') orelse (H =:= bind)) of
+                                                                        true -> xar_t18_list3(
+                                                                            H,
+                                                                            al_car(al_cdr(E)),
+                                                                            xar_t18_walk(al_nth(2, E), Index, Used, Lang),
+                                                                            xar_t18_walk_list(
+                                                                                al_cdr(al_cdr(al_cdr(E))),
+                                                                                xar_t18_parameters(al_car(al_cdr(E)), Index),
+                                                                                Used,
+                                                                                Lang
+                                                                            )
+                                                                        );
+                                                                        false -> xar_t18_walk_list(E, Index, Used, Lang)
+                                                                    end
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end
