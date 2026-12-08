@@ -444,7 +444,8 @@
            (gh (fx* sc 5))
            (adv (fx* sc 4))
            (tot-w (fx* n adv)))
-      (if (or (fx<= n 0) (fx<= sc 0) (fx> sc 64) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1)
+      (if (or (fx<= w 0) (fx<= h 0) (fx> w 16384) (fx> h 16384) (fx< (u8-vec-len buf) (fxshl (fx* w h) 2))
+              (fx<= n 0) (fx<= sc 0) (fx> sc 64) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1)
               (fx>= x cx1) (fx<= (fx+ x tot-w) cx0) (fx>= y cy1) (fx<= (fx+ y gh) cy0))
         buf
         (let* ((stride (fxshl w 2))
@@ -996,7 +997,8 @@
            (cy0 (let ((t0 (r/cliprect-y0 clip))) (if (fx< t0 0) 0 t0)))
            (cx1 (let ((t1 (r/cliprect-x1 clip))) (if (fx> t1 w) w t1)))
            (cy1 (let ((t1 (r/cliprect-y1 clip))) (if (fx> t1 h) h t1))))
-      (if (or (fx< px 6) (fx> px 96) (fx<= (len txt) 0) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1))
+      (if (or (fx<= w 0) (fx<= h 0) (fx> w 16384) (fx> h 16384) (fx< (u8-vec-len buf) (fxshl (fx* w h) 2))
+              (fx< px 6) (fx> px 96) (fx<= (len txt) 0) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1))
         buf
         (let* ((avec (get-or (glyphatlas-ascii-tables at0) px (vec)))
                (has-avec (fx= (len avec) 95)))
