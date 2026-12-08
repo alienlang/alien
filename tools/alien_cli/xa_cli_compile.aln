@@ -452,24 +452,18 @@
     ((not (fx= (at s off) 0)) nil)
     (t (xac-elf-zeros-p s (fx+ off 1) (fx- rem 1)))))
 
-;; Return true when `rem` consecutive bytes of `s` starting at `off` are all 0xFF.
-(def- xac-elf-ff8-p ((s str) (off i64) (rem i64)) -> bool
-  (cond
-    ((fx<= rem 0) t)
-    ((not (fx= (at s off) 255)) nil)
-    (t (xac-elf-ff8-p s (fx+ off 1) (fx- rem 1)))))
-
-;; Match the exact 424-byte runtime global scalar layout centered at `rt_semi_size` (`33554432`) in RW PT_LOAD.
+;; Match the 416-byte runtime global scalar layout around `rt_semi_size` (`33554432`) in RW PT_LOAD: 80 zero bytes, the
+;; slot, zero `rt_multicore_active`/`rt_weak_swept`/`rt_node_id`, `rt_next_local_id` = 2, then 296 zero bytes (the
+;; split-`.bss` scalars of a direct link, or the inline `rt_actor_buckets` zeros of an XAO link).
 (def- xac-elf-semi-match-p ((seg str) (pos i64)) -> bool
-  (and (fx>= pos 80) (fx<= (fx+ pos 344) (len seg))
-       (xac-elf-zeros-p seg (fx- pos 80) 80)
+  (and (fx>= pos 80) (fx<= (fx+ pos 336) (len seg))
        (fx= (xac-elf-u32 seg pos) 33554432)
        (fx= (xac-elf-u32 seg (fx+ pos 4)) 0)
-       (xac-elf-zeros-p seg (fx+ pos 8) 24)
        (fx= (xac-elf-u32 seg (fx+ pos 32)) 2)
        (fx= (xac-elf-u32 seg (fx+ pos 36)) 0)
-       (xac-elf-zeros-p seg (fx+ pos 40) 296)
-       (xac-elf-ff8-p seg (fx+ pos 336) 8)))
+       (xac-elf-zeros-p seg (fx- pos 80) 80)
+       (xac-elf-zeros-p seg (fx+ pos 8) 24)
+       (xac-elf-zeros-p seg (fx+ pos 40) 296)))
 
 ;; Scan 8-byte aligned offsets in RW PT_LOAD for a unique `rt_semi_size` structural match; returns offset or -1.
 (def- xac-elf-find-semi-loop ((seg str) (pos i64) (lim i64) (found i64)) -> i64
@@ -479,12 +473,20 @@
      (if (fx>= found 0) -1 (xac-elf-find-semi-loop seg (fx+ pos 8) lim pos)))
     (t (xac-elf-find-semi-loop seg (fx+ pos 8) lim found))))
 
-;; Locate `rt_semi_size` within the RW PT_LOAD prefix (fast path at canonical offset, else unique scan).
+;; Locate `rt_semi_size` in RW PT_LOAD bytes `seg` (fast path at the canonical direct-link offset, else unique scan).
 (def- xac-elf-find-semi ((seg str) (is-a64 bool)) -> i64
   (let ((fast (if is-a64 1040 456)))
     (if (xac-elf-semi-match-p seg fast)
       fast
-      (xac-elf-find-semi-loop seg 80 (fx- (len seg) 344) -1))))
+      (xac-elf-find-semi-loop seg 80 (fx- (len seg) 336) -1))))
+
+;; Read the RW PT_LOAD bytes to search: the first page when the canonical slot matches there, else the whole
+;; file-backed segment (XAO links place about 68 KiB of unit data ahead of the x86-64 runtime globals), up to 256 MiB.
+(def- xac-elf-semi-seg ((fd i64) (rw-off i64) (rw-sz i64) (is-a64 bool)) -> str !fs
+  (let ((head (fd-pread fd (if (fx> rw-sz 4096) 4096 rw-sz) rw-off)))
+    (if (or (fx<= rw-sz 4096) (xac-elf-semi-match-p head (if is-a64 1040 456)))
+      head
+      (fd-pread fd (if (fx> rw-sz 268435456) 268435456 rw-sz) rw-off))))
 
 ;; Locate AArch64 `_start`'s default `movz x21, #64, lsl #16` (0xd2a00815) followed by x23=0, x22=1, cmp x22, x19.
 (def- xac-elf-find-a64-movz ((chunk str) (pos i64)) -> i64
@@ -543,9 +545,7 @@
               (cons nil "cannot apply --gc-size: missing ELF64 PT_LOAD segments")
               (let* ((rw-off (car rw))
                      (rw-sz (cdr rw))
-                     (scan-sz (if (fx> rw-sz 4096) 4096 rw-sz))
-                     (seg (fd-pread fd scan-sz rw-off))
-                     (semi-rel (xac-elf-find-semi seg is-a64)))
+                     (semi-rel (xac-elf-find-semi (xac-elf-semi-seg fd rw-off rw-sz is-a64) is-a64)))
                 (if (fx< semi-rel 0)
                   (cons nil "cannot apply --gc-size: rt_semi_size slot not found in ELF64 image")
                   (let* ((sz (xac-clamp-elf-gc-size gcsz-s is-a64))
