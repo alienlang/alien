@@ -785,6 +785,14 @@
          (k (lambda (s) (rg (hc/hal-add-slot g s)))))
     (list (ck "ring and alias installed" (fx= (hc/hal-installed-count n) 2))
           (ck "alias without its ring refused" (refused (hc/hal-install g (areq 46 5 65536)) "ERR_STATE" g))
+          (ck "alias of lent packet buffer refused"
+              (let ((pkt (inst g (hc/make-installreq 2 9 1 1 1 1 1 1073741824 4096 3 0 0 0 2 1 1 0 63 0 0) 200)))
+                (refused (hc/hal-install pkt (hc/make-installreq 3 9 1 1 1 46 5 65536 4096 3 0 0 0 0 0 0 0 0 0 1073741824))
+                         "ERR_STATE" pkt)))
+          (ck "alias of lent packet buffer alongside ring refused"
+              (let ((pkt (inst ring (hc/make-installreq 2 9 1 1 1 1 1 1073750016 4096 3 0 0 0 2 1 1 0 63 0 0) 200)))
+                (refused (hc/hal-install pkt (hc/make-installreq 3 9 1 1 1 46 5 65536 4096 3 0 0 0 0 0 0 0 0 0 1073750016))
+                         "ERR_STATE" pkt)))
           (ck "alias of another length refused" (refused (hc/hal-install ring (hc/make-installreq 3 9 1 1 1 46 5 65536 4096 3 0 0 0 0 0 0 0 0 0 1073741824))
                                                          "ERR_STATE" ring))
           (ck "alias on an NVMe kernel slot refused"
