@@ -1327,17 +1327,25 @@
         (list (lp (cat "fma.rn.f32 " ss ", " ss ", %f102, %f100"))
               (lp (cat "rsqrt.approx.f32 " rs ", " ss))))))
 
-  ;; Affine output of slot rr: y = (x - mean) rstd w + b (w / b widened in %x(256 ..) / %x(320 ..)), rounded once
-  ;; and stored with predicated st.global.cs.v4.
+  ;; Affine output of slot rr: loads each vector's L1-resident w / b on demand into reused %x(256..263) / %x(320..327)
+  ;; (keeping peak register pressure low for higher SM occupancy), computes y = (x - mean) rstd w + b, rounds once,
+  ;; and stores with predicated st.global.cs.v4.
   (def- ln-pk-out ((dt sym) (v i64) (rr i64)) -> (list str)
     (lfor v (lambda ((k i64)) -> (list str)
               (let* ((s (fx+ (fx* rr v) k)) (xb (fx* 8 s)))
                 (append
+                  (list (lp (cat "add.u64 %rd51, %rd2, " (lr "rd" (fx+ 10 k))))
+                        (lp (cat "add.u64 %rd52, %rd3, " (lr "rd" (fx+ 10 k)))))
+                  (lfor 8 (lambda ((q i64)) -> (list str) (list (lp (cat "mov.b32 " (lr "w" (fx+ 128 q)) ", 0")))))
+                  (list (lp (cat "@" (lr "p" (fx+ 10 k)) " ld.global.nc.v4.u32 " (lr4 "w" 128) ", [%rd51]"))
+                        (lp (cat "@" (lr "p" (fx+ 10 k)) " ld.global.nc.v4.u32 " (lr4 "w" 132) ", [%rd52]")))
+                  (v8/pk-widen4 dt 128 256)
+                  (v8/pk-widen4 dt 132 320)
                   (lfor 8 (lambda ((h i64)) -> (list str)
                             (let ((xv (lr "x" (fx+ xb h))))
                               (list (lp (cat "mul.f32 " xv ", " xv ", " (lr "f" (fx+ 36 rr))))
-                                    (lp (cat "fma.rn.f32 " xv ", " xv ", " (lr "x" (fx+ 256 (fx+ (fx* 8 k) h))) ", "
-                                             (lr "x" (fx+ 320 (fx+ (fx* 8 k) h)))))))))
+                                    (lp (cat "fma.rn.f32 " xv ", " xv ", " (lr "x" (fx+ 256 h)) ", "
+                                             (lr "x" (fx+ 320 h))))))))
                   (v8/pk-pack4 dt xb (fx+ 64 (fx* 4 s)))
                   (list (lp (cat "add.u64 %rd50, " (lr "rd" (fx+ 30 s)) ", %rd5"))
                         (lp (cat "@" (lr "p" (fx+ 20 s)) " st.global.cs.v4.b32 [%rd50], " (lr4 "w" (fx+ 64 (fx* 4 s)))))))))))
@@ -1347,18 +1355,6 @@
     (lfor v (lambda ((k i64)) -> (list str)
               (list (lp (cat "add.u32 %r12, %r3, " (str (fx* k (ln-pk-lanes))))) (lp (cat "setp.lt.u32 " (lr "p" (fx+ 10 k)) ", %r12, %r5"))
                     (lp (cat "mul.wide.u32 " (lr "rd" (fx+ 10 k)) ", %r12, 16"))))))
-
-  ;; Loads the lane's w / b vectors (L1-resident after the first row) and widens them into %x(256 + 8 k ..) /
-  ;; %x(320 + 8 k ..) (zero past the row).
-  (def- ln-pk-wb ((dt sym) (v i64)) -> (list str)
-    (lfor v (lambda ((k i64)) -> (list str)
-              (append
-                (list (lp (cat "add.u64 %rd51, %rd2, " (lr "rd" (fx+ 10 k)))) (lp (cat "add.u64 %rd52, %rd3, " (lr "rd" (fx+ 10 k)))))
-                (lfor 8 (lambda ((q i64)) -> (list str) (list (lp (cat "mov.b32 " (lr "w" (fx+ 128 q)) ", 0")))))
-                (list (lp (cat "@" (lr "p" (fx+ 10 k)) " ld.global.nc.v4.u32 " (lr4 "w" 128) ", [%rd51]"))
-                      (lp (cat "@" (lr "p" (fx+ 10 k)) " ld.global.nc.v4.u32 " (lr4 "w" 132) ", [%rd52]")))
-                (v8/pk-widen4 dt 128 (fx+ 256 (fx* 8 k)))
-                (v8/pk-widen4 dt 132 (fx+ 320 (fx* 8 k)))))))
 
   ;; Launch guard of the PTX LayerNorm: x / y hold rows * cols and w / b cols elements, 16-byte aligned pointers,
   ;; 0 < cols with cols % 8 == 0 and cols / 8 <= G V (the kernel's lanes cover the whole row), rows * cols < 2^31,
@@ -1391,7 +1387,6 @@
         (list "L_top:" (lp "setp.ge.u32 %p0, %r8, %r100") (lp "@%p0 bra L_end"))
         (lfor r (lambda ((rr i64)) -> (list str) (ln-pk-load v rr)))
         (lfor r (lambda ((rr i64)) -> (list str) (ln-pk-stats dt v rr)))
-        (ln-pk-wb dt v)
         (lfor r (lambda ((rr i64)) -> (list str) (ln-pk-out dt v rr)))
         (list (lp "add.u32 %r8, %r8, %r9") (lp "bra L_top") "L_end:" (lp "ret") "}"))))
 

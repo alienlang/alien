@@ -18,6 +18,7 @@
   (import ml.tensor :as ten)
   (import ml.cuda_split_cat_fused :as scf)
   (import ml.cuda_ln_warp :as lw)
+  (import ml.cuda_split_row_vec8 :as v8)
   (import ml.gpu_ir :as ir)
   (import ml.gpu_fe :as fe)
   (import ml.gpu_verify :as gv)
@@ -25,7 +26,20 @@
   (export wired-gir sc-args ln-args ScSpec scspec-p scspec-dt scspec-rows scspec-dims scspec-aligned cat-spec sc-kernel-ast sc-kernel-key
           sc-grid sc-scalars SplitGroup splitgroup-base splitgroup-slices splitgroup-spec split-groups
           LnMatch lnmatch-p lnmatch-root lnmatch-x lnmatch-w lnmatch-b lnmatch-eps lnmatch-rows lnmatch-cols
-          ln-match ln-kernel-ast ln-grid ln-rpb ln-lanes)
+          ln-match ln-kernel-ast ln-grid ln-rpb ln-lanes
+          LnPkMatch lnpkmatch-p lnpkmatch-root lnpkmatch-x lnpkmatch-w lnpkmatch-b lnpkmatch-dt lnpkmatch-eps lnpkmatch-rows lnpkmatch-cols
+          ln-pk-match ln-pk-key ln-pk-ptx ln-pk-grid ln-pk-args
+          AmsMatch amsmatch-p amsmatch-root amsmatch-a amsmatch-b amsmatch-c amsmatch-dt amsmatch-n
+          ams-match ams-pk-key ams-pk-ptx ams-pk-grid ams-pk-args
+          BarMatch barmatch-p barmatch-root barmatch-x barmatch-bias barmatch-res barmatch-act barmatch-dt barmatch-rows barmatch-cols
+          bar-match bar-pk-key bar-pk-ptx bar-pk-grid bar-pk-args
+          ColsumMatch colsummatch-p colsummatch-root colsummatch-x colsummatch-dt colsummatch-out-dt colsummatch-rows colsummatch-cols
+          colsum-match colsum-splits colsum-s1-key colsum-s1-ptx colsum-s1-grid colsum-s1-args
+          colsum-s2-key colsum-s2-ptx colsum-s2-grid colsum-s2-args
+          DwdbMatch dwdbmatch-p dwdbmatch-dw dwdbmatch-db dwdbmatch-dy dwdbmatch-x dwdbmatch-mu dwdbmatch-rstd
+          dwdbmatch-dt dwdbmatch-rows dwdbmatch-cols
+          dwdb-match-one dwdb-groups dwdb-splits dwdb-s1-key dwdb-s1-ptx dwdb-s1-grid dwdb-s1-args
+          dwdb-s2-key dwdb-s2-ptx dwdb-s2-grid dwdb-s2-args)
 
   ;; ---------------------------------------------------------------------------
   ;; Shared node helpers
@@ -258,11 +272,13 @@
       (and (null (ten/tensor-storage x)) (not (null (node-op x))) (not (has memo id))
            (fx= (map-get-or (car ctx) id 0) n) (fx= (map-get-or (cdr ctx) id 0) 0))))
 
-  ;; Value of a scalar f32 fill (behind expand views), or nil.
+  ;; Value of a scalar f32 or f64 fill (behind expand views), or nil.
   (def- fill-val ((tn ten/Tensor)) -> any
     (let ((op (node-op tn)))
       (cond
-        ((and (eq op 'fill) (eq (ten/tensor-dtype tn) 'f32) (fx= (ten/tensor-numel tn) 1)) (car (node-attrs tn)))
+        ((and (eq op 'fill) (or (eq (ten/tensor-dtype tn) 'f32) (eq (ten/tensor-dtype tn) 'f64))
+              (fx= (ten/tensor-numel tn) 1))
+         (car (node-attrs tn)))
         ((eq op 'expand) (fill-val (car (node-ins tn))))
         (t nil))))
 
@@ -284,19 +300,32 @@
   (def- bin ((tn ten/Tensor) (op sym)) -> any
     (if (and (eq (node-op tn) op) (fx= (length (node-ins tn)) 2)) (cons (car (node-ins tn)) (cadr (node-ins tn))) nil))
 
-  ;; True when f32 constant v equals f32(1 / cols).
+  ;; True when f32/f64 constant v equals 1 / cols (rounded to f32 or f64).
   (def- inv-cols-p ((v any) (cols i64)) -> bool
-    (and (f64p v) (f64= (f64 (f32-round v)) (f64 (f32-round (f64/ 1.0 (f64 cols)))))))
+    (and (f64p v)
+         (or (f64= v (f64/ 1.0 (f64 cols)))
+             (f64= (f64 (f32-round v)) (f64 (f32-round (f64/ 1.0 (f64 cols))))))))
 
   ;; Rounds an f64 through f32.
   (def- f32-round ((v f64)) -> f64
     (f32-vec-ref (f32-vec-from-list (list v)) 0))
 
-  ;; Statistic s * 1/cols where s = sum(y, -1, keepdim) over [.., cols]: returns y, or nil.
+  ;; True when f32/f64 constant v equals cols (for t-mean's div(sum, cols)).
+  (def- eq-cols-p ((v any) (cols i64)) -> bool
+    (and (f64p v) (f64= v (f64 cols))))
+
+  ;; Statistic s * 1/cols or s / cols where s = sum(y, -1, keepdim) over [.., cols]: returns y, or nil.
   (def- mean-of ((m ten/Tensor) (cols i64) (ctx any) (memo any)) -> any
-    (let* ((pq (bin m 'mul)) (s (if (null pq) nil (car pq))) (c (if (null pq) nil (cdr pq))))
+    (let* ((pqm (bin m 'mul))
+           (pqd (if (null pqm) (bin m 'div) nil))
+           (pq (if (null pqm) pqd pqm))
+           (is-div (null pqm))
+           (s (if (null pq) nil (car pq)))
+           (c (if (null pq) nil (cdr pq)))
+           (fv (if (null c) nil (fill-val c))))
       (if (and (not (null s)) (inner-n-p m 1 ctx memo) (eq (node-op s) 'sum) (inner-n-p s 1 ctx memo)
-               (inv-cols-p (fill-val c) cols) (fx= (last-of (ten/tensor-shape s)) 1)
+               (if is-div (eq-cols-p fv cols) (inv-cols-p fv cols))
+               (fx= (last-of (ten/tensor-shape s)) 1)
                (equal (car (node-attrs s)) (fx- (length (ten/tensor-shape s)) 1)))
         (car (node-ins s))
         nil)))
@@ -383,4 +412,529 @@
 
   ;; Launch grid of the f32 kernel.
   (def ln-grid ((m LnMatch)) -> (list i64)
-    (let ((rpb (ln-rpb m))) (list (fx/ (fx+ (lnmatch-rows m) (fx- rpb 1)) rpb) 1 1))))
+    (let ((rpb (ln-rpb m))) (list (fx/ (fx+ (lnmatch-rows m) (fx- rpb 1)) rpb) 1 1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; CR15-W4: 128-bit vec8 sequence-op matchers (bf16 / f16)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when dt is bf16 or f16.
+  (def- half-dt-p ((dt any)) -> bool
+    (or (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; Unwraps a cast(f32|f64, x) node when x has dtype dt (or any 16-bit dtype if dt is nil), else nil.
+  (def- unwrap-half-cast ((tn ten/Tensor) (dt any)) -> any
+    (if (and (eq (node-op tn) 'cast) (or (eq (ten/tensor-dtype tn) 'f32) (eq (ten/tensor-dtype tn) 'f64)))
+      (let* ((x (car (node-ins tn))) (xdt (ten/tensor-dtype x)))
+        (if (and (half-dt-p xdt) (or (null dt) (eq xdt dt))) x nil))
+      nil))
+
+  ;; Like row-src but accepts a [cols] tensor of dtype dt (direct when f32-p is nil, or behind cast(f32, .)).
+  (def- row-src-dt ((e ten/Tensor) (cols i64) (dt sym) (f32-p bool)) -> any
+    (if (eq (node-op e) 'expand)
+      (let* ((s0 (car (node-ins e)))
+             (s (if f32-p (unwrap-half-cast s0 dt) s0))
+             (sh (if (null s) nil (ten/tensor-shape s))))
+        (if (and (not (null s)) (pairp sh) (fx= (last-of sh) cols) (fx= (prod sh 1) cols) (eq (ten/tensor-dtype s) dt))
+          s nil))
+      nil))
+
+  ;; (other . src) of binary node tn (op) whose one operand is the row broadcast of a [cols] dt tensor, or nil.
+  (def- with-row-dt ((tn ten/Tensor) (op sym) (cols i64) (dt sym) (f32-p bool)) -> any
+    (let* ((pq (bin tn op))
+           (sq (if (null pq) nil (row-src-dt (cdr pq) cols dt f32-p)))
+           (sp (if (or (null pq) (not (null sq))) nil (row-src-dt (car pq) cols dt f32-p))))
+      (cond ((not (null sq)) (cons (car pq) sq))
+            ((not (null sp)) (cons (cdr pq) sp))
+            (t nil))))
+
+  ;; True when every element of xs is 1.
+  (def- all-ones-p ((xs (list i64))) -> bool
+    (or (null xs) (and (fx= (car xs) 1) (all-ones-p (cdr xs)))))
+
+  ;; Unwraps a [rows, 1, ...] f32 statistic broadcast along trailing dims by expand (optionally over reshape), or nil.
+  ;; Requires s0 to have the exact same rank as sh and shape (rows 1 ... 1) so lower-rank right-aligned broadcasts
+  ;; such as x=[16, 16, 8] with mu=[16, 1] are never mis-matched.
+  (def- row-stat-src ((e ten/Tensor) (rows i64) (sh (list i64))) -> any
+    (if (eq (node-op e) 'expand)
+      (let* ((s0 (car (node-ins e)))
+             (s (if (and (eq (node-op s0) 'reshape) (fx= (length (node-ins s0)) 1)) (car (node-ins s0)) s0))
+             (sh0 (ten/tensor-shape s0)))
+        (if (and (eq (ten/tensor-dtype s) 'f32) (fx= (ten/tensor-numel s) rows)
+                 (equal (ten/tensor-shape e) sh)
+                 (pairp sh0) (fx= (length sh0) (length sh)) (fx= (car sh0) rows) (all-ones-p (cdr sh0)))
+          s nil))
+      nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. 16-bit LayerNorm forward (ln-pk-match)
+  ;; ---------------------------------------------------------------------------
+
+  ;; One 16-bit (bf16 / f16) biased LayerNorm over the last axis served by ml.cuda_ln_warp's 128-bit PTX kernel.
+  (struct LnPkMatch (root ten/Tensor) (x ten/Tensor) (w ten/Tensor) (b ten/Tensor)
+          (dt sym) (eps f64) (rows i64) (cols i64))
+
+  ;; Matches ops/t-layernorm (cast(dt, add(mul(mul(xc, rstd), expand(cast(w))), expand(cast(b))))) for bf16 / f16.
+  (def ln-pk-match ((tn ten/Tensor) (ctx any) (memo any)) -> (? LnPkMatch)
+    (let ((dt (ten/tensor-dtype tn)))
+      (if (or (null ctx) (not (eq (node-op tn) 'cast)) (not (half-dt-p dt)))
+        nil
+        (let* ((inner (car (node-ins tn))) (sh (ten/tensor-shape tn)) (cols (if (pairp sh) (last-of sh) 0))
+               (rows (if (fx> cols 0) (fx/ (ten/tensor-numel tn) cols) 0)))
+          (if (or (not (lw/ln-pk-ok-p dt cols)) (fx<= rows 0) (fx>= rows (fx/ 2147483647 cols))
+                  (not (inner-n-p inner 1 ctx memo))
+                  (not (or (eq (ten/tensor-dtype inner) 'f32) (eq (ten/tensor-dtype inner) 'f64))))
+            nil
+            (let* ((pb (with-row-dt inner 'add cols dt t))
+                   (qw (if (or (null pb) (not (inner-n-p (car pb) 1 ctx memo))) nil (with-row-dt (car pb) 'mul cols dt t)))
+                   (xr (if (or (null qw) (not (inner-n-p (car qw) 1 ctx memo))) nil (with-col (car qw) ctx memo)))
+                   (re (if (null xr) nil (rstd-of (cdr xr) cols ctx memo)))
+                   (xc (if (null re) nil (car xr)))
+                   (sub (if (or (null xc) (not (equal (ten/tensor-id xc) (ten/tensor-id (car re))))
+                                (not (inner-n-p xc 3 ctx memo)))
+                          nil (bin xc 'sub)))
+                   (mu (if (null sub) nil (col-src (cdr sub) ctx memo)))
+                   (a (if (null mu) nil (mean-of mu cols ctx memo)))
+                   (xh (if (and (not (null a)) (equal (ten/tensor-id a) (ten/tensor-id (car sub))))
+                         (unwrap-half-cast a dt) nil)))
+              (if (and (not (null xh)) (equal (ten/tensor-shape xh) sh))
+                (make-lnpkmatch tn xh (cdr qw) (cdr pb) dt (f64 (f32-round (cdr re))) rows cols)
+                nil)))))))
+
+  ;; Entry name / cache key of the 16-bit LayerNorm PTX kernel.
+  (def ln-pk-key ((m LnPkMatch)) -> str
+    (lw/ln-pk-name-for (lnpkmatch-dt m) (lnpkmatch-cols m)))
+
+  ;; PTX module text of the 16-bit LayerNorm PTX kernel.
+  (def ln-pk-ptx ((m LnPkMatch)) -> str
+    (lw/ln-pk-module (lnpkmatch-dt m) (lnpkmatch-cols m)))
+
+  ;; Launch grid of the 16-bit LayerNorm PTX kernel.
+  (def ln-pk-grid ((m LnPkMatch)) -> (list i64)
+    (lw/ln-pk-grid (lnpkmatch-rows m)))
+
+  ;; KERNEL_LAUNCH arguments of the 16-bit LayerNorm PTX kernel.
+  (def ln-pk-args ((m LnPkMatch) (x-ref str) (w-ref str) (b-ref str) (y-ref str)) -> (list str)
+    (let ((dt (str (lnpkmatch-dt m))))
+      (list (cat "r:" dt ":" x-ref) (cat "r:" dt ":" w-ref) (cat "r:" dt ":" b-ref) (cat "w:" dt ":" y-ref)
+            (cat "s:u32:" (str (lnpkmatch-rows m))) (cat "s:u32:" (str (lnpkmatch-cols m)))
+            (cat "s:f32:" (cdr (ew/format-fill-scalar 'f32 (lnpkmatch-eps m)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. 16-bit add-mul-silu (ams-match): silu(a + b) * c
+  ;; ---------------------------------------------------------------------------
+
+  ;; One 16-bit silu(a + b) * c match over n elements served by v8/pk-ew-ptx-module ('ams).
+  (struct AmsMatch (root ten/Tensor) (a ten/Tensor) (b ten/Tensor) (c ten/Tensor) (dt sym) (n i64))
+
+  ;; Unwraps silu(add(a, b)) returning (a . b) when both ops are single-consumer internal nodes, else nil.
+  (def- match-silu-add ((s ten/Tensor) (dt sym) (f32-p bool) (sh (list i64)) (ctx any) (memo any)) -> any
+    (if (and (eq (node-op s) 'silu) (inner-n-p s 1 ctx memo))
+      (let ((ad (car (node-ins s))))
+        (if (and (eq (node-op ad) 'add) (inner-n-p ad 1 ctx memo))
+          (let* ((pq (bin ad 'add))
+                 (a (if f32-p (unwrap-half-cast (car pq) dt) (car pq)))
+                 (b (if f32-p (unwrap-half-cast (cdr pq) dt) (cdr pq))))
+            (if (and (not (null a)) (not (null b)) (eq (ten/tensor-dtype a) dt) (eq (ten/tensor-dtype b) dt)
+                     (equal (ten/tensor-shape a) sh) (equal (ten/tensor-shape b) sh))
+              (cons a b) nil))
+          nil))
+      nil))
+
+  ;; Matches mul(silu(add(a, b)), c) (either order) in dt (direct or f32-widened + cast back to dt).
+  (def- ams-from-mul ((root ten/Tensor) (mul-tn ten/Tensor) (dt sym) (f32-p bool) (ctx any) (memo any)) -> (? AmsMatch)
+    (let* ((sh (ten/tensor-shape root))
+           (n (ten/tensor-numel root))
+           (pq (bin mul-tn 'mul)))
+      (if (or (null pq) (not (v8/pk-ew-ok-p 'ams dt 1 n)))
+        nil
+        (let* ((p (car pq))
+               (q (cdr pq))
+               (ab1 (match-silu-add p dt f32-p sh ctx memo))
+               (c1
+                 (cond
+                   ((null ab1) nil)
+                   (f32-p (unwrap-half-cast q dt))
+                   (t q)))
+               (ab2 (if (and (not (null ab1)) (not (null c1))) nil (match-silu-add q dt f32-p sh ctx memo)))
+               (c2
+                 (cond
+                   ((null ab2) nil)
+                   (f32-p (unwrap-half-cast p dt))
+                   (t p))))
+          (cond
+            ((and (not (null ab1)) (not (null c1)) (eq (ten/tensor-dtype c1) dt) (equal (ten/tensor-shape c1) sh))
+             (make-amsmatch root (car ab1) (cdr ab1) c1 dt n))
+            ((and (not (null ab2)) (not (null c2)) (eq (ten/tensor-dtype c2) dt) (equal (ten/tensor-shape c2) sh))
+             (make-amsmatch root (car ab2) (cdr ab2) c2 dt n))
+            (t nil))))))
+
+  ;; Matches silu(a + b) * c rooted at tn (direct 16-bit mul or cast(dt, f32-mul)), else nil.
+  (def ams-match ((tn ten/Tensor) (ctx any) (memo any)) -> (? AmsMatch)
+    (let ((op (node-op tn)) (dt (ten/tensor-dtype tn)))
+      (cond
+        ((or (null ctx) (not (half-dt-p dt))) nil)
+        ((eq op 'mul) (ams-from-mul tn tn dt nil ctx memo))
+        ((eq op 'cast)
+         (let ((inner (car (node-ins tn))))
+           (if (and (eq (node-op inner) 'mul) (eq (ten/tensor-dtype inner) 'f32) (inner-n-p inner 1 ctx memo))
+             (ams-from-mul tn inner dt t ctx memo) nil)))
+        (t nil))))
+
+  ;; Entry name / cache key of the ams PTX kernel.
+  (def ams-pk-key ((m AmsMatch)) -> str
+    (v8/pk-ew-name 'ams 'none (amsmatch-dt m)))
+
+  ;; PTX module text of the ams PTX kernel.
+  (def ams-pk-ptx ((m AmsMatch)) -> str
+    (v8/pk-ew-ptx-module 'ams 'none (amsmatch-dt m) 1 (amsmatch-n m)))
+
+  ;; Launch grid of the ams PTX kernel.
+  (def ams-pk-grid ((m AmsMatch)) -> (list i64)
+    (v8/pk-ew-grid 'ams (amsmatch-dt m) 1 (amsmatch-n m)))
+
+  ;; KERNEL_LAUNCH arguments of the ams PTX kernel.
+  (def ams-pk-args ((m AmsMatch) (a-ref str) (b-ref str) (c-ref str) (out-ref str)) -> (list str)
+    (let ((dt (str (amsmatch-dt m))))
+      (list (cat "r:" dt ":" a-ref) (cat "r:" dt ":" b-ref) (cat "r:" dt ":" c-ref) (cat "w:" dt ":" out-ref)
+            (cat "s:u32:" (str (amsmatch-n m))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. 16-bit bias-act-res (bar-match): act(x + bias) + res
+  ;; ---------------------------------------------------------------------------
+
+  ;; One 16-bit act(x + bias) + res match over [rows, cols] (cols % 8 == 0) served by v8/pk-ew-ptx-module ('bar).
+  (struct BarMatch (root ten/Tensor) (x ten/Tensor) (bias ten/Tensor) (res ten/Tensor)
+          (act sym) (dt sym) (rows i64) (cols i64))
+
+  ;; Unwraps act(add(x, expand(bias))) (act in silu / relu / none) returning (act x bias), else nil.
+  (def- match-act-bias ((node ten/Tensor) (cols i64) (dt sym) (f32-p bool) (sh (list i64)) (ctx any) (memo any)) -> any
+    (let* ((op (node-op node))
+           (has-act (or (eq op 'silu) (eq op 'relu)))
+           (act (if has-act op 'none))
+           (ad (cond
+                 ((and has-act (inner-n-p node 1 ctx memo)) (car (node-ins node)))
+                 ((eq op 'add) node)
+                 (t nil))))
+      (if (or (null ad) (not (eq (node-op ad) 'add)) (not (inner-n-p ad 1 ctx memo)))
+        nil
+        (let ((xb (with-row-dt ad 'add cols dt f32-p)))
+          (if (null xb)
+            nil
+            (let ((x (if f32-p (unwrap-half-cast (car xb) dt) (car xb))))
+              (if (and (not (null x)) (eq (ten/tensor-dtype x) dt) (equal (ten/tensor-shape x) sh))
+                (list act x (cdr xb)) nil)))))))
+
+  ;; Matches add(act(x + bias), res) (either operand order) in dt (direct or f32-widened + cast back to dt).
+  (def- bar-from-add ((root ten/Tensor) (add-tn ten/Tensor) (dt sym) (f32-p bool) (ctx any) (memo any)) -> (? BarMatch)
+    (let* ((sh (ten/tensor-shape root))
+           (cols (if (pairp sh) (last-of sh) 0))
+           (rows (if (fx> cols 0) (fx/ (ten/tensor-numel root) cols) 0))
+           (pq (bin add-tn 'add)))
+      (if (or (null pq) (not (v8/pk-ew-ok-p 'bar dt rows cols)))
+        nil
+        (let* ((p (car pq))
+               (q (cdr pq))
+               (m1 (match-act-bias p cols dt f32-p sh ctx memo))
+               (r1
+                 (cond
+                   ((null m1) nil)
+                   (f32-p (unwrap-half-cast q dt))
+                   (t q)))
+               (m2 (if (and (not (null m1)) (not (null r1))) nil (match-act-bias q cols dt f32-p sh ctx memo)))
+               (r2
+                 (cond
+                   ((null m2) nil)
+                   (f32-p (unwrap-half-cast p dt))
+                   (t p))))
+          (cond
+            ((and (not (null m1)) (not (null r1)) (eq (ten/tensor-dtype r1) dt) (equal (ten/tensor-shape r1) sh))
+             (make-barmatch root (at m1 1) (at m1 2) r1 (at m1 0) dt rows cols))
+            ((and (not (null m2)) (not (null r2)) (eq (ten/tensor-dtype r2) dt) (equal (ten/tensor-shape r2) sh))
+             (make-barmatch root (at m2 1) (at m2 2) r2 (at m2 0) dt rows cols))
+            (t nil))))))
+
+  ;; Matches act(x + bias) + res rooted at tn (direct 16-bit add or cast(dt, f32-add)), else nil.
+  (def bar-match ((tn ten/Tensor) (ctx any) (memo any)) -> (? BarMatch)
+    (let ((op (node-op tn)) (dt (ten/tensor-dtype tn)))
+      (cond
+        ((or (null ctx) (not (half-dt-p dt))) nil)
+        ((eq op 'add) (bar-from-add tn tn dt nil ctx memo))
+        ((eq op 'cast)
+         (let ((inner (car (node-ins tn))))
+           (if (and (eq (node-op inner) 'add) (eq (ten/tensor-dtype inner) 'f32) (inner-n-p inner 1 ctx memo))
+             (bar-from-add tn inner dt t ctx memo) nil)))
+        (t nil))))
+
+  ;; Entry name / cache key of the bar PTX kernel.
+  (def bar-pk-key ((m BarMatch)) -> str
+    (v8/pk-ew-name 'bar (barmatch-act m) (barmatch-dt m)))
+
+  ;; PTX module text of the bar PTX kernel.
+  (def bar-pk-ptx ((m BarMatch)) -> str
+    (v8/pk-ew-ptx-module 'bar (barmatch-act m) (barmatch-dt m) (barmatch-rows m) (barmatch-cols m)))
+
+  ;; Launch grid of the bar PTX kernel.
+  (def bar-pk-grid ((m BarMatch)) -> (list i64)
+    (v8/pk-ew-grid 'bar (barmatch-dt m) (barmatch-rows m) (barmatch-cols m)))
+
+  ;; KERNEL_LAUNCH arguments of the bar PTX kernel (parameter order: x, res, bias, out, rows, cols).
+  (def bar-pk-args ((m BarMatch) (x-ref str) (res-ref str) (bias-ref str) (out-ref str)) -> (list str)
+    (let ((dt (str (barmatch-dt m))))
+      (list (cat "r:" dt ":" x-ref) (cat "r:" dt ":" res-ref) (cat "r:" dt ":" bias-ref) (cat "w:" dt ":" out-ref)
+            (cat "s:u32:" (str (barmatch-rows m))) (cat "s:u32:" (str (barmatch-cols m))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. 16-bit split-row column sum (colsum-match): sum(x, axis=0)
+  ;; ---------------------------------------------------------------------------
+
+  ;; One 16-bit column sum over [rows, cols] (cols % 8 == 0) served by v8/pk-sr-s1-module ('colsum).
+  (struct ColsumMatch (root ten/Tensor) (x ten/Tensor) (dt sym) (out-dt sym) (rows i64) (cols i64))
+
+  ;; Matches sum(cast(f32, x), axis=0) (f32 output) or sum(x, axis=0) (16-bit output) for bf16 / f16 x.
+  (def colsum-match ((tn ten/Tensor) (ctx any) (memo any)) -> (? ColsumMatch)
+    (if (or (null ctx) (not (eq (node-op tn) 'sum)) (not (equal (car (node-attrs tn)) 0)))
+      nil
+      (let* ((src (car (node-ins tn))) (sh (ten/tensor-shape src)) (out-dt (ten/tensor-dtype tn))
+             (rows (if (and (pairp sh) (pairp (cdr sh))) (car sh) 0))
+             (cols (if (fx> rows 0) (fx/ (ten/tensor-numel src) rows) 0))
+             (x (cond
+                  ((eq out-dt 'f32) (unwrap-half-cast src nil))
+                  ((half-dt-p out-dt) src)
+                  (t nil)))
+             (dt (if (null x) 'none (ten/tensor-dtype x))))
+        (if (and (not (null x)) (v8/pk-sr-ok-p dt rows cols))
+          (make-colsummatch tn x dt out-dt rows cols)
+          nil))))
+
+  ;; Split count S for a colsum match.
+  (def colsum-splits ((m ColsumMatch)) -> i64
+    (v8/pk-sr-splits 'colsum (colsummatch-rows m) (colsummatch-cols m)))
+
+  ;; Entry name / cache key of colsum Stage 1.
+  (def colsum-s1-key ((m ColsumMatch)) -> str
+    (v8/pk-sr-s1-name 'colsum (colsummatch-dt m)))
+
+  ;; PTX module text of colsum Stage 1.
+  (def colsum-s1-ptx ((m ColsumMatch)) -> str
+    (v8/pk-sr-s1-module 'colsum (colsummatch-dt m)))
+
+  ;; Launch grid of colsum Stage 1.
+  (def colsum-s1-grid ((m ColsumMatch)) -> (list i64)
+    (v8/pk-sr-s1-grid 'colsum (colsummatch-dt m) (colsummatch-rows m) (colsummatch-cols m)))
+
+  ;; KERNEL_LAUNCH arguments of colsum Stage 1.
+  (def colsum-s1-args ((m ColsumMatch) (x-ref str) (part-ref str)) -> (list str)
+    (let ((rows (colsummatch-rows m)) (cols (colsummatch-cols m)))
+      (list (cat "r:" (str (colsummatch-dt m)) ":" x-ref) (cat "w:f32:" part-ref)
+            (cat "s:u32:" (str rows)) (cat "s:u32:" (str cols))
+            (cat "s:u32:" (str (v8/pk-sr-rows-per-split 'colsum rows cols)))
+            (cat "s:u32:" (str (v8/pk-sr-vc))))))
+
+  ;; Entry name / cache key of colsum Stage 2.
+  (def colsum-s2-key () -> str (v8/pk-sr-s2-name 'colsum))
+
+  ;; PTX module text of colsum Stage 2.
+  (def colsum-s2-ptx () -> str (v8/pk-sr-s2-module 'colsum))
+
+  ;; Launch grid of colsum Stage 2.
+  (def colsum-s2-grid ((m ColsumMatch)) -> (list i64)
+    (v8/pk-sr-s2-grid (colsummatch-cols m)))
+
+  ;; KERNEL_LAUNCH arguments of colsum Stage 2.
+  (def colsum-s2-args ((m ColsumMatch) (part-ref str) (out-ref str)) -> (list str)
+    (list (cat "r:f32:" part-ref) (cat "w:f32:" out-ref)
+          (cat "s:u32:" (str (colsummatch-cols m))) (cat "s:u32:" (str (colsum-splits m)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. 16-bit split-row LayerNorm dW / dB (dwdb-match-one & dwdb-groups)
+  ;; ---------------------------------------------------------------------------
+
+  ;; One 16-bit LayerNorm dw (+ optional paired db) match over [rows, cols] (cols % 8 == 0).
+  (struct DwdbMatch (dw ten/Tensor) (db any) (dy ten/Tensor) (x ten/Tensor)
+          (mu ten/Tensor) (rstd ten/Tensor) (dt sym) (rows i64) (cols i64))
+
+  ;; Matches sub(cast(f32, x), expand(mu)) returning (x . mu), else nil.
+  (def- match-x-minus-mu ((tn ten/Tensor) (rows i64) (sh (list i64))) -> any
+    (let ((pq (bin tn 'sub)))
+      (if (null pq)
+        nil
+        (let ((x (unwrap-half-cast (car pq) nil)) (mu (row-stat-src (cdr pq) rows sh)))
+          (if (and (not (null x)) (not (null mu)) (equal (ten/tensor-shape x) sh))
+            (cons x mu) nil)))))
+
+  ;; Matches a 3-way product of (dy_f32, x_minus_mu, rstd_exp) in any parenthesization, returning (dy x mu rstd).
+  (def- match-dw-term ((prod-tn ten/Tensor) (rows i64) (sh (list i64))) -> any
+    (let ((pq (bin prod-tn 'mul)))
+      (if (null pq)
+        nil
+        (let ((a (car pq)) (b (cdr pq)))
+          (or (match-dw-split a b rows sh) (match-dw-split b a rows sh))))))
+
+  ;; Tries one factor = single leaf (dy / x-mu / rstd) and the other = inner binary mul of the remaining two.
+  (def- match-dw-split ((one ten/Tensor) (two ten/Tensor) (rows i64) (sh (list i64))) -> any
+    (let ((pq (bin two 'mul)))
+      (if (null pq)
+        nil
+        (let* ((u (car pq)) (v (cdr pq))
+               (dy1 (unwrap-half-cast one nil))
+               (xm1 (if (null dy1) (match-x-minus-mu one rows sh) nil))
+               (rs1 (if (and (null dy1) (null xm1)) (row-stat-src one rows sh) nil)))
+          (cond
+            ((not (null dy1)) (finish-dw-dy dy1 u v rows sh))
+            ((not (null xm1)) (finish-dw-xm (car xm1) (cdr xm1) u v rows sh))
+            ((not (null rs1)) (finish-dw-rs rs1 u v rows sh))
+            (t nil))))))
+
+  ;; Given dy, matches {u, v} = {x - mu, rstd}.
+  (def- finish-dw-dy ((dy ten/Tensor) (u ten/Tensor) (v ten/Tensor) (rows i64) (sh (list i64))) -> any
+    (let ((xm1 (match-x-minus-mu u rows sh)) (rs1 (row-stat-src v rows sh)))
+      (if (and (not (null xm1)) (not (null rs1)) (eq (ten/tensor-dtype (car xm1)) (ten/tensor-dtype dy))
+               (equal (ten/tensor-shape dy) sh))
+        (list dy (car xm1) (cdr xm1) rs1)
+        (let ((xm2 (match-x-minus-mu v rows sh)) (rs2 (row-stat-src u rows sh)))
+          (if (and (not (null xm2)) (not (null rs2)) (eq (ten/tensor-dtype (car xm2)) (ten/tensor-dtype dy))
+                   (equal (ten/tensor-shape dy) sh))
+            (list dy (car xm2) (cdr xm2) rs2) nil)))))
+
+  ;; Given x and mu, matches {u, v} = {dy, rstd}.
+  (def- finish-dw-xm ((x ten/Tensor) (mu ten/Tensor) (u ten/Tensor) (v ten/Tensor) (rows i64) (sh (list i64))) -> any
+    (let ((dy1 (unwrap-half-cast u (ten/tensor-dtype x))) (rs1 (row-stat-src v rows sh)))
+      (if (and (not (null dy1)) (not (null rs1)) (equal (ten/tensor-shape dy1) sh))
+        (list dy1 x mu rs1)
+        (let ((dy2 (unwrap-half-cast v (ten/tensor-dtype x))) (rs2 (row-stat-src u rows sh)))
+          (if (and (not (null dy2)) (not (null rs2)) (equal (ten/tensor-shape dy2) sh))
+            (list dy2 x mu rs2) nil)))))
+
+  ;; Given rstd, matches {u, v} = {dy, x - mu}.
+  (def- finish-dw-rs ((rs ten/Tensor) (u ten/Tensor) (v ten/Tensor) (rows i64) (sh (list i64))) -> any
+    (let ((dy1 (unwrap-half-cast u nil)) (xm1 (match-x-minus-mu v rows sh)))
+      (if (and (not (null dy1)) (not (null xm1)) (eq (ten/tensor-dtype (car xm1)) (ten/tensor-dtype dy1))
+               (equal (ten/tensor-shape dy1) sh))
+        (list dy1 (car xm1) (cdr xm1) rs)
+        (let ((dy2 (unwrap-half-cast v nil)) (xm2 (match-x-minus-mu u rows sh)))
+          (if (and (not (null dy2)) (not (null xm2)) (eq (ten/tensor-dtype (car xm2)) (ten/tensor-dtype dy2))
+                   (equal (ten/tensor-shape dy2) sh))
+            (list dy2 (car xm2) (cdr xm2) rs) nil)))))
+
+  ;; Matches standalone dw = sum(dy * (x - mu) * rstd, axis=0) for bf16 / f16 dy and x, else nil.
+  (def dwdb-match-one ((tn ten/Tensor) (ctx any) (memo any)) -> (? DwdbMatch)
+    (if (or (null ctx) (not (eq (node-op tn) 'sum)) (not (eq (ten/tensor-dtype tn) 'f32))
+            (not (equal (car (node-attrs tn)) 0)))
+      nil
+      (let* ((src (car (node-ins tn))) (sh (ten/tensor-shape src))
+             (rows (if (and (pairp sh) (pairp (cdr sh))) (car sh) 0))
+             (cols (if (fx> rows 0) (fx/ (ten/tensor-numel src) rows) 0))
+             (q (if (and (fx> rows 0) (fx> cols 0)) (match-dw-term src rows sh) nil)))
+        (if (and (not (null q)) (v8/pk-sr-ok-p (ten/tensor-dtype (car q)) rows cols))
+          (make-dwdbmatch tn nil (at q 0) (at q 1) (at q 2) (at q 3) (ten/tensor-dtype (car q)) rows cols)
+          nil))))
+
+  ;; Prepends ('visit . child) entries for every child in cs onto work.
+  (def- push-visits ((cs (list ten/Tensor)) (work (list any))) -> (list any)
+    (if (null cs) work (push-visits (cdr cs) (cons (cons 'visit (car cs)) work))))
+
+  ;; Collects all reachable un-memoized f32 axis=0 sum nodes in post-order (children before parents).
+  (def- collect-f32-sums ((work (list any)) (memo any) (vis any) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null work)
+      (reverse acc)
+      (let* ((item (car work))
+             (tag (car item))
+             (tn (cdr item))
+             (id (ten/tensor-id tn)))
+        (cond
+          ((eq tag 'emit)
+           (let ((acc2 (if (and (eq (node-op tn) 'sum) (eq (ten/tensor-dtype tn) 'f32) (equal (car (node-attrs tn)) 0))
+                         (cons tn acc) acc)))
+             (collect-f32-sums (cdr work) memo vis acc2)))
+          ((or (has vis id) (has memo id) (not (null (ten/tensor-storage tn))) (null (node-op tn)))
+           (collect-f32-sums (cdr work) memo vis acc))
+          (t
+           (collect-f32-sums (push-visits (node-ins tn) (cons (cons 'emit tn) (cdr work)))
+                             memo (put vis id t) acc))))))
+
+  ;; Indexes all db = sum(cast(f32, dy), axis=0) candidates by dy tensor id.
+  (def- index-db-nodes ((sums (list ten/Tensor)) (m any)) -> any
+    (if (null sums)
+      m
+      (let* ((o (car sums)) (x (unwrap-half-cast (car (node-ins o)) nil)))
+        (if (null x)
+          (index-db-nodes (cdr sums) m)
+          (let ((dy-id (ten/tensor-id x)))
+            (index-db-nodes (cdr sums) (put m dy-id (cons o (map-get-or m dy-id nil)))))))))
+
+  ;; Picks the first un-seen db tensor from cands, or nil.
+  (def- pick-unseen-db ((cands (list ten/Tensor)) (seen any)) -> any
+    (cond
+      ((null cands) nil)
+      ((has seen (ten/tensor-id (car cands))) (pick-unseen-db (cdr cands) seen))
+      (t (car cands))))
+
+  ;; Collects paired LayerNorm (dw, db) matches reachable from outputs (including intermediate dw/db feeding
+  ;; downstream ops) in post-order so both dw and db share one Stage 1 + Stage 2 launch.
+  (def dwdb-groups ((outputs (list ten/Tensor)) (ctx any) (memo any)) -> (list DwdbMatch)
+    (if (null ctx)
+      nil
+      (let* ((sums (collect-f32-sums (push-visits outputs nil) memo (map) nil))
+             (db-map (index-db-nodes sums (map))))
+        (dwdb-groups-loop sums db-map ctx memo (map) nil))))
+
+  ;; Tail loop of dwdb-groups over post-order f32 axis=0 sum nodes.
+  (def- dwdb-groups-loop ((rest (list ten/Tensor)) (db-map any) (ctx any) (memo any) (seen any)
+                          (acc (list DwdbMatch))) -> (list DwdbMatch)
+    (if (null rest)
+      (reverse acc)
+      (let* ((tn (car rest)) (id (ten/tensor-id tn)))
+        (if (or (has memo id) (has seen id))
+          (dwdb-groups-loop (cdr rest) db-map ctx memo seen acc)
+          (let ((m (dwdb-match-one tn ctx memo)))
+            (if (null m)
+              (dwdb-groups-loop (cdr rest) db-map ctx memo seen acc)
+              (let ((db (pick-unseen-db (map-get-or db-map (ten/tensor-id (dwdbmatch-dy m)) nil) seen)))
+                (if (null db)
+                  (dwdb-groups-loop (cdr rest) db-map ctx memo (put seen id t) acc)
+                  (let ((m2 (make-dwdbmatch tn db (dwdbmatch-dy m) (dwdbmatch-x m) (dwdbmatch-mu m) (dwdbmatch-rstd m)
+                                            (dwdbmatch-dt m) (dwdbmatch-rows m) (dwdbmatch-cols m))))
+                    (dwdb-groups-loop (cdr rest) db-map ctx memo (put (put seen id t) (ten/tensor-id db) t)
+                                      (cons m2 acc)))))))))))
+
+  ;; Split count S for a dwdb match.
+  (def dwdb-splits ((m DwdbMatch)) -> i64
+    (v8/pk-sr-splits 'dwdb (dwdbmatch-rows m) (dwdbmatch-cols m)))
+
+  ;; Entry name / cache key of dwdb Stage 1.
+  (def dwdb-s1-key ((m DwdbMatch)) -> str
+    (v8/pk-sr-s1-name 'dwdb (dwdbmatch-dt m)))
+
+  ;; PTX module text of dwdb Stage 1.
+  (def dwdb-s1-ptx ((m DwdbMatch)) -> str
+    (v8/pk-sr-s1-module 'dwdb (dwdbmatch-dt m)))
+
+  ;; Launch grid of dwdb Stage 1.
+  (def dwdb-s1-grid ((m DwdbMatch)) -> (list i64)
+    (v8/pk-sr-s1-grid 'dwdb (dwdbmatch-dt m) (dwdbmatch-rows m) (dwdbmatch-cols m)))
+
+  ;; KERNEL_LAUNCH arguments of dwdb Stage 1.
+  (def dwdb-s1-args ((m DwdbMatch) (dy-ref str) (x-ref str) (mu-ref str) (rs-ref str) (pdw-ref str) (pdb-ref str))
+    -> (list str)
+    (let ((dt (str (dwdbmatch-dt m))) (rows (dwdbmatch-rows m)) (cols (dwdbmatch-cols m)))
+      (list (cat "r:" dt ":" dy-ref) (cat "r:" dt ":" x-ref) (cat "r:f32:" mu-ref) (cat "r:f32:" rs-ref)
+            (cat "w:f32:" pdw-ref) (cat "w:f32:" pdb-ref)
+            (cat "s:u32:" (str rows)) (cat "s:u32:" (str cols))
+            (cat "s:u32:" (str (v8/pk-sr-rows-per-split 'dwdb rows cols)))
+            (cat "s:u32:" (str (v8/pk-sr-vc))))))
+
+  ;; Entry name / cache key of dwdb Stage 2.
+  (def dwdb-s2-key () -> str (v8/pk-sr-s2-name 'dwdb))
+
+  ;; PTX module text of dwdb Stage 2.
+  (def dwdb-s2-ptx () -> str (v8/pk-sr-s2-module 'dwdb))
+
+  ;; Launch grid of dwdb Stage 2.
+  (def dwdb-s2-grid ((m DwdbMatch)) -> (list i64)
+    (v8/pk-sr-s2-grid (dwdbmatch-cols m)))
+
+  ;; KERNEL_LAUNCH arguments of dwdb Stage 2.
+  (def dwdb-s2-args ((m DwdbMatch) (pdw-ref str) (pdb-ref str) (dw-ref str) (db-ref str)) -> (list str)
+    (list (cat "r:f32:" pdw-ref) (cat "r:f32:" pdb-ref) (cat "w:f32:" dw-ref) (cat "w:f32:" db-ref)
+          (cat "s:u32:" (str (dwdbmatch-cols m))) (cat "s:u32:" (str (dwdb-splits m))))))
