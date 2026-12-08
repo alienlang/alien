@@ -2115,7 +2115,6 @@ fn xa_acr_st_fill_forms(i: Val, n: Val, acc: Val) -> Val {
 // !caps: (!jit !io !try)
 fn xa_acr_st_front_run(forms: Val, o2_p: Val, fast_p: Val) -> Val {
     let cmod0 = xa_air_prep_cmod_opts(forms, "all", true, None, true, o2_p, None, None, true);
-    let _bchk = xa_borp_acr_reject(cmod0);
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let lm = xa_air_build_fn_lbl_map(cmod0, top_fn);
     if al_truthy(&(fast_p)) {

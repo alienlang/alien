@@ -7472,7 +7472,7 @@ fn xa_acr_rt_core_cap_copy() -> Val {
                                                 vec![sym("call"), "rt_w2p_sbin_register_tc", sym("dst_tc"), vec![sym("-"), sym("obj"), 16]],
                                                 0
                                             ],
-                                            vec![sym("ret"), -1]
+                                            vec![sym("ret"), -3]
                                         ]
                                     ]
                                 ]
@@ -7678,7 +7678,7 @@ fn xa_acr_rt_core_cap_copy() -> Val {
                                                     vec![sym("call"), "rt_w1s_fut_weak_reg_tc", sym("dst_tc"), sym("dst"), sym("pend2"), 0],
                                                     0
                                                 ],
-                                                vec![sym("ret"), -1],
+                                                vec![sym("ret"), -3],
                                                 vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("pend2"), 56]], 0, 1]
                                             ]
                                         ]
@@ -7786,11 +7786,11 @@ fn xa_acr_rt_core_cap_copy() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("=="), sym("ncw"), -1],
+                                vec![sym("or"), vec![sym("=="), sym("ncw"), -1], vec![sym("=="), sym("ncw"), -3]],
                                 vec![
                                     sym("progn"),
                                     vec![sym("call-void"), "rt_acr_cap_release", sym("blk"), sym("pgz")],
-                                    vec![sym("ret"), vec![None], -1, 0, 0]
+                                    vec![sym("ret"), vec![None], sym("ncw"), 0, 0]
                                 ]
                             ],
                             vec![sym("if"), vec![sym("=="), sym("ncw"), -2], vec![sym("set!"), sym("ovf"), 1]],
@@ -7900,11 +7900,11 @@ fn xa_acr_rt_core_cap_copy() -> Val {
                                                     ],
                                                     vec![
                                                         sym("if"),
-                                                        vec![sym("=="), sym("nv"), -1],
+                                                        vec![sym("or"), vec![sym("=="), sym("nv"), -1], vec![sym("=="), sym("nv"), -3]],
                                                         vec![
                                                             sym("progn"),
                                                             vec![sym("call-void"), "rt_acr_cap_release", sym("blk"), sym("pgz")],
-                                                            vec![sym("ret"), vec![None], -1, 0, 0]
+                                                            vec![sym("ret"), vec![None], sym("nv"), 0, 0]
                                                         ]
                                                     ],
                                                     vec![

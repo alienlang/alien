@@ -54,7 +54,7 @@ file family this wave must not edit.
 | A8 | Refined newtypes | Every refined-newtype parameter, return and field carries an implicit `requires` / `ensures` obligation in both proof tools (typed Lean included); the compiler statically rejects any flow from `any` into a refined newtype, so the only way in is `make-<n>`. |
 | B1 | Why `par-let` rejects borrows | Each branch becomes a `(lambda () e)` thunk inside `(__xa_par_run (__xa_par_vec ...))`, and the affine checker rejects outer `!T` / `&T` reads inside a lambda body as captures. |
 | B2 | New rule | The internal shape is recognized; each branch is checked with the outer lambda floor from the same pre-`par-let` consumption state; branches may only read outer `!T` / `&T` values in borrow positions (including the borrow-projecting accessors); consuming, updating, storing, returning, assigning (local or global) or capturing them is rejected. Lexically nested `par-let`, `lambda`, `future`, `spawn`, `pmap-vec`, `pfold` keep today's rule. |
-| B3 | Runtime soundness | Stock runtime: the caller's heap is quiescent during the job (`rt_w2p_pool_enter_steal` / `exit_steal`), thunks are passed by pointer, results are packed, FBIP re-checks regions. Dynamically nested `par-let` (a branch calling a function that runs `par-let`) takes the L1 path, which preserves the same invariants. Under `--acr` the rule is disabled (B4 diagnostic from every ACR front half) pending an audit of `rt_acr_copy_capture`. |
+| B3 | Runtime soundness | Stock runtime: the caller's heap is quiescent during the job (`rt_w2p_pool_enter_steal` / `exit_steal`), thunks are passed by pointer, results are packed, FBIP re-checks regions. Dynamically nested `par-let` (a branch calling a function that runs `par-let`) takes the L1 path, which preserves the same invariants. Under `--acr` (enabled in Wave-T24 after the `rt_acr_copy_capture` audit) spawned branches read private deep copies taken before branch 1 runs inline (Section 3.4). |
 | B4 | Render views | Idiomatic read-only views per target (Rust `&[i64]`, C++20 `const std::vector<int64_t>&`, TypeScript `readonly` / `Readonly<TypedArray>`, Python `Sequence` / `Mapping`); `compact` byte-exact. |
 | C1 | Length grammar | `len ::= nat \| N \| (+ len len ...) \| (- len len) \| (* k len) \| (* len k)`, `k` a non-negative literal. Canonical form `c0 + sum(ci * vi)` with an unambiguous descriptor tag `#L:` (uppercase, which no lowercased name suffix can contain). Separate parser, normalization and runtime budgets; overflow rejects declarations and widens inferred results. |
 | C2 | Non-negativity | Negative constant lengths are static errors; other signature lengths get runtime `L >= 0` guards; body entailment is one-fact linear entailment; builtin results that cannot be entailed widen to unindexed. |
@@ -634,7 +634,7 @@ All logic lives in `src/xa_comp_borrow.aln` under the prefix `xa-borp-`, reached
   3. continues with the next body from `pre-dead`, and after the last continues the enclosing frame with `'shared` and
      `pre-dead`, so a borrowed `!T` stays owned and live after the `par-let`.
   The affine checker is pure (it may run in `pmap-vec` workers), so it records nothing in the module for `--acr`; the
-  ACR rejection is a separate pure scan (Section 3.4).
+  same checks govern `--acr` builds (Section 3.4).
 - **Assignment** (N-C6). `xa-uq-eval-setq` (`src/xa_comp_caps_check.aln`, 25 lines) calls
   `(xa-borp-chk-setq vn hit kstk)` first: inside a `par-branch` frame, a `setq` of a global (`hit` nil) or of a local
   whose uid is below `floor` is rejected with B3, independently of the purity check.
@@ -656,9 +656,8 @@ Diagnostics (exact text; branches numbered from 1):
 - B1 `Borrow error: par-let branch <i> cannot return the borrowed variable <v>`
 - B2 `Borrow error: par-let branch <i> cannot consume or update the outer unique variable <v>; par-let branches may only read it`
 - B3 `Borrow error: par-let branch <i> cannot assign the outer variable <v>`
-- B4 `Borrow error: par-let in <f> reads the outer unique variable <v>, which is not yet supported under --acr`
 
-Lexically nested constructs keep the existing capture messages.
+Wave-T24 retired the former `--acr` rejection B4, so these three apply to every runtime. Lexically nested constructs keep the existing capture messages.
 
 ### 3.4 Runtime and GC Invariants
 
@@ -680,19 +679,24 @@ Regressions, each at `-O1`, `-O2`, GC64K and AArch64: `t21b_par_borrow_fbip_afte
 `t21b_par_borrow_dyn_nested_l1_ok` (a branch calls a helper that runs its own `par-let` over a borrowed vector, so the
 inner job runs on L1; values equal to the sequential build).
 
-**`--acr` stays fail-closed** (N-C6, N-M4). Under `--acr`, `rt_acr_par_spawn_green` copies each spawned thunk's
-captures with `rt_acr_copy_capture` and branch 1 runs inline on the caller's heap. Capture copying would make borrowed
-reads safe for spawned branches, but this design has not audited its failure modes (soft out-of-memory during the copy,
-lazily packed captures, the chunked large-vector path), so every ACR front half rejects accepted `par-let` borrows:
-`xa-acr-front` (`src/xa_acr_pass.aln`), `xa-acr-front-opts` (`src/xa_acr_compile.aln`, also used by
-`src/xa_acr_compile_a64.aln`) and the fused front path in `src/xa_acr_driver.aln` call `xa-borp-acr-reject` on the
-prepared module (N2-H3). It is a small pure scan: it returns at once when the uniqueness table has no `!` or `&` slot
-(the existing module fast-skip test, `xa-uq-scan-funs-uses-p`); otherwise it walks each function body with an explicit
-stack, tracking the function's `!T` / `&T` parameters and unique binders, finds the first
-`(__xa_par_run (__xa_par_vec (lambda () ...) ...))` whose thunk bodies reference one of them, and raises B4 naming the
-function and variable. It mutates nothing and needs no change to `xa-check-unique-mod` or `xa-uq-check-funs-par`. A
-post-preparation scan is used because `cflags` slot 10 is set only after preparation (Section 1.1). Workstream B2 owns
-the audit and `t21b_par_borrow_acr_rej`.
+**`--acr` (Wave-T24 audit).** Wave-T21 first shipped `--acr` fail-closed (N-C6, N-M4): every ACR front half ran a
+pure post-preparation scan, `xa-borp-acr-reject`, that rejected accepted `par-let` borrows with B4. Wave-T24 audited
+`rt_acr_par_run`, `rt_acr_future`, `rt_acr_par_spawn_green`, `rt_acr_copy_capture`, `rt_w2p_copy_capture` and
+`rt_acr_force` for every borrowable family and memory region and removed the scan:
+
+- Each spawned thunk's capture graph is deep-copied on the caller's thread before branch 1 runs. The copy covers the
+  caller's nursery `[nursery-start, hp)`, where every `with-arena` frame lives, and old space `[old-start, old-bump)`,
+  where `rt_w2s_alloc_old_large` blocks and a green actor's own capture block live, with the GC's pointer-field rules;
+  `strbuf` (subtag 208) and packed vectors are pointer-free and copied whole. Spawned branches never read the caller's
+  heap, so branch 1's collections, an arena reset and an error unwind past `with-arena` (branch 1 raising before the
+  others finish) cannot reach them.
+- The copy never writes the caller's objects, so the borrowed owner keeps its region and updates in place after the
+  join; a nested `par-let` in a branch copies from that branch's heap.
+- Soft out-of-memory during the copy (the copy space or a registration table cannot be mapped) makes the branch a lazy future evaluated on
+  the caller's heap at the join instead of aborting with the mutable-cell message.
+
+The invariants are written in `docs/AIR.md` (A1 to A4) and pinned by `t24_acr_par_borrows_ok`,
+`t24_acr_par_borrows_acr_live` and `t21b_par_borrow_acr_scan_ok`.
 
 ### 3.5 Idiomatic `&T` Views in `alien-render`
 
@@ -1251,7 +1255,7 @@ Diagnostics (exact text):
 11. `xa-nte-stage` (Section 2.6): nominal checks, erasure, rebuilt `-O2` table, `-O2` precheck and transforms, final
     type pass, `xa-nte-assert-done`; `xa-infer-types-mod-core` owns the idempotent erasure call for every front end.
     Modules without newtypes keep today's order byte for byte.
-12. ACR front halves: the pure `xa-borp-acr-reject` scan (B4).
+12. ACR front halves: no extra stage since Wave-T24 (the former B4 scan was removed after the runtime audit).
 13. AIR lowering: guards from erased codes (three-phase length guards); H2L bounds-check pass with
     `xa-air-lin-cmp-fact` (compound arm first) / `xa-air-lin-ub-closure`; parameter guards through
     `xa-vlin-wrap-param-guards` at both guard-wrapping call sites.
@@ -1483,7 +1487,7 @@ under 150 LOC (target 80), and add zero ratchet entries.
 
 `src/xa_comp_borrow.aln` grows from 381 to about **680** LOC (+299; v2 planned 647, plus the pure ACR scan) with `xa-borp-shape-p`, `xa-borp-in-branch-p`,
 `xa-borp-eval`, `xa-borp-cont`, `xa-borp-outer-dead`, `xa-borp-chk-result`, `xa-borp-chk-setq`,
-`xa-borp-acr-reject`, `xa-borp-acr-scan`, `xa-borp-err`, plus the `__xa_ntb` arms of `xa-bor-type-p`, `xa-bor-base`, `xa-bor-erase` and the
+`xa-borp-acr-reject` and `xa-borp-acr-scan` (both removed in Wave-T24), `xa-borp-err`, plus the `__xa_ntb` arms of `xa-bor-type-p`, `xa-bor-base`, `xa-bor-erase` and the
 `&<ident>` rejection in `xa-bor-tree-has-loop`.
 
 ### 9.2 `COMPILER_MODULES` Insertion (Six Compiler Lists, Identical Order)
@@ -1555,9 +1559,9 @@ grows by a 1 to 3 line delegating arm (the largest touched: `xa-norm-type-valida
 | `src/xa_air_lower_mod.aln` (2,998, 2) | the two calls of `xa-air-l-cmod-wrap-param-guards-rev` (around lines 551 and 2084) changed in place to `xa-vlin-wrap-param-guards` with the return type (`rtype` and `(nth 4 sgi)`); the `sgi` constructor (around line 592) gains `rtype` as a fifth slot on the same line | 0 | 2,998 |
 | `src/xa_air_rt_link.aln` (1,975, 1,025) | `xa-air-rt-bclo-table` split into `-a` / `-b`, six closures | +16 | 1,991 |
 | `src/xa_air_rt_w1_data_poly.aln` (2,555, 445) | three routines and three thin entries in new part functions | +280 | 2,835 |
-| `src/xa_acr_pass.aln` (1,773, 1,227) | `xa-acr-front` (B4 check) | +1 | 1,774 |
-| `src/xa_acr_compile.aln` (1,457, 1,543) | `xa-acr-front-opts` (B4 check) | +1 | 1,458 |
-| `src/xa_acr_driver.aln` (1,874, 1,126) | the fused front path (B4 check) | +1 | 1,875 |
+| `src/xa_acr_pass.aln` (1,773, 1,227) | `xa-acr-front` (B4 check, removed in Wave-T24) | +1 | 1,774 |
+| `src/xa_acr_compile.aln` (1,457, 1,543) | `xa-acr-front-opts` (B4 check, removed in Wave-T24) | +1 | 1,458 |
+| `src/xa_acr_driver.aln` (1,874, 1,126) | the fused front path (B4 check, removed in Wave-T24) | +1 | 1,875 |
 | `src/xa_air_rt_x64_tmpl_data.aln` | regenerated (generated, exempt) | n/a | n/a |
 | `lib/macros.aln` (476, 1,524) | macro, helpers and export removed | -75 | about 401 |
 | `tools/bootstrap/stage0_vm.c` | Section 8.3 | +30 (C) | n/a |
@@ -1651,7 +1655,7 @@ Value cases run `o1,o2,gc64k,eval,notc` (AArch64 automatic, `[SKIP]` without `qe
 | `t21a_traits_ok`, `t21a_dyn_ok`, `t21a_claim_rej`, `t21a_print_ok`, `t21a_nested_rej`, `t21a_erasure_assert` | value / reject / harness | Sections 2.6 and 2.8 |
 | `t21a_xif_two_unit_ok`, `t21a_xif_three_unit_affine_ok`, `t21a_xif_marker_rej`, `t21a_xif_decl_only_unit_ok` | value / reject | Section 7.1 |
 | `t21b_par_borrow_bang_ok`, `_amp_ok`, `_same_var_ok`, `_relend_ok`, `_strbuf_ok`, `_map_ok`, `_record_ok`, `_packed_ok`, `_newtype_buf_ok` | value | accepted shapes, each followed by an in-place update |
-| `t21b_par_borrow_ret_rej`, `_consume_rej`, `_update_rej`, `_store_rej`, `_setq_local_rej`, `_setq_global_rej`, `_bang_binder_rej`, `_lambda_rej`, `_future_rej`, `_spawn_rej`, `_nested_rej`, `_pmap_rej`, `_acr_rej` | reject | B1 to B4 and the unchanged capture messages |
+| `t21b_par_borrow_ret_rej`, `_consume_rej`, `_update_rej`, `_store_rej`, `_setq_local_rej`, `_setq_global_rej`, `_bang_binder_rej`, `_lambda_rej`, `_future_rej`, `_spawn_rej`, `_nested_rej`, `_pmap_rej` | reject | B1 to B3 and the unchanged capture messages |
 | `t21b_par_borrow_fbip_after_ok`, `_gc64k_ok`, `_seq_sandbox_ok`, `_first_multicore_ok`, `_air_order`, `_dyn_nested_l1_ok` | value / harness | Section 3.4 |
 | `t21c_append_ok`, `t21c_push_ok`, `t21c_sub_ok`, `t21c_take_drop_tail_ok`, `t21c_empty_fresh_ok` | value | all six families, equal to `alien-eval` and `alien-air-eval` |
 | `t21c_err_parity_kind`, `_family`, `_index`, `_convert`, `_bounds`, `_size` | value | Section 4.6 precedence in every mode |
@@ -1670,7 +1674,7 @@ Value cases run `o1,o2,gc64k,eval,notc` (AArch64 automatic, `[SKIP]` without `qe
 | `t21c_rec_compound_field_rej`, `t21c_rec_field_anchor_ok` | reject / value | record field lengths stay atomic; a direct field may anchor (S2-H2) |
 | `t21c_bce_changed_backedge`, `t21c_guard_parity_*`, `t21c_len_expr_shadow_ok` | harness / value | unchanged-SSA rule; compound guard parity with `alien-eval`; a shadowed `len` is not a length expression (S2-M9, S2-M12, S2-H5) |
 | `t21a_struct_raw_with_ok`, `t21a_struct_raw_match_bind_ok`, `t21a_erase_idempotent`, `t21a_jit_xao_erase_ok` | value / harness | raw-struct updater and `match` binding wrapping; erasure runs once whatever the front end (N2-C1, N2-C2) |
-| `t21b_par_borrow_acr_scan_rej`, `t21b_par_borrow_acr_pure_ok` | reject / harness | the ACR scan raises B4 and mutates nothing; a module with no unique slots skips it (N2-H3) |
+| `t21b_par_borrow_acr_scan_ok`, `t21b_par_borrow_acr_pure_ok` | value / harness | `--acr` builds and runs the shapes the retired B4 scan rejected (Wave-T24); non-borrowing `par-let` alongside `!T` |
 | `t21c_bce_wrapping_rej`, `t21c_ret_only_guard_trap`, `t21c_xif_roundtrip_9term_ok`, `t21a_xif_extforms_provenance_rej`, `t21a_xif_amp_trigger_ok` | harness / value / reject | Round-3 cases (S3-H1 to S3-H4) |
 | `t21c_ret_only_guard_dual_trap`, `t21a_xif_phase2_newtype_ok`, `t21a_xif_phase2_newtype_rej` | harness / value / reject | Round-5 cases (S5-M1, S5-H1) |
 | `t21c_ret_only_guard_cw_rewrap_trap`, `t21a_xif_sig_only_producer_ok`, `t21a_xif_sig_only_producer_rej`, `t21a_xif_two_producers_ab`, `t21a_xif_two_producers_ba` | harness / value / reject | Round-4 cases (S4-H1, S4-H2) |
@@ -1729,8 +1733,8 @@ diff, with Before / After compile-time and runtime numbers. Porting rules (O-M10
 2. **Raw layouts.** Allocation counts and time for structs that become raw through newtype erasure, Before / After.
 3. **`par-let` small-task overhead.** Profile `rt_b_par_run` for 2 to 8 short branches reading a shared vector; report
    the crossover workload size against the sequential form.
-4. **`--acr` borrows.** Complete the `rt_acr_copy_capture` audit; enable borrowed reads under `--acr`, without copies
-   where the audit allows.
+4. **`--acr` borrows.** Done in Wave-T24: the `rt_acr_copy_capture` audit enabled borrowed reads under `--acr`
+   through private capture copies; a zero-copy path for large read-only inputs remains open.
 5. **Borrows for `pmap-vec` / `pfold`.** A static form for non-escaping inline worker lambdas.
 6. **Bulk builtins.** SIMD or `rep movsb` copy paths and an in-place `vec-push` on a `!vec` with spare capacity,
    measured against hand-written loops and the comparison languages in `bench/`.
@@ -1749,8 +1753,8 @@ diff, with Before / After compile-time and runtime numbers. Porting rules (O-M10
 | `docs/internals.md` | 186 modules (166 core + 20 ACR), the four modules, the erasure stage, guard-derived length relations; the anonymous-refinement Known Issue removed; the vector `append` Known Issue added. |
 | `docs/cli-and-tooling.md` | Render views, `alien-fmt` layout, 15 Tier-1 macros, `stage0-smoke` scope. |
 | `docs/AIR.md` | The `par-let` runtime invariants I1 to I7 as a contract. |
-| `docs/concurrency-guide.md` | Borrowed reads in `par-let`; the `--acr` restriction. |
-| `docs/ACR.md` | The `--acr` B4 restriction and the pending `rt_acr_copy_capture` audit (S-L13). |
+| `docs/concurrency-guide.md` | Borrowed reads in `par-let`, on stock and (since Wave-T24) `--acr`. |
+| `docs/ACR.md` | `par-let` borrows on green actors through private capture copies (Wave-T24, S-L13). |
 | `docs/WAVE-T18-DESIGN.md` | Status note: its Wave-T19 option of a closed-world `dyn` witness is specified here. |
 | `README.md`, `AGENTS.md`, `docs/README.md`, `docs/language-intro.md` | Module count; this document indexed in `docs/README.md`. |
 
@@ -1760,7 +1764,7 @@ Every change runs `./tools/scripts/sync-doc-links.aln --check` and a prose em da
 
 **Non-goals:** opaque module exports; derived newtype behavior and implicit conversions; runtime nominal tests; length
 parameters in newtype headers; mutable borrows and borrows shared with `future`, `spawn`, `pmap-vec`, `pfold` or lexically
-nested `par-let`; `par-let` borrows under `--acr`; nonlinear lengths; path-sensitive length entailment; the
+nested `par-let`; nonlinear lengths; path-sensitive length entailment; the
 inter-procedural `lins` relation; open-world `dyn`, impure `dyn` instances and `dyn` across precompiled interfaces in the
 proof tools; upcasting between `dyn` types; recursive or higher-order refinement predicates; fixing vector `append`
 (Wave-T22). Follow-up outside this wave (O2-L3): a quasiquoted pack form such as `` `(pack-dyn Get ,e) `` in a user
@@ -1776,7 +1780,7 @@ expanded bundle and is unaffected by how the form was produced.
 | The struct carrier leaks struct semantics | Distinct `nt:` codes; every field-type reader strips the marker (Section 2.2); `vecp`, equality and predicate cases. |
 | Refined newtypes forged through `any` | Message 18 in both checkers, implicit obligations in the proof tools, `t21_neg_nt_refine_forge_any`. |
 | Affine newtypes lose FBIP | Casts propagate uniqueness, erased affine calls keep `__xa_uniq` owners, `t21a_affine_fbip_label`. |
-| `par-let` relies on runtime invariants | I1 to I7 written as a contract, each pinned; `--acr` disabled until audited. |
+| `par-let` relies on runtime invariants | I1 to I7 written as a contract, each pinned; `--acr` audited in Wave-T24 (A1 to A4). |
 | A length relation hides a missing check | Relations come only from executed guard success edges, stay inside H2L, and cross loop back edges only through induction obligations; negative fixtures for each way it could go wrong. |
 | Length unification depends on order | Per-call transactions solved to a fixed point and committed atomically; permutation tests and fuzz family `t21c`. |
 | Builtins corrupt the heap | Rooted operands, re-derived pointers, remembered slots for old-space results, GC64K and large-object tests. |
@@ -1845,7 +1849,7 @@ Round 1: three independent reviewers, labelled N, S and O; every finding is sett
 | N-C3 | CRITICAL | 2.6 (collection between headers and bodies, cycles, `rk` classes, raw-struct casts in makers, accessors and `match`) |
 | N-C4 | CRITICAL | 2.7 (cast uniqueness, `xa-bor-base`, `&<ident>`, borrow-projecting accessors); 2.6 (FBIP-preserving affine calls) |
 | N-C5 | CRITICAL | 2.2 item 3 (every field-type reader and pass-through list); 2.6 (`st0` erasure, pre-erasure copy for deferred checks); 9.3 |
-| N-C6 | CRITICAL | 3.3 (B3 in `xa-uq-eval-setq`, globals included); 3.4 (B4 from every ACR front half) |
+| N-C6 | CRITICAL | 3.3 (B3 in `xa-uq-eval-setq`, globals included); 3.4 (B4 from every ACR front half, retired in Wave-T24) |
 | N-H1 | HIGH | 2.7 (rewrite after collection, imports included, full nominal raw type) |
 | N-H2 | HIGH | 3.2 rule 6; 3.4 (`t21b_par_borrow_dyn_nested_l1_ok`) |
 | N-H3 | HIGH | 2.3, 2.5 rule 4 (base representation test only) |
@@ -1853,7 +1857,7 @@ Round 1: three independent reviewers, labelled N, S and O; every finding is sett
 | N-M1 | MEDIUM | 2.6 (shadow tracking; both operands of `-with-` guarded) |
 | N-M2 | MEDIUM | 2.1, message 17 |
 | N-M3 | MEDIUM | 2.4 (`xa-typ-eval-call` arms) |
-| N-M4 | MEDIUM | 1.4, 3.4 (`rt_acr_copy_capture`, fail-closed pending audit) |
+| N-M4 | MEDIUM | 1.4, 3.4 (`rt_acr_copy_capture`, fail-closed in Wave-T21, audited and enabled in Wave-T24) |
 | N-L1 | LOW | 8.1, 9.1 (and the other wide tables) in `<details>` |
 | S-C1 | CRITICAL | 4.7 (guard-success-edge relations only, H2L-local, loop induction obligations, negative fixtures); 9.3 (AIR fact edits dropped) |
 | S-H2 | HIGH | 4.5 (kinds and presence, then anchors, then relations; guaranteed-present anchors; self-anchors with `k >= 1`, divisibility and quotient; record paths; internal ops); C3, C9 |
