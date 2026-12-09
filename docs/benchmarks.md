@@ -819,9 +819,10 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - NVMe 4K QD1 queue/SQE/CQE leaf: **31.11 ns** p50 (`33.39 ns` p99) vs C11 `-O3` `44.52 ns` (**1.43x** faster).
     - FDT 64 KiB scan leaf: **9.07 us** p50 (`13.23 us` p99) vs C11 `-O3` `10.21 us` (**1.13x** faster).
     - Timepage seqlock read: **7.47 ns** p50 (`7.54 ns` p99).
-  - **Desktop compositor ([`desktop_results.json`](../bench/alien_os/desktop_results.json)):**
-    - Native x86-64: **9.64 us** (`10`-rect composite, **2.71x** V8 JS `26.12 us`) and **136.4 us** (`100`-rect composite, matching C11 `-O3` `132.8 us`).
-    - Wasm32 footprint: **353 KiB** (`361,582 B`) gzipped desktop kernel (`0` T2 symbol delta).
+  - **Desktop compositor ([`desktop_results.json`](../bench/alien_os/desktop_results.json), byte-exact 1280x40 strip FNV-1a `4076434148887725` across all 4 targets):**
+    - Native x86-64: **8.16 us** 10% damage blit (**1.38x** faster than C11 `-O3` `11.27 us`), **137.22 us** 100% full-frame compose (**1.05x** faster than C11 `-O3` `143.56 us`), **18.75 us** TCB strip render + bytewise self-check (p99 `41.71 us`), and **21.00 us** 48-command `FMT-COMPACT` admission (p99 `34.25 us`).
+    - Wasm32 (Node v24): **12.81 us** 10% damage blit (**2.16x** faster than V8 JS `27.69 us`), **174.45 us** 100% full-frame compose (**1.07x** faster than V8 JS `186.74 us`), and **109.17 us** strip render + self-check (**1.14x** faster p50, **18.4x** faster p99 vs V8 JS `124.51 us` / `6,033.05 us`).
+    - Wasm32 footprint: **331 KiB** (`339,042 B`) gzipped desktop kernel (`918,514 B` raw; `0` T2 symbol delta).
   - **AlienFS (`-O2` native & Wasm32 persistence; [`alienfs_results.json`](../bench/alien_os/alienfs_results.json)):**
     - Access & reads: `op1` scalar decision **30.8 ns** native / **61.5 ns** Wasm32; `op3` hot 4 KiB blob read **165.3 ns** native / **1.73 us** Wasm32 (`op6` cold 4 KiB **3.37 us** native).
     - Durability & wear: **1.56x** write amplification on 1 KiB dirty log flush (`184.9 us` p50; `0 B` clean no-op); zero-import `t3_wasm` footprint **478 KiB** (`489,186 B` gz).
