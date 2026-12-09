@@ -21,7 +21,7 @@
 ;; context (x28 or an exact TC pointer), or is an unknown-offset frame, TC or catch-record pointer: the word such a load
 ;; reads is unknown, so it may hold a saved frame link or a private TC word.
 (def- xav-a64-frame-addr-reg-p ((r i64) (st vec)) -> bool
-  (or (fx= r 31) (fx= r 29) (xav-a64-tc-reg-p r st) (has (at st 15) r) (xav-a64-unk-ptr-reg-p r st)))
+  (or (fx= r 31) (fx= r 29) (fx= r 30) (xav-a64-tc-reg-p r st) (has (at st 15) r) (xav-a64-unk-ptr-reg-p r st)))
 
 ;; True when TC bytes `[lo, hi)` lie inside one plain-data range of the thread context, which never holds an address:
 ;; the GC counters [144, 176), extra-argc [200, 208), mv-count [216, 224), mv-roots [232, 264), the sandbox mode, fuel
@@ -62,6 +62,48 @@
       (xav-t2-in-bytes-map (cdr fents) lmod
         (if (and (fx> nb 0) (stringp (nth 0 fe))) (put acc (nth 0 fe) nb) acc)))))
 
+;; Count GPR (non-FP, non-SIMD) types in an AIR-L `(params ...)` or `(rets ...)` list, capped at 8 (`x0..x7`).
+(def- xav-t2-a64-count-gprs (tys (n i64)) -> i64
+  (cond
+    ((or (not (pairp tys)) (fx>= n 8)) n)
+    ((or (xav-t2-rep-fp-p (car tys)) (xav-t2-rep-simd-p (car tys))) (xav-t2-a64-count-gprs (cdr tys) n))
+    (t (xav-t2-a64-count-gprs (cdr tys) (fx+ n 1)))))
+
+;; Collect bound AIR-L `(values rmv-m t2-pm-map)` over MIR entries `fents`: `t2-pm-map` maps each bound MIR function to
+;; its AIR-L declared GPR parameter mask `(1 << ng) - 1`, and `rmv-m` maps each bound AIR-L `raw-mv` function with
+;; `K >= 2` GPR returns to `(1 << K) - 1` (never trusts dumped MIR `tier2-v1` headers; verified at every `ret`/tail).
+(def- xav-t2-a64-air-maps-loop (fents pos-afns fmap (rmv-m xai-str-int-map) (pm-m xai-str-int-map))
+  -> (values xai-str-int-map xai-str-int-map)
+  (if (not (pairp fents))
+    (values rmv-m pm-m)
+    (let* ((fe (car fents))
+           (pafn (if (pairp pos-afns) (car pos-afns) nil))
+           (next-p (if (pairp pos-afns) (cdr pos-afns) nil))
+           (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil)))
+      (if (not (stringp fn-name))
+        (xav-t2-a64-air-maps-loop (cdr fents) next-p fmap rmv-m pm-m)
+        (bind (ok _msg afn) (xav-t2-bind-one-air-fn fe fn-name fmap pafn t)
+          (if (or (not ok) (null afn))
+            (xav-t2-a64-air-maps-loop (cdr fents) next-p fmap rmv-m pm-m)
+            (let* ((parts (xav-t2-air-fn-parts afn))
+                   (ng (if (null parts) 8 (xav-t2-a64-count-gprs (nth 0 parts) 0)))
+                   (pm (fx- (xav-bit ng) 1))
+                   (conv (if (null parts) "legacy" (xav-t2-air-conv (nth 2 parts))))
+                   (kr (if (and (not (null parts)) (xav-t2-conv-has-p conv "raw-mv"))
+                         (xav-t2-a64-count-gprs (nth 1 parts) 0)
+                         0)))
+              (xav-t2-a64-air-maps-loop (cdr fents) next-p fmap
+                (if (fx>= kr 2) (put rmv-m fn-name (fx- (xav-bit kr) 1)) rmv-m)
+                (put pm-m fn-name pm)))))))))
+
+;; Build `(values rmv-m t2-pm-map)` from bound AIR-L module `lmod` (empty maps when `lmod` is absent).
+(def xav-t2-a64-air-maps (fents lmod) -> (values xai-str-int-map xai-str-int-map)
+  (let ((afns (if (null lmod) nil (xav-t2-lmod-funcs lmod))))
+    (if (or (null afns) (not (pairp fents)))
+      (values (map) (map))
+      (xav-t2-a64-air-maps-loop fents (if (fx= (xav-list-len fents) (xav-list-len afns)) afns nil)
+        (xav-t2-air-fn-map afns (map)) (map) (map)))))
+
 ;; Why load `ins` (GPR or FP/SIMD, single, pair, register-offset or acquire) may read an address that no register map
 ;; follows: 1 a saved frame link (the own saved x29 `[fp, fp+8)` while the frame record is pushed, any word of the
 ;; caller's frame at or above the entry sp outside the verified `[0, t2-in-b)` Tier-2 incoming stack-argument window,
@@ -93,11 +135,12 @@
                 (let* ((lo (fx+ boff off))
                        (hi (fx+ lo w)))
                   (if (or (and (fx> hi 0) (or (fx< lo 0) (fx> hi t2-in-b))) (fx< lo (at st 0))
-                          (and (at st 2) (fx< lo (fx+ (at st 3) 8)) (fx> hi (at st 3)))
+                          (and (at st 2) (fx< lo (fx+ (at st 3) 16)) (fx> hi (at st 3)))
+                          (and (fx< (at st 21) 0) (fx< lo (fx+ (at st 21) 16)) (fx> hi (at st 21)))
                           (xav-a64-word-bit-overlap-p (at st 23) lo hi 4))
                     1 0)))
                (is-tc (if (xav-a64-tc-plain-load-p ins toff) 0 2))
-               ((or (fx= b 29) (xav-a64-unk-ptr-reg-p b st)) 1)
+               ((or (fx= b 29) (fx= b 30) (xav-a64-unk-ptr-reg-p b st)) 1)
                (t 0)))))))))
 
 ;; True when load `ins` may read a saved frame link or a private thread-context word (xav-a64-link-load-kind), a stack,
@@ -265,28 +308,964 @@
          ((or (eq op 'bl) (eq op 'blr)) (values "" 0))
          (t (values "" hp-rem)))))))
 
-;; Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
-;; load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
-(def xav-a64-inst-policy-err ((ins list) (st vec) (fn-entries xai-str-set) (local-lbls xai-str-set) (strict-p bool)
-                              (fn-name str) (idx i64) (t2-in-b i64)) -> str
-  (let ((k (if (xav-a64-fp-load-op-p (car ins)) (xav-a64-link-load-kind ins st t2-in-b) 0)))
+;; Advance the AArch64 unwritten stack byte set (state slot 32, entry-SP-relative ascending disjoint ranges via `xav-us-*`):
+;; lowering sp adds newly allocated bytes as unwritten, raising sp drops freed bytes, `stp-pre` writes `[nsp, nsp+16)`
+;; (except the frame-record and catch-top spills, which stay protected separately) and any own-frame store cuts its span.
+(def xav-a64-step-us ((ins list) (st vec) (nsp i64))
+  (let ((op (car ins))
+        (old-sp (at st 0))
+        (u0 (at st 32)))
     (cond
-      ((and strict-p (xav-a64-d4a-priv-op-p (car ins)))
-       (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv: " (str (car ins))))
-      ((fx= k 1) (cat fn-name "@" (str idx) ": saved frame link escapes into an FP/SIMD register"))
-      ((fx= k 2) (cat fn-name "@" (str idx) ": private thread-context word escapes into an FP/SIMD register"))
-      ((and (eq (car ins) 'bl) (not (equal (xav-a64-unwind-deliver-err (xav-i1 ins) st) "")))
-       (cat fn-name "@" (str idx) ": " (xav-a64-unwind-deliver-err (xav-i1 ins) st)))
-      (t (xav-a64-check-inst-policy ins st fn-entries local-lbls strict-p fn-name idx)))))
+      ((and (eq op 'stp-pre) (fx= (xav-i3 ins) 31))
+       (let ((u1 (if (fx< (fx+ nsp 16) old-sp) (xav-us-add u0 (fx+ nsp 16) old-sp nil) u0)))
+         (if (or (equal ins '(stp-pre 29 30 31 -2)) (equal ins '(stp-pre 9 30 31 -2)))
+           u1
+           (xav-us-cut u1 nsp (fx+ nsp 16)))))
+      ((fx< nsp old-sp) (xav-us-add u0 nsp old-sp nil))
+      ((fx> nsp old-sp) (xav-us-drop-below u0 nsp))
+      ((null u0) nil)
+      (t
+       (case op
+         ((stur-x str-x stur-d str-d stur-w str-w stur-s str-s stur-h str-h stur-b str-b stur-q str-q
+                  stp-off stp-d-off stp-q-off)
+          (bind (_s base lo hi) (xav-a64-store-span ins)
+            (bind (is-stk boff) (xav-a64-stk-base-off base st)
+              (if is-stk (xav-us-cut u0 (fx+ boff lo) (fx+ boff hi)) u0))))
+         (else u0))))))
 
-;; Result check at a function exit `what`: at `ret` the result x0 may not hold a frame, stack, TC or catch-record pointer,
-;; which its caller would take as a plain value and could write through (its own frame record and saved x30 included).
-;; Tail branches pass x0..x7 as arguments, which no call checks (no arity is known here), and compiled code leaves dead
-;; catch-chain and stack addresses in x1..x17 at its exits. "" or why.
-(def xav-a64-exit-ptr-err ((st vec) (what str)) -> str
-  (if (and (equal what "ret") (not (fx= (fxand 1 (xav-a64-all-ptr-mask st)) 0)))
-    (cat what " returns a frame/stack/TC pointer in x0")
-    ""))
+;; Reject any own-frame stack load (GPR or FP/SIMD, single or pair, other than the verified epilogue/catch-spill
+;; `ldp-post`) that reads stack bytes allocated in this frame and never written since (state slot 32). "" or why.
+(def- xav-a64-unwritten-read-err ((ins list) (st vec) (fn-name str) (idx i64)) -> str
+  (let ((u (at st 32)))
+    (if (null u)
+      ""
+      (let ((op (car ins)))
+        (case op
+          ((ldur-x ldr-x ldur-w ldr-w ldursw-x ldrsw-x ldur-h ldr-h ldursh-x ldrsh-x ldur-b ldr-b ldursb-x ldrsb-x
+                   ldur-d ldr-d ldur-s ldr-s ldur-q ldr-q ldp-off ldp-post ldp-d-off ldp-q-off
+                   ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
+           (if (or (equal ins '(ldp-post 29 30 31 2)) (equal ins '(ldp-post 9 30 31 2)))
+             ""
+             (let ((b (if (or (eq op 'ldp-off) (eq op 'ldp-post) (eq op 'ldp-d-off) (eq op 'ldp-q-off)) (xav-i3 ins) (xav-i2 ins)))
+                   (off (xav-a64-load-off ins))
+                   (w (xav-a64-load-width op)))
+               (bind (is-stk boff) (xav-a64-stk-base-off b st)
+                 (if (not is-stk)
+                   ""
+                   (let* ((lo (fx+ boff off))
+                          (hi (fx+ lo w)))
+                     (if (xav-us-hit-p u lo hi)
+                       (cat fn-name "@" (str idx) ": read of unwritten stack bytes [" (str lo) ".." (str hi) ")")
+                       "")))))))
+          (else ""))))))
+
+;; Proven upper bound `N >= 0` of staged-array count GPR `r` (from `ubnds`/`um` and non-negative `consts <= 65536`),
+;; or `-1` when `r` has no proven bound.
+(def- xav-a64-staged-max-cnt ((st vec) (r i64)) -> i64
+  (let* ((has-u (not (fx= (fxand (at st 7) (xav-bit r)) 0)))
+         (u1 (if has-u (fx- (get (at st 6) r) 1) -1))
+         (has-c (and (has (at st 13) r) (fx>= (get (at st 13) r) 0) (fx<= (get (at st 13) r) 65536)))
+         (u2 (if has-c (get (at st 13) r) -1)))
+    (cond
+      ((and has-u has-c) (if (fx< u1 u2) u1 u2))
+      (has-u u1)
+      (has-c u2)
+      (t -1))))
+
+;; Check the AArch64 staged-argument array `(cnt-reg = argc, base-reg = argv)` for variadic `rt_b_*` (`x0, x1`) and
+;; `rt_call_clo` (`x1, x2`): `cnt-reg` must be non-pointer and live (not call-clobbered-dead) with a proven upper bound
+;; `N`; when `N > 0`, `base-reg` must be an aligned own-frame stack pointer whose entire `[boff, boff + 8*N)` footprint
+;; lies within `[sp, lim)`, avoids saved `x9`/`x30`, holds only written bytes (`us`) and contains no dead spill
+;; (`eslots` bits 4 or 8). "" or why.
+(def xav-a64-staged-window-err ((st vec) (cnt-reg i64) (base-reg i64) (tgt str) (fn-name str) (idx i64)) -> str
+  (let ((pm (fxor (xav-a64-all-ptr-mask st) (at st 33)))
+        (max-cnt (xav-a64-staged-max-cnt st cnt-reg)))
+    (cond
+      ((not (fx= (fxand pm (xav-bit cnt-reg)) 0))
+       (cat fn-name "@" (str idx) ": frame/stack/TC pointer passed as staged-array count in x" (str cnt-reg) " to " tgt))
+      ((fx< max-cnt 0)
+       (cat fn-name "@" (str idx) ": staged-array count in x" (str cnt-reg) " has no proven upper bound for " tgt))
+      ((fx<= max-cnt 0) "")
+      (t
+       (bind (is-stk boff) (xav-a64-stk-base-off base-reg st)
+         (if (not is-stk)
+           (cat fn-name "@" (str idx) ": staged-array base in x" (str base-reg) " is not a tracked own-stack pointer for " tgt)
+           (let* ((end (fx+ boff (fx* 8 max-cnt)))
+                  (lim (if (or (at st 1) (at st 2)) (at st 3) 0))
+                  (x9s (at st 21)))
+             (cond
+               ((not (fx= (fxand boff 7) 0))
+                (cat fn-name "@" (str idx) ": staged-array base [" (str boff) "] is not 8-byte aligned for " tgt))
+               ((fx< boff (at st 0))
+                (cat fn-name "@" (str idx) ": staged-array base [" (str boff) "] below allocated stack sp for " tgt))
+               ((fx> end lim)
+                (cat fn-name "@" (str idx) ": staged-array footprint [" (str boff) ".." (str end)
+                     ") overlaps saved x29/x30 or caller frame for " tgt))
+               ((and (fx< x9s 0) (fx< boff (fx+ x9s 16)) (fx> end x9s))
+                (cat fn-name "@" (str idx) ": staged-array footprint [" (str boff) ".." (str end)
+                     ") overlaps saved x9/x30 spill for " tgt))
+               ((xav-us-hit-p (at st 32) boff end)
+                (cat fn-name "@" (str idx) ": staged-array footprint [" (str boff) ".." (str end)
+                     ") contains unwritten stack bytes for " tgt))
+               ((xav-a64-word-bit-overlap-p (at st 23) boff end 12)
+                (cat fn-name "@" (str idx) ": staged-array footprint [" (str boff) ".." (str end)
+                     ") contains dead scratch spill for " tgt))
+               (t "")))))))))
+
+;; Format the diagnostic for passing a pointer or call-clobbered dead register in `bad` (`x0..x30`) to `tgt`.
+(def- xav-a64-arg-bad-msg ((bad i64) (pm-ptr i64) (tgt str) (fn-name str) (idx i64)) -> str
+  (let ((r (xav-first-bit-loop bad 0)))
+    (cat fn-name "@" (str idx) ": "
+         (if (not (fx= (fxand pm-ptr (xav-bit r)) 0))
+           "frame/stack/TC pointer passed in x"
+           "call-clobbered dead register passed in x")
+         (str r) " to " tgt)))
+
+;; Check argument pointer and call-clobbered-dead provenance for direct `rt_*` and user calls/tail branches on AArch64:
+;; enforces staged-array windows on variadic `rt_b_*` and `rt_call_clo`, verified catch-top on `rt_arena_unwind_to`, and
+;; rejects frame/stack/TC/catch pointers or call-clobbered dead values in active argument GPRs of fixed-arity `rt_*`
+;; helpers and user callees (`ctx` holds `(vec arg-masks raw-mv-map cfgm)`). "" or why.
+(def- xav-a64-rt-arg-err ((tgt str) (st vec) (ctx vec) (fn-name str) (idx i64)) -> str
+  (let* ((pm-ptr (xav-a64-all-ptr-mask st))
+         (pm (fxor pm-ptr (fxand (at st 33) 2147483647)))
+         (pm8 (fxand pm 255)))
+    (cond
+      ((not (xav-str-starts-with-p tgt "rt_"))
+       (if (fx= pm8 0)
+         ""
+         (let* ((am (at ctx 0))
+                (rmv-m (at ctx 1))
+                (cfgm (at ctx 2))
+                (t2-pm (at ctx 5))
+                (has-t2 (and (not (null t2-pm)) (has t2-pm tgt)))
+                (pm-cap (if has-t2 (get t2-pm tgt) 255))
+                (need (cond
+                        ((and has-t2 (not (null rmv-m)) (has rmv-m tgt)) pm-cap)
+                        ((and (not (null am)) (has am tgt)) (fxand (get am tgt) pm-cap))
+                        ((and (null am) (not (null cfgm)) (has cfgm tgt))
+                         (if (fx= (fxand pm8 pm-cap) 0) 0 (fxand (xav-a64-arg-mask-for tgt cfgm) pm-cap)))
+                        (t pm-cap)))
+                (bad (fxand pm8 need)))
+           (if (fx= bad 0) "" (xav-a64-arg-bad-msg bad pm-ptr tgt fn-name idx)))))
+      ((equal tgt "rt_call_clo")
+       (let ((we (xav-a64-staged-window-err st 1 2 tgt fn-name idx)))
+         (cond
+           ((not (equal we "")) we)
+           ((not (fx= (fxand pm8 1) 0)) (xav-a64-arg-bad-msg 1 pm-ptr tgt fn-name idx))
+           (t ""))))
+      ((xav-rt-variadic-name-p tgt) (xav-a64-staged-window-err st 0 1 tgt fn-name idx))
+      ((equal tgt "rt_arena_unwind_to")
+       (if (and (not (fx= (fxand (at st 20) 2) 0)) (not (fx= (fxand (at st 17) 2) 0)))
+         "" (cat fn-name "@" (str idx) ": rt_arena_unwind_to called without verified non-null catch top in x1")))
+      ((equal tgt "rt_alloc_clo")
+       (let ((bad (fxand pm8 15)))
+         (if (fx= bad 0) "" (xav-a64-arg-bad-msg bad pm-ptr tgt fn-name idx))))
+      ((equal tgt "rt_tail_guard_chk")
+       (let ((bad (fxand pm 2049)))
+         (if (fx= bad 0) "" (xav-a64-arg-bad-msg bad pm-ptr tgt fn-name idx))))
+      ((fx= pm8 0) "")
+      ((equal tgt "rt_err_i64_val")
+       (if (fx= (fxand pm8 1) 0) "" (xav-a64-arg-bad-msg 1 pm-ptr tgt fn-name idx)))
+      ((or (equal tgt "rt_tail_guard") (equal tgt "rt_unwind_return") (xav-a64-trap-lbl-p tgt)) "")
+      (t
+       (let* ((ar (xav-amir-rt-arity tgt))
+              (bad (if (fx<= ar 0) 0 (fxand pm8 (fx- (fxshl 1 ar) 1)))))
+         (if (fx= bad 0) "" (xav-a64-arg-bad-msg bad pm-ptr tgt fn-name idx)))))))
+
+;; True when a closure dispatcher of kind `k` (xav-a64-clo-disp-kind) receives a closure-eligible target: x0 eligible
+;; (kind 1), or for the variadic kind 2 either argc x0 = 0 or `argv[0]` (x1 an exact stack pointer) an eligible word.
+(def- xav-a64-clo-elig-ok-p ((k i64) (st vec)) -> bool
+  (if (fx= k 1)
+    (xav-a64-elig-reg-p 0 (at st 22))
+    (or (and (has (at st 13) 0) (fx= (get (at st 13) 0) 0))
+        (and (has (at st 15) 1) (fx= (fxand (get-or (at st 23) (get (at st 15) 1) 0) 1) 1)))))
+
+;; True when a closure dispatcher of kind `k` (xav-a64-clo-disp-kind) receives both a verified closure and a valid
+;; staged-array window (used for `rt_tail_guard` targets).
+(def xav-a64-clo-disp-ok-p ((k i64) (st vec)) -> bool
+  (and (xav-a64-clo-elig-ok-p k st)
+       (if (fx= k 1)
+         (and (fx= (fxand (fxor (xav-a64-all-ptr-mask st) (at st 33)) 1) 0)
+              (equal (xav-a64-staged-window-err st 1 2 "rt_call_clo" "" 0) ""))
+         (equal (xav-a64-staged-window-err st 0 1 "rt_b_funcall" "" 0) ""))))
+
+;; Check `x0..x7` and guard-kind `x11` forwarded through a verified `rt_tail_guard` transfer (closure code word in `x10`
+;; checks the guarded closure's arity mask; direct function entry in `x10` checks that callee's argument mask). "" or why.
+(def- xav-a64-tg-arg-err ((st vec) (ctx vec) (m10 i64) (fn-name str) (idx i64)) -> str
+  (let* ((pm-ptr (xav-a64-all-ptr-mask st))
+         (pm (fxor pm-ptr (fxand (at st 33) 2147483647)))
+         (pm8 (fxand pm 255)))
+    (cond
+      ((not (fx= (fxand pm 2048) 0)) (xav-a64-arg-bad-msg 2048 pm-ptr "rt_tail_guard" fn-name idx))
+      ((or (fx= pm8 0) (fx= m10 (xav-a64-disp-mark 1)) (fx= m10 (xav-a64-disp-mark 2))) "")
+      ((and (not (fx= (fxand (at st 12) (xav-bit 10)) 0)) (not (fx= (fxand (at st 11) (xav-bit 9)) 0))
+            (xav-a64-env-wr-p st 10))
+       (let ((bad (fxand pm8 (xav-env-a-clo-use (at ctx 3) (fx- idx 1) 32 10 t))))
+         (if (fx= bad 0) "" (xav-a64-arg-bad-msg bad pm-ptr "rt_tail_guard" fn-name idx))))
+      (t
+       (let ((tg (if (null (at ctx 3)) nil (xav-a64-blk-reg-src (at ctx 3) (fx- idx 1) 10 256 t))))
+         (if (stringp tg)
+           (xav-a64-rt-arg-err tg st ctx fn-name idx)
+           (xav-a64-arg-bad-msg pm8 pm-ptr "rt_tail_guard" fn-name idx)))))))
+
+;; Check a direct call or tail branch to a runtime routine or closure/environment sink (A7 + staged-array + pointer args).
+(def xav-a64-sink-err (tgt (st vec) (fn-entries xai-str-set) (ctx vec) (fn-name str) (idx i64)) -> str
+  (let ((consts (at st 13)))
+    (cond
+      ((not (stringp tgt)) "")
+      ((and (xav-a64-env-fn-p tgt fn-entries) (not (and (equal tgt fn-name) (xav-a64-env-en-p st))))
+       (cat fn-name "@" (str idx) ": function " tgt " reads x9 as its closure environment but is entered "
+            (xav-a64-env-entry-why st (equal tgt fn-name))))
+      ((and (equal tgt "rt_tail_guard") (fx= (get-or consts 10 0) (xav-a64-env-entry-mark)) (xav-a64-env-x9-ok-p st))
+       (cat fn-name "@" (str idx) ": rt_tail_guard target x10 is the entry of another function that reads x9 as its closure"
+            " environment, entered directly, not through the code word of its own closure"))
+      ((fx> (xav-a64-clo-disp-kind tgt) 0)
+       (if (not (xav-a64-clo-elig-ok-p (xav-a64-clo-disp-kind tgt) st))
+         (cat fn-name "@" (str idx) ": closure dispatcher " tgt " called with an unverified closure value in "
+              (if (fx= (xav-a64-clo-disp-kind tgt) 1) "x0" "argv[0]"))
+         (xav-a64-rt-arg-err tgt st ctx fn-name idx)))
+      ((equal tgt "rt_alloc_clo")
+       (let ((ae (xav-a64-rt-arg-err tgt st ctx fn-name idx)))
+         (cond
+           ((not (equal ae "")) ae)
+           ((and (has consts 0) (or (fx= (get consts 0) (xav-a64-fn-entry-mark)) (fx= (get consts 0) (xav-a64-env-entry-mark))
+                                    (fx= (get consts 0) (xav-a64-self-entry-mark))))
+            "")
+           (t (cat fn-name "@" (str idx) ": rt_alloc_clo code pointer x0 is not a verified function entry")))))
+      ((and (equal tgt "rt_tail_guard") (not (fx= (fxand (at st 12) (xav-bit 10)) 0))
+            (not (fx= (fxand (at st 11) (xav-bit 9)) 0)) (not (xav-a64-env-wr-p st 10)))
+       (cat fn-name "@" (str idx) ": rt_tail_guard through x10 with the code word of a guarded closure other than the"
+            " closure environment x9 (mixed closure code word and environment)"))
+      ((equal tgt "rt_tail_guard")
+       (let ((m10 (get-or consts 10 0)))
+         (if (or (and (not (fx= (fxand (at st 12) (xav-bit 10)) 0)) (not (fx= (fxand (at st 11) (xav-bit 9)) 0))
+                      (xav-a64-env-wr-p st 10))
+                 (fx= m10 (xav-a64-fn-entry-mark))
+                 (and (fx= m10 (xav-a64-self-entry-mark)) (xav-a64-env-en-p st))
+                 (and (fx= m10 (xav-a64-disp-mark 1)) (xav-a64-clo-disp-ok-p 1 st))
+                 (and (fx= m10 (xav-a64-disp-mark 2)) (xav-a64-clo-disp-ok-p 2 st)))
+           (xav-a64-tg-arg-err st ctx m10 fn-name idx)
+           (cat fn-name "@" (str idx) ": rt_tail_guard target x10 is not a verified closure code word or function entry"))))
+      (t (xav-a64-rt-arg-err tgt st ctx fn-name idx)))))
+
+;; True when `ins` is a whole-word GPR store (`str-x`, `stur-x`, `stp-off`) whose stored reg(s) hit `cd-m` and target
+;; an own aligned stack word inside `[sp, lim)`.
+(def xav-a64-cd-own-spill-p ((ins list) (st vec)) -> bool
+  (let ((op (car ins)))
+    (and (or (eq op 'str-x) (eq op 'stur-x) (eq op 'stp-off))
+         (let ((cd (at st 33))
+               (r1 (xav-i1 ins)))
+           (or (and (fx>= r1 0) (fx< r1 31) (not (fx= (fxand cd (xav-bit r1)) 0)))
+               (and (eq op 'stp-off) (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 31)
+                    (not (fx= (fxand cd (xav-bit (xav-i2 ins))) 0)))))
+         (bind (is-st sb lo hi) (xav-a64-store-span ins)
+           (and is-st (fixnump sb)
+                (bind (is-stk boff) (xav-a64-stk-base-off sb st)
+                  (let ((elo (fx+ boff lo))
+                        (ehi (fx+ boff hi))
+                        (lim (if (or (at st 1) (at st 2)) (at st 3) 0)))
+                    (and is-stk (fx= (fxand elo 7) 0) (fx>= elo (at st 0)) (fx<= ehi lim)))))))))
+
+;; Mark the own-stack words of a `cd`-dead whole-word GPR store with `eslots` bit 8 and set sticky bit 31 in `cd-m`.
+(def- xav-a64-mark-cd-own ((ins list) (st vec) (nst vec)) -> vec
+  (bind (_s sb lo _hi) (xav-a64-store-span ins)
+    (bind (_k boff) (xav-a64-stk-base-off sb st)
+      (let* ((cd (at st 33))
+             (w0 (fx+ boff lo))
+             (es0 (at nst 23))
+             (r1 (xav-i1 ins))
+             (es1 (if (and (fx< r1 31) (not (fx= (fxand cd (xav-bit r1)) 0)))
+                    (put es0 w0 (fxor (get-or es0 w0 0) 8))
+                    es0))
+             (es2 (if (and (eq (car ins) 'stp-off) (fx< (xav-i2 ins) 31)
+                           (not (fx= (fxand cd (xav-bit (xav-i2 ins))) 0)))
+                    (put es1 (fx+ w0 8) (fxor (get-or es1 (fx+ w0 8) 0) 8))
+                    es1)))
+        (if (eq es2 es0) nst (put (put nst 23 es2) 33 (fxor (at nst 33) 2147483648)))))))
+
+;; Check whether a memory store attempts to leak a tracked TC/frame/stack/catch pointer or call-clobbered dead register
+;; into unchecked memory (dead scratch or `cd`-dead registers may only be spilled whole to an own aligned stack word).
+(def xav-a64-check-ptr-escape ((ins list) (st vec) (base i64) (lo i64) (fn-name str) (idx i64)) -> str
+  (let* ((op (car ins))
+         (vrm (case op
+                ((casal-x casal-w casal-h casal-b) (xav-a64-reg-bit (xav-i2 ins) nil))
+                (else (xav-a64-gpr-val-read-mask ins))))
+         (pm (xav-a64-all-ptr-mask st))
+         (esc (fxand vrm pm))
+         (cd-esc (fxand vrm (at st 33))))
+    (cond
+      ((and (fx= esc 0) (fx= cd-esc 0)) "")
+      ((and (fx= esc 0) (or (xav-a64-cd-stp-pre-p ins) (xav-a64-cd-own-spill-p ins st))) "")
+      ((fx= esc 0) (cat fn-name "@" (str idx) ": forbidden store of call-clobbered dead register to memory"))
+      (t
+       (let* ((tc-ptrs (at st 14))
+              (crec-m (at st 19))
+              (is-tc (or (fx= base 28) (has tc-ptrs base)))
+              (tc-off (if is-tc (fx+ (if (fx= base 28) 0 (get tc-ptrs base)) lo) -1))
+              (is-crec (or (and (fx< base 31) (not (fx= (fxand crec-m (xav-bit base)) 0)))
+                           (and is-tc (fx>= tc-off 8704) (fx<= tc-off 8728)))))
+         (cond
+           ((and (eq (car ins) 'stp-pre) (equal ins '(stp-pre 29 30 31 -2))) "")
+           ((and (eq (car ins) 'stp-pre) (equal ins '(stp-pre 9 30 31 -2)) (not (fx= (fxand (at st 20) 2) 0))) "")
+           ((and (eq op 'str-x) is-tc (fx= tc-off 224)
+                 (or (has (at st 15) (xav-i1 ins)) (fx= (xav-i1 ins) 29) (xav-a64-unk-ptr-reg-p (xav-i1 ins) st)))
+            "")
+           ((and (eq op 'str-x) is-tc (fx= tc-off 208)
+                 (or (not (fx= (fxand (fxor crec-m (at st 17)) (xav-bit (xav-i1 ins))) 0))
+                     (and (has tc-ptrs (xav-i1 ins)) (fx= (get tc-ptrs (xav-i1 ins)) 8704))))
+            "")
+           ((and (eq op 'str-x) is-crec
+                 (or (and (fx= lo 0) (not (fx= (fxand (at st 17) (xav-bit (xav-i1 ins))) 0)))
+                     (and (fx= lo 8) (fx= (xav-i1 ins) 29))
+                     (and (fx= lo 16) (has (at st 15) (xav-i1 ins)))))
+            "")
+           ((xav-a64-dead-spill-p ins st) "")
+           ;; h.catch.enter writes the {previous catch top, x29} head of a record as one pair.
+           ((and (eq op 'stp-off) is-crec (fx= lo 0) (fx= (xav-i2 ins) 29)
+                 (not (fx= (fxand (at st 17) (xav-bit (xav-i1 ins))) 0)))
+            "")
+           (t (cat fn-name "@" (str idx) ": forbidden store escaping TC/frame/stack pointer to memory"))))))))
+
+;; True when `ins` is one of the 4 `h.catch-ret` `rt_arena_unwind_to` stack pushes saving `x0..x7` (`stp-pre r r+1 31 -2`).
+(def xav-a64-cd-stp-pre-p ((ins list)) -> bool
+  (and (eq (car ins) 'stp-pre) (equal (xav-i3 ins) 31) (equal (xav-i4 ins) -2)
+       (or (and (equal (xav-i1 ins) 0) (equal (xav-i2 ins) 1))
+           (and (equal (xav-i1 ins) 2) (equal (xav-i2 ins) 3))
+           (and (equal (xav-i1 ins) 4) (equal (xav-i2 ins) 5))
+           (and (equal (xav-i1 ins) 6) (equal (xav-i2 ins) 7)))))
+
+;; Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
+;; for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, non-x28 MV stores, and pointer escape.
+(def xav-a64-check-store ((ins list) (st vec) (strict-p bool) (fn-name str) (idx i64) (in-pat bool)) -> str
+  (let ((op (car ins)))
+    (case op
+      ((movz mov-rr add-i sub-i cmp-i cmp-r ldur-x ldr-x ldp-off lbl bl blr tst-bm and-bm cset movk ubfm sbfm) "")
+      (else
+        (let* ((tc-ptrs (at st 14))
+               (stk-ptrs (at st 15))
+               (unk-m (at st 16))
+               (crec-m (at st 19))
+               (dbase (xav-a64-dyn-store-base ins))
+               (didx (if (fx>= dbase 0) (xav-a64-dyn-index ins) -1))
+               (sa-raw (at st 25))
+               (sa-all (if (fx= sa-raw 0) 0 (fxor (fxand sa-raw 1073741823) (fxshr sa-raw 30)))))
+          (cond
+            ((and (fx>= didx 0) (fx< didx 31) (not (fx= (fxand sa-all (xav-bit didx)) 0)))
+             (cat fn-name "@" (str idx) ": forbidden store through static code/data label address x" (str didx)))
+            ((and (fx>= didx 0) (fx< didx 31) (not (fx= (fxand (at st 33) (xav-bit didx)) 0)))
+             (cat fn-name "@" (str idx) ": forbidden store through call-clobbered dead register x" (str didx)))
+            ((and (fx>= didx 0) (fx< didx 31) (xav-a64-frame-ptr-reg-p didx st))
+             (cat fn-name "@" (str idx) ": forbidden indexed store with frame/stack/TC index x" (str didx)))
+            ((fx>= dbase 0)
+             (cond
+               ((and (fx< dbase 31) (not (fx= (fxand sa-all (xav-bit dbase)) 0)))
+                (cat fn-name "@" (str idx) ": forbidden store through static code/data label address x" (str dbase)))
+               ((and (fx< dbase 31) (not (fx= (fxand (at st 33) (xav-bit dbase)) 0)))
+                (cat fn-name "@" (str idx) ": forbidden store through call-clobbered dead register x" (str dbase)))
+               ((or (fx= dbase 31) (xav-a64-frame-ptr-reg-p dbase st))
+                (cat fn-name "@" (str idx) ": forbidden indexed/atomic store through frame/stack/TC base x" (str dbase)))
+               (t (xav-a64-check-ptr-escape ins st dbase 0 fn-name idx))))
+            (t
+             (bind (is-st base lo hi) (xav-a64-store-span ins)
+               (cond
+                 ((not is-st) "")
+                 ((and (fx>= base 0) (fx< base 31) (not (fx= (fxand sa-all (xav-bit base)) 0)))
+                  (cat fn-name "@" (str idx) ": forbidden store through static code/data label address x" (str base)))
+                 (t
+                  (let ((e-esc (xav-a64-check-ptr-escape ins st base lo fn-name idx)))
+                    (cond
+                      ((not (equal e-esc "")) e-esc)
+                      ((and (eq op 'stp-pre) (equal ins '(stp-pre 29 30 31 -2))) "")
+                      ((and (eq op 'stp-pre) (fx= base 31))
+                       (let ((nsp (fx+ (at st 0) lo))
+                             (lim (if (or (at st 1) (at st 2)) (at st 3) 0)))
+                         (if (and (fx< lo 0) (fx= (fxand nsp 15) 0) (fx<= (fx+ nsp 16) lim))
+                           "" (cat fn-name "@" (str idx) ": unbalanced or out-of-frame stp-pre on sp"))))
+                      ((or (fx= base 31) (fx= base 29) (has stk-ptrs base))
+                       (if (and (fx= base 29) (not (at st 1)))
+                         (cat fn-name "@" (str idx) ": store through x29 in unframed function")
+                         (bind (okb boff) (xav-a64-stk-base-off base st)
+                           (let ((elo (fx+ boff lo))
+                                 (ehi (fx+ boff hi))
+                                 (lim (if (or (at st 1) (at st 2)) (at st 3) 0)))
+                             (cond
+                               ((and (fx= base 31) (not (fx= (fxand (at st 0) 15) 0)))
+                                (cat fn-name "@" (str idx) ": unaligned stack pointer sp on sp-relative store"))
+                               ((fx< elo (at st 0))
+                                (cat fn-name "@" (str idx) ": write below stack pointer sp at offset " (str elo)))
+                               ((fx> ehi lim)
+                                (cat fn-name "@" (str idx) ": store overwrites saved x29/x30 or caller frame"))
+                               (t ""))))))
+                      ((or (fx= base 28) (has tc-ptrs base))
+                       (let* ((boff (if (fx= base 28) 0 (get tc-ptrs base)))
+                              (elo (fx+ boff lo))
+                              (ehi (fx+ boff hi)))
+                         (cond
+                           ((and (not (fx= base 28)) (fx< elo 232) (fx> ehi 216))
+                            (cat fn-name "@" (str idx) ": forbidden MV count/marker store through non-x28 TC copy [x28 + " (str elo) "]"))
+                           ((and (fx< elo 232) (fx> ehi 216) (not (or (eq op 'str-x) (eq op 'stur-x))))
+                            (cat fn-name "@" (str idx) ": forbidden non-qword-GPR store to MV count/marker [x28 + " (str elo) "]"))
+                           ((not (xav-a64-tc-store-span-ok-p elo ehi strict-p))
+                            (cat fn-name "@" (str idx) ": forbidden write to private TC slot [x28 + " (str elo) "]"))
+                           ((and (fx< elo 336) (fx> ehi 328) (not (xav-a64-fuel-store-ok-p ins st elo)))
+                            (cat fn-name "@" (str idx) ": sandbox fuel [x28 + 328] written with a value that is not the current"
+                                 " fuel minus a positive immediate"))
+                           ((and (fx< elo 8736) (fx> ehi 8704) (not (xav-a64-crec-store-ok-p ins (fx- elo 8704) st)))
+                            (cat fn-name "@" (str idx) ": unverified catch record field store at [x28 + " (str elo) "]"))
+                           ((and (fx< elo 8736) (fx> ehi 8704) (not in-pat))
+                            (cat fn-name "@" (str idx) ": catch record field store outside the verified catch-enter sequence"))
+                           ((and (fx< elo 216) (fx> ehi 208)
+                                 (or (not (fx= elo 208)) (not (fx= ehi 216)) (not (xav-a64-catch-top-src-ok-p ins st))))
+                            (cat fn-name "@" (str idx) ": catch top [x28 + 208] set to an unverified catch record"))
+                           ((and (fx= elo 208) (not in-pat) (xav-a64-crec-install-src-p (xav-i1 ins) st))
+                            (cat fn-name "@" (str idx) ": catch record installed outside the verified catch-enter sequence"))
+                           (t ""))))
+                      ((and (fx< base 31) (not (fx= (fxand crec-m (xav-bit base)) 0)))
+                       (cond
+                         ((not (xav-a64-crec-store-ok-p ins lo st))
+                          (cat fn-name "@" (str idx) ": unverified catch record field store at offset " (str lo)))
+                         ((not in-pat)
+                          (cat fn-name "@" (str idx) ": catch record field store outside the verified catch-enter sequence"))
+                         (t "")))
+                      ((and (fx< base 31)
+                            (or (fx= base 30)
+                                (not (fx= (fxand (fxor unk-m (fxor (at st 17) (at st 18))) (xav-bit base)) 0))))
+                       (cat fn-name "@" (str idx) ": store through unknown-offset frame/TC pointer x" (str base)))
+                      ((and (fx>= base 0) (fx< base 31) (not (fx= (fxand (at st 33) (xav-bit base)) 0)))
+                       (cat fn-name "@" (str idx) ": forbidden store through call-clobbered dead register x" (str base)))
+                      (t "")))))))))))))
+
+;; Reject any memory load whose base or index register is call-clobbered-dead (`cd-m`, slot 33) or any FP/SIMD load
+;; reading a stack word holding a spilled call-clobbered-dead register (`eslots` bit 8; sticky bit 31 in `cd-m`).
+(def- xav-a64-cd-load-err ((ins list) (st vec) (fn-name str) (idx i64)) -> str
+  (let ((cd (at st 33)))
+    (if (fx= cd 0)
+      ""
+      (let* ((op (car ins))
+             (w (xav-a64-load-width op)))
+        (if (fx= w 0)
+          ""
+          (let* ((di (xav-a64-dyn-index ins))
+                 (b (if (and (fx< di 0) (or (eq op 'ldp-off) (eq op 'ldp-post) (eq op 'ldp-d-off) (eq op 'ldp-q-off)))
+                      (xav-i3 ins) (xav-i2 ins))))
+            (cond
+              ((and (fx>= b 0) (fx< b 31) (not (fx= (fxand cd (xav-bit b)) 0)))
+               (cat fn-name "@" (str idx) ": memory load through call-clobbered dead register x" (str b)))
+              ((and (fx>= di 0) (fx< di 31) (not (fx= (fxand cd (xav-bit di)) 0)))
+               (cat fn-name "@" (str idx) ": memory load through call-clobbered dead index register x" (str di)))
+              ((and (fx< di 0) (not (fx= (fxand cd 2147483648) 0)) (xav-a64-fp-load-op-p op))
+               (bind (is-stk boff) (xav-a64-stk-base-off b st)
+                 (let ((lo (fx+ boff (xav-a64-load-off ins))))
+                   (if (and is-stk (xav-a64-word-bit-overlap-p (at st 23) lo (fx+ lo w) 8))
+                     (cat fn-name "@" (str idx) ": call-clobbered dead register escapes into an FP/SIMD register")
+                     ""))))
+              (t ""))))))))
+
+;; Advance the AArch64 call-clobbered-dead GPR mask (state slot 33, `cd-m`, mirroring x86-64 slot 13; bit 31 is a
+;; sticky marker that some `eslots` word holds a bit-8 `cd-m` spill): on `bl`/`blr`, EVERY caller-saved `x0..x15` is
+;; marked dead unless overwritten by a guaranteed return lane (`x0`, except void `rt_arena_enter`/`rt_arena_unwind_to`,
+;; plus AIR-L bound and `ret`-verified `raw-mv` GPR return lanes `rmv-m`), while callee-saved `cd-m` bits and bit 31 survive.
+(def xav-a64-step-cd ((ins list) (st vec) (wmask i64) (rmv-m xai-str-int-map)) -> i64
+  (let ((op (car ins))
+        (cd0 (at st 33)))
+    (cond
+      ((or (eq op 'bl) (eq op 'blr))
+       (let* ((cd-hi (fxor (fxand cd0 2147483648) (fxand cd0 (fxxor 262143 2147483647))))
+              (tgt (if (eq op 'bl) (xav-i1 ins) nil))
+              (ret-m (cond
+                       ((not (stringp tgt)) 1)
+                       ((or (equal tgt "rt_arena_enter") (equal tgt "rt_arena_unwind_to")) 0)
+                       ((has rmv-m tgt) (get rmv-m tgt))
+                       (t 1)))
+              (cd-lo (fxand 65535 (fxxor ret-m 65535))))
+         (fxor cd-hi cd-lo)))
+      ((fx= cd0 0) 0)
+      ((fx= (fxand wmask 2147483647) 0) cd0)
+      (t
+       (let* ((sp-bit (fxand cd0 2147483648))
+              (cd-gpr (fxand cd0 2147483647))
+              (cd-keep (fxor sp-bit (fxand cd-gpr (fxxor wmask 2147483647)))))
+         (cond
+           ((fx= sp-bit 0)
+            (case op
+              ((movz movn adr-lbl adr-lbl-add adr-ldr-x cset ldr-x ldur-x ldp-off ldp-post
+                     ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
+                     fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d)
+               cd-keep)
+              ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i and-bm orr-bm eor-bm ubfm sbfm neg-r mvn-r)
+               (let ((s (xav-i2 ins)))
+                 (if (and (fx>= s 0) (fx< s 31) (not (fx= (fxand cd-gpr (xav-bit s)) 0)))
+                   (fxor cd-keep (fxand wmask 2147483647))
+                   cd-keep)))
+              (movk
+               (let ((s (xav-i1 ins)))
+                 (if (and (fx>= s 0) (fx< s 31) (not (fx= (fxand cd-gpr (xav-bit s)) 0)))
+                   (fxor cd-keep (fxand wmask 2147483647))
+                   cd-keep)))
+              ((add-r sub-r orr-r eor-r and-r csel mul)
+               (let ((s1 (xav-i2 ins)) (s2 (xav-i3 ins)))
+                 (cond
+                   ((and (or (eq op 'eor-r) (eq op 'sub-r)) (equal s1 s2)) cd-keep)
+                   ((or (and (fx>= s1 0) (fx< s1 31) (not (fx= (fxand cd-gpr (xav-bit s1)) 0)))
+                        (and (fx>= s2 0) (fx< s2 31) (not (fx= (fxand cd-gpr (xav-bit s2)) 0))))
+                    (fxor cd-keep (fxand wmask 2147483647)))
+                   (t cd-keep))))
+              (else
+               (if (not (fx= (fxand (xav-a64-gpr-val-read-mask ins) cd-gpr) 0))
+                 (fxor cd-keep (fxand wmask 2147483647))
+                 cd-keep))))
+           ((or (eq op 'ldp-post) (eq op 'ldp-off))
+            (bind (is-stk boff) (xav-a64-stk-base-off (xav-i3 ins) st)
+              (if (not is-stk)
+                cd-keep
+                (let* ((es (at st 23))
+                       (lo (fx+ boff (if (eq op 'ldp-off) (fx* 8 (xav-i4 ins)) 0)))
+                       (r1 (xav-i1 ins)) (r2 (xav-i2 ins))
+                       (b1 (if (and (fx>= r1 0) (fx< r1 31) (xav-a64-word-bit-overlap-p es lo (fx+ lo 8) 8)) (xav-bit r1) 0))
+                       (b2 (if (and (fx>= r2 0) (fx< r2 31) (xav-a64-word-bit-overlap-p es (fx+ lo 8) (fx+ lo 16) 8)) (xav-bit r2) 0)))
+                  (fxor cd-keep (fxor b1 b2))))))
+           ((and (fx> (xav-a64-load-width op) 0) (fx< (xav-a64-dyn-index ins) 0))
+            (bind (is-stk boff) (xav-a64-stk-base-off (xav-i2 ins) st)
+              (let ((lo (fx+ boff (xav-a64-load-off ins))))
+                (if (and is-stk (xav-a64-word-bit-overlap-p (at st 23) lo (fx+ lo (xav-a64-load-width op)) 8))
+                  (fxor cd-keep (fxand wmask 2147483647))
+                  cd-keep))))
+           ((fx= cd-gpr 0) sp-bit)
+           ((and (or (eq op 'eor-r) (eq op 'sub-r)) (equal (xav-i2 ins) (xav-i3 ins))) cd-keep)
+           ((not (fx= (fxand (xav-a64-gpr-val-read-mask ins) cd-gpr) 0)) (fxor cd-keep (fxand wmask 2147483647)))
+           (t cd-keep)))))))
+
+;; Per-instruction policy of the AArch64 step: single opcode dispatch covering D4a privileged ops under `--strict-unpriv`,
+;; unwritten stack reads, call-clobbered dead load bases/FP spills, FP/SIMD frame-link/TC loads, `rt_unwind_return`
+;; delivery, and `xav-a64-check-inst-policy`. "" or why.
+(def xav-a64-inst-policy-err ((ins list) (st vec) (fn-entries xai-str-set) (local-lbls xai-str-set) (strict-p bool)
+                              (fn-name str) (idx i64) (t2-in-b i64) (ctx vec)) -> str
+  (let ((op (car ins)))
+    (case op
+      ;; Hottest non-load, non-call, non-policy opcodes first: compact for L1 I-cache.
+      ((movz mov-rr add-i sub-i cmp-i cmp-r lbl stp-off stur-x str-x stp-pre tst-bm and-bm cset movk ubfm sbfm) "")
+      ((bl blr adr-lbl adr-lbl-add adr-ldr-x adr-str-x fmov-dx fmov-sx scvtf-dx v-dup-gpr)
+       (if (and (eq op 'bl) (not (equal (xav-a64-unwind-deliver-err (xav-i1 ins) st) "")))
+         (cat fn-name "@" (str idx) ": " (xav-a64-unwind-deliver-err (xav-i1 ins) st))
+         (xav-a64-check-inst-policy ins st fn-entries local-lbls strict-p fn-name idx ctx)))
+      ((ldur-x ldr-x ldur-w ldr-w ldursw-x ldrsw-x ldur-h ldr-h ldursh-x ldrsh-x ldur-b ldr-b ldursb-x ldrsb-x
+               ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
+       (let ((ue (if (null (at st 32)) "" (xav-a64-unwritten-read-err ins st fn-name idx)))
+             (b (xav-i2 ins)))
+         (cond
+           ((not (equal ue "")) ue)
+           ((and (fx>= b 0) (fx< b 31) (not (fx= (fxand (at st 33) (xav-bit b)) 0)))
+            (cat fn-name "@" (str idx) ": memory load through call-clobbered dead register x" (str b)))
+           (t ""))))
+      ((ldp-off ldp-post)
+       (let ((ue (if (null (at st 32)) "" (xav-a64-unwritten-read-err ins st fn-name idx)))
+             (b (xav-i3 ins)))
+         (cond
+           ((not (equal ue "")) ue)
+           ((and (fx>= b 0) (fx< b 31) (not (fx= (fxand (at st 33) (xav-bit b)) 0)))
+            (cat fn-name "@" (str idx) ": memory load through call-clobbered dead register x" (str b)))
+           (t ""))))
+      ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx)
+       (if (fx= (at st 33) 0) "" (xav-a64-cd-load-err ins st fn-name idx)))
+      ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off)
+       (let ((ue (if (null (at st 32)) "" (xav-a64-unwritten-read-err ins st fn-name idx)))
+             (ce (if (fx= (at st 33) 0) "" (xav-a64-cd-load-err ins st fn-name idx)))
+             (k (xav-a64-link-load-kind ins st t2-in-b)))
+         (cond
+           ((not (equal ue "")) ue)
+           ((fx= k 1) (cat fn-name "@" (str idx) ": saved frame link escapes into an FP/SIMD register"))
+           ((fx= k 2) (cat fn-name "@" (str idx) ": private thread-context word escapes into an FP/SIMD register"))
+           ((not (equal ce "")) ce)
+           (t ""))))
+      ((mrs-sysreg msr-sysreg hvc smc wfi dc-cvac dc-civac dc-ivac ic-ivau)
+       (if strict-p
+         (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv: " (str op))
+         ""))
+      (else ""))))
+
+;; Result and multi-value publication check at a function exit `what` (`ret-m` is the function's verified GPR return lane
+;; mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication
+;; or forward (`mv-bad-pub`, `mv-pub-chk`, `mv-fwd`); `ret` rejects `mv-bad-pub`, checks every returned lane (`x0`,
+;; published MV lanes, forwarded overwritten lanes `fwd-chk`, and `raw-mv` lanes) holds no tracked pointer, and checks
+;; `x0`, published MV lanes, and `fwd-chk` lanes hold no call-clobbered dead register (enforcing `cd-m` on `raw-mv`
+;; `x1..x7` awaits fixing the AArch64 peephole `seen-clr` DCE bug on `raw-mv` `ret`).
+(def xav-a64-exit-ptr-err ((st vec) (what str) (ret-m i64)) -> str
+  (if (not (equal what "ret"))
+    (if (fx= (fxand (at st 20) 98336) 0) "" (cat what " after unchecked multi-value marker [x28 + 224] publication"))
+    (let* ((fl (at st 20))
+           (bad-pub (and (fx<= (fxand ret-m 255) 1) (not (fx= (fxand fl 32) 0))))
+           (pub-p (not (fx= (fxand fl 32768) 0)))
+           (k (if pub-p (fxand (fxshr fl 6) 15) 0))
+           (pub-m (cond ((not pub-p) 0) ((and (fx>= k 1) (fx<= k 8)) (fx- (xav-bit k) 1)) (t 255)))
+           (fwd-m (if (not (fx= (fxand fl 65536) 0)) (fxand (fxshr fl 17) 255) 0))
+           (mv-m (fxor pub-m fwd-m))
+           (chk-m (fxor (fxor 1 (fxand ret-m 255)) mv-m))
+           (pm (fxand chk-m (xav-a64-all-ptr-mask st)))
+           (cm (fxand (fxor 1 mv-m) (at st 33))))
+      (cond
+        ((not (fx= pm 0)) (cat what " returns a frame/stack/TC pointer in x" (str (xav-first-bit-loop pm 0))))
+        ((not (fx= cm 0)) (cat what " returns a call-clobbered dead register in x" (str (xav-first-bit-loop cm 0))))
+        (bad-pub "ret returns after unverified multi-value marker [x28 + 224] publication")
+        (t "")))))
+
+;; Scan one AArch64 function `imap[i..n)` (`l2b` its local labels) for direct MV-marker publication (`str-x`/`stur-x` of
+;; non-`xzr` to `[x28 + 224]`, non-jtbl non-catch-tail `br`, or tail branch to an MV dispatcher / unknown external) and
+;; collect local tail-call targets `(values direct-pub tail-tgts)`.
+(def- xav-a64-scan-mv-pub ((imap vec) (i i64) (n i64) (l2b xai-str-int-map) (cfgm map) (pub bool) (ttgts list))
+  -> (values bool list)
+  (if (or pub (fx>= i n))
+    (values pub ttgts)
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (case op
+        ((str-x stur-x)
+         (if (and (equal (xav-i3 ins) 224) (not (equal (xav-i1 ins) 31)))
+           (values t ttgts)
+           (xav-a64-scan-mv-pub imap (fx+ i 1) n l2b cfgm pub ttgts)))
+        ((str-d stur-d str-s stur-s str-q stur-q stp-off stp-d-off stp-q-off str-w stur-w str-h stur-h str-b stur-b)
+         (bind (is-st b lo hi) (xav-a64-store-span ins)
+           (if (and is-st (equal b 28) (fx< lo 232) (fx> hi 224))
+             (values t ttgts)
+             (xav-a64-scan-mv-pub imap (fx+ i 1) n l2b cfgm pub ttgts))))
+        ((b bcond cbz cbnz tbz tbnz)
+         (let ((tgt (case op (b (xav-i1 ins)) ((tbz tbnz) (xav-i3 ins)) (else (xav-i2 ins)))))
+           (if (and (stringp tgt) (not (has l2b (xav-lbl-key tgt))) (not (xav-a64-trap-lbl-p tgt)))
+             (let ((tg (if (equal tgt "rt_tail_guard") (xav-a64-blk-reg-src imap (fx- i 1) 10 256 t) tgt)))
+               (cond
+                 ((or (not (stringp tg)) (equal tg "rt_call_clo") (equal tg "rt_b_funcall")
+                      (equal tg "rt_b_apply") (equal tg "rt_tail_guard"))
+                  (values t ttgts))
+                 ((xav-str-starts-with-p tg "rt_") (xav-a64-scan-mv-pub imap (fx+ i 1) n l2b cfgm pub ttgts))
+                 ((not (has cfgm tg)) (values t ttgts))
+                 (t (xav-a64-scan-mv-pub imap (fx+ i 1) n l2b cfgm pub (cons tg ttgts)))))
+             (xav-a64-scan-mv-pub imap (fx+ i 1) n l2b cfgm pub ttgts))))
+        (br
+         (if (or (xav-a64-match-jtbl-br-p imap i (xav-i1 ins))
+                 (fx> (xav-a64-catch-unwind-len imap (if (fx> i 5) (fx- i 5) 0) (fx+ i 1)) 0))
+           (xav-a64-scan-mv-pub imap (fx+ i 1) n l2b cfgm pub ttgts)
+           (values t ttgts)))
+        (else (xav-a64-scan-mv-pub imap (fx+ i 1) n l2b cfgm pub ttgts))))))
+
+;; Collect initial `(values pub-set tail-edges)` across `cfgs` for module-wide O(1) MV-publication lookup.
+(def- xav-a64-mv-pub-init ((cfgs list) (cfgm map) (pubs xai-str-set) (edges list)) -> (values xai-str-set list)
+  (if (null cfgs)
+    (values pubs edges)
+    (let* ((c (car cfgs))
+           (nm (car c))
+           (cfg (cdr c)))
+      (if (not (pairp cfg))
+        (xav-a64-mv-pub-init (cdr cfgs) cfgm (put pubs nm t) edges)
+        (bind (pub tt) (xav-a64-scan-mv-pub (nth 0 cfg) 0 (vec-len (nth 0 cfg)) (nth 3 cfg) cfgm nil nil)
+          (xav-a64-mv-pub-init (cdr cfgs) cfgm (if pub (put pubs nm t) pubs)
+            (if (or pub (null tt)) edges (cons (cons nm tt) edges))))))))
+
+;; True when any target in `ts` is already in `pubs`.
+(def- xav-a64-any-in-set-p ((ts list) (pubs xai-str-set)) -> bool
+  (cond ((null ts) nil) ((has pubs (car ts)) t) (t (xav-a64-any-in-set-p (cdr ts) pubs))))
+
+;; One propagation pass over tail-call edges `edges` for `xav-a64-build-mv-pub-set`.
+(def- xav-a64-mv-pub-pass ((edges list) (pubs xai-str-set) (rem list) (chg bool)) -> (values xai-str-set list bool)
+  (if (null edges)
+    (values pubs rem chg)
+    (let ((e (car edges)))
+      (if (xav-a64-any-in-set-p (cdr e) pubs)
+        (xav-a64-mv-pub-pass (cdr edges) (put pubs (car e) t) rem t)
+        (xav-a64-mv-pub-pass (cdr edges) pubs (cons e rem) chg)))))
+
+;; Fixpoint closure of `xav-a64-mv-pub-pass` (bounded by `k` rounds; fails closed by adding remaining edges on exhaustion).
+(def- xav-a64-mv-pub-fix ((edges list) (pubs xai-str-set) (k i64)) -> xai-str-set
+  (cond
+    ((null edges) pubs)
+    ((fx<= k 0) (xav-list-fold (lambda ((acc xai-str-set) e) -> xai-str-set (put acc (car e) t)) pubs edges))
+    (t (bind (p2 r2 chg) (xav-a64-mv-pub-pass edges pubs nil nil)
+         (if chg (xav-a64-mv-pub-fix r2 p2 (fx- k 1)) p2)))))
+
+;; Precompute once per module the set of AArch64 functions that may write a non-zero marker to `[x28 + 224]` directly or
+;; through a chain of tail calls.
+(def xav-a64-build-mv-pub-set ((cfgs list) (cfgm map)) -> xai-str-set
+  (bind (pubs edges) (xav-a64-mv-pub-init cfgs cfgm (map) nil)
+    (xav-a64-mv-pub-fix edges pubs (fx+ 2 (xav-list-len edges)))))
+
+;; True when function `imap[i..n)` loads the TC multi-value marker `[tc + 224]` (via `ldp-off _ _ _ 27` or
+;; `ldr-x`/`ldur-x _ _ 224`), the only way `xav-a64-hdlv-revive-p` can ever revive call-clobbered MV lanes.
+(def xav-a64-fn-reads-mv-p ((imap vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((and (eq op 'ldp-off) (equal (xav-i4 ins) 27)) t)
+        ((and (or (eq op 'ldr-x) (eq op 'ldur-x)) (equal (xav-i3 ins) 224)) t)
+        (t (xav-a64-fn-reads-mv-p imap (fx+ i 1) n))))))
+
+;; Helper returning true when `br r` at `imap[i]` is a verified jump-table dispatch (scanning back to block start).
+(def- xav-a64-match-jtbl-br-p ((imap vec) (i i64) r) -> bool
+  (bind (jt _l _r) (xav-a64-match-jtbl-br imap (if (fx> i 16) (fx- i 16) 0) i r) jt))
+
+;; Merge `flags` (slot 20, bits 0..24) at a CFG join: bits 0..4 (`after-rt-alloc`, `x9-ctop`, `x9-spilled`, `ztop`,
+;; `mv-clean`) intersect; bits 5 (`mv-bad-pub`), 15 (`mv-pub-chk`), 16 (`mv-fwd`), and 17..24 (`fwd-chk`) union;
+;; `mv-cnt` (bits 6..9) keeps max when `mv-pub-chk` holds else exact match; `cfp-reg` (bits 10..14) keeps match else 31.
+(def xav-a64-flags-merge ((fa i64) (fb i64) (same-x9s bool)) -> i64
+  (let* ((lo0 (fxand (fxand fa fb) 31))
+         (lo1 (if same-x9s lo0 (fxand lo0 (fxxor 4 31))))
+         (bad (fxand (fxor fa fb) 32))
+         (pub (fxand (fxor fa fb) 32768))
+         (fwd (fxand (fxor fa fb) 33488896))
+         (ca (fxand (fxshr fa 6) 15))
+         (cb (fxand (fxshr fb 6) 15))
+         (cnt (cond ((fx= ca cb) ca) ((not (fx= pub 0)) (if (fx> ca cb) ca cb)) (t 0)))
+         (ra (fxand (fxshr fa 10) 31))
+         (rb (fxand (fxshr fb 10) 31))
+         (cr (if (fx= ra rb) ra 31)))
+    (fxor lo1 (fxor bad (fxor pub (fxor fwd (fxor (fxshl cnt 6) (fxshl cr 10))))))))
+
+;; True when `tgt` may publish `[x28 + 224] == caller.x29` using precomputed module set `mv-pub` and `cfgm`.
+(def- xav-a64-tgt-may-mv-p (tgt (mv-pub xai-str-set) (cfgm any)) -> bool
+  (cond
+    ((not (stringp tgt)) t)
+    ((or (equal tgt "rt_call_clo") (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply") (equal tgt "rt_tail_guard")) t)
+    ((xav-str-starts-with-p tgt "rt_") nil)
+    ((has mv-pub tgt) t)
+    ((and (not (null cfgm)) (has cfgm tgt)) nil)
+    (t t)))
+
+;; Return true for single-value AIR runtime routines whose epilogue is guaranteed to leave `[x28 + 224] == 0`
+;; (mirroring `xa-be-a64-peep-rt-sv-p` in the AArch64 backend).
+(def- xav-a64-rt-mv-clr-p (lbl) -> bool
+  (and (stringp lbl) (fx>= (len lbl) 6)
+       (fx= (byte lbl 0) 114) (fx= (byte lbl 1) 116) (fx= (byte lbl 2) 95)
+       (case (byte lbl 3)
+         (97 (or (equal lbl "rt_add2") (equal lbl "rt_add2_fold") (equal lbl "rt_alloc") (equal lbl "rt_alloc_slow")))
+         (98 (or (equal lbl "rt_b_vec_ref") (equal lbl "rt_b_at") (equal lbl "rt_b_cons")
+                 (equal lbl "rt_b_equal") (equal lbl "rt_b_bytes_skip_ws") (equal lbl "rt_b_bytes_find_html_special")
+                 (equal lbl "rt_b_bytes_scan_atom") (equal lbl "rt_b_bytes_find_byte")
+                 (equal lbl "rt_b_map_get") (equal lbl "rt_b_map_put")
+                 (equal lbl "rt_b_map_get_raw") (equal lbl "rt_b_map_get_sym_raw")
+                 (equal lbl "rt_b_map_has") (equal lbl "rt_b_map_del")
+                 (equal lbl "rt_b_map_keys") (equal lbl "rt_b_make_map")
+                 (equal lbl "rt_b_reverse") (equal lbl "rt_b_substring")
+                 (equal lbl "rt_b_lt") (equal lbl "rt_b_gt") (equal lbl "rt_b_le")
+                 (equal lbl "rt_b_ge") (equal lbl "rt_b_num_eq")
+                 (equal lbl "rt_b_char_code_at") (equal lbl "rt_b_char_code") (equal lbl "rt_b_int")
+                 (equal lbl "rt_b_string_ref") (equal lbl "rt_b_car") (equal lbl "rt_b_cdr")
+                 (equal lbl "rt_b_bytes_concat") (equal lbl "rt_b_string_append")
+                 (equal lbl "rt_b_string_downcase") (equal lbl "rt_b_format_sexp")
+                 (equal lbl "rt_b_str") (equal lbl "rt_b_sym")
+                 (equal lbl "rt_b_len") (equal lbl "rt_b_length")
+                 (equal lbl "rt_b_nth") (equal lbl "rt_b_elt") (equal lbl "rt_b_member")
+                 (equal lbl "rt_b_append") (equal lbl "rt_b_assoc") (equal lbl "rt_b_put")))
+         (99 (equal lbl "rt_cmp"))
+         (100 (equal lbl "rt_div2"))
+         (101 (equal lbl "rt_equal_bool"))
+         (102 (or (equal lbl "rt_fbip_reverse") (equal lbl "rt_fbip_map_put")))
+         (109 (or (equal lbl "rt_mul2") (equal lbl "rt_mod2") (equal lbl "rt_mul2_fold")))
+         (110 (equal lbl "rt_neg"))
+         (115 (or (equal lbl "rt_sub2") (equal lbl "rt_str_append2") (equal lbl "rt_sub2_fold")
+                  (equal lbl "rt_str_range_to_sym") (equal lbl "rt_str_range_to_str")))
+         (116 (or (equal lbl "rt_tail_guard_chk") (equal lbl "rt_tail_guard")))
+         (else nil))))
+
+;; Step must-clear `[x28 + 224] == 0` state `clr` over block `imap[i..e)` under candidate must-clear set `sv`:
+;; returns `(values ok out-clr dead-p)` where `ok` is nil if a `ret` or non-trap tail branch fails must-clear.
+(def- xav-a64-mv-clr-blk ((imap vec) (s i64) (i i64) (e i64) (l2b xai-str-int-map) (sv xai-str-set) (clr bool))
+  -> (values bool bool bool)
+  (if (fx>= i e)
+    (values t clr nil)
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (case op
+        (ret (values clr clr t))
+        (brk (values t clr t))
+        (bl
+         (let ((tgt (xav-i1 ins)))
+           (cond
+             ((and (stringp tgt) (xav-a64-trap-lbl-p tgt)) (values t clr t))
+             ((or (xav-a64-rt-mv-clr-p tgt) (and (stringp tgt) (has sv tgt)))
+              (xav-a64-mv-clr-blk imap s (fx+ i 1) e l2b sv t))
+             (t (xav-a64-mv-clr-blk imap s (fx+ i 1) e l2b sv nil)))))
+        (blr (xav-a64-mv-clr-blk imap s (fx+ i 1) e l2b sv nil))
+        ((str-x stur-x)
+         (if (equal (xav-i3 ins) 224)
+           (xav-a64-mv-clr-blk imap s (fx+ i 1) e l2b sv (and (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 28)))
+           (xav-a64-mv-clr-blk imap s (fx+ i 1) e l2b sv clr)))
+        ((str-d stur-d str-s stur-s str-q stur-q stp-off stp-d-off stp-q-off str-w stur-w str-h stur-h str-b stur-b)
+         (bind (is-st b lo hi) (xav-a64-store-span ins)
+           (if (and is-st (equal b 28) (fx< lo 232) (fx> hi 224))
+             (xav-a64-mv-clr-blk imap s (fx+ i 1) e l2b sv nil)
+             (xav-a64-mv-clr-blk imap s (fx+ i 1) e l2b sv clr))))
+        ((b bcond cbz cbnz tbz tbnz)
+         (let ((tgt (case op (b (xav-i1 ins)) ((tbz tbnz) (xav-i3 ins)) (else (xav-i2 ins)))))
+           (if (and (stringp tgt) (not (has l2b (xav-lbl-key tgt))) (not (xav-a64-trap-lbl-p tgt)))
+             (let ((tg (if (equal tgt "rt_tail_guard") (xav-a64-blk-reg-src imap (fx- i 1) 10 256 t) tgt)))
+               (if (and (stringp tg) (or (xav-a64-rt-mv-clr-p tg) (has sv tg)))
+                 (values t clr (eq op 'b))
+                 (values nil clr t)))
+             (values t clr (eq op 'b)))))
+        (br
+         (if (or (xav-a64-match-jtbl-br-p imap i (xav-i1 ins))
+                 (fx> (xav-a64-catch-unwind-len imap s (fx+ i 1)) 0))
+           (values t clr t)
+           (values nil clr t)))
+        (else (xav-a64-mv-clr-blk imap s (fx+ i 1) e l2b sv clr))))))
+
+;; Propagate must-clear `out` to successor blocks `succs` (intersecting on revisit, seeding address-taken blocks as nil).
+(def- xav-a64-mv-clr-push ((succs list) (out bool) (addr list) (in-m map) (wl list)) -> (values map list)
+  (if (null succs)
+    (values in-m wl)
+    (let* ((sb (car succs))
+           (v (if (xav-amir-has-blk-p addr sb) nil out)))
+      (if (not (has in-m sb))
+        (xav-a64-mv-clr-push (cdr succs) out addr (put in-m sb v) (cons sb wl))
+        (let ((ov (get in-m sb)))
+          (if (and ov (not v))
+            (xav-a64-mv-clr-push (cdr succs) out addr (put in-m sb nil) (cons sb wl))
+            (xav-a64-mv-clr-push (cdr succs) out addr in-m wl)))))))
+
+;; Forward must-clear worklist over one function's CFG `cfg` under candidate set `sv`.
+(def- xav-a64-mv-clr-wl ((wl list) (in-m map) (cfg list) (sv xai-str-set) (fuel i64)) -> bool
+  (cond
+    ((null wl) t)
+    ((fx<= fuel 0) nil)
+    (t
+     (let* ((b (car wl))
+            (imap (nth 0 cfg))
+            (bmap (nth 1 cfg))
+            (br (at bmap b)))
+       (bind (ok out dead) (xav-a64-mv-clr-blk imap (car br) (car br) (cdr br) (nth 3 cfg) sv (get in-m b))
+         (cond
+           ((not ok) nil)
+           (dead (xav-a64-mv-clr-wl (cdr wl) in-m cfg sv (fx- fuel 1)))
+           (t
+            (let ((succs (xav-a64-x9-succs imap bmap b (nth 2 cfg) (nth 3 cfg) (nth 4 cfg) (nth 5 cfg))))
+              (bind (m1 w1) (xav-a64-mv-clr-push succs out (nth 4 cfg) in-m (cdr wl))
+                (xav-a64-mv-clr-wl w1 m1 cfg sv (fx- fuel 1)))))))))))
+
+;; Seed address-taken blocks (catch handlers) as nil in `in-m`/`wl` so must-clear checks handler paths too.
+(def- xav-a64-mv-clr-seed ((addr list) (in-m map) (wl list)) -> (values map list)
+  (if (null addr)
+    (values in-m wl)
+    (let ((b (car addr)))
+      (if (has in-m b)
+        (xav-a64-mv-clr-seed (cdr addr) in-m wl)
+        (xav-a64-mv-clr-seed (cdr addr) (put in-m b nil) (cons b wl))))))
+
+;; One greatest-fixpoint pruning pass over `cfgs` removing functions not proven to return with `[x28 + 224] == 0`.
+;; After round 0 (`dirty` non-nil), only re-checks functions whose `tgts` (slot 6) intersect `dirty`.
+(def- xav-a64-mv-clr-pass ((cfgs list) (sv xai-str-set) (dirty any) (dropped xai-str-set))
+  -> (values xai-str-set xai-str-set)
+  (if (null cfgs)
+    (values sv dropped)
+    (let* ((c (car cfgs))
+           (nm (car c))
+           (cfg (cdr c)))
+      (cond
+        ((not (has sv nm)) (xav-a64-mv-clr-pass (cdr cfgs) sv dirty dropped))
+        ((or (not (pairp cfg)) (fx<= (nth 2 cfg) 0))
+         (xav-a64-mv-clr-pass (cdr cfgs) (del sv nm) dirty (put dropped nm t)))
+        ((and (not (null dirty)) (not (xav-a64-any-in-set-p (nth 6 cfg) dirty)))
+         (xav-a64-mv-clr-pass (cdr cfgs) sv dirty dropped))
+        (t
+         (bind (im0 wl0) (xav-a64-mv-clr-seed (nth 4 cfg) (put (map) 0 nil) (list 0))
+           (if (xav-a64-mv-clr-wl wl0 im0 cfg sv (fx+ 32 (fx* (nth 2 cfg) 8)))
+             (xav-a64-mv-clr-pass (cdr cfgs) sv dirty dropped)
+             (xav-a64-mv-clr-pass (cdr cfgs) (del sv nm) dirty (put dropped nm t)))))))))
+
+;; Greatest-fixpoint loop for `xav-a64-build-mv-clr-set` (fails closed to empty set on step exhaustion).
+(def- xav-a64-mv-clr-fix ((cfgs list) (sv xai-str-set) (dirty any) (k i64)) -> xai-str-set
+  (if (fx<= k 0)
+    (map)
+    (bind (sv2 dropped) (xav-a64-mv-clr-pass cfgs sv dirty (map))
+      (if (fx> (map-len dropped) 0) (xav-a64-mv-clr-fix cfgs sv2 dropped (fx- k 1)) sv2))))
+
+;; Precompute once per module `(vec mv-pub-set mv-clr-set mv-reads-set)`: functions that may publish `[x28 + 224]`,
+;; functions proven (by greatest fixpoint) to return with `[x28 + 224] == 0` along every path (only when some function
+;; reads `[x28 + 224]`), and functions containing a `[x28 + 224]` multi-value receive load.
+(def xav-a64-build-mv-sets ((cfgs list) (cfgm map)) -> vec
+  (let* ((pubs (xav-a64-build-mv-pub-set cfgs cfgm))
+         (rds (xav-list-fold (lambda ((acc xai-str-set) c) -> xai-str-set
+                               (if (and (pairp (cdr c))
+                                        (xav-a64-fn-reads-mv-p (nth 0 (cdr c)) 0 (vec-len (nth 0 (cdr c)))))
+                                 (put acc (car c) t) acc))
+                (map) cfgs)))
+    (if (fx= (map-len rds) 0)
+      (vec pubs (map) rds)
+      (let ((cand (xav-list-fold (lambda ((acc xai-str-set) c) -> xai-str-set
+                                   (if (and (pairp (cdr c)) (not (has pubs (car c)))) (put acc (car c) t) acc))
+                    (map) cfgs)))
+        (vec pubs (xav-a64-mv-clr-fix cfgs cand nil 16) rds)))))
+
+;; Update `flags` bits 4..24 (`mv-clean` [4], `mv-bad-pub` [5], `mv-cnt` [6..9], `cfp-reg` [10..14], `mv-pub-chk` [15],
+;; `mv-fwd` [16], `fwd-chk` [17..24]) across one instruction: obligations stay sticky across non-clear calls, count
+;; re-stores, and post-forward lane writes (`x0..x7` writes add to `fwd-chk`), clearing only on `[x28+224]=0` or a
+;; proven `mv-clr`/`rt-mv-clr` call.
+(def xav-a64-step-mv-flags ((ins list) (st vec) (f1 i64) (wmask i64) (mv-sets vec) (cfgm any)) -> i64
+  (let* ((op (car ins))
+         (cr0 (fxand (fxshr f1 10) 31))
+         (cr1 (cond
+                ((and (or (eq op 'ldr-x) (eq op 'ldur-x)) (at st 1) (at st 2)
+                      (equal (xav-i2 ins) 29) (equal (xav-i3 ins) 0) (fixnump (xav-i1 ins)) (fx< (xav-i1 ins) 30))
+                 (xav-i1 ins))
+                ((and (eq op 'ldp-post) (equal ins '(ldp-post 29 30 31 2))) 31)
+                ((and (fx< cr0 30) (not (fx= (fxand wmask (xav-bit cr0)) 0))) 31)
+                (t cr0)))
+         (f2 (if (fx= cr1 cr0) f1 (fxor (fxand f1 33522687) (fxshl cr1 10))))
+         (w8 (fxand wmask 255))
+         (f2b (if (and (not (fx= (fxand f2 65536) 0)) (not (fx= w8 0)))
+                (fxor f2 (fxshl w8 17))
+                f2)))
+    (cond
+      ((eq op 'blr) (fxand f2b (fxxor 16 33554431)))
+      ((eq op 'bl)
+       (let* ((tgt (xav-i1 ins))
+              (mv-pub (at mv-sets 0))
+              (mv-clr (at mv-sets 1)))
+         (cond
+           ((or (xav-a64-rt-mv-clr-p tgt) (and (stringp tgt) (has mv-clr tgt)))
+            (fxor (fxand f2 (fxxor 33522656 33554431)) 16))
+           ((and (not (fx= (fxand f2b 16) 0)) (xav-a64-tgt-may-mv-p tgt mv-pub cfgm))
+            (fxand f2b (fxxor 16 33554431)))
+           (t f2b))))
+      ((and (or (eq op 'str-x) (eq op 'stur-x)) (equal (xav-i2 ins) 28) (equal (xav-i3 ins) 216))
+       (let* ((r (xav-i1 ins))
+              (k (if (and (fixnump r) (has (at st 13) r)) (get (at st 13) r) 0))
+              (kc (if (and (fx>= k 1) (fx<= k 8)) k 0)))
+         (cond
+           ((not (fx= (fxand f2b 65536) 0))
+            (fxor (fxand f2b (fxxor 960 33554431)) (fxor 960 33423360)))
+           ((fx= (fxand f2b 32768) 0)
+            (fxor (fxand f2b (fxxor 33728 33554431)) (fxshl kc 6)))
+           (t
+            (let* ((ko (fxand (fxshr f2b 6) 15))
+                   (kn
+                     (cond
+                       ((or (fx= kc 0) (fx= ko 0)) 15)
+                       ((fx> kc ko) kc)
+                       (t ko))))
+              (fxor (fxand f2b (fxxor 960 33554431)) (fxshl kn 6)))))))
+      ((and (or (eq op 'str-x) (eq op 'stur-x)) (equal (xav-i2 ins) 28) (equal (xav-i3 ins) 224))
+       (let* ((r (xav-i1 ins))
+              (is-cfp (or (and (not (at st 1)) (not (at st 2)) (equal r 29))
+                          (and (at st 1) (at st 2) (fx< cr0 30) (equal r cr0)))))
+         (cond
+           ((equal r 31) (fxor (fxand f2 (fxxor 33522672 33554431)) 16))
+           ((and is-cfp (fx> (fxand (fxshr f2 6) 15) 0))
+            (fxor (fxand f2 (fxxor 33488944 33554431)) 32768))
+           ((and is-cfp (fx= (fxand (at st 31) 768) 768)
+                 (let ((ovw (fxand 255 (fxxor (fxand (at st 31) 254) 255))))
+                   (fx= (fxand ovw (fxor (xav-a64-all-ptr-mask st) (at st 33))) 0)))
+            (let ((ovw (fxand 255 (fxxor (fxand (at st 31) 254) 255))))
+              (fxor (fxand f2 (fxxor 33522672 33554431)) (fxor 65536 (fxshl ovw 17)))))
+           (t (fxor (fxand f2 (fxxor 33522672 33554431)) 32)))))
+      (t f2b))))
+
+;; Format the final AArch64 MIR failure message, mirroring x86-64 `xav-amir-mir-fail-msg`: when verification failed on
+;; an unwritten-stack read while AIR-L Tier-2 evidence is present and itself fails, report the Tier-2 diagnostic so
+;; layout/slot mismatches are never masked while staying strictly fail-closed.
+(def xav-a64-mir-fail-msg ((mir-fns list) lmod (v2-p bool) (mode str) (msg-m str)) -> str
+  (if (and (not (null lmod)) (fx>= (string-find msg-m ": read of unwritten stack bytes " 0) 0))
+    (bind (ok-t2 msg-t2) (xav-a64-tier2-verify-mod mir-fns lmod v2-p)
+      (if ok-t2 (cat "[" mode " A64-MIR] " msg-m) (cat "[" mode " A64-MIR-T2] " msg-t2)))
+    (cat "[" mode " A64-MIR] " msg-m)))
 
 ;;; ---- Catch-handler delivery: dead value lanes, the verified multi-value receive and checked deliveries ----
 
@@ -304,7 +1283,9 @@
 ;; sa-m of a catch-handler entry: x16 (the handler address) and every x8..x27, and on a trap edge x0, that held a static
 ;; label address at the throw (a callee or a trap may leave it as it was).
 (def xav-a64-hdl-sa-m ((st vec) (trap-p bool)) -> i64
-  (fxor 65536 (fxand (at st 25) (if trap-p 268435201 268435200))))
+  (let ((km (if trap-p 268435201 268435200))
+        (sa (at st 25)))
+    (fxor 65536 (fxor (fxand sa km) (fxshl (fxand (fxshr sa 30) km) 30)))))
 
 ;; hdlv of a catch-handler entry (xav-a64-hdlv-post): the dead lanes x1..x7 with FRESH (510), and as dead scratch every
 ;; x8 and x11..x17 that held no frame, stack, TC or catch pointer at the throw (xav-a64-dead-spill-p).
@@ -381,6 +1362,7 @@
   (cond
     ((not (equal tgt "rt_unwind_return")) "")
     ((not (fx= (fxand 1 (xav-a64-all-ptr-mask st)) 0)) "catch-return value x0 is a frame/stack/TC pointer")
+    ((not (fx= (fxand 1 (at st 33)) 0)) "catch-return value x0 is a call-clobbered dead register")
     ((xav-a64-forged-clo-const-p 0 st) "catch-return value x0 is a forged closure (an exact tag-4 constant)")
     (t "")))
 
@@ -396,7 +1378,7 @@
 ;; `ldr-x 29 9 8; ldr-x 16 9 16; mov-rr 31 16; ldr-x 16 9 24; br 16`, or the 4-instruction form whose first two
 ;; loads the AArch64 peephole fused into `ldp-off 29 16 9 1` (the same two words [x9 + 8] and [x9 + 16]), which the
 ;; multi-value catch-return path emits after publishing its values.
-(def- xav-a64-catch-unwind-len ((imap vec) (s i64) (e i64)) -> i64
+(def xav-a64-catch-unwind-len ((imap vec) (s i64) (e i64)) -> i64
   (cond
     ((not (and (fx>= (fx- e s) 4)
                (equal (at imap (fx- e 3)) '(mov-rr 31 16))
@@ -410,51 +1392,94 @@
     ((equal (at imap (fx- e 4)) '(ldp-off 29 16 9 1)) 4)
     (t 0)))
 
-;; "" or why the inline catch unwind tail (xav-a64-catch-unwind-len) of a block in state `st` may not transfer: x9 must
-;; be a verified non-null catch top, no own record may still be installed, and the delivered values x0..x7 may hold no
-;; frame, stack, TC or catch pointer and no forged closure constant (the handler revives them as plain values it may
-;; dispatch once its count check passes).
-(def xav-a64-catch-tail-err ((st vec)) -> str
+;; Delivered multi-value lane bitmask (`x0..x(K-1)`) published by `[x28 + 216]` in `imap[s..e)`, or `255` when unknown.
+(def- xav-a64-catch-deliv-mask ((imap vec) (s i64) (i i64) (acc i64)) -> i64
+  (if (fx< i s)
+    acc
+    (let ((ins (at imap i)))
+      (if (and (pairp ins) (or (eq (car ins) 'str-x) (eq (car ins) 'stur-x))
+               (equal (xav-i2 ins) 28) (equal (xav-i3 ins) 216))
+        (let ((k (if (fx> i s) (xav-a64-blk-reg-src imap (fx- i 1) (xav-i1 ins) 64 nil) nil)))
+          (if (and (fixnump k) (fx>= k 1) (fx<= k 8))
+            (fx- (xav-bit k) 1)
+            255))
+        (xav-a64-catch-deliv-mask imap s (fx- i 1) acc)))))
+
+;; "" or why the inline catch unwind tail (xav-a64-catch-unwind-len) of block `[s, body-end)` in state `st` may not
+;; transfer: x9 must be a verified non-null catch top, no own record may still be installed, `x0..x7` may hold no
+;; frame/stack/TC/catch pointer or forged closure constant, and delivered lanes `x0..x(K-1)` may hold no
+;; call-clobbered dead register.
+(def xav-a64-catch-tail-err ((st vec) (imap vec) (s i64) (body-end i64)) -> str
   (let ((pm (fxand 255 (xav-a64-all-ptr-mask st)))
+        (cm (fxand (xav-a64-catch-deliv-mask imap s (fx- body-end 1) 255) (at st 33)))
         (fm (xav-a64-forged-lanes st 0 0)))
     (cond
       ((not (and (not (fx= (fxand (at st 20) 2) 0)) (not (fx= (fxand (at st 17) (xav-bit 9)) 0))))
        "catch unwind tail without verified non-null catch-top in x9")
       ((xav-a64-hstk-live-p (at st 26)) "catch unwind tail with own catch record still installed")
       ((not (fx= pm 0)) (cat "catch unwind tail delivers a frame/stack/TC pointer in x" (str (xav-first-bit-loop pm 0))))
+      ((not (fx= cm 0))
+       (cat "catch unwind tail delivers a call-clobbered dead register in x" (str (xav-first-bit-loop cm 0))))
       ((not (fx= fm 0))
        (cat "catch unwind tail delivers a forged closure (an exact tag-4 constant) in x" (str (xav-first-bit-loop fm 0))))
       (t ""))))
 
-;; Post-step hook of the AArch64 step (xav-a64-step-inst) on its post-state `nst`: a dead scratch spill
-;; (xav-a64-dead-spill-p) marks its stack word (eslots bit 4) and the handler delivery facts advance (xav-a64-hdlv-post).
-;; A call leaves x16 and x17, the reserved large-offset and veneer temporaries, as dead scratch: a runtime routine that
-;; stores beyond [x28 + 32760] returns with a TC pointer such as x28 + 61440 in x17, and compiled code only overwrites
-;; them or saves and restores them around a large-offset frame access.
-(def xav-a64-step-post ((ins list) (st vec) (nst vec)) -> vec
-  (let* ((op (car ins))
-         (n1 (if (xav-a64-dead-spill-p ins st)
-               (bind (_s boff) (xav-a64-stk-base-off (xav-i2 ins) st)
-                 (let ((w (fx+ boff (xav-i3 ins))))
-                   (put nst 23 (put (at nst 23) w (fxor (get-or (at nst 23) w 0) 4)))))
-               nst))
-         (n2 (xav-a64-hdlv-post ins st n1)))
-    (if (or (eq op 'bl) (eq op 'blr))
-      (put (put n2 16 (fxor (at n2 16) 196608)) 31 (fxor (at n2 31) (xav-a64-dead-bits 196608)))
-      n2)))
+;; Mark stack words `[nsp, nsp+8)` and `[nsp+8, nsp+16)` with `eslots` bit 8 for whichever registers of an
+;; `rt_arena_unwind_to` `stp-pre` save held call-clobbered-dead values (`cd-m`), setting sticky bit 31 in `cd-m`.
+(def- xav-a64-mark-cd-stp ((ins list) (st vec) (nst vec)) -> vec
+  (let* ((cd (at st 33))
+         (es0 (at nst 23))
+         (nsp (at nst 0))
+         (r1 (xav-i1 ins)) (r2 (xav-i2 ins))
+         (es1 (if (not (fx= (fxand cd (xav-bit r1)) 0)) (put es0 nsp (fxor (get-or es0 nsp 0) 8)) es0))
+         (es2 (if (not (fx= (fxand cd (xav-bit r2)) 0)) (put es1 (fx+ nsp 8) (fxor (get-or es1 (fx+ nsp 8) 0) 8)) es1)))
+    (if (eq es2 es0) nst (put (put nst 23 es2) 33 (fxor (at nst 33) 2147483648)))))
 
-;; Handler delivery facts (state slot 31, `hdlv`), set at a catch-handler entry (xav-a64-hdl-hdlv) and only weakened
-;; afterwards: bits 1..7 (DLV) the dead lanes x1..x7 still as the unwinder left them; 256 (FRESH) the multi-value count
-;; [x28 + 216] and marker [x28 + 224] unchanged since entry; 512 (MKOK) the entry marker proven equal to x29 on this path;
-;; 1024 (EQM) the flags hold `entry marker == x29`; 2048 (GTV) the flags satisfy `gt` only when the entry marker equals
-;; x29 and the entry count exceeds J (bits 12..14); bits 15..32 x0..x17 holding the entry marker; bits 33..50 x0..x17
-;; holding the entry count; bits 51..58 the dead scratch registers (xav-a64-dead-m, xav-a64-hdlv-dead). A merge ANDs the
-;; delivery facts, which keeps each sound (J only shrinks; xav-a64-hdlv-merge). Every path into a user handler writes
-;; the marker last: rt_unwind_return clears it and the inline multi-value catch unwind publishes the record's x29 with
-;; the count after delivering its values in x0..x7, so `entry marker == x29` (this frame's x29) and `entry count > k`
-;; prove lane k was delivered. A frame teardown or any x29 move (the post-state `nst` without its frame record pushed
-;; and x29 set, or at another frame-pointer offset) ends the delivery facts, since the marker then no longer names this
-;; frame.
+;; Check whether a `raw-mv` function (`ret-m > 1`) may tail-transfer to `tgt` (must be in `rmv-m` covering `ret-m`).
+(def xav-a64-rmv-tail-err (tgt (rmv-m xai-str-int-map) (ret-m i64) (fn-name str) (idx i64)) -> str
+  (cond
+    ((or (fx<= ret-m 1) (and (stringp tgt) (xav-a64-trap-lbl-p tgt))) "")
+    ((and (stringp tgt) (has rmv-m tgt) (fx= (fxand (get rmv-m tgt) ret-m) ret-m))
+     "")
+    (t
+     (cat fn-name "@" (str idx) ": raw-mv function tail-transfers to target " (str tgt)
+          " that does not return all required GPR lanes"))))
+
+;; Post-step hook of the AArch64 step (xav-a64-step-inst) on its post-state `nst`: a dead scratch spill
+;; (xav-a64-dead-spill-p) marks its stack word (eslots bit 4), a call-clobbered-dead own-stack spill marks
+;; its stack word (eslots bit 8), and handler/call MV delivery facts advance (xav-a64-hdlv-post). A call leaves x16/x17
+;; as dead scratch and, when `mv-en` holds and `[x28 + 224]` was clean before the call (`flags` bit 4), seeds `hdlv`
+;; `DLV` + `FRESH` for any dead `x1..x7` lanes so a verified multi-value receive cascade can revive them.
+(def xav-a64-step-post ((ins list) (st vec) (nst vec) (mv-en bool)) -> vec
+  (let ((op (car ins)))
+    (if (and (fx= (at st 31) 0)
+             (not (case op ((bl blr str-x stur-x stp-off stp-pre ldr-x ldur-x) t) (else nil))))
+      nst
+      (let* ((n0 (cond
+                   ((fx= (at st 33) 0) nst)
+                   ((xav-a64-cd-stp-pre-p ins) (xav-a64-mark-cd-stp ins st nst))
+                   ((xav-a64-cd-own-spill-p ins st) (xav-a64-mark-cd-own ins st nst))
+                   (t nst)))
+             (n1 (if (xav-a64-dead-spill-p ins st)
+                   (bind (_s boff) (xav-a64-stk-base-off (xav-i2 ins) st)
+                     (let ((w (fx+ boff (xav-i3 ins))))
+                       (put n0 23 (put (at n0 23) w (fxor (get-or (at n0 23) w 0) 4)))))
+                   n0))
+             (n2 (xav-a64-hdlv-post ins st n1)))
+        (if (or (eq op 'bl) (eq op 'blr))
+          (let* ((cd7 (if (and mv-en (not (fx= (fxand (at st 20) 16) 0))) (fxand (at n2 33) 254) 0))
+                 (h0 (fxor (at n2 31) (xav-a64-dead-bits 196608)))
+                 (h1 (if (fx= cd7 0) h0 (fxor (fxor cd7 256) (fxand h0 (fxxor 2251799813685247 -1))))))
+            (put (put n2 16 (fxor (at n2 16) 196608)) 31 h1))
+          n2)))))
+
+;; Handler delivery facts (state slot 31, `hdlv`), set at a catch-handler entry (xav-a64-hdl-hdlv) or after a cleared
+;; multi-value call (xav-a64-step-post) and only weakened afterwards: bits 1..7 (DLV) the dead lanes x1..x7 still as
+;; left; 256 (FRESH) the multi-value count [x28 + 216] and marker [x28 + 224] unchanged; 512 (MKOK) the entry marker
+;; proven equal to x29 on this path; 1024 (EQM) the flags hold `entry marker == x29`; 2048 (GTV) the flags satisfy
+;; `gt` only when the entry marker equals x29 and the entry count exceeds J (bits 12..14); bits 15..32 x0..x17 holding
+;; the entry marker; bits 33..50 x0..x17 holding the entry count; bits 51..58 the dead scratch registers
+;; (xav-a64-dead-m, xav-a64-hdlv-dead).
 (def xav-a64-hdlv-post ((ins list) (st vec) (nst vec)) -> vec
   (let ((h (at st 31)))
     (if (and (fx= h 0) (not (eq (car ins) 'ldr-x)) (not (eq (car ins) 'ldur-x)))
@@ -462,8 +1487,10 @@
       (let* ((hl (if (and (at nst 1) (at nst 2) (fx= (at st 3) (at nst 3))) (fxand h 2251799813685247) 0))
              (n2 (put nst 31 (fxor (if (fx= hl 0) 0 (xav-a64-hdlv-next ins st hl)) (xav-a64-hdlv-dead ins st h)))))
         (if (and (not (fx= hl 0)) (xav-a64-hdlv-revive-p ins st hl))
-          (let ((d (xav-i1 ins)))
-            (put (put n2 16 (fxand (at n2 16) (fxxor (xav-bit d) 2147483647)))
+          (let ((d (xav-i1 ins))
+                (clr (fxxor (xav-bit (xav-i1 ins)) 2147483647)))
+            (put (put (put n2 16 (fxand (at n2 16) clr))
+                   33 (fxand (at n2 33) clr))
               22 (if (xav-a64-elig-reg-p (xav-i3 ins) (at st 22)) (fxor (at n2 22) (xav-bit d)) (at n2 22))))
           n2)))))
 
@@ -504,7 +1531,7 @@
        (let ((d (xav-i1 ins)) (k (xav-i2 ins)) (s (xav-i3 ins)))
          (and (fixnump d) (fx>= d 0) (fx< d 31) (fixnump k) (fx>= k 1) (fx<= k (fxand (fxshr h 12) 7))
               (not (fx= (fxand h (xav-bit k)) 0)) (fixnump s) (fx>= s 0) (fx< s 31)
-              (fx= (fxand (fxor (xav-a64-all-ptr-mask st) (at st 25)) (xav-bit s)) 0)))))
+              (fx= (fxand (fxor (xav-a64-all-ptr-mask st) (fxor (at st 25) (at st 33))) (xav-bit s)) 0)))))
 
 ;; Handler delivery facts after `ins` from state `st` with facts `h` (xav-a64-hdlv-post): a call ends them; a write
 ;; retires the lanes and the marker/count registers it overwrites; a store overlapping TC [216, 232) ends FRESH; a load of
@@ -570,12 +1597,464 @@
       (else 0))))
 
 ;; xav-a64-refine-branch plus the receive's marker check: a `bcond` on flags holding `entry marker == x29` (EQM) proves
-;; the marker on its "eq" edge (taken for `eq`, the fallthrough for `ne`), so MKOK lets the count compare revive lanes.
+;; the marker on its "eq" edge (MKOK) and proves `[x28 + 224] != x29` on its "ne" edge (setting `mv-clean` + `mv-ret-ok`
+;; when `FRESH` holds, so frame-retaining tail-call MV forwarding joins cleanly).
 (def xav-a64-refine-branch-mv ((imap vec) (s i64) (e i64) (st vec)) -> (values vec vec)
   (bind (st-t st-f) (xav-a64-refine-branch imap s e st)
     (let ((ins0 (at imap (fx- e 1))))
       (cond
         ((or (not (eq (car ins0) 'bcond)) (fx= (fxand (at st 31) 1024) 0)) (values st-t st-f))
-        ((equal (xav-i1 ins0) "ne") (values st-t (xav-a64-st-set-bit st-f 31 512)))
-        ((equal (xav-i1 ins0) "eq") (values (xav-a64-st-set-bit st-t 31 512) st-f))
+        ((equal (xav-i1 ins0) "ne")
+         (values (if (fx= (fxand (at st 31) 256) 0) st-t (xav-a64-st-set-bit st-t 20 16))
+           (xav-a64-st-set-bit st-f 31 512)))
+        ((equal (xav-i1 ins0) "eq")
+         (values (xav-a64-st-set-bit st-t 31 512)
+           (if (fx= (fxand (at st 31) 256) 0) st-f (xav-a64-st-set-bit st-f 20 16))))
         (t (values st-t st-f))))))
+
+;;; ---- Inter-procedural static-label (`sa-m` / `fsa-m`) return taint summary ----
+
+;; Return the GPR return-lane mask (`x0..x7`) of function `nm` (`255` for MV publishers, `rmv-m[nm]` for raw-mv, else 1).
+(def- xav-a64-sa-fn-ret-m ((nm str) (mv-sets vec) (rmv-m xai-str-int-map)) -> i64
+  (if (has (at mv-sets 0) nm) 255 (get-or rmv-m nm 1)))
+
+;; Single linear scan of `imap[i..n)` returning bitmask: bit 0 (`1`) = has `adr-lbl`/`adr-lbl-add`, bit 1 (`2`) = has indirect call.
+(def- xav-a64-sa-scan-fn ((imap vec) (i i64) (n i64) (m i64)) -> i64
+  (if (or (fx>= i n) (fx= m 3))
+    m
+    (let* ((ins (at imap i))
+           (op (car ins))
+           (m1 (case op
+                 ((adr-lbl adr-lbl-add) (fxor m 1))
+                 ((blr br) (fxor m 2))
+                 ((bl b)
+                  (let ((tgt (xav-i1 ins)))
+                    (if (or (equal tgt "rt_call_clo") (equal tgt "rt_b_funcall")
+                            (equal tgt "rt_b_apply") (equal tgt "rt_tail_guard"))
+                      (fxor m 2) m)))
+                 (else m))))
+      (xav-a64-sa-scan-fn imap (fx+ i 1) n m1))))
+
+;; Packed 40-bit `(gpr-8 | (fp-32 << 8))` static-label return taint of target `tgt` from `sa-m` and `clo-sa`.
+(def- xav-a64-sa-tgt-mask (tgt (sa-m xai-str-int-map) (clo-sa i64) imap (idx i64)) -> i64
+  (cond
+    ((not (stringp tgt)) clo-sa)
+    ((or (equal tgt "rt_call_clo") (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply")) clo-sa)
+    ((equal tgt "rt_tail_guard")
+     (let ((tg (if (and (vecp imap) (fx> idx 0)) (xav-a64-blk-reg-src imap (fx- idx 1) 10 256 t) nil)))
+       (if (stringp tg)
+         (if (xav-str-starts-with-p tg "rt_")
+           (if (or (equal tg "rt_call_clo") (equal tg "rt_b_funcall") (equal tg "rt_b_apply")) clo-sa 0)
+           (get-or sa-m tg 0))
+         clo-sa)))
+    ((xav-str-starts-with-p tgt "rt_") 0)
+    (t (get-or sa-m tgt 0))))
+
+;; True when stack `sp-sa` (`nil`, `t`, or `x29`-offset set) overlaps `[lo, lo + w)`.
+(def- xav-a64-sa-stk-hit-p (sp-sa (lo i64) (w i64)) -> bool
+  (cond
+    ((null sp-sa) nil)
+    ((eq sp-sa t) t)
+    (t (let ((hi (fx+ lo w)))
+         (map-fold (lambda ((acc bool) (k i64) _v) -> bool
+                     (or acc (and (fx< k hi) (fx> (fx+ k 8) lo))))
+           nil sp-sa)))))
+
+;; Union two `sp-sa` stack-taint representations (`nil`, `t`, or `x29`-offset map).
+(def- xav-a64-sa-stk-join (a b)
+  (cond
+    ((or (eq a t) (eq b t)) t)
+    ((null a) b)
+    ((null b) a)
+    ((eq a b) a)
+    (t (map-fold (lambda ((acc map) (k i64) _v) -> map (if (has acc k) acc (put acc k t))) a b))))
+
+;; Exact equality of two `sp-sa` stack-taint representations.
+(def- xav-a64-sa-stk-eq-p (a b) -> bool
+  (cond
+    ((eq a b) t)
+    ((or (null a) (null b) (eq a t) (eq b t)) nil)
+    ((not (fx= (map-len a) (map-len b))) nil)
+    (t (map-fold (lambda ((acc bool) (k i64) _v) -> bool (and acc (has b k))) t a))))
+
+;; Update `sp-sa` across one store instruction `ins` with GPR taint `g`, FP taint `f`, and frame/TC pointer mask `spm`.
+(def- xav-a64-sa-stk-step ((ins list) (g i64) (f i64) (spm i64) sp-sa)
+  (if (or (eq sp-sa t) (and (fx= g 0) (fx= f 0) (null sp-sa)))
+    sp-sa
+    (let ((op (car ins)))
+      (case op
+        ((movz mov-rr add-i sub-i cmp-i cmp-r ldur-x ldr-x ldp-off lbl bl blr tst-bm and-bm cset movk ubfm sbfm) sp-sa)
+        (else
+         (bind (is-st base lo _hi) (xav-a64-store-span ins)
+           (if (not is-st)
+             sp-sa
+             (let ((dsa (or (and (not (fx= g 0)) (xav-a64-store-data-sa-p ins g))
+                            (and (not (fx= f 0))
+                                 (case op
+                                   ((str-d stur-d str-s stur-s str-q stur-q)
+                                    (not (fx= (fxand f (xav-a64-vbit (xav-i1 ins))) 0)))
+                                   ((stp-d-off stp-q-off)
+                                    (not (fx= (fxand f (fxor (xav-a64-vbit (xav-i1 ins)) (xav-a64-vbit (xav-i2 ins)))) 0)))
+                                   (else nil))))))
+               (cond
+                 (dsa
+                  (cond
+                    ((and (fx= base 29) (or (eq op 'str-x) (eq op 'stur-x) (eq op 'str-d) (eq op 'stur-d)))
+                     (put (if (null sp-sa) (map) sp-sa) lo t))
+                    ((and (fx= base 29) (or (eq op 'stp-off) (eq op 'stp-d-off)))
+                     (put (put (if (null sp-sa) (map) sp-sa) lo t) (fx+ lo 8) t))
+                    ((or (fx= base 31) (fx= base 29) (fx= base 28)
+                         (and (fx>= base 0) (fx< base 31) (not (fx= (fxand spm (xav-bit base)) 0))))
+                     t)
+                    (t sp-sa)))
+                 ((and (not (null sp-sa)) (fx= base 29)
+                       (or (eq op 'str-x) (eq op 'stur-x) (eq op 'str-d) (eq op 'stur-d)) (has sp-sa lo))
+                  (let ((m1 (del sp-sa lo))) (if (fx= (map-len m1) 0) nil m1)))
+                 (t sp-sa))))))))))
+
+;; True when load `ins` (width `w > 0`) reads a static-address-tainted stack/TC slot from `sp-sa` under frame mask `spm`.
+(def- xav-a64-sa-load-stk-p ((ins list) (w i64) (spm i64) sp-sa) -> bool
+  (if (null sp-sa)
+    nil
+    (let ((op (car ins))
+          (di (xav-a64-dyn-index ins)))
+      (if (fx>= di 0)
+        (let ((b (xav-i2 ins)))
+          (or (fx= b 31) (and (fx< b 31) (not (fx= (fxand spm (xav-bit b)) 0)))
+              (and (fx< di 31) (not (fx= (fxand spm (xav-bit di)) 0)))))
+        (let ((b (if (or (eq op 'ldp-off) (eq op 'ldp-post) (eq op 'ldp-d-off) (eq op 'ldp-q-off)) (xav-i3 ins) (xav-i2 ins))))
+          (cond
+            ((fx= b 29) (xav-a64-sa-stk-hit-p sp-sa (xav-a64-load-off ins) w))
+            ((or (fx= b 31) (fx= b 28) (and (fx>= b 0) (fx< b 31) (not (fx= (fxand spm (xav-bit b)) 0)))) t)
+            (t nil)))))))
+
+;; True when `lbl` names a pure data-only constant pool / string literal (`xstr_*` or `xba_dfk_*`) or static closure
+;; (`xclo_*`, `rt_clo_*`, `rt_acr_clo_*`), which does not expose raw jump-table / code-pointer words on load.
+(def- xav-a64-sa-data-lit-lbl-p (lbl) -> bool
+  (and (stringp lbl)
+       (or (xav-amir-user-ns-p lbl "xstr_") (xav-amir-user-ns-p lbl "xba_dfk_") (xav-a64-clo-lbl-p lbl))))
+
+;; Advance `(g, gp, f, spm, sp-sa)` across one non-control instruction `ins` for the lightweight `sa-ret` analysis.
+;; `g` tracks all static label addresses; `gp` (subset of `g`) tracks non-data-only static addresses (code/jump-table/
+;; static-closure labels whose loaded contents may hold code addresses).
+(def- xav-a64-sa-step-nonctl ((ins list) (g i64) (gp i64) (f i64) (spm i64) sp-sa) -> (values i64 i64 i64 i64 any)
+  (let ((op (car ins)))
+    (case op
+      ((movz movn cset)
+       (let ((d (xav-i1 ins)))
+         (if (and (fixnump d) (fx>= d 0) (fx< d 31))
+           (let ((k (fxxor (xav-bit d) 2147483647)))
+             (values (fxand g k) (fxand gp k) f (fxor (fxand spm k) 805306368) sp-sa))
+           (values g gp f spm sp-sa))))
+      ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i and-bm orr-bm eor-bm ubfm sbfm neg-r mvn-r)
+       (let ((d (xav-i1 ins)) (s (xav-i2 ins)))
+         (if (and (fixnump d) (fx>= d 0) (fx< d 31))
+           (let* ((db (xav-bit d))
+                  (k (fxxor db 2147483647))
+                  (sb (if (and (fixnump s) (fx>= s 0) (fx< s 31)) (xav-bit s) 0))
+                  (ng (if (fx= (fxand g sb) 0) (fxand g k) (fxor g db)))
+                  (ngp (if (fx= (fxand gp sb) 0) (fxand gp k) (fxor gp db)))
+                  (ns0 (fxor (fxand spm k) 805306368))
+                  (ns (if (or (not (fx= (fxand spm sb) 0)) (and (equal s 31) (not (eq op 'and-bm)) (not (eq op 'ubfm)) (not (eq op 'sbfm))))
+                        (fxor ns0 db) ns0)))
+             (values ng ngp f ns sp-sa))
+           (values g gp f spm sp-sa))))
+      ((ldur-x ldr-x)
+       (let ((d (xav-i1 ins)) (b (xav-i2 ins)))
+         (if (and (fixnump d) (fx>= d 0) (fx< d 31))
+           (let* ((db (xav-bit d))
+                  (k (fxxor db 2147483647))
+                  (bb (if (and (fixnump b) (fx>= b 0) (fx< b 31)) (xav-bit b) 0))
+                  (taint (or (not (fx= (fxand gp bb) 0))
+                             (and (not (null sp-sa)) (xav-a64-sa-load-stk-p ins 8 spm sp-sa)))))
+             (values (if taint (fxor g db) (fxand g k)) (if taint (fxor gp db) (fxand gp k)) f (fxor (fxand spm k) 805306368) sp-sa))
+           (values g gp f spm sp-sa))))
+      ((str-x stur-x stp-off)
+       (values g gp f spm (xav-a64-sa-stk-step ins g f spm sp-sa)))
+      (else
+       (let* ((w31 (fxand (xav-a64-gpr-write-mask ins) 2147483647))
+              (dm (xav-a64-fp-dest-mask ins))
+              (spm1 (if (fx= w31 0)
+                      spm
+                      (let ((s0 (fxor (fxand spm (fxxor w31 2147483647)) 805306368)))
+                        (if (not (fx= (fxand (xav-a64-gpr-val-read-mask ins) spm) 0)) (fxor s0 w31) s0))))
+              (sp1 (xav-a64-sa-stk-step ins g f spm sp-sa))
+              (w (xav-a64-load-width op))
+              (g-keep (if (fx= w31 0) g (fxand g (fxxor w31 2147483647))))
+              (gp-keep (if (fx= w31 0) gp (fxand gp (fxxor w31 2147483647))))
+              (g-taint (cond
+                         ((fx= w31 0) nil)
+                         ((xav-a64-fp-to-gpr-op-p op) (not (fx= (fxand f (xav-a64-fp-src-mask ins)) 0)))
+                         ((fx> w 0)
+                          (let ((lm (xav-a64-load-addr-mask ins)))
+                            (or (and (fx>= lm 0) (not (fx= (fxand lm gp) 0))) (xav-a64-sa-load-stk-p ins w spm sp-sa))))
+                         (t (not (fx= (fxand (xav-a64-gpr-val-read-mask ins) g) 0)))))
+              (gp-taint (cond
+                          ((fx= w31 0) nil)
+                          ((or (xav-a64-fp-to-gpr-op-p op) (fx> w 0)) g-taint)
+                          (t (not (fx= (fxand (xav-a64-gpr-val-read-mask ins) gp) 0)))))
+              (g1 (if g-taint (fxor g-keep w31) g-keep))
+              (gp1 (if gp-taint (fxor gp-keep w31) gp-keep))
+              (f1 (if (fx= dm 0)
+                    f
+                    (let* ((f0 (fxand f (fxxor dm 4294967295)))
+                           (taint (case op
+                                    ((fmov-dx fmov-sx scvtf-dx) (not (fx= (fxand g (xav-a64-reg-bit (xav-i2 ins) nil)) 0)))
+                                    (v-dup-gpr (not (fx= (fxand g (xav-a64-reg-bit (xav-i3 ins) nil)) 0)))
+                                    ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off)
+                                     (or (xav-a64-sa-load-stk-p ins w spm sp-sa)
+                                         (not (fx= (fxand gp
+                                                     (fxor (xav-a64-reg-bit (nth (if (or (eq op 'ldp-d-off) (eq op 'ldp-q-off)) 3 2) ins) nil)
+                                                       (if (fx>= (xav-a64-dyn-index ins) 0) (xav-a64-reg-bit (xav-i3 ins) nil) 0)))
+                                                   0))))
+                                    (else (not (fx= (fxand f (xav-a64-fp-src-mask ins)) 0))))))
+                      (if taint (fxor f0 dm) f0)))))
+         (values g1 gp1 f1 spm1 sp1))))))
+
+;; Step lightweight `sa-ret` state `(g, gp, f, spm, sp-sa)` over block `imap[i..e)`, accumulating return taint in `acc`.
+(def- xav-a64-sa-blk-step ((imap vec) (s i64) (i i64) (e i64) (l2b xai-str-int-map) (sa-m xai-str-int-map)
+                           (clo-sa i64) (ret-m i64) (g i64) (gp i64) (f i64) (spm i64) sp-sa (acc i64))
+  -> (values i64 i64 i64 i64 any i64 bool)
+  (if (fx>= i e)
+    (values g gp f spm sp-sa acc nil)
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (case op
+        ((lbl cmp-i cmp-r tst-bm ccmp-i cmp-sp nop align32)
+         (xav-a64-sa-blk-step imap s (fx+ i 1) e l2b sa-m clo-sa ret-m g gp f spm sp-sa acc))
+        (ret
+         (values g gp f spm sp-sa
+           (fxor acc (fxor (fxand g ret-m) (fxor (fxshl (fxand f 4294902015) 8) (fxshl (fxand gp ret-m) 40))))
+           t))
+        (brk (values g gp f spm sp-sa acc t))
+        (bl
+         (let ((tgt (xav-i1 ins)))
+           (if (and (stringp tgt) (xav-a64-trap-lbl-p tgt))
+             (values g gp f spm sp-sa acc t)
+             (let* ((cm (xav-a64-sa-tgt-mask tgt sa-m clo-sa imap i))
+                    (cg (fxand cm 255))
+                    (cgp (fxand (fxshr cm 40) 255)))
+               (xav-a64-sa-blk-step imap s (fx+ i 1) e l2b sa-m clo-sa ret-m
+                 (fxor (fxand g 1073479680) cg)
+                 (fxor (fxand gp 1073479680) cgp)
+                 (fxor (fxand f 65280) (fxand (fxshr cm 8) 4294902015))
+                 (fxor (fxand spm 1073479680) 805306368) sp-sa acc)))))
+        (blr
+         (let ((cg (fxand clo-sa 255))
+               (cgp (fxand (fxshr clo-sa 40) 255)))
+           (xav-a64-sa-blk-step imap s (fx+ i 1) e l2b sa-m clo-sa ret-m
+             (fxor (fxand g 1073479680) cg)
+             (fxor (fxand gp 1073479680) cgp)
+             (fxor (fxand f 65280) (fxand (fxshr clo-sa 8) 4294902015))
+             (fxor (fxand spm 1073479680) 805306368) sp-sa acc)))
+        ((b bcond cbz cbnz tbz tbnz)
+         (let ((tgt (case op (b (xav-i1 ins)) ((tbz tbnz) (xav-i3 ins)) (else (xav-i2 ins)))))
+           (if (and (stringp tgt) (not (has l2b (xav-lbl-key tgt))) (not (xav-a64-trap-lbl-p tgt)))
+             (values g gp f spm sp-sa (fxor acc (xav-a64-sa-tgt-mask tgt sa-m clo-sa imap i)) (eq op 'b))
+             (values g gp f spm sp-sa acc (eq op 'b)))))
+        (br
+         (if (or (xav-a64-match-jtbl-br-p imap i (xav-i1 ins))
+                 (fx> (xav-a64-catch-unwind-len imap s (fx+ i 1)) 0))
+           (values g gp f spm sp-sa acc t)
+           (values g gp f spm sp-sa (fxor acc clo-sa) t)))
+        ((adr-lbl adr-lbl-add)
+         (let* ((d (xav-i1 ins))
+                (db (if (and (fixnump d) (fx>= d 0) (fx< d 31)) (xav-bit d) 0))
+                (dlit (xav-a64-sa-data-lit-lbl-p (xav-i2 ins))))
+           (xav-a64-sa-blk-step imap s (fx+ i 1) e l2b sa-m clo-sa ret-m
+             (fxor g db)
+             (if dlit (fxand gp (fxxor db 2147483647)) (fxor gp db))
+             f spm sp-sa acc)))
+        (else
+         (if (and (fx= g 0) (fx= f 0) (null sp-sa)
+                  (not (case op ((mov-rr add-i sub-i add-i12 sub-i12) t) (else nil))))
+           (xav-a64-sa-blk-step imap s (fx+ i 1) e l2b sa-m clo-sa ret-m 0 0 0 spm nil acc)
+           (bind (g1 gp1 f1 spm1 sp1) (xav-a64-sa-step-nonctl ins g gp f spm sp-sa)
+             (xav-a64-sa-blk-step imap s (fx+ i 1) e l2b sa-m clo-sa ret-m g1 gp1 f1 spm1 sp1 acc))))))))
+
+;; Push `(g, gp, f, spm, sp-sa)` onto successor blocks `succs` of the lightweight `sa-ret` worklist.
+(def- xav-a64-sa-push ((succs list) (g i64) (gp i64) (f i64) (spm i64) sp-sa (in-m map) (wl list)) -> (values map list)
+  (if (null succs)
+    (values in-m wl)
+    (let ((sb (car succs)))
+      (if (not (has in-m sb))
+        (xav-a64-sa-push (cdr succs) g gp f spm sp-sa (put in-m sb (vec g gp f spm sp-sa)) (cons sb wl))
+        (let* ((ov (get in-m sb))
+               (ng (fxor (at ov 0) g))
+               (ngp (fxor (at ov 1) gp))
+               (nf (fxor (at ov 2) f))
+               (ns (fxor (at ov 3) spm))
+               (nsp (xav-a64-sa-stk-join (at ov 4) sp-sa)))
+          (if (and (fx= ng (at ov 0)) (fx= ngp (at ov 1)) (fx= nf (at ov 2)) (fx= ns (at ov 3))
+                   (xav-a64-sa-stk-eq-p nsp (at ov 4)))
+            (xav-a64-sa-push (cdr succs) g gp f spm sp-sa in-m wl)
+            (xav-a64-sa-push (cdr succs) g gp f spm sp-sa (put in-m sb (vec ng ngp nf ns nsp)) (cons sb wl))))))))
+
+;; Worklist solver for `xav-a64-sa-eval-fn` (fails closed to full return mask on fuel exhaustion).
+(def- xav-a64-sa-wl ((wl list) (in-m map) (cfg list) (sa-m xai-str-int-map) (clo-sa i64) (ret-m i64)
+                     (acc i64) (fuel i64)) -> i64
+  (cond
+    ((null wl) acc)
+    ((fx<= fuel 0) (fxor ret-m (fxor (fxshl 4294902015 8) (fxshl ret-m 40))))
+    (t
+     (let* ((b (car wl))
+            (imap (nth 0 cfg))
+            (bmap (nth 1 cfg))
+            (br (at bmap b))
+            (sv (get in-m b)))
+       (bind (g1 gp1 f1 spm1 sp1 acc1 dead)
+         (xav-a64-sa-blk-step imap (car br) (car br) (cdr br) (nth 3 cfg) sa-m clo-sa ret-m
+           (at sv 0) (at sv 1) (at sv 2) (at sv 3) (at sv 4) acc)
+         (if dead
+           (xav-a64-sa-wl (cdr wl) in-m cfg sa-m clo-sa ret-m acc1 (fx- fuel 1))
+           (let ((succs (xav-a64-x9-succs imap bmap b (nth 2 cfg) (nth 3 cfg) (nth 4 cfg) (nth 5 cfg))))
+             (bind (m1 w1) (xav-a64-sa-push succs g1 gp1 f1 spm1 sp1 in-m (cdr wl))
+               (xav-a64-sa-wl w1 m1 cfg sa-m clo-sa ret-m acc1 (fx- fuel 1))))))))))
+
+;; Evaluate packed 40-bit `sa-ret` mask of `cfg` starting with entry GPR/FP taint `(g0, f0)`.
+(def- xav-a64-sa-eval-fn ((cfg list) (g0 i64) (f0 i64) (sa-m xai-str-int-map) (clo-sa i64) (ret-m i64)) -> i64
+  (if (or (not (pairp cfg)) (fx<= (nth 2 cfg) 0))
+    0
+    (xav-a64-sa-wl (list 0) (put (map) 0 (vec g0 g0 f0 805306368 nil)) cfg sa-m clo-sa ret-m 0
+      (fx+ 32 (fx* (nth 2 cfg) 8)))))
+
+;; One fixpoint pass computing `sa-ret` over `cfgs`: round 0 visits functions in `adrs`; later rounds revisit only
+;; functions calling `dirty` or containing indirect calls when `clo-chg` holds.
+(def- xav-a64-sa-pass ((cfgs list) (sa-m xai-str-int-map) (clo-sa i64) (mv-sets vec) (rmv-m xai-str-int-map)
+                       (dirty any) (clo-chg bool) (adrs xai-str-set) (icalls xai-str-set) (chg xai-str-set))
+  -> (values xai-str-int-map i64 xai-str-set)
+  (if (null cfgs)
+    (values sa-m clo-sa chg)
+    (let* ((c (car cfgs))
+           (nm (car c))
+           (cfg (cdr c))
+           (need (and (pairp cfg) (fx> (nth 2 cfg) 0)
+                      (if (null dirty)
+                        (has adrs nm)
+                        (or (xav-a64-any-in-set-p (nth 6 cfg) dirty)
+                            (and clo-chg (has icalls nm)))))))
+      (if (not need)
+        (xav-a64-sa-pass (cdr cfgs) sa-m clo-sa mv-sets rmv-m dirty clo-chg adrs icalls chg)
+        (let* ((old (get-or sa-m nm 0))
+               (nv (fxor old (xav-a64-sa-eval-fn cfg 0 0 sa-m clo-sa (xav-a64-sa-fn-ret-m nm mv-sets rmv-m)))))
+          (if (fx= nv old)
+            (xav-a64-sa-pass (cdr cfgs) sa-m clo-sa mv-sets rmv-m dirty clo-chg adrs icalls chg)
+            (xav-a64-sa-pass (cdr cfgs) (put sa-m nm nv) (fxor clo-sa nv) mv-sets rmv-m dirty clo-chg adrs icalls
+              (put chg nm t))))))))
+
+;; Fixpoint loop for `xav-a64-build-sa-ret` (monotonic 40-bit masks, bounded by `k` rounds).
+(def- xav-a64-sa-fix ((cfgs list) (sa-m xai-str-int-map) (clo-sa i64) (mv-sets vec) (rmv-m xai-str-int-map)
+                      (dirty any) (clo-chg bool) (adrs xai-str-set) (icalls xai-str-set) (k i64))
+  -> (values xai-str-int-map i64)
+  (if (fx<= k 0)
+    (values sa-m clo-sa)
+    (bind (m1 c1 chg) (xav-a64-sa-pass cfgs sa-m clo-sa mv-sets rmv-m dirty clo-chg adrs icalls (map))
+      (if (fx> (map-len chg) 0)
+        (xav-a64-sa-fix cfgs m1 c1 mv-sets rmv-m chg (not (fx= c1 clo-sa)) adrs icalls (fx- k 1))
+        (values m1 c1)))))
+
+;; Collect `(values adr-set icall-set)` across `cfgs` in one pass for `xav-a64-build-sa-ret`.
+(def- xav-a64-sa-collect ((cfgs list) (adrs xai-str-set) (icalls xai-str-set)) -> (values xai-str-set xai-str-set)
+  (if (null cfgs)
+    (values adrs icalls)
+    (let* ((c (car cfgs))
+           (cfg (cdr c)))
+      (if (not (pairp cfg))
+        (xav-a64-sa-collect (cdr cfgs) adrs icalls)
+        (let* ((nm (car c))
+               (fl (xav-a64-sa-scan-fn (nth 0 cfg) 0 (vec-len (nth 0 cfg)) 0)))
+          (xav-a64-sa-collect (cdr cfgs)
+            (if (fx= (fxand fl 1) 0) adrs (put adrs nm t))
+            (if (fx= (fxand fl 2) 0) icalls (put icalls nm t))))))))
+
+;; Precompute once per module `(vec sa-map clo-sa icalls)`: for each function, the 40-bit packed mask of GPR `x0..x7`
+;; and caller-saved FP `d0..d7, d16..d31` registers that may return a static code/data label address (`adr-lbl` /
+;; `adr-lbl-add`), plus the closure-call union `clo-sa`.
+(def xav-a64-build-sa-ret ((cfgs list) (cfgm map) (mv-sets vec) (rmv-m xai-str-int-map)) -> vec
+  (bind (adrs icalls) (xav-a64-sa-collect cfgs (map) (map))
+    (if (fx= (map-len adrs) 0)
+      (vec (map) 0 icalls)
+      (bind (sa-m clo-sa) (xav-a64-sa-fix cfgs (map) 0 mv-sets rmv-m nil nil adrs icalls 16)
+        (vec sa-m clo-sa icalls)))))
+
+;; True when load `ins` overlaps an own-stack (`eslots`) or TC (`tcf`) word carrying bit `bit` (used for bit 16 `csa`).
+(def xav-a64-load-reads-word-bit-p ((ins list) (st vec) (bit i64)) -> bool
+  (let* ((op (car ins))
+         (w (xav-a64-load-width op))
+         (di (xav-a64-dyn-index ins)))
+    (cond
+      ((or (fx= w 0) (and (fx= (map-len (at st 23)) 0) (fx= (map-len (at st 24)) 0))) nil)
+      ((fx>= di 0)
+       (let ((b (xav-i2 ins)))
+         (or (fx= b 31) (xav-a64-frame-ptr-reg-p b st) (and (fx< di 31) (xav-a64-frame-ptr-reg-p di st)))))
+      (t
+       (let ((b (if (or (eq op 'ldp-off) (eq op 'ldp-post) (eq op 'ldp-d-off) (eq op 'ldp-q-off)) (xav-i3 ins) (xav-i2 ins)))
+             (off (xav-a64-load-off ins)))
+         (bind (is-stk boff) (xav-a64-stk-base-off b st)
+           (if is-stk
+             (xav-a64-word-bit-overlap-p (at st 23) (fx+ boff off) (fx+ (fx+ boff off) w) bit)
+             (bind (is-tc toff) (xav-a64-tc-base-off b (at st 14))
+               (and is-tc (xav-a64-word-bit-overlap-p (at st 24) (fx+ toff off) (fx+ (fx+ toff off) w) bit))))))))))
+
+;; Per-register `sa-m` (bits 0..29) and `csa-m` (bits 30..59) reload transfer for `ldp-off` / `ldp-post` so taint on one
+;; 8-byte stack/TC word never smears onto its pair neighbor.
+(def xav-a64-step-sa-ldp ((ins list) (st vec) (sa0 i64) (hi0 i64) (sa i64) (w30 i64)) -> i64
+  (let* ((op (car ins))
+         (b (xav-i3 ins))
+         (bb (if (and (fx>= b 0) (fx< b 30)) (xav-bit b) 0)))
+    (if (not (fx= (fxand bb sa) 0))
+      (fxor (fxor sa0 w30) (fxshl hi0 30))
+      (let* ((r1 (xav-i1 ins)) (r2 (xav-i2 ins))
+             (m1 (if (and (fx>= r1 0) (fx< r1 30)) (xav-bit r1) 0))
+             (m2 (if (and (fx>= r2 0) (fx< r2 30)) (xav-bit r2) 0))
+             (off (if (eq op 'ldp-off) (fx* 8 (xav-i4 ins)) 0)))
+        (bind (is-stk boff) (xav-a64-stk-base-off b st)
+          (if is-stk
+            (let* ((lo (fx+ boff off))
+                   (es (at st 23))
+                   (s1 (or (fx< lo (at st 0)) (xav-a64-word-bit-overlap-p es lo (fx+ lo 8) 2)))
+                   (s2 (or (fx< (fx+ lo 8) (at st 0)) (xav-a64-word-bit-overlap-p es (fx+ lo 8) (fx+ lo 16) 2)))
+                   (c1 (and (not s1) (xav-a64-word-bit-overlap-p es lo (fx+ lo 8) 16)))
+                   (c2 (and (not s2) (xav-a64-word-bit-overlap-p es (fx+ lo 8) (fx+ lo 16) 16))))
+              (fxor (fxor sa0 (fxor (if s1 m1 0) (if s2 m2 0)))
+                (fxshl (fxor hi0 (fxor (if c1 m1 0) (if c2 m2 0))) 30)))
+            (bind (is-tc toff) (xav-a64-tc-base-off b (at st 14))
+              (if is-tc
+                (let* ((lo (fx+ toff off))
+                       (tcf (at st 24))
+                       (s1 (xav-a64-word-bit-overlap-p tcf lo (fx+ lo 8) 2))
+                       (s2 (xav-a64-word-bit-overlap-p tcf (fx+ lo 8) (fx+ lo 16) 2))
+                       (c1 (and (not s1) (xav-a64-word-bit-overlap-p tcf lo (fx+ lo 8) 16)))
+                       (c2 (and (not s2) (xav-a64-word-bit-overlap-p tcf (fx+ lo 8) (fx+ lo 16) 16))))
+                  (fxor (fxor sa0 (fxor (if s1 m1 0) (if s2 m2 0)))
+                    (fxshl (fxor hi0 (fxor (if c1 m1 0) (if c2 m2 0))) 30)))
+                (fxor sa0 (fxshl hi0 30))))))))))
+
+;; Packed 48-bit static-label taint returned by call `ins` (`bl` or `blr`) from state `st` and `ctx`: combines the
+;; callee's precomputed `sa-map`/`clo-sa` summary with on-demand propagation when the caller passes an `sa`/`fsa`-tainted
+;; argument into a local callee (sealing identity-function laundering while staying O(1) on clean calls).
+(def xav-a64-call-sa-pack ((ins list) (st vec) (ctx vec)) -> i64
+  (let* ((op (car ins))
+         (sa-info (at ctx 9))
+         (sa-m (at sa-info 0))
+         (clo-sa (at sa-info 1))
+         (sa-raw (at st 25))
+         (g-in0 (fxand (fxor (fxand sa-raw 1073741823) (fxshr sa-raw 30)) 255))
+         (f-in (fxand (at st 28) 4294902015)))
+    (if (eq op 'blr)
+      clo-sa
+      (let* ((tgt (xav-i1 ins))
+             (gen (xav-a64-sa-tgt-mask tgt sa-m clo-sa nil 0)))
+        (if (or (and (fx= g-in0 0) (fx= f-in 0)) (not (stringp tgt)) (xav-str-starts-with-p tgt "rt_"))
+          gen
+          (let* ((am (at ctx 0))
+                 (g-in (if (and (not (null am)) (has am tgt)) (fxand g-in0 (get am tgt)) g-in0))
+                 (cfgm (at ctx 2)))
+            (if (or (and (fx= g-in 0) (fx= f-in 0)) (null cfgm) (not (has cfgm tgt)))
+              gen
+              (let* ((mv-sets (at ctx 4))
+                     (rmv-m (at ctx 1))
+                     (ret-m (xav-a64-sa-fn-ret-m tgt mv-sets rmv-m)))
+                (if (and (fx= f-in 0) (fx= (fxand gen ret-m) ret-m))
+                  gen
+                  (fxor gen (xav-a64-sa-eval-fn (get cfgm tgt) g-in f-in sa-m clo-sa ret-m)))))))))))
