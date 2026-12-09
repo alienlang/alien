@@ -725,7 +725,7 @@ def xa_gtrec_join(d1, d2, dyn, strict_p):
     if (al_truthy(xa_gtrec_term_p(d1)) and al_truthy(xa_gtrec_term_p(d2))):
         return xa_gtrec_join_rr(d1, d2, dyn, strict_p)
     elif al_truthy(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(xa_gtrec_flat((d1 if al_truthy(xa_gtrec_term_p(d1)) else d2), head(dyn))), head(dyn))):
-        return cons(xa_gtyp_mk_or([d1, d2]), dyn)
+        return cons(xa_gtyp_mk_or_in([d1, d2], head(dyn)), dyn)
     elif (al_equal(d1, "map") or al_equal(d2, "map")):
         return cons("map", dyn)
     elif ((pairp(d1) and
@@ -736,7 +736,7 @@ def xa_gtrec_join(d1, d2, dyn, strict_p):
             al_equal(nth(1, d2), "map"))):
         return cons("map", dyn)
     elif (al_truthy(xa_gtyp_or_p(d1)) or al_truthy(xa_gtyp_or_p(d2))):
-        return cons(xa_gtyp_mk_or([d1, d2]), dyn)
+        return cons(xa_gtyp_mk_or_in([d1, d2], head(dyn)), dyn)
     else:
         return cons(None, dyn)
 
@@ -947,7 +947,9 @@ def xa_gtrec_op_get_or(fv, kt, dt, state, dyn):
         f = xa_gtrec_field(fs, k)
         ft = nth(2, f)
         fit = (dyn if al_equal(dd, "nil") else xa_gtrec_fits(dt, ft, dyn))
-        if ((fit is None) and
+        if ((nth(1, f) is None) and al_truthy(xa_gtyp_ja_wash_p(dt, ft, head(dyn)))):
+            return xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn, None)
+        elif ((fit is None) and
             (xa_gtrec_f_rigid_p(fv) is None) and
             (xa_gtyp_eff_cast_bad_p(ft, head(dyn)) is None)):
             return xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn, None)

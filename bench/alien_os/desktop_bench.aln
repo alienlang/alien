@@ -91,37 +91,46 @@
     ((fx> warm 0)
      (let (((d1 !u8-vec) (u8-vec-blit-2d dst (fx* (fx+ (fx* 120 1280) 80) 4) (fx* 1280 4) src 0 (fx* 400 4) (fx* 400 4) 256)))
        (bench-native-comp10 d1 src (fx- warm 1) k acc)))
-    ((fx<= k 0) (sort-i64 acc))
+    ((fx<= k 0)
+     (if (not (fx= (u8-vec-ref dst (fx* (fx+ (fx* 120 1280) 80) 4)) 85))
+       (error "bench-native-comp10: written pixel mismatch")
+       (sort-i64 acc)))
     (t
      (let* ((t0 (sys-time-ns))
             ((d1 !u8-vec) (u8-vec-blit-2d dst (fx* (fx+ (fx* 120 1280) 80) 4) (fx* 1280 4) src 0 (fx* 400 4) (fx* 400 4) 256))
             (dt (fx- (sys-time-ns) t0)))
        (bench-native-comp10 d1 src 0 (fx- k 1) (cons dt acc))))))
 
-;; Warm up and sample 1280x800 100% full damage composite (bg fill + 1280x764 opaque blit + strip) in nanoseconds.
+;; Warm up and sample 1280x800 100% full damage composite (bg fill + 1280x760 opaque blit + 1280x40 strip) in ns.
 (def- bench-native-comp100 ((dst !u8-vec) (src u8-vec) (strip u8-vec) (warm i64) (k i64) (acc (list i64))) -> (list i64) !io
   (cond
     ((fx> warm 0)
      (let* (((d1 !u8-vec) (u8-vec-fill dst 0 (fx* (fx* 1280 800) 4) 17))
-            ((d2 !u8-vec) (u8-vec-copy d1 (fx* (fx* 36 1280) 4) src 0 (fx* (fx* 1280 764) 4)))
-            ((d3 !u8-vec) (u8-vec-copy d2 0 strip 0 (fx* (fx* 1280 36) 4))))
+            ((d2 !u8-vec) (u8-vec-copy d1 (fx* (fx* 40 1280) 4) src 0 (fx* (fx* 1280 760) 4)))
+            ((d3 !u8-vec) (u8-vec-copy d2 0 strip 0 (fx* (fx* 1280 40) 4))))
        (bench-native-comp100 d3 src strip (fx- warm 1) k acc)))
-    ((fx<= k 0) (sort-i64 acc))
+    ((fx<= k 0)
+     (if (or (not (fx= (u8-vec-ref dst 0) 34))
+             (not (fx= (u8-vec-ref dst (fx* (fx* 40 1280) 4)) 102))
+             (not (fx= (u8-vec-ref dst (fx- (fx* (fx* 1280 800) 4) 1)) 102)))
+       (error "bench-native-comp100: written pixel mismatch")
+       (sort-i64 acc)))
     (t
      (let* ((t0 (sys-time-ns))
             ((d1 !u8-vec) (u8-vec-fill dst 0 (fx* (fx* 1280 800) 4) 17))
-            ((d2 !u8-vec) (u8-vec-copy d1 (fx* (fx* 36 1280) 4) src 0 (fx* (fx* 1280 764) 4)))
-            ((d3 !u8-vec) (u8-vec-copy d2 0 strip 0 (fx* (fx* 1280 36) 4)))
+            ((d2 !u8-vec) (u8-vec-copy d1 (fx* (fx* 40 1280) 4) src 0 (fx* (fx* 1280 760) 4)))
+            ((d3 !u8-vec) (u8-vec-copy d2 0 strip 0 (fx* (fx* 1280 40) 4)))
             (dt (fx- (sys-time-ns) t0)))
        (bench-native-comp100 d3 src strip 0 (fx- k 1) (cons dt acc))))))
 
-;; Sample strip render + full bytewise self-check at 1280x40 in nanoseconds.
+;; Sample strip render + full bytewise self-check at 1280x40 in nanoseconds (asserts every check returns true).
 (def- bench-native-strip ((fb paint/UiFramebuffer) (st disp/UiStrip) (k i64) (acc (list i64))) -> (list i64) !io
   (if (fx<= k 0) (sort-i64 acc)
     (let* ((t0 (sys-time-ns))
-           (_ok (paint/os-paint-strip-verify fb 40 st "12:00"))
+           (ok (paint/os-paint-strip-verify fb 40 st "12:00"))
            (dt (fx- (sys-time-ns) t0)))
-      (bench-native-strip fb st (fx- k 1) (cons dt acc)))))
+      (if (not ok) (error "bench-native-strip: strip verification returned false")
+        (bench-native-strip fb st (fx- k 1) (cons dt acc))))))
 
 ;; Sample shutter-to-still 1280x720 RGB PNG encode via png_enc in nanoseconds.
 (def- bench-native-still ((px u8-vec) (k i64) (acc (list i64))) -> (list i64) !io
@@ -198,7 +207,7 @@
          (s-c48 (bench-native-compact48 d2 sid raw48 40 nil))
          (s-rt (bench-native-route sc4 40 nil))
          (s-c10 (bench-native-comp10 (u8-vec-make (fx* (fx* 1280 800) 4) 17) (u8-vec-make (fx* (fx* 400 256) 4) 85) 5 60 nil))
-         (s-c100 (bench-native-comp100 (u8-vec-make (fx* (fx* 1280 800) 4) 17) (u8-vec-make (fx* (fx* 1280 764) 4) 102) (u8-vec-make (fx* (fx* 1280 36) 4) 34) 5 60 nil))
+         (s-c100 (bench-native-comp100 (u8-vec-make (fx* (fx* 1280 800) 4) 17) (u8-vec-make (fx* (fx* 1280 760) 4) 102) (u8-vec-make (fx* (fx* 1280 40) 4) 34) 5 60 nil))
          (s-st (bench-native-strip fb-strip st-strip 60 nil))
          (s-png (bench-native-still (u8-vec-make (fx* (fx* 1280 720) 3) 96) 15 nil))
          ;; Adverse workload: 56 surfaces + full scene graph + all tiles dirty

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 38 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 39 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -428,6 +428,21 @@ function xaBeWasmFinalizeBlk(alRev, bodyRev) {
   }
 }
 
+/** True when reversed block body `body` contains any data payload op (anything other than label/align8/align16). */
+// local
+function xaBeWasmBodyHasPayloadP(body) {
+  if ((body === null)) {
+    return null;
+  } else {
+    const op = head(head(body));
+    if (((op === 0n) || (op === 50n) || (op === 51n))) {
+      return xaBeWasmBodyHasPayloadP(tail(body));
+    } else {
+      return true;
+    }
+  }
+}
+
 /**
  * Split normalized data IR into atomic `(list labels insts)` blocks, keeping `rt_static_roots_start..end` contiguous.
  * Fails closed if any data payload appears without a preceding label.
@@ -451,12 +466,14 @@ function xaBeWasmSplitDataBlocks(ins, al, lbls, body, inRoots, acc) {
         return xaBeWasmSplitDataBlocks(tail(ins), al, lbls1, body1, true, acc);
       }
     } else if (((op === 50n) || (op === 51n))) {
-      if (pairp(body)) {
+      if (al_truthy(xaBeWasmBodyHasPayloadP(body))) {
         if ((lbls === null)) {
           throw new Error("xa-be-wasm-split-data-blocks: unlabeled data item");
         } else {
           return xaBeWasmSplitDataBlocks(tail(ins), [x], null, null, null, cons([lbls, xaBeWasmFinalizeBlk(al, body)], acc));
         }
+      } else if (pairp(body)) {
+        return xaBeWasmSplitDataBlocks(tail(ins), al, lbls, cons(x, body), null, acc);
       } else {
         return xaBeWasmSplitDataBlocks(tail(ins), cons(x, al), lbls, body, null, acc);
       }
@@ -469,7 +486,7 @@ function xaBeWasmSplitDataBlocks(ins, al, lbls, body, inRoots, acc) {
           const acc1 = (pairp(lbls) ? cons([lbls, xaBeWasmFinalizeBlk(al, body)], acc) : acc);
           return xaBeWasmSplitDataBlocks(tail(ins), (pairp(body) ? null : al), [nm], [x], true, acc1);
         }
-      } else if ((pairp(body) && (!(head(head(body)) === 0n)))) {
+      } else if (al_truthy(xaBeWasmBodyHasPayloadP(body))) {
         if ((lbls === null)) {
           throw new Error("xa-be-wasm-split-data-blocks: unlabeled data item");
         } else {

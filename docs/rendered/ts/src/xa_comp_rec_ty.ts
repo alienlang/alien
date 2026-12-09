@@ -891,7 +891,7 @@ export function xaGtrecJoin(d1: unknown, d2: unknown, dyn: unknown, strictP: unk
   if ((al_truthy(xaGtrecTermP(d1)) && al_truthy(xaGtrecTermP(d2)))) {
     return xaGtrecJoinRr(d1, d2, dyn, strictP);
   } else if (al_truthy(xaGtrecNegClaimP(xaGtrecFFields(xaGtrecFlat((al_truthy(xaGtrecTermP(d1)) ? d1 : d2), head(dyn))), head(dyn)))) {
-    return cons(xaGtypMkOr([d1, d2]), dyn);
+    return cons(xaGtypMkOrIn([d1, d2], head(dyn)), dyn);
   } else if ((al_equal(d1, "map") || al_equal(d2, "map"))) {
     return cons("map", dyn);
   } else if (((pairp(d1) &&
@@ -902,7 +902,7 @@ export function xaGtrecJoin(d1: unknown, d2: unknown, dyn: unknown, strictP: unk
       al_equal(nth(1n, d2), "map")))) {
     return cons("map", dyn);
   } else if ((al_truthy(xaGtypOrP(d1)) || al_truthy(xaGtypOrP(d2)))) {
-    return cons(xaGtypMkOr([d1, d2]), dyn);
+    return cons(xaGtypMkOrIn([d1, d2], head(dyn)), dyn);
   } else {
     return cons(null, dyn);
   }
@@ -1151,7 +1151,9 @@ export function xaGtrecOpGetOr(fv: unknown, kt: unknown, dt: unknown, state: unk
     const f = xaGtrecField(fs, k);
     const ft = nth(2n, f);
     const fit = (al_equal(dd, "nil") ? dyn : xaGtrecFits(dt, ft, dyn));
-    if (((fit === null) && (xaGtrecFRigidP(fv) === null) && (xaGtypEffCastBadP(ft, head(dyn)) === null))) {
+    if (((nth(1n, f) === null) && al_truthy(xaGtypJaWashP(dt, ft, head(dyn))))) {
+      return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, null);
+    } else if (((fit === null) && (xaGtrecFRigidP(fv) === null) && (xaGtypEffCastBadP(ft, head(dyn)) === null))) {
       return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, null);
     } else if ((fit === null)) {
       return xaGtrecErr(state, ("default for record key " + (k + (" expects " + (xaGtypFmtEval(ft, head(dyn), null) + (", got " + xaGtypFmtEval(dt, head(dyn), null)))))));

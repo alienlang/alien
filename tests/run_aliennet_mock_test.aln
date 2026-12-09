@@ -1101,6 +1101,19 @@
     "setTimeout(() => bE.abortBridge(22), 5);\n"
     "const rE = await bE.executeFetchCmd({ bridgeId: 22, url: 'https://example.com/', method: 'GET', hasBody: false }, 4, async () => ({ status: 200, headers: new Headers(), body: eBody }));\n"
     "assert(!rE.ok && rE.code === 'cancelled' && bE.bridges.size === 0, 'endless 0-byte reads stay abortable');\n"
+    "// Empty non-final reads during the 1-byte probe also yield to timers, so a 5 ms abort stops the bridge.\n"
+    "let pEp = 0;\n"
+    "const epBody = { getReader() { let k = 0; return { async read(v) { k++; if (k === 1) { v.set([1,2,3,4]); return { value: new Uint8Array(v.buffer, 0, 4), done: false }; } if (k <= 2001) return { value: new Uint8Array(v.buffer, 0, 0), done: false }; v[0] = 9; return { value: new Uint8Array(v.buffer, 0, 1), done: true }; }, async cancel() {}, releaseLock() {} }; }, async cancel() {} };\n"
+    "const bEp = createNetBridge({ onByobPlan: () => (pEp++ === 0 ? 4 : 1), onChunk: () => ({ ok: true }) });\n"
+    "setTimeout(() => bEp.abortBridge(23), 5);\n"
+    "const rEp = await bEp.executeFetchCmd({ bridgeId: 23, url: 'https://example.com/', method: 'GET', hasBody: false }, 4, async () => ({ status: 200, headers: new Headers(), body: epBody }));\n"
+    "assert(!rEp.ok && rEp.code === 'cancelled' && bEp.bridges.size === 0, 'endless 0-byte probe reads stay abortable');\n"
+    "// A refused empty non-final probe read cancels the reader exactly once.\n"
+    "let pRp = 0; let cancRp = 0;\n"
+    "const rpBody = { getReader() { let k = 0; return { async read(v) { k++; if (k === 1) { v.set([1,2,3,4]); return { value: new Uint8Array(v.buffer, 0, 4), done: false }; } return { value: new Uint8Array(v.buffer, 0, 0), done: false }; }, async cancel() { cancRp++; }, releaseLock() {} }; }, async cancel() {} };\n"
+    "const bRp = createNetBridge({ onByobPlan: () => (pRp++ === 0 ? 4 : 1), onChunk: (_id, d, done) => (pRp > 1 && d.byteLength === 0 && !done ? { ok: false, code: 'probe-zero-refused' } : { ok: true }) });\n"
+    "const rRp = await bRp.executeFetchCmd({ bridgeId: 24, url: 'https://example.com/', method: 'GET', hasBody: false }, 4, async () => ({ status: 200, headers: new Headers(), body: rpBody }));\n"
+    "assert(!rRp.ok && rRp.code === 'probe-zero-refused' && cancRp === 1 && bRp.bridges.size === 0, '0-byte probe refusal cancels reader');\n"
     "console.log('JS_BRIDGE_OK');\n"))
 
 ;; Build a small Alien driver that invokes chrome-strip-broker-headers on mixed-case Sec. 6.4 headers.
