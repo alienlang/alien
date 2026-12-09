@@ -4,6 +4,8 @@
 (import image_codec :as c)
 (import gif :as gif)
 (import gif_lzw :as lzw)
+(import webp_huffman :as wh)
+(import webp_pixels :as wp)
 (import webp_lossless :as webp)
 (import bmp :as bmp)
 (import bmp_rle :as rle)
@@ -192,6 +194,41 @@
            (b (accepts kind raw lim)))
       (fuzz kind seeds lim v (fx+ i 1) n (fx+ ok-count (if b 1 0))))))
 
+;; Wave 7 hostile regressions: decode-pixels-owned Phase 1 bounds, 3-slot deferred error trailer on 4032x3024,
+;; read-tree-budget alphabet bounds & pre-allocation entry cap, and poisoned trailing bits truncation sweep.
+(def- crafted-vp8l-w7 () -> bool
+  (let* ((bi (wh/make-bitinput "0123456789ABCDEF" 128))
+         ;; Phase 1 bounds: invalid max-pixels, negative/over-cap rem-huff, negative/past-end cursor
+         (e1 (wp/decode-pixels-owned bi 0 4 4 t 512 0 8388608))
+         (e2 (wp/decode-pixels-owned bi 0 4 4 t 512 16777217 8388608))
+         (e3 (wp/decode-pixels-owned bi 0 4 4 t 512 64 -1))
+         (e4 (wp/decode-pixels-owned bi 0 4 4 t 512 64 8388609))
+         (e5 (wp/decode-pixels-owned bi -1 4 4 t 512 64 8388608))
+         (e6 (wp/decode-pixels-owned bi 129 4 4 t 512 64 8388608))
+         ;; Deferred raster allocation: malformed 4032x3024 metadata returns 3-slot trailer (12B), NOT 46.51 MiB!
+         (e12m (wp/decode-pixels-owned (wh/make-bitinput "\x00" 8) 0 4032 3024 t 512 16777216 8388608))
+         ;; read-tree-budget alphabet domain & exact pre-allocation budget boundary (2-sym tree needs exactly 2 entries!)
+         (t2-bi (wh/make-bitinput (cat (bytes-byte 3) (bytes-byte 7)) 16))
+         (b-rej (err? (wh/read-tree-budget t2-bi 0 256 1)))
+         (b-ok (match (wh/read-tree-budget t2-bi 0 256 2)
+                 ((res/Ok r) (fx= (wh/treebudgetres-rem r) 0))
+                 ((res/Err _) nil)))
+         (a-rej (and (err? (wh/read-tree-budget t2-bi 0 0 8388608))
+                     (err? (wh/read-tree-budget t2-bi 0 2329 8388608))
+                     (err? (wh/read-tree-budget t2-bi 0 256 -1))))
+         ;; Poisoned 0xFF trailing bytes past non-byte-aligned logical bitinput-end (end = 13 -> end & 7 = 5)
+         (pois (cat (bytes-byte 0) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)))
+         (p-bi (wh/make-bitinput pois 13))
+         (p-rej (fx= (wh/read-bits p-bi 10 4) -1)))
+    (and (fx= (i32-vec-len e1) 3) (fx< (i32-vec-ref e1 0) 0)
+         (fx= (i32-vec-len e2) 3) (fx< (i32-vec-ref e2 0) 0)
+         (fx= (i32-vec-len e3) 3) (fx= (i32-vec-ref e3 0) -6)
+         (fx= (i32-vec-len e4) 3) (fx< (i32-vec-ref e4 0) 0)
+         (fx= (i32-vec-len e5) 3) (fx< (i32-vec-ref e5 0) 0)
+         (fx= (i32-vec-len e6) 3) (fx< (i32-vec-ref e6 0) 0)
+         (fx= (i32-vec-len e12m) 3) (fx< (i32-vec-ref e12m 0) 0)
+         b-rej b-ok a-rej p-rej)))
+
 ;; Runs 15,000 inputs per format (60,000 total) after checking all explicit malformed cases.
 (def main () -> str
   (let* ((im (seed-image)) (lim (limits))
@@ -208,6 +245,7 @@
     (cond
       ((not (crafted-gif gif-a lim)) "FAIL: crafted GIF/LZW hostile cases")
       ((not (crafted-vp8l)) "FAIL: crafted VP8L hostile cases")
+      ((not (crafted-vp8l-w7)) "FAIL: crafted Wave 7 VP8L hostile cases")
       ((not (crafted-bmp-pnm bmp24)) "FAIL: crafted BMP/PNM hostile cases")
       (t (let* ((a (fuzz 0 (vec gif-a gif-d) lim 811 0 15000 0))
                 (b (fuzz 1 (vec wp-pal wp-sg) lim 947 0 15000 0))
