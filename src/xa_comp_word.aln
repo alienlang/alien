@@ -99,7 +99,8 @@
 ;; Pure two-argument word builtins (the existing `bytes-u32-at` included) that never allocate and always return a
 ;; fixnum (static type `i64`).
 (def xa-word-pure2-p (hn)
-  (xa-str-in hn "bytes-u16-at" "bytes-u32-at" "bytes-u56-at" "bytes-u16be-at" "bytes-u32be-at" "fxmulhi"))
+  (xa-str-in hn "bytes-u16-at" "bytes-u32-at" "bytes-u56-at" "bytes-u16be-at" "bytes-u32be-at" "fxmulhi"
+             "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at"))
 
 ;; The float string loads: little-endian f64, little-endian f32 widened to f64 and big-endian f64.
 (def xa-word-f64load-p (hn)
@@ -279,6 +280,11 @@
                     "rt_b_adler32_update" "rt_b_adler32_combine"
                     "rt_b_secret_slot_from_bytes" "rt_b_secret_slot_random" "rt_b_secret_slot_len"
                     "rt_b_secret_slot_hmac_into" "rt_b_secret_slot_hkdf_expand")) "fix")
+    ((xa-str-in rtn "rt_b_u8_vec_set_u16" "rt_fbip_u8_vec_set_u16"
+                    "rt_b_u8_vec_set_u32" "rt_fbip_u8_vec_set_u32"
+                    "rt_b_u8_vec_set_u56" "rt_fbip_u8_vec_set_u56"
+                    "rt_b_u8_vec_copy" "rt_fbip_u8_vec_copy"
+                    "rt_b_u8_vec_fill" "rt_fbip_u8_vec_fill") "u8-vec")
     ((xa-word-strbuf-rt-p rtn) "strbuf")
     (t nil)))
 
@@ -290,15 +296,15 @@
            (xa-str-in rtn "rt_b_strbuf_new" "rt_b_strbuf_clear" "rt_fbip_strbuf_clear"))))
 
 ;; AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
-;; fresh boxed vector, a string builder), else nil.
+;; fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
 (def xa-word-rt-kind-fact (rtn)
   (let ((k (xa-word-rt-kind rtn)))
-    (if (or (equal k "vec") (equal k "strbuf")) (list "kind" k) nil)))
+    (if (or (equal k "vec") (equal k "strbuf") (equal k "u8-vec")) (list "kind" k) nil)))
 
 ;; Runtime labels of the pure word builtins: they return a fixnum, never allocate and never reach a safepoint.
 (def xa-word-rt-fix-p (rtn)
   (xa-str-in rtn "rt_b_bytes_u16_at" "rt_b_bytes_u32_at" "rt_b_bytes_u56_at" "rt_b_bytes_u16be_at" "rt_b_bytes_u32be_at"
-    "rt_b_fxmulhi"))
+    "rt_b_fxmulhi" "rt_b_u8_vec_u16_at" "rt_b_u8_vec_u32_at" "rt_b_u8_vec_u56_at"))
 
 ;; Runtime labels whose result is always a fixnum (the AIR-H `fix` fact): the pure word builtins, plus the wave-3
 ;; labels of proven kind `fix` (XXH32 and the XXH64 low word, which raise rather than return anything else).
@@ -345,17 +351,22 @@
              "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"))
 
 ;; Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
-;; SecretSlot HMAC/IV12, Adler-32 combine, and the IEEE CRC-32 HW leaf.
+;; SecretSlot HMAC/IV12, Adler-32 combine, the IEEE CRC-32 HW leaf, and u8-vec LE word stores.
 (def xa-word-rt-arity3-p (rtn)
   (xa-str-in rtn "rt_b_bytes_keccak_absorb" "rt_b_bytes_blake2b" "rt_b_bytes_modexp_ct" "rt_b_adler32_combine"
-             "rt_crc32_ieee_hw" "rt_b_secret_slot_hmac_into" "rt_b_secret_slot_hkdf_iv12"))
+             "rt_crc32_ieee_hw" "rt_b_secret_slot_hmac_into" "rt_b_secret_slot_hkdf_iv12"
+             "rt_b_u8_vec_set_u16" "rt_fbip_u8_vec_set_u16"
+             "rt_b_u8_vec_set_u32" "rt_fbip_u8_vec_set_u32"
+             "rt_b_u8_vec_set_u56" "rt_fbip_u8_vec_set_u56"))
 
-;; Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b and SecretSlot AEAD.
+;; Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b, SecretSlot AEAD,
+;; and u8-vec-copy.
 (def xa-word-rt-arity5-p (rtn)
-  (xa-str-in rtn "rt_b_bytes_blake2b_param" "rt_b_secret_slot_aead_seal" "rt_b_secret_slot_aead_open"))
+  (xa-str-in rtn "rt_b_bytes_blake2b_param" "rt_b_secret_slot_aead_seal" "rt_b_secret_slot_aead_open"
+             "rt_b_u8_vec_copy" "rt_fbip_u8_vec_copy"))
 
 ;; Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
-;; Keccak sponge, the NTT, the SHA-512 hardware compressor, and the IEEE CRC-32 / Adler-32 checksum routines.
+;; Keccak sponge, the NTT, the SHA-512 hardware compressor, IEEE CRC-32 / Adler-32 checksums, and u8-vec-fill.
 (def xa-word-rt-arity4-p (rtn)
   (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64" "rt_b_bytes_xxh64_low"
              "rt_b_bytes_aes128_gcm_seal" "rt_b_bytes_aes128_gcm_open"
@@ -368,7 +379,8 @@
              "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512"
              "rt_b_bytes_keccak_xof4x" "rt_ntt_avx2"
              "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul" "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"
-             "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec" "rt_b_adler32_update" "rt_adler32_hw"))
+             "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec" "rt_b_adler32_update" "rt_adler32_hw"
+             "rt_b_u8_vec_fill" "rt_fbip_u8_vec_fill"))
 
 ;; True when both backend kits give runtime label `rtn` the fixed arity `n`.
 (def xa-word-abi-arity-ok-p (rtn n)
@@ -395,7 +407,20 @@
            (xa-word-abi-arity-ok-p "rt_b_crc32_ieee_str" 4)
            (xa-word-abi-arity-ok-p "rt_b_crc32_ieee_u8_vec" 4)
            (xa-word-abi-arity-ok-p "rt_b_adler32_update" 4)
-           (xa-word-abi-arity-ok-p "rt_b_adler32_combine" 3))
+           (xa-word-abi-arity-ok-p "rt_b_adler32_combine" 3)
+           (xa-word-abi-arity-ok-p "rt_b_u8_vec_u16_at" 2)
+           (xa-word-abi-arity-ok-p "rt_b_u8_vec_u32_at" 2)
+           (xa-word-abi-arity-ok-p "rt_b_u8_vec_u56_at" 2)
+           (xa-word-abi-arity-ok-p "rt_b_u8_vec_set_u16" 3)
+           (xa-word-abi-arity-ok-p "rt_fbip_u8_vec_set_u16" 3)
+           (xa-word-abi-arity-ok-p "rt_b_u8_vec_set_u32" 3)
+           (xa-word-abi-arity-ok-p "rt_fbip_u8_vec_set_u32" 3)
+           (xa-word-abi-arity-ok-p "rt_b_u8_vec_set_u56" 3)
+           (xa-word-abi-arity-ok-p "rt_fbip_u8_vec_set_u56" 3)
+           (xa-word-abi-arity-ok-p "rt_b_u8_vec_copy" 5)
+           (xa-word-abi-arity-ok-p "rt_fbip_u8_vec_copy" 5)
+           (xa-word-abi-arity-ok-p "rt_b_u8_vec_fill" 4)
+           (xa-word-abi-arity-ok-p "rt_fbip_u8_vec_fill" 4))
     t
     (error "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")))
 
@@ -413,6 +438,22 @@
   (cond
     ((xa-str-in rtn "rt_b_strbuf_push_f64" "rt_fbip_strbuf_push_f64") 8)
     ((xa-str-in rtn "rt_b_strbuf_push_f32" "rt_fbip_strbuf_push_f32") 4)
+    (t 0)))
+
+;; Byte width of an inline u8-vec little-endian word load (`rt_b_u8_vec_u{16,32,56}_at`), or 0.
+(def xa-word-u8load-width (rtn)
+  (cond
+    ((equal rtn "rt_b_u8_vec_u16_at") 2)
+    ((equal rtn "rt_b_u8_vec_u32_at") 4)
+    ((equal rtn "rt_b_u8_vec_u56_at") 7)
+    (t 0)))
+
+;; Byte width of an affine inline u8-vec little-endian word store (`rt_fbip_u8_vec_set_u{16,32,56}`), or 0.
+(def xa-word-u8set-width (rtn)
+  (cond
+    ((equal rtn "rt_fbip_u8_vec_set_u16") 2)
+    ((equal rtn "rt_fbip_u8_vec_set_u32") 4)
+    ((equal rtn "rt_fbip_u8_vec_set_u56") 7)
     (t 0)))
 
 ;; Load kind of a string word read routine for xa-air-h2l-emit-str-word, or nil for any other label. The 64-bit
@@ -433,8 +474,8 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; Selects the word builtin `call.rt` sites lowered inline by xa-air-h2l-word-emit: a word load on a proven string,
-;; an affine integer or float append (`rt_fbip_strbuf_push_uN`, `_f64`, `_f32`) and `fxmulhi`, each with two tagged
-;; `val` arguments.
+;; a u8-vec LE word load, an affine integer or float append (`rt_fbip_strbuf_push_uN`, `_f64`, `_f32`) and `fxmulhi`,
+;; each with two tagged `val` arguments.
 (def xa-air-h2l-word-p (cname args orig-args ak1 kmap valtbl dst)
   (and (fx= (xa-list-len args) 3)
        (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
@@ -442,6 +483,8 @@
        (cond
          ((not (null (xa-word-load-rt-kind cname)))
           (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "string"))
+         ((fx> (xa-word-u8load-width cname) 0)
+          (and (not (null dst)) (eq (xa-air-v-op-tag (nth 1 args)) 'var)))
          ((equal cname "rt_b_fxmulhi") (not (null dst)))
          ((fx> (xa-word-push-rt-width cname) 0)
           (and (string-eq-at cname 0 "rt_fbip_") (not (null dst)) (eq (xa-air-v-op-tag (nth 1 args)) 'var)))
@@ -464,11 +507,16 @@
          (a2 (nth 2 args))
          (c2 (xa-air-h2l-const-fixnum a2 valtbl blocks))
          (kf2 (or (equal ak2 "fix") (xa-air-h2l-op-is-kind-p a2 kmap "fix") (xa-air-h2l-op-known-fix-p a2 valtbl blocks)))
-         (lk (xa-word-load-rt-kind cname)))
+         (lk (xa-word-load-rt-kind cname))
+         (u8w (xa-word-u8load-width cname)))
     (cond
       ((not (null lk))
        (let ((ck (xa-air-h2l-const-nonneg-idx a2 nil c2 268435450)))
          (xa-air-h2l-emit-str-word a1 a2 nil t kf2 ck lk cname dst st)))
+      ((fx> u8w 0)
+       (let ((ck (xa-air-h2l-const-nonneg-idx a2 nil c2 268435450))
+             (kv (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "u8-vec")))
+         (xa-air-h2l-word-emit-u8load a1 a2 kv kf2 ck u8w cname dst st)))
       ((equal cname "rt_b_fxmulhi")
        (let ((c1 (xa-air-h2l-const-fixnum a1 valtbl blocks)))
          (xa-air-h2l-word-emit-mulhi a1 a2
@@ -954,3 +1002,131 @@
              (cr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym cname) x-op) st3))
              (st4 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car cr)) src) (cdr cr))))
         (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st4)))))
+
+;;; ----------------------------------------------------------------------------
+;;; 4. Inline u8-vec little-endian word loads and affine FBIP word stores
+;;; ----------------------------------------------------------------------------
+
+;; Emit exact little-endian load of `width` (2, 4, or 7) bytes from u8-vec `v-op` at raw index `ui-op` or constant
+;; `const-k`; width 7 composes i32 + i16 + i8 so byte `off + 7` is never read. Returns `(i64-var . state)`.
+(def xa-air-h2l-word-u8load-raw (v-op ui-op const-k width st)
+  (let ((has-ck (not (null const-k))))
+    (cond
+      ((fx= width 2)
+       (let ((lr (if has-ck
+                   (xa-air-h2l-emit-fresh "i16" "l.load" (list (list 'imm-type "i16") v-op (list 'imm-i (+ 11 const-k))) st)
+                   (xa-air-h2l-emit-fresh "i16" "l.loadx" (list (list 'imm-type "i16") v-op ui-op (list 'imm-i 1) (list 'imm-i 11)) st))))
+         (xa-air-h2l-emit-fresh "i64" "l.zext" (list (list 'imm-type "i64") (list 'var (car lr))) (cdr lr))))
+      ((fx= width 4)
+       (let ((lr (if has-ck
+                   (xa-air-h2l-emit-fresh "i32" "l.load" (list (list 'imm-type "i32") v-op (list 'imm-i (+ 11 const-k))) st)
+                   (xa-air-h2l-emit-fresh "i32" "l.loadx" (list (list 'imm-type "i32") v-op ui-op (list 'imm-i 1) (list 'imm-i 11)) st))))
+         (xa-air-h2l-emit-fresh "i64" "l.zext" (list (list 'imm-type "i64") (list 'var (car lr))) (cdr lr))))
+      (t
+       (let* ((l0 (if has-ck
+                    (xa-air-h2l-emit-fresh "i32" "l.load" (list (list 'imm-type "i32") v-op (list 'imm-i (+ 11 const-k))) st)
+                    (xa-air-h2l-emit-fresh "i32" "l.loadx" (list (list 'imm-type "i32") v-op ui-op (list 'imm-i 1) (list 'imm-i 11)) st)))
+              (z0 (xa-air-h2l-emit-fresh "i64" "l.zext" (list (list 'imm-type "i64") (list 'var (car l0))) (cdr l0)))
+              (l1 (if has-ck
+                    (xa-air-h2l-emit-fresh "i16" "l.load" (list (list 'imm-type "i16") v-op (list 'imm-i (+ 15 const-k))) (cdr z0))
+                    (xa-air-h2l-emit-fresh "i16" "l.loadx" (list (list 'imm-type "i16") v-op ui-op (list 'imm-i 1) (list 'imm-i 15)) (cdr z0))))
+              (z1 (xa-air-h2l-emit-fresh "i64" "l.zext" (list (list 'imm-type "i64") (list 'var (car l1))) (cdr l1)))
+              (s1 (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car z1)) (list 'imm-i 32)) (cdr z1)))
+              (o1 (xa-air-h2l-emit-fresh "i64" "l.or" (list (list 'var (car z0)) (list 'var (car s1))) (cdr s1)))
+              (l2 (if has-ck
+                    (xa-air-h2l-emit-fresh "i8" "l.load" (list (list 'imm-type "i8") v-op (list 'imm-i (+ 17 const-k))) (cdr o1))
+                    (xa-air-h2l-emit-fresh "i8" "l.loadx" (list (list 'imm-type "i8") v-op ui-op (list 'imm-i 1) (list 'imm-i 17)) (cdr o1))))
+              (z2 (xa-air-h2l-emit-fresh "i64" "l.zext" (list (list 'imm-type "i64") (list 'var (car l2))) (cdr l2)))
+              (s2 (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car z2)) (list 'imm-i 48)) (cdr z2))))
+         (xa-air-h2l-emit-fresh "i64" "l.or" (list (list 'var (car o1)) (list 'var (car s2))) (cdr s2)))))))
+
+;; Checked inline u8-vec little-endian word read (`u8-vec-u{16,32,56}-at`) into fixnum `dst`: bad offsets hit the
+;; shared `bounds` trap and wrong receivers delegate cold to `rtn`, keeping zero calls and zero joins on the hot path.
+(def xa-air-h2l-word-emit-u8load (v-op idx-op known-v known-fix const-k width rtn dst st)
+  (let* ((src (xa-air-h2l-st-src st))
+         (has-ck (not (null const-k)))
+         (brg (if known-v (cons nil st) (xa-air-h2l-fresh-blk st)))
+         (brt (xa-air-h2l-ensure-type-trap-blk "bounds" src (cdr brg)))
+         (tblk (car brt))
+         (st1 (if known-v (cdr brt) (xa-air-h2l-emit-subtag-guard v-op 248 (car brg) src (cdr brt))))
+         (st2 (if (or has-ck known-fix) st1 (xa-air-h2l-emit-fix-guard idx-op tblk src st1)))
+         (uir (xa-air-h2l-word-raw-idx idx-op nil const-k st2))
+         (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") v-op (list 'imm-i 3)) (cdr uir)))
+         (cr (if has-ck
+               (let* ((c1 (xa-air-h2l-emit-fresh "b1" "l.ult"
+                            (list (list 'imm-i (+ const-k (- width 1))) (list 'var (car lr))) (cdr lr)))
+                      (brl (xa-air-h2l-fresh-blk (cdr c1))))
+                 (cons (car brl) (cons nil (xa-air-h2l-close-blk (xa-air-h2l-br-term (car c1) (car brl) nil tblk nil src) (cdr brl)))))
+               (xa-air-h2l-word-bounds-tr (car uir) (car lr) width nil tblk src (cdr lr))))
+         (st5 (xa-air-h2l-finish-local-trap-blk "bounds" tblk src (cdr (cdr cr))))
+         (st6 (if known-v st5 (xa-air-h2l-close-trap-call rtn v-op idx-op src (xa-air-h2l-open-blk (car brg) nil (list "cold") st5))))
+         (st7 (xa-air-h2l-open-blk (car cr) nil nil st6))
+         (zr (xa-air-h2l-word-u8load-raw v-op (car uir) const-k width st7))
+         (shr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car zr)) (list 'imm-i 3)) (cdr zr))))
+    (xa-air-h2l-emit-dst dst "val" "l.fix.word" (list (list 'var (car shr))) (list (list "tag0" t)) (cdr shr))))
+
+;; Emit exact little-endian store of the low `width` (2, 4, or 7) bytes of `raw-op` into u8-vec `v-op` at raw index
+;; `ui-op` or constant `const-k`; width 7 uses exact 4+2+1 stores so byte `off + 7` is never touched.
+(def xa-air-h2l-word-u8set-store (v-op ui-op const-k raw-op width st)
+  (let ((has-ck (not (null const-k))))
+    (cond
+      ((fx= width 2)
+       (let ((t16 (xa-air-h2l-emit-fresh "i16" "l.trunc" (list (list 'imm-type "i16") raw-op) st)))
+         (if has-ck
+           (xa-air-h2l-emit-facts nil "l.store" (list (list 'imm-type "i16") v-op (list 'imm-i (+ 11 const-k)) (list 'var (car t16))) nil nil (cdr t16))
+           (xa-air-h2l-emit-facts nil "l.storex" (list (list 'imm-type "i16") v-op ui-op (list 'imm-i 1) (list 'imm-i 11) (list 'var (car t16))) nil nil (cdr t16)))))
+      ((fx= width 4)
+       (let ((t32 (xa-air-h2l-emit-fresh "i32" "l.trunc" (list (list 'imm-type "i32") raw-op) st)))
+         (if has-ck
+           (xa-air-h2l-emit-facts nil "l.store" (list (list 'imm-type "i32") v-op (list 'imm-i (+ 11 const-k)) (list 'var (car t32))) nil nil (cdr t32))
+           (xa-air-h2l-emit-facts nil "l.storex" (list (list 'imm-type "i32") v-op ui-op (list 'imm-i 1) (list 'imm-i 11) (list 'var (car t32))) nil nil (cdr t32)))))
+      (t
+       (let* ((t32 (xa-air-h2l-emit-fresh "i32" "l.trunc" (list (list 'imm-type "i32") raw-op) st))
+              (s1 (if has-ck
+                    (xa-air-h2l-emit-facts nil "l.store" (list (list 'imm-type "i32") v-op (list 'imm-i (+ 11 const-k)) (list 'var (car t32))) nil nil (cdr t32))
+                    (xa-air-h2l-emit-facts nil "l.storex" (list (list 'imm-type "i32") v-op ui-op (list 'imm-i 1) (list 'imm-i 11) (list 'var (car t32))) nil nil (cdr t32))))
+              (r32 (xa-air-h2l-emit-fresh "i64" "l.shr" (list raw-op (list 'imm-i 32)) s1))
+              (t16 (xa-air-h2l-emit-fresh "i16" "l.trunc" (list (list 'imm-type "i16") (list 'var (car r32))) (cdr r32)))
+              (s2 (if has-ck
+                    (xa-air-h2l-emit-facts nil "l.store" (list (list 'imm-type "i16") v-op (list 'imm-i (+ 15 const-k)) (list 'var (car t16))) nil nil (cdr t16))
+                    (xa-air-h2l-emit-facts nil "l.storex" (list (list 'imm-type "i16") v-op ui-op (list 'imm-i 1) (list 'imm-i 15) (list 'var (car t16))) nil nil (cdr t16))))
+              (r48 (xa-air-h2l-emit-fresh "i64" "l.shr" (list raw-op (list 'imm-i 48)) s2))
+              (t8 (xa-air-h2l-emit-fresh "i8" "l.trunc" (list (list 'imm-type "i8") (list 'var (car r48))) (cdr r48))))
+         (if has-ck
+           (xa-air-h2l-emit-facts nil "l.store" (list (list 'imm-type "i8") v-op (list 'imm-i (+ 17 const-k)) (list 'var (car t8))) nil nil (cdr t8))
+           (xa-air-h2l-emit-facts nil "l.storex" (list (list 'imm-type "i8") v-op ui-op (list 'imm-i 1) (list 'imm-i 17) (list 'var (car t8))) nil nil (cdr t8))))))))
+
+;; Inline affine FBIP u8-vec word store (`rt_fbip_u8_vec_set_u{16,32,56}`), structured for `xa-air-opt-pwf` writable-flag
+;; threading: checks sandbox != 2, subtag 248 (when unproven), `rt_w1d_vec_writable`, overflow-safe bounds, and fixnum
+;; value BEFORE any byte store; non-writable, sandboxed, or invalid calls delegate cold to the runtime entry.
+(def xa-air-h2l-word-emit-u8set (width args known-v known-i known-x const-k dst st)
+  (let* ((v (nth 1 args)) (idx (nth 2 args)) (x (nth 3 args))
+         (has-ck (not (null const-k)))
+         (src (xa-air-h2l-st-src st))
+         (slow (xa-air-h2l-fresh-blk st))
+         (fail (car slow))
+         (join (xa-air-h2l-fresh-blk (cdr slow)))
+         (sbm (xa-air-h2l-emit-fresh "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) (cdr join)))
+         (s0 (xa-air-h2l-word-guard "l.ne" (list (list 'var (car sbm)) (list 'imm-i 2)) fail src (cdr sbm)))
+         (s1 (if known-v s0 (xa-air-h2l-emit-subtag-guard v 248 fail src s0)))
+         (s3 (xa-air-h2l-word-owner-guard v fail src s1))
+         (s4 (if (or has-ck known-i) s3 (xa-air-h2l-emit-fix-guard idx fail src s3)))
+         (lenr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") v (list 'imm-i 3)) s4))
+         (br (if has-ck
+               (cons nil (xa-air-h2l-word-guard "l.ult"
+                           (list (list 'imm-i (+ const-k (- width 1))) (list 'var (car lenr))) fail src (cdr lenr)))
+               (let* ((iw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list idx) (cdr lenr)))
+                      (ui (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car iw)) (list 'imm-i 3)) (cdr iw)))
+                      (sb1 (xa-air-h2l-word-guard "l.ult" (list (list 'var (car ui)) (list 'var (car lenr))) fail src (cdr ui)))
+                      (lst (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car ui)) (list 'imm-i (- width 1))) sb1)))
+                 (cons (list 'var (car ui))
+                       (xa-air-h2l-word-guard "l.ult" (list (list 'var (car lst)) (list 'var (car lenr))) fail src (cdr lst))))))
+         (s6 (if known-x (cdr br) (xa-air-h2l-emit-fix-guard x fail src (cdr br))))
+         (xw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x) s6))
+         (raw (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car xw)) (list 'imm-i 3)) (cdr xw)))
+         (s7 (xa-air-h2l-word-u8set-store v (car br) const-k (list 'var (car raw)) width (cdr raw)))
+         (s8 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (xa-air-v-op-arg1 v)) src) s7))
+         (s9 (xa-air-h2l-open-blk fail nil (list "cold") s8))
+         (ret (xa-air-h2l-emit-fresh "val" "call.rt" args s9))
+         (s10 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car ret)) src) (cdr ret))))
+    (xa-air-h2l-open-blk (car join) (list (list dst "val" nil)) nil s10)))

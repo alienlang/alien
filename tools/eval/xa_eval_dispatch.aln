@@ -362,6 +362,8 @@
       bytes-xxh32 bytes-xxh64 bytes-xxh64-low f64-vec-make vec-make f64->bits bits->f64
       i64-popcnt i64-ctz i64-clz
       crc32-ieee-str crc32-ieee-u8-vec adler32-update adler32-combine
+      u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56
+      u8-vec-copy u8-vec-fill
       sha256 hmac-sha256)
      (if (fx> (xae-genv-try-depth genv) 0)
        (xae-dispatch-leaf bname arg-vals genv)
