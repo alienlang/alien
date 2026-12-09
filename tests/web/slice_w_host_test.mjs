@@ -1822,6 +1822,110 @@ test("wave16b red-team: same-patch create+delete, delete+recreate, native throw 
   r.host.viewport();
   ok(r.host.queue.length === qBefore, "viewport() after destroy() does not enqueue");
 });
+test("wave22b audit: rAF receiver binding, wheel/PAN NaN guard, 65KB paste clamp, wheel/LP timer cleanup & scroll+destroy", async () => {
+  // 1. AlienWebPhysics default globalThis.requestAnimationFrame binds globalThis receiver (no Illegal invocation)
+  const { AlienWebPhysics } = await import("../../ext/touch/web/am_web_anim.mjs");
+  const { GestureController } = await import("../../ext/touch/web/am_web_gestures.mjs");
+  const prevRaf = globalThis.requestAnimationFrame;
+  let rafCalled = 0;
+  globalThis.requestAnimationFrame = function strictRaf(cb) {
+    if (this !== globalThis) throw new TypeError("Illegal invocation");
+    rafCalled++;
+    return 1;
+  };
+  try {
+    const phys = new AlienWebPhysics({
+      am_wasm_anim_start_spring: () => 1,
+      am_wasm_anim_active_count: () => 0,
+      am_wasm_anim_tick: () => 0,
+    });
+    phys.startSpring(1, 0, 0, 0, 0, 100, 320, 28, () => {});
+    ok(rafCalled === 1, "AlienWebPhysics invokes requestAnimationFrame with globalThis receiver");
+  } finally {
+    if (prevRaf === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = prevRaf;
+  }
+
+  // 2. GestureController: wheel during active PAN never produces NaN; end()/reset() clear wheel timers;
+  //    >65KB text paste clamps UTF-8 cleanly; nested LONG pointerdown keeps single timer.
+  const fired = [];
+  let nextTid = 1;
+  const activeTimers = new Map();
+  const fakeTimers = {
+    setTimeout(fn) { const id = nextTid++; activeTimers.set(id, fn); return id; },
+    clearTimeout(id) { activeTimers.delete(id); },
+  };
+  const activeLedger = new Set();
+  const fakeHost = {
+    epoch: () => 1,
+    bound: (id, k) => (k === 16 || k === 15 || k === 4 || k === 3 ? 1 : 0),
+    transform: () => [0, 0, 0, 256],
+    parentInv: () => (x, y) => [x, y],
+    local: (_id, x, y) => [x, y],
+    gesture: (id, k, on) => { const key = `${id}:${k}`; if (on) activeLedger.add(key); else activeLedger.delete(key); },
+    emitContinuous: (r) => fired.push(r),
+    emitDirect: (r) => fired.push(r),
+    mount: { addEventListener() {}, removeEventListener() {} },
+  };
+  const gc = new GestureController(fakeHost, { timers: fakeTimers, now: () => 1000 });
+  // Start active PAN on node 7, then dispatch ctrl+wheel on node 7
+  gc.begin(7, 16, [{ x: 10, y: 10 }]);
+  gc.wheel({ ctrlKey: true, deltaY: -10, clientX: 10, clientY: 10, preventDefault() {} }, 7);
+  ok(fired.every((r) => !Number.isNaN(r.arg0)), "ctrl+wheel during active PAN never produces NaN");
+  gc.end(7, 2);
+  // Wheel pinch timer cleared AND ledger retired when begin() hands off to PAN
+  gc.wheel({ ctrlKey: true, deltaY: -10, clientX: 10, clientY: 10, preventDefault() {} }, 8);
+  ok(activeTimers.size === 1 && activeLedger.has("8:15"), "wheel pinch armed timeout & registered PINCH in ledger");
+  const wheelCb = [...activeTimers.values()][0];
+  fired.length = 0;
+  gc.begin(8, 16, [{ x: 20, y: 20 }]);
+  ok(activeTimers.size === 0 && !activeLedger.has("8:15") && activeLedger.has("8:16"),
+     "begin() retires prior PINCH from ledger, cancels its timer, and registers PAN");
+  ok(fired.some((r) => r.kind === 15 && r.arg4 === 2), "begin() emits terminal PINCH phase-2 event at handoff");
+  wheelCb(); // even if stale callback already queued, ownership check protects PAN
+  ok(gc.sess.get(8)?.kind === 16 && activeLedger.has("8:16"), "stale wheel callback cannot terminate replacement PAN session");
+  gc.end(8, 2);
+  ok(activeLedger.size === 0, "ending PAN leaves ledger completely empty");
+  gc.reset();
+  ok(activeTimers.size === 0, "reset() cancels active timeouts");
+  // >65535 B UTF-8 input clamped cleanly without surrogate split
+  const bigStr = "a".repeat(65534) + "👽" + "z".repeat(100);
+  const elIn = { value: bigStr, amRev: 0 };
+  fired.length = 0;
+  gc.input({}, 9, elIn);
+  ok(fired.length === 1 && Buffer.byteLength(fired[0].str, "utf8") <= 65535 && fired[0].str.length === 65534,
+     "oversized paste clamped cleanly at UTF-8 & surrogate boundary");
+  // Nested LONG pointerdown keeps only child timer
+  const evDown = { pointerId: 1, pointerType: "mouse", clientX: 5, clientY: 5, target: {} };
+  const fakeEl = { amG: new Map() };
+  gc.down(evDown, 10, fakeEl);
+  const tidCountAfterChild = activeTimers.size;
+  gc.down(evDown, 11, fakeEl);
+  ok(tidCountAfterChild === 1 && activeTimers.size === 1, "bubbled LONG pointerdown does not leak child timer");
+  gc.lift(evDown, 10, fakeEl, 2);
+  ok(activeTimers.size === 0, "pointerup clears single LONG timer");
+
+  // 3. Reconciler: SCROLL_TO + DESTROY of same node in one patch does not crash publish()
+  const rEnv = await booted();
+  const r2 = rEnv.host.rec;
+  const pInit = R.prepare({
+    reset: true, viewEpoch: 1, frameSeq: 1, ops: [
+      { op: 1, id: 1, kind: 1 }, { op: 2, id: 1 }, { op: 12, id: 1, x: 0, y: 0, w: 100, h: 100 },
+      { op: 1, id: 2, kind: 8 }, { op: 7, parent: 1, child: 2, index: 0 }, { op: 12, id: 2, x: 0, y: 0, w: 100, h: 100 },
+    ],
+  }, r2.committed, []);
+  r2.publish(pInit);
+  const pDel = R.prepare({
+    reset: false, viewEpoch: 2, frameSeq: 2, ops: [
+      { op: 14, id: 2, target: 40, jump: 1 },
+      { op: 4, parent: 1, child: 2 },
+      { op: 5, id: 2 },
+    ],
+  }, r2.committed, []);
+  r2.publish(pDel);
+  ok(!r2.committed.nodes.has(2), "SCROLL_TO + DESTROY in same patch succeeds without post-commit crash");
+  rEnv.host.destroy();
+});
 test("static: combined seven core modules <= 24 KiB gzip (gzip -9 and -6)", () => {
   let t9 = 0, t6 = 0;
   for (const f of CORE) {
