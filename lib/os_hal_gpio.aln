@@ -151,11 +151,12 @@
         (bad-state err)
         (ht/make-drvstate 0 (vec 2 (gpiocfg-kind cfg) (gpiocfg-win cfg) pin 0 0) ""))))
 
-  ;; Begin writing logic level val (0 or 1) to pin with level readback.
+  ;; Begin writing logic level val (0 or 1) to pin with level readback; requires serialized bank lock.
   (def gpio-write-begin ((cfg GpioCfg) (pin i64) (val i64)) -> ht/DrvState
     (let ((err (pin-check cfg pin)))
       (cond
         ((not (fx= err 0)) (bad-state err))
+        ((not (gpiocfg-serialized cfg)) (bad-state 3))
         ((not (or (fx= val 0) (fx= val 1))) (bad-state 1))
         (t (ht/make-drvstate 0 (vec 3 (gpiocfg-kind cfg) (gpiocfg-win cfg) pin val 0) "")))))
 
