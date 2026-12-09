@@ -133,4 +133,194 @@ theorem q4_0_shifted_dot_bound (q qa : Nat -> Int)
   rw [hfac]
   omega
 
+/-- B12 [M] W2: A8_256 / A8_32 group sum of 32 quants in `[-127, 127]` satisfies `|bsum| <= 4,064`. -/
+theorem a8_bsum_bound (qa : Nat -> Int)
+    (ha : forall i, i < 32 -> -127 <= qa i /\ qa i <= 127) :
+    -4064 <= sumInt 32 qa /\ sumInt 32 qa <= 4064 := by
+  have hb := sumInt_bound 32 qa 127 ha
+  simpa using hb
+
+/-- B5 [M] W2: Q4_K sub-block dot product bound: for 32 4-bit weights `q i in [0, 15]` and 32
+    activation quants `qa i in [-127, 127]`, `|isum| <= 60,960`. -/
+theorem q4_k_subblock_dot_bound (q qa : Nat -> Int)
+    (hq : forall i, i < 32 -> 0 <= q i /\ q i <= 15)
+    (ha : forall i, i < 32 -> -127 <= qa i /\ qa i <= 127) :
+    -60960 <= sumInt 32 (fun i => q i * qa i) /\
+    sumInt 32 (fun i => q i * qa i) <= 60960 := by
+  have hb := sumInt_bound 32 (fun i => q i * qa i) (15 * 127) (fun i hi => by
+    have hqi := hq i hi
+    have hai := ha i hi
+    exact prod_bound (q i) (qa i) 15 127 (by omega) (by omega))
+  simpa using hb
+
+/-- B6 [M] W2: Q4_K super-block scaled sum bound: for 8 6-bit scales `sc i in [0, 63]` and sub-block
+    dot sums `|isum i| <= 60,960`, `|S| <= 30,723,840`. -/
+theorem q4_k_superblock_bound (sc isum : Nat -> Int)
+    (hsc : forall i, i < 8 -> 0 <= sc i /\ sc i <= 63)
+    (his : forall i, i < 8 -> -60960 <= isum i /\ isum i <= 60960) :
+    -30723840 <= sumInt 8 (fun i => sc i * isum i) /\
+    sumInt 8 (fun i => sc i * isum i) <= 30723840 := by
+  have hb := sumInt_bound 8 (fun i => sc i * isum i) (63 * 60960) (fun i hi => by
+    have hsi := hsc i hi
+    have hii := his i hi
+    exact prod_bound (sc i) (isum i) 63 60960 (by omega) (by omega))
+  simpa using hb
+
+/-- B7 [M] W2: Q4_K super-block minimum term bound: for 8 6-bit mins `m i in [0, 63]` and activation
+    group sums `|bsum i| <= 4,064`, `|M| <= 2,048,256`. -/
+theorem q4_k_min_bound (m bsum : Nat -> Int)
+    (hm : forall i, i < 8 -> 0 <= m i /\ m i <= 63)
+    (hb : forall i, i < 8 -> -4064 <= bsum i /\ bsum i <= 4064) :
+    -2048256 <= sumInt 8 (fun i => m i * bsum i) /\
+    sumInt 8 (fun i => m i * bsum i) <= 2048256 := by
+  have hres := sumInt_bound 8 (fun i => m i * bsum i) (63 * 4064) (fun i hi => by
+    have hmi := hm i hi
+    have hbi := hb i hi
+    exact prod_bound (m i) (bsum i) 63 4064 (by omega) (by omega))
+  simpa using hres
+
+/-- Decode Q4_K 6-bit scale for sub-block `i in 0..7` from 12 scale bytes (Section 5.3). -/
+def q4kDecodeSc (scales : Fin 12 -> UInt8) (i : Fin 8) : Nat :=
+  if h : i.val < 4 then
+    (scales ⟨i.val, by omega⟩ &&& (63 : UInt8)).toNat
+  else
+    ((scales ⟨i.val + 4, by omega⟩ &&& (15 : UInt8)) |||
+     ((scales ⟨i.val - 4, by omega⟩ >>> (6 : UInt8)) <<< (4 : UInt8))).toNat
+
+/-- Decode Q4_K 6-bit minimum for sub-block `i in 0..7` from 12 scale bytes (Section 5.3). -/
+def q4kDecodeMin (scales : Fin 12 -> UInt8) (i : Fin 8) : Nat :=
+  if h : i.val < 4 then
+    (scales ⟨i.val + 4, by omega⟩ &&& (63 : UInt8)).toNat
+  else
+    ((scales ⟨i.val + 4, by omega⟩ >>> (4 : UInt8)) |||
+     ((scales ⟨i.val, by omega⟩ >>> (6 : UInt8)) <<< (4 : UInt8))).toNat
+
+private theorem u8_forall (P : UInt8 -> Prop) [DecidablePred P]
+    (h : forall hi lo : Fin 16, P (UInt8.ofNat (16 * hi.val + lo.val))) (b : UInt8) : P b := by
+  have hlt : b.toNat < 256 := b.toBitVec.isLt
+  have hhi : b.toNat / 16 < 16 := by omega
+  have hlo : b.toNat % 16 < 16 := Nat.mod_lt _ (by omega)
+  have heq : 16 * (b.toNat / 16) + b.toNat % 16 = b.toNat := Nat.div_add_mod b.toNat 16
+  have hof : UInt8.ofNat (16 * (b.toNat / 16) + b.toNat % 16) = b := by
+    rw [heq]; exact UInt8.ofNat_toNat
+  have hk := h ⟨b.toNat / 16, hhi⟩ ⟨b.toNat % 16, hlo⟩
+  rwa [hof] at hk
+
+private theorem u8_and63_le (b : UInt8) : (b &&& (63 : UInt8)).toNat <= 63 :=
+  u8_forall (fun x => (x &&& (63 : UInt8)).toNat <= 63) (by decide) b
+
+private theorem u8_or_le63 (x y : UInt8) (hx : x.toNat < 16) (hy : y.toNat < 64) :
+    (x ||| y).toNat <= 63 := by
+  have h : forall a : Fin 16, forall hi : Fin 4, forall lo : Fin 16,
+      (UInt8.ofNat a.val ||| UInt8.ofNat (16 * hi.val + lo.val)).toNat <= 63 := by decide
+  have hyh : y.toNat / 16 < 4 := by omega
+  have hyl : y.toNat % 16 < 16 := Nat.mod_lt _ (by omega)
+  have hyeq : 16 * (y.toNat / 16) + y.toNat % 16 = y.toNat := Nat.div_add_mod y.toNat 16
+  have hox : UInt8.ofNat x.toNat = x := UInt8.ofNat_toNat
+  have hoy : UInt8.ofNat (16 * (y.toNat / 16) + y.toNat % 16) = y := by
+    rw [hyeq]; exact UInt8.ofNat_toNat
+  have hk := h ⟨x.toNat, hx⟩ ⟨y.toNat / 16, hyh⟩ ⟨y.toNat % 16, hyl⟩
+  rw [hox, hoy] at hk
+  exact hk
+
+private theorem u8_lo4_hi2_le (a b : UInt8) :
+    ((a &&& (15 : UInt8)) ||| ((b >>> (6 : UInt8)) <<< (4 : UInt8))).toNat <= 63 :=
+  u8_or_le63 _ _
+    (u8_forall (fun x => (x &&& (15 : UInt8)).toNat < 16) (by decide) a)
+    (u8_forall (fun x => ((x >>> (6 : UInt8)) <<< (4 : UInt8)).toNat < 64) (by decide) b)
+
+private theorem u8_hi4_hi2_le (a b : UInt8) :
+    ((a >>> (4 : UInt8)) ||| ((b >>> (6 : UInt8)) <<< (4 : UInt8))).toNat <= 63 :=
+  u8_or_le63 _ _
+    (u8_forall (fun x => (x >>> (4 : UInt8)).toNat < 16) (by decide) a)
+    (u8_forall (fun x => ((x >>> (6 : UInt8)) <<< (4 : UInt8)).toNat < 64) (by decide) b)
+
+/-- B8 [M] W2: Q4_K 12-byte scale decoding yields `sc` and `m` in `0..63` for every byte input
+    and every sub-block `i in 0..7`. -/
+theorem q4_k_scale_decode_range (scales : Fin 12 -> UInt8) (i : Fin 8) :
+    q4kDecodeSc scales i <= 63 /\ q4kDecodeMin scales i <= 63 := by
+  unfold q4kDecodeSc q4kDecodeMin
+  by_cases h : i.val < 4
+  · simp only [h, dite_true]
+    exact ⟨u8_and63_le _, u8_and63_le _⟩
+  · simp only [h, dite_false]
+    exact ⟨u8_lo4_hi2_le _ _, u8_hi4_hi2_le _ _⟩
+
+/-- One 16-element Q6_K sub-block integer dot product `sum_{j=0..15} (q[16*k+j] - 32) * qa[16*k+j]`. -/
+def q6kSubblockDot (q qa : Nat -> Int) (k : Nat) : Int :=
+  sumInt 16 (fun j => (q (16 * k + j) - 32) * qa (16 * k + j))
+
+/-- B9 [M] W2: Q6_K super-block integer bounds: for 6-bit `q in [0, 63]` (`q - 32 in [-32, 31]`),
+    `qa in [-127, 127]`, and `scales in [-128, 127]`, every sub-block sum satisfies `|isum_k| <= 65,024`
+    and the super-block sum satisfies `|S| <= 133,169,152`. -/
+theorem q6_k_superblock_bound (q qa scales : Nat -> Int)
+    (hq : forall i, i < 256 -> 0 <= q i /\ q i <= 63)
+    (ha : forall i, i < 256 -> -127 <= qa i /\ qa i <= 127)
+    (hs : forall k, k < 16 -> -128 <= scales k /\ scales k <= 127) :
+    (forall k, k < 16 -> -65024 <= q6kSubblockDot q qa k /\ q6kSubblockDot q qa k <= 65024) /\
+    (-133169152 <= sumInt 16 (fun k => scales k * q6kSubblockDot q qa k) /\
+     sumInt 16 (fun k => scales k * q6kSubblockDot q qa k) <= 133169152) := by
+  have hsub : forall k, k < 16 -> -65024 <= q6kSubblockDot q qa k /\ q6kSubblockDot q qa k <= 65024 := by
+    intro k hk
+    unfold q6kSubblockDot
+    have hb := sumInt_bound 16 (fun j => (q (16 * k + j) - 32) * qa (16 * k + j)) (32 * 127) (fun j hj => by
+      have hqi := hq (16 * k + j) (by omega)
+      have hai := ha (16 * k + j) (by omega)
+      exact prod_bound (q (16 * k + j) - 32) (qa (16 * k + j)) 32 127 (by omega) (by omega))
+    simpa using hb
+  refine ⟨hsub, ?_⟩
+  have htot := sumInt_bound 16 (fun k => scales k * q6kSubblockDot q qa k) (128 * 65024) (fun k hk => by
+    have hsk := hs k hk
+    have hdk := hsub k hk
+    exact prod_bound (scales k) (q6kSubblockDot q qa k) 128 65024 (by omega) (by omega))
+  simpa using htot
+
+/-- Prefix accumulation of `steps` (`<= 4`) 8-element `smmla` steps over a 32-element block. -/
+def smmlaPrefix (steps : Nat) (w a : Nat -> Int) : Int :=
+  sumInt steps (fun c => sumInt 8 (fun j => w (8 * c + j) * a (8 * c + j)))
+
+private theorem smmlaPrefix_eq_sumInt32 (w a : Nat -> Int) :
+    smmlaPrefix 4 w a = sumInt 32 (fun i => w i * a i) := by
+  simp [smmlaPrefix, sumInt]
+  omega
+
+/-- B10 [M] W2: A 32-element block accumulated by four `smmla` steps of 8 products equals the full
+    32-element dot sum and stays within the B1/B4 int32 bounds (`|acc| <= 520,192`) at every step
+    for both Q8_0 and shifted XOR-0x88 Q4_0 weights, with final shifted Q4_0 sum divisible by 16. -/
+theorem smmla_lane_bound (qw q4 qa : Nat -> Int)
+    (hw : forall i, i < 32 -> -128 <= qw i /\ qw i <= 127)
+    (hq4 : forall i, i < 32 -> -8 <= q4 i /\ q4 i <= 7)
+    (ha : forall i, i < 32 -> -127 <= qa i /\ qa i <= 127) :
+    smmlaPrefix 4 qw qa = sumInt 32 (fun i => qw i * qa i) /\
+    (forall s, s <= 4 -> -520192 <= smmlaPrefix s qw qa /\ smmlaPrefix s qw qa <= 520192) /\
+    smmlaPrefix 4 (fun i => 16 * q4 i) qa = sumInt 32 (fun i => (16 * q4 i) * qa i) /\
+    (forall s, s <= 4 ->
+      -520192 <= smmlaPrefix s (fun i => 16 * q4 i) qa /\
+      smmlaPrefix s (fun i => 16 * q4 i) qa <= 520192) /\
+    exists m : Int, smmlaPrefix 4 (fun i => 16 * q4 i) qa = 16 * m := by
+  have heq_w := smmlaPrefix_eq_sumInt32 qw qa
+  have heq_4 := smmlaPrefix_eq_sumInt32 (fun i => 16 * q4 i) qa
+  have hstep : forall (w : Nat -> Int),
+      (forall i, i < 32 -> -128 <= w i /\ w i <= 127) ->
+      forall s, s <= 4 -> -520192 <= smmlaPrefix s w qa /\ smmlaPrefix s w qa <= 520192 := by
+    intro w hwb s hs
+    unfold smmlaPrefix
+    have hb := sumInt_bound s (fun c => sumInt 8 (fun j => w (8 * c + j) * qa (8 * c + j))) (8 * (128 * 127))
+      (fun c hc => by
+        have hchunk := sumInt_bound 8 (fun j => w (8 * c + j) * qa (8 * c + j)) (128 * 127) (fun j hj => by
+          have hwi := hwb (8 * c + j) (by omega)
+          have hai := ha (8 * c + j) (by omega)
+          exact prod_bound (w (8 * c + j)) (qa (8 * c + j)) 128 127 (by omega) (by omega))
+        simpa using hchunk)
+    have hsc : (s : Int) * (8 * (128 * 127)) <= 520192 := by omega
+    omega
+  have hq4_range : forall i, i < 32 -> -128 <= 16 * q4 i /\ 16 * q4 i <= 127 := by
+    intro i hi
+    have h := hq4 i hi
+    omega
+  have hdiv := (q4_0_shifted_dot_bound q4 qa hq4 ha).2
+  refine ⟨heq_w, hstep qw hw, heq_4, hstep (fun i => 16 * q4 i) hq4_range, ?_⟩
+  rw [heq_4]
+  exact hdiv
+
 end MlMobileQuantProofs
