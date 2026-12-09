@@ -1112,7 +1112,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                     (Nm =:= "rt_b_bytes_to_f32_vec") orelse
                     (Nm =:= "rt_b_bytes_crc32c") orelse
                     (Nm =:= "rt_b_bytes_keccak_absorb") orelse
-                    (Nm =:= "rt_b_bytes_blake2b")) of
+                    (Nm =:= "rt_b_bytes_blake2b") orelse
+                    (Nm =:= "rt_b_bytes_modexp_ct")) of
                     true -> 3;
                     false -> case ((Nm =:= "rt_b_bytes_find_byte_in") orelse
                         (Nm =:= "rt_b_bytes_xxh32") orelse

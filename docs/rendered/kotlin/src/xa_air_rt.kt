@@ -613,6 +613,11 @@ fun xaAirRtNogcExtP(fnm: Any?): Any? {
         fnm == "rt_fe25519_ed_dbl_hw" ||
         fnm == "rt_fe25519_ed_add_hw" ||
         fnm == "rt_ecc_lookup_hw" ||
+        fnm == "rt_modexp_hw_probe" ||
+        fnm == "rt_mont_mul_hw" ||
+        fnm == "rt_mont_sqr_hw" ||
+        fnm == "rt_mont_gather_hw" ||
+        fnm == "rt_mont_rmodn_hw" ||
         fnm == "rt_ffi_bmi2_probe" ||
         fnm == "rt_ffi_leb128_dec_bmi2" ||
         fnm == "rt_ffi_leb128_enc_bmi2")
@@ -658,15 +663,20 @@ fun xaAirRtDefaultSigs(): Any? {
     val m_36 = xaSbPut("rt_fe25519_ed_dbl_hw", listOf("i64"), m_35)
     val m_37 = xaSbPut("rt_fe25519_ed_add_hw", listOf("i64"), m_36)
     val m_38 = xaSbPut("rt_ecc_lookup_hw", listOf("i64"), m_37)
-    val m_39 = xaSbPut("rt_ffi_bmi2_probe", listOf("i64"), m_38)
-    val m_40 = xaSbPut("rt_ffi_leb128_dec_bmi2", listOf("val"), m_39)
-    val m_41 = xaSbPut("rt_ffi_leb128_enc_bmi2", listOf("val"), m_40)
-    val m_42 = xaSbPut("rt_b_xa_try", listOf("val"), m_41)
-    val m_43 = xaSbPut("rt_unwind_return", null, m_42)
-    val m_44 = xaSbPut("rt_lib_run_init_on_tc", listOf("i64"), m_43)
-    val m_45 = xaSbPut("rt_restore_heap_regs", null, m_44)
-    val m_46 = xaSbPut("xa_init_program", null, m_45)
-    return m_46
+    val m_39 = xaSbPut("rt_modexp_hw_probe", listOf("i64"), m_38)
+    val m_40 = xaSbPut("rt_mont_mul_hw", listOf("i64"), m_39)
+    val m_41 = xaSbPut("rt_mont_sqr_hw", listOf("i64"), m_40)
+    val m_42 = xaSbPut("rt_mont_gather_hw", listOf("i64"), m_41)
+    val m_43 = xaSbPut("rt_mont_rmodn_hw", listOf("i64"), m_42)
+    val m_44 = xaSbPut("rt_ffi_bmi2_probe", listOf("i64"), m_43)
+    val m_45 = xaSbPut("rt_ffi_leb128_dec_bmi2", listOf("val"), m_44)
+    val m_46 = xaSbPut("rt_ffi_leb128_enc_bmi2", listOf("val"), m_45)
+    val m_47 = xaSbPut("rt_b_xa_try", listOf("val"), m_46)
+    val m_48 = xaSbPut("rt_unwind_return", null, m_47)
+    val m_49 = xaSbPut("rt_lib_run_init_on_tc", listOf("i64"), m_48)
+    val m_50 = xaSbPut("rt_restore_heap_regs", null, m_49)
+    val m_51 = xaSbPut("xa_init_program", null, m_50)
+    return m_51
 }
 
 // Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

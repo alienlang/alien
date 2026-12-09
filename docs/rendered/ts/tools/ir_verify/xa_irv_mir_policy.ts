@@ -1414,7 +1414,8 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_to_f32_vec") ||
         al_equal(nm, "rt_b_bytes_crc32c") ||
         al_equal(nm, "rt_b_bytes_keccak_absorb") ||
-        al_equal(nm, "rt_b_bytes_blake2b"))) {
+        al_equal(nm, "rt_b_bytes_blake2b") ||
+        al_equal(nm, "rt_b_bytes_modexp_ct"))) {
         return 3n;
       } else if ((al_equal(nm, "rt_b_bytes_find_byte_in") ||
         al_equal(nm, "rt_b_bytes_xxh32") ||

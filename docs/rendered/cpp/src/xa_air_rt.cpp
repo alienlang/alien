@@ -1132,6 +1132,11 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(fnm, "rt_fe25519_ed_dbl_hw") ||
     al_equal(fnm, "rt_fe25519_ed_add_hw") ||
     al_equal(fnm, "rt_ecc_lookup_hw") ||
+    al_equal(fnm, "rt_modexp_hw_probe") ||
+    al_equal(fnm, "rt_mont_mul_hw") ||
+    al_equal(fnm, "rt_mont_sqr_hw") ||
+    al_equal(fnm, "rt_mont_gather_hw") ||
+    al_equal(fnm, "rt_mont_rmodn_hw") ||
     al_equal(fnm, "rt_ffi_bmi2_probe") ||
     al_equal(fnm, "rt_ffi_leb128_dec_bmi2") ||
     al_equal(fnm, "rt_ffi_leb128_enc_bmi2"));
@@ -1177,15 +1182,20 @@ inline std::string al_string_downcase(std::string s) {
   const auto m_36 = xa_sb_put("rt_fe25519_ed_dbl_hw", al_list("i64"), m_35);
   const auto m_37 = xa_sb_put("rt_fe25519_ed_add_hw", al_list("i64"), m_36);
   const auto m_38 = xa_sb_put("rt_ecc_lookup_hw", al_list("i64"), m_37);
-  const auto m_39 = xa_sb_put("rt_ffi_bmi2_probe", al_list("i64"), m_38);
-  const auto m_40 = xa_sb_put("rt_ffi_leb128_dec_bmi2", al_list("val"), m_39);
-  const auto m_41 = xa_sb_put("rt_ffi_leb128_enc_bmi2", al_list("val"), m_40);
-  const auto m_42 = xa_sb_put("rt_b_xa_try", al_list("val"), m_41);
-  const auto m_43 = xa_sb_put("rt_unwind_return", nullptr, m_42);
-  const auto m_44 = xa_sb_put("rt_lib_run_init_on_tc", al_list("i64"), m_43);
-  const auto m_45 = xa_sb_put("rt_restore_heap_regs", nullptr, m_44);
-  const auto m_46 = xa_sb_put("xa_init_program", nullptr, m_45);
-  return m_46;
+  const auto m_39 = xa_sb_put("rt_modexp_hw_probe", al_list("i64"), m_38);
+  const auto m_40 = xa_sb_put("rt_mont_mul_hw", al_list("i64"), m_39);
+  const auto m_41 = xa_sb_put("rt_mont_sqr_hw", al_list("i64"), m_40);
+  const auto m_42 = xa_sb_put("rt_mont_gather_hw", al_list("i64"), m_41);
+  const auto m_43 = xa_sb_put("rt_mont_rmodn_hw", al_list("i64"), m_42);
+  const auto m_44 = xa_sb_put("rt_ffi_bmi2_probe", al_list("i64"), m_43);
+  const auto m_45 = xa_sb_put("rt_ffi_leb128_dec_bmi2", al_list("val"), m_44);
+  const auto m_46 = xa_sb_put("rt_ffi_leb128_enc_bmi2", al_list("val"), m_45);
+  const auto m_47 = xa_sb_put("rt_b_xa_try", al_list("val"), m_46);
+  const auto m_48 = xa_sb_put("rt_unwind_return", nullptr, m_47);
+  const auto m_49 = xa_sb_put("rt_lib_run_init_on_tc", al_list("i64"), m_48);
+  const auto m_50 = xa_sb_put("rt_restore_heap_regs", nullptr, m_49);
+  const auto m_51 = xa_sb_put("xa_init_program", nullptr, m_50);
+  return m_51;
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

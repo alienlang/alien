@@ -204,9 +204,14 @@ def xa_air_rt_add_tramp_lbls(m):
     __th_37 = xa_sb_put("rt_fe25519_ed_dbl_hw", ["rt_fe25519_ed_dbl_hw", None, 3], __th_36)
     __th_38 = xa_sb_put("rt_fe25519_ed_add_hw", ["rt_fe25519_ed_add_hw", None, 4], __th_37)
     __th_39 = xa_sb_put("rt_ecc_lookup_hw", ["rt_ecc_lookup_hw", None, 5], __th_38)
-    __th_40 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", None, 1], __th_39)
-    __th_41 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", None, 5], __th_40)
-    return xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", None, 5], __th_41)
+    __th_40 = xa_sb_put("rt_modexp_hw_probe", ["rt_modexp_hw_probe", None, 1], __th_39)
+    __th_41 = xa_sb_put("rt_mont_mul_hw", ["rt_mont_mul_hw", None, 6], __th_40)
+    __th_42 = xa_sb_put("rt_mont_sqr_hw", ["rt_mont_sqr_hw", None, 6], __th_41)
+    __th_43 = xa_sb_put("rt_mont_gather_hw", ["rt_mont_gather_hw", None, 4], __th_42)
+    __th_44 = xa_sb_put("rt_mont_rmodn_hw", ["rt_mont_rmodn_hw", None, 4], __th_43)
+    __th_45 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", None, 1], __th_44)
+    __th_46 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", None, 5], __th_45)
+    return xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", None, 5], __th_46)
 
 # True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
 def xa_air_rt_target_x64_sysv_p(target):
@@ -260,6 +265,7 @@ def xa_air_rt_full_merged_forms_for(target):
             xa_air_rt_w1n_routines(),
             xa_air_rt_w1d_routines(),
             xa_air_rt_w1d_aead_nonx64_stubs(),
+            xa_air_rt_w1d_modexp_nonx64_stubs(),
             xa_air_rt_w1s_routines(),
             xa_air_rt_w1f_routines(),
             xa_air_rt_w1u_routines(),
@@ -274,7 +280,13 @@ def xa_air_rt_full_merged_forms_for(target):
         return xa_append_fast(dlist, routines)
     else:
         f0 = xa_air_rt_full_merged_forms()
-        f1 = (f0 if al_truthy(xa_air_rt_target_x64_sysv_p(target)) else (xa_append_fast(f0, xa_air_rt_w1d_aead_a64_stubs()) if al_truthy(xa_air_rt_target_a64_hw_aead_p(target)) else xa_append_fast(f0, xa_air_rt_w1d_aead_nonx64_stubs())))
+        f1 = (f0 if al_truthy(xa_air_rt_target_x64_sysv_p(target)) else (xa_append_fast(
+            xa_append_fast(f0, xa_air_rt_w1d_aead_a64_stubs()),
+            xa_air_rt_w1d_modexp_nonx64_stubs()
+        ) if al_truthy(xa_air_rt_target_a64_hw_aead_p(target)) else xa_append_fast(
+            xa_append_fast(f0, xa_air_rt_w1d_aead_nonx64_stubs()),
+            xa_air_rt_w1d_modexp_nonx64_stubs()
+        )))
         if al_truthy(xa_air_rt_target_x64_sysv_bmi2_p(target)):
             return f1
         else:
@@ -758,6 +770,7 @@ def xa_air_rt_bclo_table_b(m1):
         ["bytes_hmac_sha256_mac", 2],
         ["bytes_blake2b", 3],
         ["bytes_blake2b_param", 5],
+        ["bytes_modexp_ct", 3],
         ["bytes_keccak_f1600", 1],
         ["bytes_keccak_absorb", 3],
         ["bytes_keccak_sponge", 4],
@@ -2281,6 +2294,11 @@ def xa_air_rt_jit_syms_from(lmap):
         "rt_fe25519_ed_dbl_hw",
         "rt_fe25519_ed_add_hw",
         "rt_ecc_lookup_hw",
+        "rt_modexp_hw_probe",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
