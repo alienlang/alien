@@ -428,6 +428,26 @@ static void test_cpu_nccl_alltoall_local(void) {
     uint64_t hwrap = 0;
     CHECK(alien_ml_dlpack_from_dlpack(st, &wmt, 0, &hwrap) == RT_FFI_E_INVAL && hwrap == 0);
 
+    /* plan_run_ptrs rejects a wrapping input or output range, and one ending exactly at 2^64, before any op runs. */
+    char presp[256];
+    rpc_ok(st, "V1 9 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 1;NOPS 2;EW_BINARY add p:0 p:0;EW_BINARY add r:0 p:0",
+           presp, sizeof(presp));
+    int64_t pid = -1;
+    CHECK(sscanf(presp, "OK 9 %" SCNd64, &pid) == 1 && pid >= 0);
+    static float pin[64], pout[64];
+    RtDlPtrArg pa_in = { (uint64_t)(uintptr_t)pin, 64, RT_FFI_F32, 0u };
+    RtDlPtrArg pa_out = { (uint64_t)(uintptr_t)pout, 64, RT_FFI_F32, 0u };
+    RtDlPtrArg pa_wrap = { 0xFFFFFFFFFFFFFFC0ULL, 64, RT_FFI_F32, 0u };
+    RtDlPtrArg pa_end = { 0xFFFFFFFFFFFFFF00ULL, 64, RT_FFI_F32, 0u };
+    CHECK(alien_ml_dlpack_plan_run_ptrs(st, pid, 0, 1, &pa_in, 1, &pa_out, 0u) == RT_FFI_OK);
+    CHECK(alien_ml_dlpack_plan_run_ptrs(st, pid, 0, 1, &pa_wrap, 1, &pa_out, 0u) == RT_FFI_E_INVAL);
+    CHECK(alien_ml_dlpack_plan_run_ptrs(st, pid, 0, 1, &pa_in, 1, &pa_wrap, 0u) == RT_FFI_E_INVAL);
+    CHECK(alien_ml_dlpack_plan_run_ptrs(st, pid, 0, 1, &pa_end, 1, &pa_out, 0u) == RT_FFI_E_INVAL);
+    CHECK(alien_ml_dlpack_plan_run_ptrs(st, pid, 0, 1, &pa_in, 1, &pa_end, 0u) == RT_FFI_E_INVAL);
+    char pfree[64];
+    snprintf(pfree, sizeof(pfree), "V1 10 PLAN_FREE %" PRId64, pid);
+    rpc_ok(st, pfree, presp, sizeof(presp));
+
     CHECK(alien_ml_ffi_free(st, hin) == RT_FFI_OK);
     CHECK(alien_ml_ffi_free(st, hout) == RT_FFI_OK);
     CHECK(alien_ml_ffi_destroy(st) == RT_FFI_OK);
@@ -550,6 +570,7 @@ static void test_mock_cuda_and_nccl(const char *mock_cuda, const char *mock_nccl
 
     /* Two-rank mock NCCL AllToAllv across two forked processes: verifies ncclGroupStart/Send/Recv/End */
     int port = 29330 + (int)(getpid() % 1000);
+    fflush(NULL);
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (pid == 0) {
