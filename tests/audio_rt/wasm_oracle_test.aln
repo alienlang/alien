@@ -18,6 +18,7 @@
 (import audio_rt.graph :as gr)
 (import audio_rt.lower :as lw)
 (import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.kernels_w2 :as kw2)
 (import audio_rt.wasm_layout :as wl)
 (import audio_rt.emit_wasm :as ew)
 
@@ -912,6 +913,50 @@
               (step-check-hdr (car pr))
               (step-check-regions p wml (car pr)))))))
 
+;; Scenario 9 (`synth64` W3, 64-voice independently addressable SIMD128 synth): per-voice gate & pitch automation + split vs unsplit.
+(def- synth64-scenarios ((p sc/Program)) -> (list str)
+  (let* ((wml (wl/wasm-layout-of p))
+         (ev (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 128 4 0 0.4)
+                   (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 64 7 0 0.0)
+                   (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 1 10 0 0.02)))
+         (st0 (ref-init p 48000))
+         (st1 (ok-st (sc/sched-ring-push-n p st0 ev) "w3 push"))
+         (pr (run-proc-step p st1 nil 16))
+         (sp (run-split-chunks p wml st1 nil (list 3 5 8) 0 nil)))
+    (list
+      (mk-scenario "unsplit_w3_synth64"
+        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+              (cat "{\"op\":\"ring_push_n\",\"n\":3,\"events\":" (json-events ev nil) ",\"want_rc\":0}")
+              (cdr pr)
+              (step-check-hdr (car pr))
+              (step-check-regions p wml (car pr))))
+      (mk-scenario "split_3_5_8_w3_synth64"
+        (append (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+                      (cat "{\"op\":\"ring_push_n\",\"n\":3,\"events\":" (json-events ev nil) ",\"want_rc\":0}"))
+                (cdr sp))))))
+
+;; Scenario 10 (`comp_lim` W6, stereo lookahead compressor + limiter, latency=32): adversarial NaN/Inf + split vs unsplit.
+(def- comp-lim-scenarios ((p sc/Program)) -> (list str)
+  (let* ((wml (wl/wasm-layout-of p))
+         (ins (list (adv-signal 48 0 0 nil) (adv-signal 48 6 0 nil)))
+         (ev (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 8 0 0.2)
+                   (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 5 20 0 0.85)))
+         (st0 (ref-init p 48000))
+         (st1 (ok-st (sc/sched-ring-push-n p st0 ev) "w6 push"))
+         (pr (run-proc-step p st1 ins 48))
+         (sp (run-split-chunks p wml st1 ins (list 7 17 24) 0 nil)))
+    (list
+      (mk-scenario "unsplit_w6_comp_lim"
+        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+              (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events ev nil) ",\"want_rc\":0}")
+              (cdr pr)
+              (step-check-hdr (car pr))
+              (step-check-regions p wml (car pr))))
+      (mk-scenario "split_7_17_24_w6_comp_lim"
+        (append (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+                      (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events ev nil) ",\"want_rc\":0}"))
+                (cdr sp))))))
+
 ;; Run `wasm_oracle.mjs` under engine `eng-name` (looked up via `sh/which`), printing `[SKIP]` when absent
 ;; and requiring a structured `[OK] wasm_oracle (<eng>-...): <want-mods> modules bit-exact` completion marker.
 (def- run-engine ((root str) (spec-path str) (eng-name str) (want-mods i64)) -> i64 (!io !fs-ro !exec)
@@ -949,6 +994,8 @@
          (op (ops-unfused-program))
          (wb (whole-bank-program))
          (pm (partial-multi-program))
+         (w3 (kw2/w3-synth64 nil))
+         (w6 (kw2/w6-comp-lim nil))
          (chunk8 (fill-ring-evs 8 0 nil))
          (sc-full
            (mk-scenario "ring_full_rejection"
@@ -965,13 +1012,15 @@
          (c6 (build-case-json tdir "ops_u" op (ops-u-scenarios op)))
          (c7 (build-case-json tdir "whole_bank_u" wb (whole-bank-scenarios wb)))
          (c8 (build-case-json tdir "partial_multi_u" pm (partial-multi-scenarios pm)))
+         (c9 (build-case-json tdir "synth64" w3 (synth64-scenarios w3)))
+         (c10 (build-case-json tdir "comp_lim" w6 (comp-lim-scenarios w6)))
          (spec-path (sh/path-join tdir "oracle_spec.json"))
-         (_w (write-file spec-path (cat "{\"cases\":[" (join-sep (list c1 c2 c3 c4 c5 c6 c7 c8) "," t "") "]}\n")))
-         (_n (run-engine root spec-path "node" 16))
-         (_b (run-engine root spec-path "bun" 16)))
+         (_w (write-file spec-path (cat "{\"cases\":[" (join-sep (list c1 c2 c3 c4 c5 c6 c7 c8 c9 c10) "," t "") "]}\n")))
+         (_n (run-engine root spec-path "node" 20))
+         (_b (run-engine root spec-path "bun" 20)))
     0))
 
-;; Main test entry: generate all 16 wasm32 modules + golden JSON oracle vectors and verify in V8 (Node) and JSC (Bun).
+;; Main test entry: generate all 20 wasm32 modules + golden JSON oracle vectors and verify in V8 (Node) and JSC (Bun).
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((root (repo-root)))
     (sh/with-temp-dir "audio_rt_wasm"
