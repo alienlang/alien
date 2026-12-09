@@ -254,12 +254,13 @@
              (step (if (fx> nxt pos) nxt (fx+ pos 1))))
         (pretok-loop rt s step end (cons (sub s pos step) acc)))))
 
-  ;; Convert byte string piece into initial single-byte token list.
+  ;; Convert byte string piece into initial single-byte token list, dropping absent bytes before BPE
+  ;; (matches the official SmolLM2 tokenizer with unk_token=null for Family 3 sparse byte vocabularies).
   (def- piece->toks ((bt (map i64 i64)) (s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
     (if (fx>= i n)
       (reverse acc)
       (let ((hit (get bt (byte s i))))
-        (piece->toks bt s (fx+ i 1) n (cons (if (null hit) 0 hit) acc)))))
+        (piece->toks bt s (fx+ i 1) n (if (null hit) acc (cons hit acc))))))
 
   ;; Find lowest-rank (leftmost on equal rank) mergeable adjacent pair in toks:
   ;; returns (best-idx . (best-rank . best-dst)) or (-1 . (0 . 0)).

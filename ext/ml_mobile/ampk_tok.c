@@ -202,8 +202,13 @@ int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint
         }
     }
     if (sp_cnt != specials || sp_sum != sp_bytes) return ampk_set_err(e, AMPK_ERR_FORMAT, "special count/bytes mismatch");
-    if (fam <= 3u) {
+    if (fam <= 2u) {
         for (uint32_t b = 0; b < 256u; b++) {
+            if (out->byte_tok[b] < 0) return ampk_set_err(e, AMPK_ERR_FORMAT, "missing single-byte token");
+        }
+    } else if (fam == 3u) {
+        if (out->byte_tok[(uint8_t)'\n'] < 0) return ampk_set_err(e, AMPK_ERR_FORMAT, "missing single-byte token");
+        for (uint32_t b = 0x20u; b <= 0x7Eu; b++) {
             if (out->byte_tok[b] < 0) return ampk_set_err(e, AMPK_ERR_FORMAT, "missing single-byte token");
         }
     }
@@ -410,6 +415,7 @@ static int trie_longest_match(const ampk_tok_info *tok, const uint8_t *s, size_t
 
 static int find_merge(const ampk_tok_info *tok, int32_t left, int32_t right,
                       int32_t *out_dst, uint32_t *out_rank) {
+    if (left < 0 || right < 0) return 0;
     uint32_t lo = 0u, hi = tok->merges;
     uint64_t key = ((uint64_t)(uint32_t)left << 32) | (uint32_t)right;
     const uint8_t *base = tok->sec + tok->merge_off;
@@ -581,25 +587,31 @@ static int encode_bpe_piece(const ampk_tok_info *tok, uint8_t *scratch, const ui
         }
     }
     if (plen == 1u || tok->merges == 0u) {
-        if (out) {
-            if (*out_cnt > cap - (int32_t)plen) return AMPK_ERR_ARG;
-            for (size_t i = 0u; i < plen; i++) out[(*out_cnt)++] = tok->byte_tok[piece[i]];
-        } else {
-            if (*out_cnt > cap - (int32_t)plen) return AMPK_ERR_ARG;
-            *out_cnt += (int32_t)plen;
+        for (size_t i = 0u; i < plen; i++) {
+            int32_t id = tok->byte_tok[piece[i]];
+            if (id < 0) continue;
+            if (*out_cnt >= cap) return AMPK_ERR_ARG;
+            if (out) out[*out_cnt] = id;
+            (*out_cnt)++;
         }
         return AMPK_OK;
     }
     bpe_sym *syms = (bpe_sym *)(void *)scratch;
     bpe_heap_item *heap = (bpe_heap_item *)(void *)(scratch + (size_t)AMPK_TOKENIZER_INPUT_CAP * sizeof(bpe_sym));
     uint32_t hsz = 0u;
+    size_t sym_n = 0u;
     for (size_t i = 0u; i < plen; i++) {
-        syms[i].tok = tok->byte_tok[piece[i]];
-        syms[i].prev = (i == 0u) ? -1 : (int32_t)(i - 1u);
-        syms[i].next = (i + 1u < plen) ? (int32_t)(i + 1u) : -1;
-        syms[i].hpos = -1;
+        int32_t id = tok->byte_tok[piece[i]];
+        if (id < 0) continue;
+        syms[sym_n].tok = id;
+        syms[sym_n].prev = (sym_n == 0u) ? -1 : (int32_t)(sym_n - 1u);
+        syms[sym_n].next = -1;
+        syms[sym_n].hpos = -1;
+        if (sym_n > 0u) syms[sym_n - 1u].next = (int32_t)sym_n;
+        sym_n++;
     }
-    for (size_t i = 0u; i + 1u < plen; i++) {
+    if (sym_n == 0u) return AMPK_OK;
+    for (size_t i = 0u; i + 1u < sym_n; i++) {
         int32_t dst = 0; uint32_t rk = 0u;
         if (find_merge(tok, syms[i].tok, syms[i + 1u].tok, &dst, &rk)) {
             heap_put(syms, heap, &hsz, (uint32_t)i, rk);

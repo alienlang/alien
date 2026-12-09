@@ -1,0 +1,751 @@
+;;; lib/ml/cuda_ple.aln -- Pure-Alien fused GPU Piecewise-Linear Quantile Embeddings (PLE)
+;;; forward + zero-atomic backward PTX kernels and replayable CUDA-Graph plans.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni, zero C runtime edits). Emits zero-spill,
+;;; 0-stack sm_80/sm_90 PTX kernels (f32, bf16, f16) for dense float/counter towers:
+;;;   * ple-fwd-ptx: single-launch centered PLE in [-0.5, 0.5] from x[B, D_in] + PleSpec
+;;;     (col_idx[D_ple], bin_lo[D_ple], bin_inv_w[D_ple]) -> out[B, D_ple]. Grid-stride over B
+;;;     amortizes per-bin metadata loads into registers with 100% coalesced output stores and
+;;;     IEEE NaN propagation via max.NaN.f32 / min.NaN.f32.
+;;;   * ple-atoms-fwd-ptx: fuses centered PLE with exact zero-atom (|x| <= eps) and one-atom
+;;;     (|x - 1| <= eps) mass indicators -> out[B, D_ple + 2*D_in] in one launch (zero host sync).
+;;;   * ple-bwd-x-ptx: zero-atomic per-(b, c) backward kernel accumulating dX[B, D_in] over
+;;;     contiguous CSR bin ranges col_off[D_in + 1] in f32 -> bit-identical A2 == A1 replay.
+;;;   * ple-bwd-params-ptx: zero-atomic 1-CTA-per-bin shared-memory halving-tree reduction over B
+;;;     producing exact f32 gradients d_bin_lo[D_ple] and d_bin_inv_w[D_ple] for learnable bins.
+;;;   * ple-fwd-plan-compile! / ple-bwd-plan-compile! / ple-plan-run! / ple-plan-free!:
+;;;     effect-polymorphic CUDA-Graph PLAN_CREATE lifecycle compatible with ml.runtime.
+
+(module ml.cuda_ple
+  (import ml.cuda_moe_route_fused :as mr)
+  (export PleCudaCfg make-plecudacfg plecudacfg-p
+          plecudacfg-dt plecudacfg-b-size plecudacfg-d-in plecudacfg-d-ple
+          plecudacfg-with-atoms plecudacfg-eps-bits
+          PleKSpec make-plekspec plekspec-p
+          plekspec-name plekspec-ptx plekspec-threads
+          PlePlan make-pleplan pleplan-p
+          pleplan-lines pleplan-out-regs pleplan-out-names pleplan-regs pleplan-out-dim
+          PleHandle make-plehandle plehandle-p
+          plehandle-pid plehandle-plan plehandle-kids
+          ple-default-eps-bits ple-out-dim ple-cfg-ok-p ple-spec-col-offsets
+          ple-fwd-name ple-fwd-grid ple-fwd-ptx-for ple-fwd-ptx
+          ple-atoms-fwd-name ple-atoms-fwd-grid ple-atoms-fwd-ptx-for ple-atoms-fwd-ptx
+          ple-bwd-x-name ple-bwd-x-grid ple-bwd-x-ptx-for ple-bwd-x-ptx
+          ple-bwd-params-name ple-bwd-params-grid ple-bwd-params-ptx-for ple-bwd-params-ptx
+          ple-fwd-input-keys ple-fwd-output-keys ple-bwd-input-keys ple-bwd-output-keys
+          ple-fwd-kernels-for ple-fwd-kernels ple-bwd-kernels-for ple-bwd-kernels
+          ple-all-kernels-for
+          ple-fwd-plan-build ple-bwd-plan-build
+          ple-fwd-plan-compile! ple-bwd-plan-compile!
+          ple-plan-run! ple-plan-free!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Config, structs, validation, and CSR column offset builder
+  ;; ---------------------------------------------------------------------------
+
+  ;; GPU PLE layer config: storage dtype ('f32/'bf16/'f16), batch size B, dense input dim D_in,
+  ;; PLE bin dim D_ple, with-atoms (t appends 2*D_in zero/one atom indicators), and f32 bit pattern
+  ;; eps-bits for atom matching (e.g. ple-default-eps-bits = 0x358637BD = 1e-6f).
+  (struct PleCudaCfg
+    (dt sym) (b-size i64) (d-in i64) (d-ple i64) (with-atoms bool) (eps-bits i64))
+
+  ;; One PTX kernel module to load: entry symbol, PTX source text, and block thread count.
+  (struct PleKSpec (name str) (ptx str) (threads i64))
+
+  ;; Pure compiled CUDA-Graph plan: PLAN_CREATE lines, output regs, names, reg map, output dim.
+  (struct PlePlan
+    (lines (list str)) (out-regs (list i64)) (out-names (list str))
+    (regs (map str i64)) (out-dim i64))
+
+  ;; Live compiled plan handle returned by ple-fwd-plan-compile! / ple-bwd-plan-compile!.
+  (struct PleHandle (pid i64) (plan PlePlan) (kids (map str i64)))
+
+  ;; IEEE-754 float32 bit pattern for 1e-6f (0x358637BD = 897988541).
+  (def ple-default-eps-bits () -> i64 897988541)
+
+  ;; Output feature width: D_ple when with-atoms is nil, or D_ple + 2*D_in when with-atoms is t.
+  (def ple-out-dim ((c PleCudaCfg)) -> i64
+    (if (plecudacfg-with-atoms c)
+      (fx+ (plecudacfg-d-ple c) (fx* 2 (plecudacfg-d-in c)))
+      (plecudacfg-d-ple c)))
+
+  ;; True when eps-bits is a valid finite non-negative float32 bit pattern (sign=0, exp<255).
+  (def- eps-bits-ok-p ((bits i64)) -> bool
+    (and (fx>= bits 0) (fx< bits 2139095040)))
+
+  ;; True when c satisfies all PLE bounds, grid limits, and unsigned 32-bit element ceilings.
+  (def ple-cfg-ok-p ((c PleCudaCfg)) -> bool
+    (let* ((dt (plecudacfg-dt c))
+           (bb (plecudacfg-b-size c))
+           (di (plecudacfg-d-in c))
+           (dp (plecudacfg-d-ple c))
+           (dout (ple-out-dim c))
+           (gx-o (mr/ceil-div dout 256))
+           (gx-i (mr/ceil-div di 256)))
+      (and (mr/moe-dt-ok-p dt)
+           (fx>= bb 1) (fx>= di 1) (fx>= dp 1)
+           (eps-bits-ok-p (plecudacfg-eps-bits c))
+           (fx<= gx-o 65535) (fx<= gx-i 65535) (fx<= dp 65535)
+           (mr/moe-index-ok-p bb di)
+           (mr/moe-index-ok-p bb dp)
+           (mr/moe-index-ok-p bb dout)
+           (mr/moe-index-ok-p 1 (fx+ di 1)))))
+
+  ;; Fails closed on an invalid PleCudaCfg.
+  (def- check-cfg! ((who str) (c PleCudaCfg)) -> bool
+    (if (ple-cfg-ok-p c) t
+      (error (cat who ": invalid PleCudaCfg dt=" (str (plecudacfg-dt c))
+                  " B=" (str (plecudacfg-b-size c)) " D_in=" (str (plecudacfg-d-in c))
+                  " D_ple=" (str (plecudacfg-d-ple c)) " atoms=" (str (plecudacfg-with-atoms c))))))
+
+  (def- col-off-count-loop ((col-idx i32-vec) (cnt !i32-vec) (i i64) (n i64)
+                            (d-in i64) (prev i64)) -> !i32-vec
+    (if (fx>= i n) cnt
+      (let ((c (at col-idx i)))
+        (cond
+          ((or (fx< c 0) (fx>= c d-in))
+           (error "ple-spec-col-offsets: col-idx element out of [0, d-in)"))
+          ((fx< c prev)
+           (error "ple-spec-col-offsets: col-idx must be non-decreasing for CSR backward"))
+          (t
+           (col-off-count-loop col-idx (put cnt c (fx+ (at cnt c) 1))
+             (fx+ i 1) n d-in c))))))
+
+  (def- col-off-prefix-loop ((cnt i32-vec) (off !i32-vec) (c i64) (d-in i64) (acc i64)) -> i32-vec
+    (if (fx>= c d-in)
+      (put off d-in acc)
+      (col-off-prefix-loop cnt (put off c acc) (fx+ c 1) d-in (fx+ acc (at cnt c)))))
+
+  ;; Builds CSR column offsets [d-in + 1] (i32-vec) from a non-decreasing col-idx [d-ple] vector
+  ;; (matching ml.tabular_layers/ple-fit-quantiles output order). Fails closed if unsorted or OOB.
+  (def ple-spec-col-offsets ((col-idx i32-vec) (d-in i64)) -> i32-vec
+    (if (fx< d-in 1)
+      (error "ple-spec-col-offsets: d-in must be >= 1")
+      (let* ((n (len col-idx))
+             (cnt (let (((c0 !i32-vec) (i32-vec-make d-in 0)))
+                    (col-off-count-loop col-idx c0 0 n d-in 0)))
+             ((o0 !i32-vec) (i32-vec-make (fx+ d-in 1) 0)))
+        (col-off-prefix-loop cnt o0 0 d-in 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared PTX launch-guard and grid helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Caps grid.y so total CTAs target ~512 (saturating A100/H100 SMs while keeping per-bin
+  ;; metadata resident in registers across multiple batch rows via grid-stride over B).
+  (def- cap-gy-for ((b i64) (gx i64)) -> i64
+    (let* ((tgt0 (fx/ (fx+ 512 (fx- gx 1)) (if (fx> gx 0) gx 1)))
+           (tgt
+             (cond
+               ((fx< tgt0 1) 1)
+               ((fx> tgt0 65535) 65535)
+               (t tgt0))))
+      (if (fx> b tgt) tgt b)))
+
+  ;; Fail-closed CTA-uniform launch guard: traps unless blockDim == (256, 1, 1), gridDim.z == 1,
+  ;; all slice lengths satisfy required element counts, all products < 2^32, and extra bounds hold.
+  (def- ple-guard ((needs (list any)) (extra (list (list str)))) -> (list str)
+    (append
+      (list (mr/ins "mov.u32 %r92, %ntid.x")
+            (mr/ins "setp.ne.u32 %p28, %r92, 256")
+            (mr/ins "mov.u32 %r92, %ntid.y")
+            (mr/ins "setp.ne.u32 %p29, %r92, 1")
+            (mr/ins "or.pred %p28, %p28, %p29")
+            (mr/ins "mov.u32 %r92, %ntid.z")
+            (mr/ins "setp.ne.u32 %p29, %r92, 1")
+            (mr/ins "or.pred %p28, %p28, %p29")
+            (mr/ins "mov.u32 %r92, %nctaid.z")
+            (mr/ins "setp.ne.u32 %p29, %r92, 1")
+            (mr/ins "or.pred %p28, %p28, %p29"))
+      (mr/need-lines needs nil)
+      (mr/extra-lines extra)
+      (list (mr/ins "@%p28 trap"))))
+
+  ;; Emits centered PLE scalar math: %f3 = clamp_NaN((%f0 - %f1) * %f2, 0.0, 1.0) - 0.5.
+  ;; %f0 = x, %f1 = lo, %f2 = inv_w -> %f3 = output (preserves NaN via max.NaN / min.NaN).
+  (def- ple-clamp-center () -> (list str)
+    (mr/map-ins
+      (list "sub.rn.f32 %f3, %f0, %f1"
+            "mul.rn.f32 %f3, %f3, %f2"
+            "max.NaN.f32 %f3, %f3, 0f00000000"
+            "min.NaN.f32 %f3, %f3, 0f3F800000"
+            "sub.rn.f32 %f3, %f3, 0f3F000000")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: ple_fwd_{f32,bf16,f16} -- Coalesced centered PLE forward
+  ;; ---------------------------------------------------------------------------
+
+  (def ple-fwd-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "ple-fwd-name" dt)))
+      (cat "alien_ple_fwd_" (str dt))))
+
+  (def ple-fwd-grid ((b i64) (d-ple i64)) -> (list i64)
+    (let ((gx (mr/ceil-div d-ple 256))) (list gx (cap-gy-for b gx) 1)))
+
+  (def- ple-fwd-entry ((dt sym)) -> (list str)
+    (let* ((ps (list (cons 'ptr "x") (cons 'ptr "col_idx") (cons 'ptr "bin_lo")
+                     (cons 'ptr "bin_inv_w") (cons 'ptr "out")
+                     (cons 'u32 "b") (cons 'u32 "d_in") (cons 'u32 "d_ple")))
+           ;; %rd1=x, %rd2=col_idx, %rd3=bin_lo, %rd4=bin_inv_w, %rd5=out
+           ;; %rd20..24=lens, %r80=B, %r81=D_in, %r82=D_ple
+           (needs (list (cons "%rd20" (list "%r80" "%r81"))
+                        (cons "%rd21" (list "%r82"))
+                        (cons "%rd22" (list "%r82"))
+                        (cons "%rd23" (list "%r82"))
+                        (cons "%rd24" (list "%r80" "%r82"))))
+           (extra (list (list "setp.eq.u32 %p29, %r80, 0")
+                        (list "setp.eq.u32 %p29, %r81, 0")
+                        (list "setp.eq.u32 %p29, %r82, 0"))))
+      (mr/cat-lines
+        (list (mr/head (ple-fwd-name dt) (mr/decl-params ps) 256 0)
+              (mr/load-params ps 1 80)
+              (ple-guard needs extra)
+              ;; j = ctaid.x * 256 + tid.x; exit if j >= D_ple
+              (mr/map-ins (list "mov.u32 %r1, %ctaid.x"
+                                "mov.u32 %r2, %tid.x"
+                                "mad.lo.u32 %r3, %r1, 256, %r2"
+                                "setp.ge.u32 %p1, %r3, %r82"
+                                "@%p1 bra L_PF_DONE"))
+              ;; Load bin metadata ONCE per thread: %r4 = col_idx[j], %f1 = lo[j], %f2 = inv_w[j]
+              (mr/addr "%rd30" "%rd2" "%r3" 4)
+              (mr/map-ins (list "ld.global.nc.u32 %r4, [%rd30]"
+                                "setp.ge.u32 %p2, %r4, %r81"
+                                "@%p2 trap"))
+              (mr/addr "%rd30" "%rd3" "%r3" 4)
+              (mr/map-ins (list "ld.global.nc.f32 %f1, [%rd30]"))
+              (mr/addr "%rd30" "%rd4" "%r3" 4)
+              (mr/map-ins (list "ld.global.nc.f32 %f2, [%rd30]"
+                                "mov.u32 %r5, %ctaid.y"
+                                "mov.u32 %r6, %nctaid.y"))
+              (list "L_PF_B:")
+              (mr/map-ins (list "setp.ge.u32 %p3, %r5, %r80"
+                                "@%p3 bra L_PF_DONE"
+                                "mad.lo.u32 %r7, %r5, %r81, %r4"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r7")
+              (ple-clamp-center)
+              (mr/map-ins (list "mad.lo.u32 %r8, %r5, %r82, %r3"))
+              (mr/st-elem dt "%rd5" "%r8" "%f3")
+              (mr/map-ins (list "add.u32 %r5, %r5, %r6"
+                                "bra L_PF_B"))
+              (list "L_PF_DONE:" "  ret;" "}")))))
+
+  (def ple-fwd-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "ple-fwd-ptx-for" arch))
+          (_d (mr/check-dt! "ple-fwd-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch (list (ple-fwd-entry dt)))))
+
+  (def ple-fwd-ptx ((dt sym)) -> str (ple-fwd-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2: ple_atoms_fwd_{f32,bf16,f16} -- Fused PLE + Zero/One Atom Indicators
+  ;; ---------------------------------------------------------------------------
+
+  (def ple-atoms-fwd-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "ple-atoms-fwd-name" dt)))
+      (cat "alien_ple_atoms_fwd_" (str dt))))
+
+  (def ple-atoms-fwd-grid ((b i64) (d-in i64) (d-ple i64)) -> (list i64)
+    (let ((gx (mr/ceil-div (fx+ d-ple (fx* 2 d-in)) 256))) (list gx (cap-gy-for b gx) 1)))
+
+  (def- ple-atoms-fwd-entry ((dt sym)) -> (list str)
+    (let* ((ps (list (cons 'ptr "x") (cons 'ptr "col_idx") (cons 'ptr "bin_lo")
+                     (cons 'ptr "bin_inv_w") (cons 'ptr "out")
+                     (cons 'u32 "b") (cons 'u32 "d_in") (cons 'u32 "d_ple")
+                     (cons 'u32 "eps_bits")))
+           ;; %r80=B, %r81=D_in, %r82=D_ple, %r83=eps_bits, %r84=D_out=D_ple+2*D_in
+           (needs (list (cons "%rd20" (list "%r80" "%r81"))
+                        (cons "%rd21" (list "%r82"))
+                        (cons "%rd22" (list "%r82"))
+                        (cons "%rd23" (list "%r82"))
+                        (cons "%rd24" (list "%r80" "%r84"))))
+           (extra (list (list "setp.eq.u32 %p29, %r80, 0")
+                        (list "setp.eq.u32 %p29, %r81, 0")
+                        (list "setp.eq.u32 %p29, %r82, 0")
+                        ;; Verify D_ple + 2*D_in fits in u32 without wraparound.
+                        (list "cvt.u64.u32 %rd28, %r81"
+                              "mul.lo.u64 %rd28, %rd28, 2"
+                              "cvt.u64.u32 %rd29, %r82"
+                              "add.u64 %rd28, %rd28, %rd29"
+                              "setp.gt.u64 %p29, %rd28, 4294967295"))))
+      (mr/cat-lines
+        (list (mr/head (ple-atoms-fwd-name dt) (mr/decl-params ps) 256 0)
+              (mr/load-params ps 1 80)
+              ;; Compute %r84 = D_ple + 2*D_in before guard so need-lines checks out[B * D_out].
+              (mr/map-ins (list "shl.b32 %r84, %r81, 1"
+                                "add.u32 %r84, %r84, %r82"
+                                "add.u32 %r85, %r82, %r81"))
+              (ple-guard needs extra)
+              (mr/map-ins (list "mov.b32 %f4, %r83"
+                                "mov.u32 %r1, %ctaid.x"
+                                "mov.u32 %r2, %tid.x"
+                                "mad.lo.u32 %r3, %r1, 256, %r2"
+                                "setp.ge.u32 %p1, %r3, %r84"
+                                "@%p1 bra L_PA_DONE"
+                                "mov.u32 %r5, %ctaid.y"
+                                "mov.u32 %r6, %nctaid.y"
+                                "setp.lt.u32 %p4, %r3, %r82"
+                                "@%p4 bra L_PA_PLE"
+                                "setp.lt.u32 %p5, %r3, %r85"
+                                "@%p5 bra L_PA_ZERO"
+                                ;; One-atom region: col = j - (D_ple + D_in)
+                                "sub.u32 %r4, %r3, %r85"
+                                "mov.f32 %f5, 0f3F800000"
+                                "bra L_PA_ATOM_LOOP"))
+              (list "L_PA_ZERO:")
+              (mr/map-ins (list "sub.u32 %r4, %r3, %r82"
+                                "mov.f32 %f5, 0f00000000"))
+              (list "L_PA_ATOM_LOOP:")
+              (mr/map-ins (list "setp.ge.u32 %p3, %r5, %r80"
+                                "@%p3 bra L_PA_DONE"
+                                "mad.lo.u32 %r7, %r5, %r81, %r4"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r7")
+              ;; Ordered le check: NaN yields 0.0 indicator safely.
+              (mr/map-ins (list "sub.rn.f32 %f6, %f0, %f5"
+                                "abs.f32 %f6, %f6"
+                                "setp.le.f32 %p6, %f6, %f4"
+                                "selp.f32 %f3, 0f3F800000, 0f00000000, %p6"
+                                "mad.lo.u32 %r8, %r5, %r84, %r3"))
+              (mr/st-elem dt "%rd5" "%r8" "%f3")
+              (mr/map-ins (list "add.u32 %r5, %r5, %r6"
+                                "bra L_PA_ATOM_LOOP"))
+              (list "L_PA_PLE:")
+              (mr/addr "%rd30" "%rd2" "%r3" 4)
+              (mr/map-ins (list "ld.global.nc.u32 %r4, [%rd30]"
+                                "setp.ge.u32 %p2, %r4, %r81"
+                                "@%p2 trap"))
+              (mr/addr "%rd30" "%rd3" "%r3" 4)
+              (mr/map-ins (list "ld.global.nc.f32 %f1, [%rd30]"))
+              (mr/addr "%rd30" "%rd4" "%r3" 4)
+              (mr/map-ins (list "ld.global.nc.f32 %f2, [%rd30]"))
+              (list "L_PA_PLE_LOOP:")
+              (mr/map-ins (list "setp.ge.u32 %p3, %r5, %r80"
+                                "@%p3 bra L_PA_DONE"
+                                "mad.lo.u32 %r7, %r5, %r81, %r4"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r7")
+              (ple-clamp-center)
+              (mr/map-ins (list "mad.lo.u32 %r8, %r5, %r84, %r3"))
+              (mr/st-elem dt "%rd5" "%r8" "%f3")
+              (mr/map-ins (list "add.u32 %r5, %r5, %r6"
+                                "bra L_PA_PLE_LOOP"))
+              (list "L_PA_DONE:" "  ret;" "}")))))
+
+  (def ple-atoms-fwd-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "ple-atoms-fwd-ptx-for" arch))
+          (_d (mr/check-dt! "ple-atoms-fwd-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch (list (ple-atoms-fwd-entry dt)))))
+
+  (def ple-atoms-fwd-ptx ((dt sym)) -> str (ple-atoms-fwd-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 3: ple_bwd_x_{f32,bf16,f16} -- Zero-atomic CSR backward w.r.t. x
+  ;; ---------------------------------------------------------------------------
+
+  (def ple-bwd-x-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "ple-bwd-x-name" dt)))
+      (cat "alien_ple_bwd_x_" (str dt))))
+
+  (def ple-bwd-x-grid ((b i64) (d-in i64)) -> (list i64)
+    (let ((gx (mr/ceil-div d-in 256))) (list gx (cap-gy-for b gx) 1)))
+
+  (def- ple-bwd-x-entry ((dt sym)) -> (list str)
+    (let* ((ps (list (cons 'ptr "grad_out") (cons 'ptr "x") (cons 'ptr "col_off")
+                     (cons 'ptr "bin_lo") (cons 'ptr "bin_inv_w") (cons 'ptr "grad_x")
+                     (cons 'u32 "b") (cons 'u32 "d_in") (cons 'u32 "d_ple") (cons 'u32 "d_out")))
+           ;; %rd1=grad_out, %rd2=x, %rd3=col_off, %rd4=bin_lo, %rd5=bin_inv_w, %rd6=grad_x
+           ;; %rd20..25=lens, %r80=B, %r81=D_in, %r82=D_ple, %r83=D_out, %r84=D_in+1
+           (needs (list (cons "%rd20" (list "%r80" "%r83"))
+                        (cons "%rd21" (list "%r80" "%r81"))
+                        (cons "%rd22" (list "%r84"))
+                        (cons "%rd23" (list "%r82"))
+                        (cons "%rd24" (list "%r82"))
+                        (cons "%rd25" (list "%r80" "%r81"))))
+           (extra (list (list "setp.eq.u32 %p29, %r80, 0")
+                        (list "setp.eq.u32 %p29, %r81, 0")
+                        (list "setp.eq.u32 %p29, %r82, 0")
+                        (list "setp.lt.u32 %p29, %r83, %r82")
+                        (list "setp.eq.u32 %p29, %r81, 4294967295"))))
+      (mr/cat-lines
+        (list (mr/head (ple-bwd-x-name dt) (mr/decl-params ps) 256 0)
+              (mr/load-params ps 1 80)
+              (mr/map-ins (list "add.u32 %r84, %r81, 1"))
+              (ple-guard needs extra)
+              (mr/map-ins (list "mov.u32 %r1, %ctaid.x"
+                                "mov.u32 %r2, %tid.x"
+                                "mad.lo.u32 %r3, %r1, 256, %r2"
+                                "setp.ge.u32 %p1, %r3, %r81"
+                                "@%p1 bra L_BX_DONE"))
+              ;; Load CSR range [s0, s1) for column c = %r3 ONCE per thread and fail closed if invalid.
+              (mr/addr "%rd30" "%rd3" "%r3" 4)
+              (mr/map-ins (list "ld.global.nc.u32 %r9, [%rd30]"
+                                "add.u32 %r10, %r3, 1"))
+              (mr/addr "%rd30" "%rd3" "%r10" 4)
+              (mr/map-ins (list "ld.global.nc.u32 %r11, [%rd30]"
+                                "setp.gt.u32 %p2, %r9, %r11"
+                                "setp.gt.u32 %p3, %r11, %r82"
+                                "or.pred %p2, %p2, %p3"
+                                "@%p2 trap"
+                                "mov.u32 %r5, %ctaid.y"
+                                "mov.u32 %r6, %nctaid.y"))
+              (list "L_BX_B:")
+              (mr/map-ins (list "setp.ge.u32 %p4, %r5, %r80"
+                                "@%p4 bra L_BX_DONE"
+                                "mad.lo.u32 %r7, %r5, %r81, %r3"))
+              (mr/ld-elem dt "%f0" "%rd2" "%r7")
+              (mr/map-ins (list "mov.f32 %f10, 0f00000000"
+                                "mul.lo.u32 %r12, %r5, %r83"
+                                "mov.u32 %r13, %r9"))
+              (list "L_BX_J:")
+              (mr/map-ins (list "setp.ge.u32 %p5, %r13, %r11"
+                                "@%p5 bra L_BX_STORE"))
+              (mr/addr "%rd30" "%rd4" "%r13" 4)
+              (mr/map-ins (list "ld.global.nc.f32 %f1, [%rd30]"))
+              (mr/addr "%rd30" "%rd5" "%r13" 4)
+              (mr/map-ins (list "ld.global.nc.f32 %f2, [%rd30]"
+                                "sub.rn.f32 %f3, %f0, %f1"
+                                "mul.rn.f32 %f3, %f3, %f2"
+                                ;; Strict interior (0.0 < u < 1.0) indicator; NaN evaluates false cleanly.
+                                "setp.gt.f32 %p6, %f3, 0f00000000"
+                                "setp.lt.f32 %p7, %f3, 0f3F800000"
+                                "and.pred %p6, %p6, %p7"
+                                "@!%p6 bra L_BX_NEXT"
+                                "add.u32 %r14, %r12, %r13"))
+              (mr/ld-elem dt "%f4" "%rd1" "%r14")
+              (mr/map-ins (list "fma.rn.f32 %f10, %f4, %f2, %f10"))
+              (list "L_BX_NEXT:")
+              (mr/map-ins (list "add.u32 %r13, %r13, 1"
+                                "bra L_BX_J"))
+              (list "L_BX_STORE:")
+              (mr/st-elem dt "%rd6" "%r7" "%f10")
+              (mr/map-ins (list "add.u32 %r5, %r5, %r6"
+                                "bra L_BX_B"))
+              (list "L_BX_DONE:" "  ret;" "}")))))
+
+  (def ple-bwd-x-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "ple-bwd-x-ptx-for" arch))
+          (_d (mr/check-dt! "ple-bwd-x-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch (list (ple-bwd-x-entry dt)))))
+
+  (def ple-bwd-x-ptx ((dt sym)) -> str (ple-bwd-x-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 4: ple_bwd_params_{f32,bf16,f16} -- Zero-atomic bin-edge gradients
+  ;; ---------------------------------------------------------------------------
+
+  (def ple-bwd-params-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "ple-bwd-params-name" dt)))
+      (cat "alien_ple_bwd_params_" (str dt))))
+
+  ;; 8 contiguous bins x 32 row workers per 256-thread CTA (32-byte coalesced L2 sectors,
+  ;; 128 CTAs at D_ple=1024 saturating A100/H100 SMs with zero-atomic 5-step SMEM tree).
+  (def ple-bwd-params-grid ((d-ple i64)) -> (list i64)
+    (list (mr/ceil-div d-ple 8) 1 1))
+
+  ;; Shared-memory tree halving over 32 row workers per bin (8 bins interleaved at stride 8).
+  ;; Slot index = row * 8 + lane (0..255). d_lo at byte offset 0..1020, d_inv_w at 1024..2044.
+  (def- red-tree-steps ((s i64)) -> (list str)
+    (if (fx< s 1) nil
+      (let ((lbl (cat "L_BP_S" (str s)))
+            (off (fx* (fx* s 8) 4)))
+        (append
+          (mr/map-ins
+            (list (cat "setp.lt.u32 %p10, %r18, " (str s))
+                  (cat "@!%p10 bra " lbl)
+                  (cat "add.u32 %r21, %r20, " (str off))
+                  "ld.shared.f32 %f20, [%r20]"
+                  "ld.shared.f32 %f21, [%r21]"
+                  "add.rn.f32 %f20, %f20, %f21"
+                  "st.shared.f32 [%r20], %f20"
+                  "add.u32 %r22, %r20, 1024"
+                  "add.u32 %r23, %r21, 1024"
+                  "ld.shared.f32 %f22, [%r22]"
+                  "ld.shared.f32 %f23, [%r23]"
+                  "add.rn.f32 %f22, %f22, %f23"
+                  "st.shared.f32 [%r22], %f22"))
+          (list (cat lbl ":") (mr/ins "bar.sync 0"))
+          (red-tree-steps (fx/ s 2))))))
+
+  (def- ple-bwd-params-entry ((dt sym)) -> (list str)
+    (let* ((ps (list (cons 'ptr "grad_out") (cons 'ptr "x") (cons 'ptr "col_idx")
+                     (cons 'ptr "bin_lo") (cons 'ptr "bin_inv_w")
+                     (cons 'ptr "grad_lo") (cons 'ptr "grad_inv_w")
+                     (cons 'u32 "b") (cons 'u32 "d_in") (cons 'u32 "d_ple") (cons 'u32 "d_out")))
+           (needs (list (cons "%rd20" (list "%r80" "%r83"))
+                        (cons "%rd21" (list "%r80" "%r81"))
+                        (cons "%rd22" (list "%r82"))
+                        (cons "%rd23" (list "%r82"))
+                        (cons "%rd24" (list "%r82"))
+                        (cons "%rd25" (list "%r82"))
+                        (cons "%rd26" (list "%r82"))))
+           (extra (list (list "setp.eq.u32 %p29, %r80, 0")
+                        (list "setp.eq.u32 %p29, %r81, 0")
+                        (list "setp.eq.u32 %p29, %r82, 0")
+                        (list "setp.lt.u32 %p29, %r83, %r82")
+                        (list "mov.u32 %r92, %nctaid.y"
+                              "setp.ne.u32 %p29, %r92, 1"))))
+      (mr/cat-lines
+        (list (mr/head (ple-bwd-params-name dt) (mr/decl-params ps) 256 2048)
+              (mr/load-params ps 1 80)
+              (ple-guard needs extra)
+              ;; %r2 = tid.x (0..255), %r17 = lane = tid & 7 (bin offset 0..7),
+              ;; %r18 = row_w = tid >> 3 (row worker 0..31), %r3 = j = ctaid.x * 8 + lane.
+              (mr/map-ins (list "mov.u32 %r2, %tid.x"
+                                "and.b32 %r17, %r2, 7"
+                                "shr.u32 %r18, %r2, 3"
+                                "mov.u32 %r1, %ctaid.x"
+                                "mad.lo.u32 %r3, %r1, 8, %r17"
+                                "mov.f32 %f10, 0f00000000"
+                                "mov.f32 %f11, 0f00000000"
+                                "setp.ge.u32 %p1, %r3, %r82"
+                                "@%p1 bra L_BP_RED"))
+              (mr/addr "%rd30" "%rd3" "%r3" 4)
+              (mr/map-ins (list "ld.global.nc.u32 %r4, [%rd30]"
+                                "setp.ge.u32 %p2, %r4, %r81"
+                                "@%p2 trap"))
+              (mr/addr "%rd30" "%rd4" "%r3" 4)
+              (mr/map-ins (list "ld.global.nc.f32 %f1, [%rd30]"))
+              (mr/addr "%rd30" "%rd5" "%r3" 4)
+              (mr/map-ins (list "ld.global.nc.f32 %f2, [%rd30]"
+                                "neg.f32 %f7, %f2"
+                                "mov.u32 %r5, %r18"))
+              (list "L_BP_B:")
+              (mr/map-ins (list "setp.ge.u32 %p3, %r5, %r80"
+                                "@%p3 bra L_BP_RED"
+                                "mad.lo.u32 %r7, %r5, %r81, %r4"))
+              (mr/ld-elem dt "%f0" "%rd2" "%r7")
+              (mr/map-ins (list "sub.rn.f32 %f5, %f0, %f1"
+                                "mul.rn.f32 %f3, %f5, %f2"
+                                "setp.gt.f32 %p6, %f3, 0f00000000"
+                                "setp.lt.f32 %p7, %f3, 0f3F800000"
+                                "and.pred %p6, %p6, %p7"
+                                "@!%p6 bra L_BP_NEXT"
+                                "mad.lo.u32 %r8, %r5, %r83, %r3"))
+              (mr/ld-elem dt "%f4" "%rd1" "%r8")
+              (mr/map-ins (list "fma.rn.f32 %f10, %f4, %f7, %f10"
+                                "fma.rn.f32 %f11, %f4, %f5, %f11"))
+              (list "L_BP_NEXT:")
+              (mr/map-ins (list "add.u32 %r5, %r5, 32"
+                                "bra L_BP_B"))
+              (list "L_BP_RED:")
+              (mr/map-ins (list "shl.b32 %r19, %r2, 2"
+                                "add.u32 %r20, %r94, %r19"
+                                "st.shared.f32 [%r20], %f10"
+                                "add.u32 %r22, %r20, 1024"
+                                "st.shared.f32 [%r22], %f11"
+                                "bar.sync 0"))
+              (red-tree-steps 16)
+              (mr/map-ins (list "setp.ne.u32 %p11, %r18, 0"
+                                "or.pred %p11, %p11, %p1"
+                                "@%p11 bra L_BP_DONE"
+                                "ld.shared.f32 %f10, [%r20]"
+                                "add.u32 %r22, %r20, 1024"
+                                "ld.shared.f32 %f11, [%r22]"))
+              (mr/st-elem 'f32 "%rd6" "%r3" "%f10")
+              (mr/st-elem 'f32 "%rd7" "%r3" "%f11")
+              (list "L_BP_DONE:" "  ret;" "}")))))
+
+  (def ple-bwd-params-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "ple-bwd-params-ptx-for" arch))
+          (_d (mr/check-dt! "ple-bwd-params-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch (list (ple-bwd-params-entry dt)))))
+
+  (def ple-bwd-params-ptx ((dt sym)) -> str (ple-bwd-params-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; CUDA-Graph PLAN_CREATE builders and effect-polymorphic runtime lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  (struct PlEnv (rev (list str)) (next-reg i64))
+
+  (def- rref ((r i64)) -> str (cat "r:" (str r)))
+
+  (def- emit ((p PlEnv) (line str)) -> PlEnv
+    (make-plenv (cons line (plenv-rev p)) (plenv-next-reg p)))
+
+  (def- alloc ((p PlEnv) (dt sym) (n i64)) -> PlEnv
+    (make-plenv (cons (cat "ALLOC " (str dt) " " (str n) " UNINIT") (plenv-rev p))
+                (fx+ (plenv-next-reg p) 1)))
+
+  (def- last-reg ((p PlEnv)) -> i64 (fx- (plenv-next-reg p) 1))
+
+  (def- klaunch ((p PlEnv) (kids (map str i64)) (name str) (grid (list i64))
+                 (bx i64) (args (list str))) -> PlEnv
+    (let ((kid (map-get-or kids name -1)))
+      (if (fx< kid 1)
+        (error (cat "ple-plan-build: missing kernel id for " name))
+        (emit p (string-join
+                  (append (list "KERNEL_LAUNCH" (str kid)
+                                (str (car grid)) (str (car (cdr grid))) (str (car (cdr (cdr grid))))
+                                (str bx) "1" "1" "0" (str (length args)))
+                          args)
+                  " ")))))
+
+  (def- ref-of ((refs (map str str)) (k str)) -> str
+    (let ((v (map-get-or refs k "")))
+      (if (fx> (len v) 0) v (error (cat "ple-plan-build: missing input ref for " k)))))
+
+  (def ple-fwd-input-keys () -> (list str)
+    (list "x" "col_idx" "bin_lo" "bin_inv_w"))
+
+  (def ple-fwd-output-keys () -> (list str)
+    (list "out"))
+
+  (def ple-bwd-input-keys () -> (list str)
+    (list "grad_out" "x" "col_idx" "col_off" "bin_lo" "bin_inv_w"))
+
+  (def ple-bwd-output-keys () -> (list str)
+    (list "grad_x" "grad_lo" "grad_inv_w"))
+
+  (def ple-fwd-kernels-for ((arch str) (c PleCudaCfg)) -> (list PleKSpec)
+    (let ((_a (mr/check-arch! "ple-fwd-kernels-for" arch))
+          (_c (check-cfg! "ple-fwd-kernels-for" c))
+          (dt (plecudacfg-dt c)))
+      (if (plecudacfg-with-atoms c)
+        (list (make-plekspec (ple-atoms-fwd-name dt) (ple-atoms-fwd-ptx-for arch dt) 256))
+        (list (make-plekspec (ple-fwd-name dt) (ple-fwd-ptx-for arch dt) 256)))))
+
+  (def ple-fwd-kernels ((c PleCudaCfg)) -> (list PleKSpec)
+    (ple-fwd-kernels-for "sm_80" c))
+
+  (def ple-bwd-kernels-for ((arch str) (c PleCudaCfg)) -> (list PleKSpec)
+    (let ((_a (mr/check-arch! "ple-bwd-kernels-for" arch))
+          (_c (check-cfg! "ple-bwd-kernels-for" c))
+          (dt (plecudacfg-dt c)))
+      (list (make-plekspec (ple-bwd-x-name dt) (ple-bwd-x-ptx-for arch dt) 256)
+            (make-plekspec (ple-bwd-params-name dt) (ple-bwd-params-ptx-for arch dt) 256))))
+
+  (def ple-bwd-kernels ((c PleCudaCfg)) -> (list PleKSpec)
+    (ple-bwd-kernels-for "sm_80" c))
+
+  (def- all-kspecs-loop ((dts (list sym)) (arch str)) -> (list PleKSpec)
+    (if (null dts) nil
+      (let ((dt (car dts)))
+        (append (list (make-plekspec (ple-fwd-name dt) (ple-fwd-ptx-for arch dt) 256)
+                      (make-plekspec (ple-atoms-fwd-name dt) (ple-atoms-fwd-ptx-for arch dt) 256)
+                      (make-plekspec (ple-bwd-x-name dt) (ple-bwd-x-ptx-for arch dt) 256)
+                      (make-plekspec (ple-bwd-params-name dt) (ple-bwd-params-ptx-for arch dt) 256))
+                (all-kspecs-loop (cdr dts) arch)))))
+
+  ;; All 12 forward + backward PTX kernel variants across f32/bf16/f16 for arch ("sm_80" or "sm_90").
+  (def ple-all-kernels-for ((arch str)) -> (list PleKSpec)
+    (let ((_a (mr/check-arch! "ple-all-kernels-for" arch)))
+      (all-kspecs-loop (list 'f32 'bf16 'f16) arch)))
+
+  ;; Pure CUDA-Graph PLAN_CREATE builder for forward PLE (or fused PLE + zero/one atom indicators).
+  (def ple-fwd-plan-build ((c PleCudaCfg) (kids (map str i64)) (refs (map str str))) -> PlePlan
+    (let* ((_c (check-cfg! "ple-fwd-plan-build" c))
+           (dt (plecudacfg-dt c)) (dts (str dt))
+           (bb (plecudacfg-b-size c)) (di (plecudacfg-d-in c)) (dp (plecudacfg-d-ple c))
+           (dout (ple-out-dim c))
+           (rx (ref-of refs "x")) (rci (ref-of refs "col_idx"))
+           (rlo (ref-of refs "bin_lo")) (riw (ref-of refs "bin_inv_w"))
+           (p0 (make-plenv nil 0))
+           (p1 (alloc p0 dt (fx* bb dout))) (r-out (last-reg p1))
+           (p2 (if (plecudacfg-with-atoms c)
+                 (klaunch p1 kids (ple-atoms-fwd-name dt) (ple-atoms-fwd-grid bb di dp) 256
+                          (list (cat "r:" dts ":" rx) (cat "r:i32:" rci)
+                                (cat "r:f32:" rlo) (cat "r:f32:" riw)
+                                (cat "w:" dts ":" (rref r-out))
+                                (cat "s:u32:" (str bb)) (cat "s:u32:" (str di))
+                                (cat "s:u32:" (str dp)) (cat "s:u32:" (str (plecudacfg-eps-bits c)))))
+                 (klaunch p1 kids (ple-fwd-name dt) (ple-fwd-grid bb dp) 256
+                          (list (cat "r:" dts ":" rx) (cat "r:i32:" rci)
+                                (cat "r:f32:" rlo) (cat "r:f32:" riw)
+                                (cat "w:" dts ":" (rref r-out))
+                                (cat "s:u32:" (str bb)) (cat "s:u32:" (str di))
+                                (cat "s:u32:" (str dp)))))))
+      (make-pleplan (reverse (plenv-rev p2)) (list r-out) (ple-fwd-output-keys)
+                    (put (map) "out" r-out) dout)))
+
+  ;; Pure CUDA-Graph PLAN_CREATE builder for zero-atomic backward (grad_x, grad_lo, grad_inv_w).
+  (def ple-bwd-plan-build ((c PleCudaCfg) (kids (map str i64)) (refs (map str str))) -> PlePlan
+    (let* ((_c (check-cfg! "ple-bwd-plan-build" c))
+           (dt (plecudacfg-dt c)) (dts (str dt))
+           (bb (plecudacfg-b-size c)) (di (plecudacfg-d-in c)) (dp (plecudacfg-d-ple c))
+           (dout (ple-out-dim c))
+           (rgo (ref-of refs "grad_out")) (rx (ref-of refs "x"))
+           (rci (ref-of refs "col_idx")) (rco (ref-of refs "col_off"))
+           (rlo (ref-of refs "bin_lo")) (riw (ref-of refs "bin_inv_w"))
+           (p0 (make-plenv nil 0))
+           (p1 (alloc p0 dt (fx* bb di))) (r-gx (last-reg p1))
+           (p2 (alloc p1 'f32 dp)) (r-glo (last-reg p2))
+           (p3 (alloc p2 'f32 dp)) (r-giw (last-reg p3))
+           (p4 (klaunch p3 kids (ple-bwd-x-name dt) (ple-bwd-x-grid bb di) 256
+                        (list (cat "r:" dts ":" rgo) (cat "r:" dts ":" rx)
+                              (cat "r:i32:" rco) (cat "r:f32:" rlo) (cat "r:f32:" riw)
+                              (cat "w:" dts ":" (rref r-gx))
+                              (cat "s:u32:" (str bb)) (cat "s:u32:" (str di))
+                              (cat "s:u32:" (str dp)) (cat "s:u32:" (str dout)))))
+           (p5 (klaunch p4 kids (ple-bwd-params-name dt) (ple-bwd-params-grid dp) 256
+                        (list (cat "r:" dts ":" rgo) (cat "r:" dts ":" rx)
+                              (cat "r:i32:" rci) (cat "r:f32:" rlo) (cat "r:f32:" riw)
+                              (cat "w:f32:" (rref r-glo)) (cat "w:f32:" (rref r-giw))
+                              (cat "s:u32:" (str bb)) (cat "s:u32:" (str di))
+                              (cat "s:u32:" (str dp)) (cat "s:u32:" (str dout)))))
+           (rm (put (put (put (map) "grad_x" r-gx) "grad_lo" r-glo) "grad_inv_w" r-giw)))
+      (make-pleplan (reverse (plenv-rev p5)) (list r-gx r-glo r-giw)
+                    (ple-bwd-output-keys) rm di)))
+
+  (def- (load-all! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                        (ks (list PleKSpec)) (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks))
+             (nm (plekspec-name k))
+             (r (funcall load-fn nm (plekspec-ptx k) (plekspec-threads k))))
+        (cond
+          ((eq (car r) 'err) r)
+          ((not (fx> (cdr r) 0)) (cons 'err (cat "ple-plan-compile!: non-positive kid for " nm)))
+          (t (load-all! load-fn (cdr ks) (put acc nm (cdr r))))))))
+
+  (def- first-missing ((ks (list str)) (refs (map str str))) -> str
+    (if (null ks) ""
+      (let ((v (map-get-or refs (car ks) "")))
+        (if (fx> (len v) 0) (first-missing (cdr ks) refs) (car ks)))))
+
+  ;; Compiles a live CUDA-Graph-capturable forward PLE plan.
+  (def (ple-fwd-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                   (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                   (c PleCudaCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) !e
+    (cond
+      ((not (ple-cfg-ok-p c)) (cons 'err "ple-fwd-plan-compile!: invalid PleCudaCfg"))
+      ((fx< n-in 0) (cons 'err "ple-fwd-plan-compile!: negative n-in"))
+      (t (let ((miss (first-missing (ple-fwd-input-keys) refs)))
+           (if (fx> (len miss) 0)
+             (cons 'err (cat "ple-fwd-plan-compile!: missing input ref for " miss))
+             (let ((kr (load-all! load-fn (ple-fwd-kernels c) (map))))
+               (if (eq (car kr) 'err) kr
+                 (let* ((kids (cdr kr))
+                        (plan (ple-fwd-plan-build c kids refs))
+                        (pr (funcall create-fn n-in (pleplan-out-regs plan) (pleplan-lines plan))))
+                   (if (eq (car pr) 'err) pr
+                     (cons 'ok (make-plehandle (cdr pr) plan kids)))))))))))
+
+  ;; Compiles a live CUDA-Graph-capturable backward PLE plan (grad_x, grad_lo, grad_inv_w).
+  (def (ple-bwd-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                   (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                   (c PleCudaCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) !e
+    (cond
+      ((not (ple-cfg-ok-p c)) (cons 'err "ple-bwd-plan-compile!: invalid PleCudaCfg"))
+      ((fx< n-in 0) (cons 'err "ple-bwd-plan-compile!: negative n-in"))
+      (t (let ((miss (first-missing (ple-bwd-input-keys) refs)))
+           (if (fx> (len miss) 0)
+             (cons 'err (cat "ple-bwd-plan-compile!: missing input ref for " miss))
+             (let ((kr (load-all! load-fn (ple-bwd-kernels c) (map))))
+               (if (eq (car kr) 'err) kr
+                 (let* ((kids (cdr kr))
+                        (plan (ple-bwd-plan-build c kids refs))
+                        (pr (funcall create-fn n-in (pleplan-out-regs plan) (pleplan-lines plan))))
+                   (if (eq (car pr) 'err) pr
+                     (cons 'ok (make-plehandle (cdr pr) plan kids)))))))))))
+
+  ;; Executes a compiled PleHandle via run-fn.
+  (def (ple-plan-run! !e) ((run-fn (fn (i64 (list i64) (list i64)) (pair sym any) !e))
+                           (h PleHandle) (in-hs (list i64)) (donate-hs (list i64)))
+    -> (pair sym any) !e
+    (funcall run-fn (plehandle-pid h) in-hs donate-hs))
+
+  ;; Releases a compiled PleHandle via free-fn.
+  (def (ple-plan-free! !e) ((free-fn (fn (i64) (pair sym any) !e)) (h PleHandle))
+    -> (pair sym any) !e
+    (funcall free-fn (plehandle-pid h))))
