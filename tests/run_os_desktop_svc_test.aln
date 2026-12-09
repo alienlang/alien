@@ -392,6 +392,13 @@
                                                     (med/uispeakerstate-gen (med/uimediabroker-speaker (med/uimediasessionstep-broker fl)))
                                                     30 t nil nil nil))
          (spk-to (med/os-media-speaker-flush-timeout (med/uimediasessionstep-broker fl)))
+         ;; Monotonic speaker quarantine: a later FLUSHED ack must never clear quarantine.
+         (fl-q (med/os-media-speaker-flush-begin spk-to))
+         (mb-fq (med/uimediasessionstep-broker fl-q))
+         (spk-q-ack (res/ok-val (med/os-media-speaker-flush-ack mb-fq 30
+                                  (med/uispeakerstate-flush-gen (med/uimediabroker-speaker mb-fq))
+                                  (med/uimediasessionstep-cmd-id fl-q) (med/SPEAKER-FLUSH-FLUSHED))))
+         (r-enq-q (med/os-media-speaker-enqueue spk-q-ack 3 (make-pcm-block 1 960 111) t nil nil nil 2000))
          (ok t)
          (ok (chk (and (fx= (len wire) 72) (s/starts-with wire "AOCP") (fx= (byte wire 4) 1)
                        rd-ok (not rd-chg) (not rd-odd)
@@ -408,7 +415,9 @@
                        (fx= (pcm/pcm-sample (med/uispeakermixout-pcm mx3) 79 0) 777)
                        (fx= (pcm/pcm-sample (med/uispeakermixout-pcm mx3) 80 0) 0)
                        (equal (rcode r-mix-fl) "ERR_STATE")
-                       (med/uispeakerstate-quarantined (med/uimediabroker-speaker spk-to)))
+                       (med/uispeakerstate-quarantined (med/uimediabroker-speaker spk-to))
+                       (med/uispeakerstate-quarantined (med/uimediabroker-speaker spk-q-ack))
+                       (equal (rcode r-enq-q) "ERR_STATE"))
                   "MEDIA: 72B AOSCP1, seqlock, H4 lock/fence, H5 lane-gap/lapse/scrub, Neon #2 dup-still, 2000f speaker" ok)))
     ok))
 
