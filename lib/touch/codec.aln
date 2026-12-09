@@ -166,10 +166,10 @@
     (cat (bytes-u32 (fxand (u64-lo v) 4294967295)) (bytes-u32 (fxand (u64-hi v) 4294967295))))
 
   ;; Encode signed 64-bit integer (including all I_MOB values) as 8-byte LE two's-complement string.
+  ;; Uses arithmetic right shift (fxshr v 32) instead of truncating division so negative values sign-extend accurately.
   (def- wr-i64 ((v i64)) -> str
-    (let* ((lo (mod v 4294967296))
-           (hi (mod (/ v 4294967296) 4294967296)))
-      (cat (bytes-u32 lo) (bytes-u32 hi))))
+    (cat (bytes-u32 (fxand v 4294967295))
+         (bytes-u32 (fxand (fxshr v 32) 4294967295))))
 
   ;; Decode unsigned 8-bit integer at offset pos in buf.
   (def- rd-u8 ((buf str) (pos i64)) -> i64
@@ -273,10 +273,8 @@
 
   ;; Push a little-endian signed 64-bit integer into a unique strbuf.
   (def- sb-i64 ((sb !strbuf) (v i64)) -> !strbuf
-    (let* ((lo (mod v 4294967296))
-           (hi (mod (/ v 4294967296) 4294967296))
-           ((sb1 !strbuf) (sb-u32 sb lo)))
-      (sb-u32 sb1 hi)))
+    (let (((sb1 !strbuf) (sb-u32 sb (fxand v 4294967295))))
+      (sb-u32 sb1 (fxand (fxshr v 32) 4294967295))))
 
   ;; True iff an earlier presentation entry in prev already uses screen id sid or root node id rid.
   (def- bp-pres-dup? ((prev (list BpPresentEntry)) (sid i64) (rid i64)) -> bool
@@ -898,7 +896,10 @@
            (res/Err (p/AM-ERR-INVALID))
            (res/Ok 0)))
         ((= k (p/AM-EV-SCROLL))
-         (if (< a1 0) (res/Err (p/AM-ERR-INVALID)) (res/Ok 0)))
+         (if (or (< a0 0) (> a0 (* (p/AM-MAX-LAZY-TOTAL) (p/AM-LAZY-ITEM-H-MAX)))
+                 (< a1 0) (< a2 qmin) (> a2 qmax))
+           (res/Err (p/AM-ERR-INVALID))
+           (res/Ok 0)))
         ((= k (p/AM-EV-TOGGLE))
          (if (or (= a1 0) (= a1 1)) (res/Ok 0) (res/Err (p/AM-ERR-INVALID))))
         ((= k (p/AM-EV-PINCH))
