@@ -1502,20 +1502,30 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
             true -> 0;
             false -> case ((Nm =:= "rt_b_uring_open") orelse (Nm =:= "rt_b_uring_close")) of
                 true -> 1;
-                false -> case ((Nm =:= "rt_b_uring_batch_pwrite_sync") orelse (Nm =:= "rt_b_uring_ring_pread_u8")) of
+                false -> case ((Nm =:= "rt_b_uring_batch_pwrite_sync") orelse
+                    (Nm =:= "rt_b_uring_ring_pread_u8") orelse
+                    (Nm =:= "rt_b_u8_vec_fill")) of
                     true -> 4;
-                    false -> case ((Nm =:= "rt_b_uring_ring_pwrite_sync") orelse (Nm =:= "rt_b_u8_vec_copy_str_2d")) of
+                    false -> case ((Nm =:= "rt_b_uring_ring_pwrite_sync") orelse
+                        (Nm =:= "rt_b_u8_vec_copy_str_2d") orelse
+                        (Nm =:= "rt_b_u8_vec_copy")) of
                         true -> 5;
                         false -> case ((Nm =:= "rt_b_unix_read_line_bounded") orelse
                             (Nm =:= "rt_b_unix_write_bounded") orelse
                             (Nm =:= "rt_b_u8_vec_set") orelse
+                            (Nm =:= "rt_b_u8_vec_set_u16") orelse
+                            (Nm =:= "rt_b_u8_vec_set_u32") orelse
+                            (Nm =:= "rt_b_u8_vec_set_u56") orelse
                             (Nm =:= "rt_b_u8_vec_find") orelse
                             (Nm =:= "rt_b_u8_vec_copy_str") orelse
                             (Nm =:= "rt_b_uring_batch_pread_u8")) of
                             true -> 3;
                             false -> case ((Nm =:= "rt_b_unix_write") orelse
                                 (Nm =:= "rt_b_u8_vec_make") orelse
-                                (Nm =:= "rt_b_u8_vec_ref")) of
+                                (Nm =:= "rt_b_u8_vec_ref") orelse
+                                (Nm =:= "rt_b_u8_vec_u16_at") orelse
+                                (Nm =:= "rt_b_u8_vec_u32_at") orelse
+                                (Nm =:= "rt_b_u8_vec_u56_at")) of
                                 true -> 2;
                                 false -> case ((Nm =:= "rt_b_unix_listen") orelse
                                     (Nm =:= "rt_b_unix_accept") orelse

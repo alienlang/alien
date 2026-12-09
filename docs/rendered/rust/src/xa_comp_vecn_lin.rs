@@ -1131,7 +1131,18 @@ pub fn xa_vlin_sv_set_subtag(rtn: Val) -> Val {
         88
     } else if ((rtn == "rt_b_i32_vec_set") || (rtn == "rt_fbip_i32_vec_set")) {
         184
-    } else if ((rtn == "rt_b_u8_vec_set") || (rtn == "rt_fbip_u8_vec_set")) {
+    } else if ((rtn == "rt_b_u8_vec_set") ||
+        (rtn == "rt_fbip_u8_vec_set") ||
+        (rtn == "rt_b_u8_vec_set_u16") ||
+        (rtn == "rt_fbip_u8_vec_set_u16") ||
+        (rtn == "rt_b_u8_vec_set_u32") ||
+        (rtn == "rt_fbip_u8_vec_set_u32") ||
+        (rtn == "rt_b_u8_vec_set_u56") ||
+        (rtn == "rt_fbip_u8_vec_set_u56") ||
+        (rtn == "rt_b_u8_vec_copy") ||
+        (rtn == "rt_fbip_u8_vec_copy") ||
+        (rtn == "rt_b_u8_vec_fill") ||
+        (rtn == "rt_fbip_u8_vec_fill")) {
         248
     } else if ((rtn == "rt_b_vec_set") || (rtn == "rt_fbip_vec_set")) {
         104

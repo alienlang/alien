@@ -5442,7 +5442,9 @@ func xaAirVerifyModExtOpts(mod any, allowPrivP any, extSigs any) any {
 		funcs,
 		xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b),
 	)
-	errs := reverse(e2)
+	abiErr := xaAirW13bVerifyAbiMod(mod)
+	e3 := func() any { if (abiErr == nil) { return e2 }; return alCons(alCat("[AIR verify] ", alCat(alStr(xaAirModName(mod)), alCat(": ", abiErr))), e2) }()
+	errs := reverse(e3)
 	return []any{(errs == nil), errs}
 }
 

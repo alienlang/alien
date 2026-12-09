@@ -1936,6 +1936,22 @@ func xaBuiltinInfoU8(name any) any {
 		return []any{5, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"}
 	} else if alEqual(name, "u8-vec-blit-2d") {
 		return []any{8, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"}
+	} else if alEqual(name, "u8-vec-u16-at") {
+		return []any{2, "rt_b_u8_vec_u16_at", "rt_clo_u8_vec_u16_at"}
+	} else if alEqual(name, "u8-vec-u32-at") {
+		return []any{2, "rt_b_u8_vec_u32_at", "rt_clo_u8_vec_u32_at"}
+	} else if alEqual(name, "u8-vec-u56-at") {
+		return []any{2, "rt_b_u8_vec_u56_at", "rt_clo_u8_vec_u56_at"}
+	} else if alEqual(name, "u8-vec-set-u16") {
+		return []any{3, "rt_b_u8_vec_set_u16", "rt_clo_u8_vec_set_u16"}
+	} else if alEqual(name, "u8-vec-set-u32") {
+		return []any{3, "rt_b_u8_vec_set_u32", "rt_clo_u8_vec_set_u32"}
+	} else if alEqual(name, "u8-vec-set-u56") {
+		return []any{3, "rt_b_u8_vec_set_u56", "rt_clo_u8_vec_set_u56"}
+	} else if alEqual(name, "u8-vec-copy") {
+		return []any{5, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy"}
+	} else if alEqual(name, "u8-vec-fill") {
+		return []any{4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"}
 	} else if alEqual(name, "u8-vec-find") {
 		return []any{3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"}
 	} else if alEqual(name, "u8-vec-sum") {
@@ -4524,8 +4540,18 @@ func xaTypBuiltinRet(hname any, argc any) any {
 			} else if ((alEqual(argc, 1) && alEqual(hname, "u8-vec-from-list")) ||
 				(alEqual(argc, 2) &&
 					alTruthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
-				(alEqual(argc, 3) && alTruthy(xaStrIn(hname, "u8-vec-set", "fd-mmap-read-u8"))) ||
-				(alEqual(argc, 5) && alTruthy(xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d"))) ||
+				(alEqual(argc, 3) &&
+					alTruthy(xaStrIn(
+						hname,
+						"u8-vec-set",
+						"u8-vec-set-u16",
+						"u8-vec-set-u32",
+						"u8-vec-set-u56",
+						"fd-mmap-read-u8",
+					))) ||
+				(alEqual(argc, 4) && alEqual(hname, "u8-vec-fill")) ||
+				(alEqual(argc, 5) &&
+					alTruthy(xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy"))) ||
 				(alEqual(argc, 8) && alEqual(hname, "u8-vec-blit-2d")) ||
 				(alEqual(argc, 6) && alEqual(hname, "f64-vec-mask-filter"))) {
 				return "u8-vec"

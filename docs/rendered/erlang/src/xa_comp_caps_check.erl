@@ -1036,6 +1036,9 @@ xa_uq_ro_2arg_p(Hn) ->
         "f32-vec-ref",
         "i32-vec-ref",
         "u8-vec-ref",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
         "at",
         "get",
         "has",
@@ -1126,20 +1129,23 @@ xa_uq_ro_upd_idx(Hn, Argc) ->
         true -> 7;
         false -> case ((Argc =:= 8) andalso (Hn =:= "u8-vec-blit-2d")) of
             true -> 0;
-            false -> case ((Argc =:= 7) andalso (Hn =:= "f32-vec-dot-rows")) of
-                true -> 6;
-                false -> case ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) of
-                    true -> 5;
-                    false -> case (((Argc =:= 4) andalso (Hn =:= "f64-beam-reset")) orelse
-                        ((Argc =:= 7) andalso (Hn =:= "f64-beam-merge")) orelse
-                        ((Argc =:= 2) andalso (Hn =:= "f64-beam-pop")) orelse
-                        ((Argc =:= 3) andalso (Hn =:= "f64-beam-sort")) orelse
-                        ((Argc =:= 10) andalso (Hn =:= "f32-vec-rng-select")) orelse
-                        ((Argc =:= 10) andalso (Hn =:= "f32-beam-step")) orelse
-                        ((Argc =:= 10) andalso (Hn =:= "f32-beam-search")) orelse
-                        ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) of
-                        true -> 0;
-                        false -> -1
+            false -> case ((Argc =:= 5) andalso (Hn =:= "u8-vec-copy")) of
+                true -> 0;
+                false -> case ((Argc =:= 7) andalso (Hn =:= "f32-vec-dot-rows")) of
+                    true -> 6;
+                    false -> case ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) of
+                        true -> 5;
+                        false -> case (((Argc =:= 4) andalso (Hn =:= "f64-beam-reset")) orelse
+                            ((Argc =:= 7) andalso (Hn =:= "f64-beam-merge")) orelse
+                            ((Argc =:= 2) andalso (Hn =:= "f64-beam-pop")) orelse
+                            ((Argc =:= 3) andalso (Hn =:= "f64-beam-sort")) orelse
+                            ((Argc =:= 10) andalso (Hn =:= "f32-vec-rng-select")) orelse
+                            ((Argc =:= 10) andalso (Hn =:= "f32-beam-step")) orelse
+                            ((Argc =:= 10) andalso (Hn =:= "f32-beam-search")) orelse
+                            ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) of
+                            true -> 0;
+                            false -> -1
+                        end
                     end
                 end
             end
@@ -1166,12 +1172,12 @@ xa_uq_drop_borrow_nm(Bs, Nm, Acc) ->
         end
     end.
 
-%% Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` may also read
-%% its own bare-symbol destination as the source (an in-place scroll): the runtime reads every source byte before the
-%% call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+%% Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` and
+%% `u8-vec-copy` may also read their own bare-symbol destination as the source (an in-place move/scroll): the runtime
+%% reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 xa_uq_ro_upd_borrows(Hn, Ro, Targ, Env) ->
     Bs = xa_uq_collect_ro_borrows(Ro, Env, nil),
-    case ((Hn =:= "u8-vec-blit-2d") andalso
+    case (al_truthy(xa_str_in(Hn, "u8-vec-blit-2d", "u8-vec-copy")) andalso
         is_atom(Targ) andalso
         (not (Targ =:= nil orelse Targ =:= []))) of
         true -> xa_uq_drop_borrow_nm(Bs, al_str(Targ), nil);
@@ -1202,7 +1208,16 @@ xa_uq_upd_result_base(Hn, Vbase) ->
                 true -> "f32-vec";
                 false -> case (Hn =:= "i32-vec-set") of
                     true -> "i32-vec";
-                    false -> case al_truthy(xa_str_in(Hn, "u8-vec-set", "u8-vec-copy-str", "u8-vec-copy-str-2d")) of
+                    false -> case al_truthy(xa_str_in(
+                        Hn,
+                        "u8-vec-set",
+                        "u8-vec-set-u16",
+                        "u8-vec-set-u32",
+                        "u8-vec-set-u56",
+                        "u8-vec-copy-str",
+                        "u8-vec-copy-str-2d",
+                        "u8-vec-fill"
+                    )) of
                         true -> "u8-vec";
                         false -> case (Hn =:= "vec-set") of
                             true -> "vec";
@@ -1232,9 +1247,13 @@ xa_uq_upd_target_idx(Hn, Argc) ->
                         (Hn =:= "f32-vec-set") orelse
                         (Hn =:= "i32-vec-set") orelse
                         (Hn =:= "u8-vec-set") orelse
+                        (Hn =:= "u8-vec-set-u16") orelse
+                        (Hn =:= "u8-vec-set-u32") orelse
+                        (Hn =:= "u8-vec-set-u56") orelse
                         (Hn =:= "u8-vec-copy-str") orelse
                         (Hn =:= "map-put") orelse
                         (Hn =:= "ffi-read-f64-vec-into!"))) orelse
+                ((Argc =:= 4) andalso (Hn =:= "u8-vec-fill")) orelse
                 ((Argc =:= 5) andalso (Hn =:= "u8-vec-copy-str-2d")) orelse
                 ((Argc =:= 2) andalso ((Hn =:= "map-del") orelse (Hn =:= "del")))) of
                 true -> 0;

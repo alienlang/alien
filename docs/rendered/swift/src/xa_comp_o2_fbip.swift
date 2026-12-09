@@ -475,6 +475,9 @@ func xaO2FbipBodyMaskLoop(_ stk: Any?, _ fname: Any?, _ mask: Any?) -> Any? {
                         hn == "f32-vec-set" ||
                         hn == "i32-vec-set" ||
                         hn == "u8-vec-set" ||
+                        hn == "u8-vec-set-u16" ||
+                        hn == "u8-vec-set-u32" ||
+                        hn == "u8-vec-set-u56" ||
                         hn == "f64-vec-axpy") {
                         return m1 | 4
                     } else {
@@ -742,7 +745,10 @@ func xaO2FreshVecP(_ expr: Any?, _ shad: Any?, _ mod: Any?) -> Any? {
                     "f64-vec-axpy",
                     "f32-vec-set",
                     "i32-vec-set",
-                    "u8-vec-set"
+                    "u8-vec-set",
+                    "u8-vec-set-u16",
+                    "u8-vec-set-u32",
+                    "u8-vec-set-u56"
                 )
             } else {
                 return nil
@@ -885,6 +891,9 @@ func xaO2VlinSafeReadPush(_ hn: Any?, _ args: Any?, _ active: Any?, _ shad: Any?
                 "f32-vec-ref",
                 "i32-vec-ref",
                 "u8-vec-ref",
+                "u8-vec-u16-at",
+                "u8-vec-u32-at",
+                "u8-vec-u56-at",
                 "at"
             ) != nil {
                 if xaO2IsVarP(args.0, active) != nil {
@@ -937,7 +946,10 @@ func xaO2VlinSelfArgK(_ ak: Any?, _ active: Any?, _ shad: Any?, _ funs: Any?) ->
             op == "put" ||
             op == "f32-vec-set" ||
             op == "i32-vec-set" ||
-            op == "u8-vec-set") {
+            op == "u8-vec-set" ||
+            op == "u8-vec-set-u16" ||
+            op == "u8-vec-set-u32" ||
+            op == "u8-vec-set-u56") {
             if xaO2IsVarP(args.0, active) != nil {
                 return (1, [nth(1, args), nth(2, args)])
             } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 7 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 11 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -258,6 +258,16 @@ template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
   } else { (void)c; (void)raw; return AlVal{}; }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C> inline int64_t al_len(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
+  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
+  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
+  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
+  else { (void)c; return 0; }
+}
 template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
   (out.append(al_str(args)), ...);
@@ -436,6 +446,73 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
   return adler32_combine(al_head(args), al_head(al_tail(args)), al_nth(int64_t{2}, args));
 }
 
+/// Little-endian unsigned word read on a u8-vec (width 2, 4, or 7) with compiled check order.
+// local
+[[nodiscard]] AlVal xae_u8_word_at(auto args, auto name, int64_t width, auto op) {
+  (void)(xae_arity2(args, name));
+  const auto v = xae_expect_u8vec(al_head(args), name);
+  const auto off = xae_expect_cidx(al_head(al_tail(args)), name);
+  const auto n = al_len(v);
+  if ((off < int64_t{0}) || (off > n) || (width > (n - off))) {
+    return xae_raise("Index out of bounds");
+  } else {
+    return op(v, off);
+  }
+}
+
+/// Little-endian word write on a u8-vec (width 2, 4, or 7), validating bounds and fixnum val before calling native.
+// local
+[[nodiscard]] AlVal xae_u8_set_word(auto args, auto name, int64_t width, auto op) {
+  (void)(xae_arity3(args, name));
+  const auto v = xae_expect_u8vec(al_head(args), name);
+  const auto off = xae_expect_cidx(al_head(al_tail(args)), name);
+  const auto n = al_len(v);
+  if ((off < int64_t{0}) || (off > n) || (width > (n - off))) {
+    return xae_raise("Index out of bounds");
+  } else {
+    const auto val = xae_expect_idx(al_nth(int64_t{2}, args), name);
+    return op(v, off, val);
+  }
+}
+
+/// Overlap-safe memmove copy between u8-vecs with compiled check order and persistent evaluator semantics.
+[[nodiscard]] AlVal xae_b_u8_vec_copy(auto args, [[maybe_unused]] auto genv) {
+  (void)(xae_arity_exact(args, int64_t{5}, "u8-vec-copy"));
+  const auto d = xae_expect_u8vec(al_head(args), "u8-vec-copy");
+  const auto s = xae_expect_u8vec(al_nth(int64_t{2}, args), "u8-vec-copy");
+  const auto doff = xae_expect_cidx(al_nth(int64_t{1}, args), "u8-vec-copy");
+  const auto soff = xae_expect_cidx(al_nth(int64_t{3}, args), "u8-vec-copy");
+  const auto cnt = xae_expect_cidx(al_nth(int64_t{4}, args), "u8-vec-copy");
+  const auto dl = al_len(d);
+  const auto sl = al_len(s);
+  if ((doff < int64_t{0}) ||
+    (soff < int64_t{0}) ||
+    (cnt < int64_t{0}) ||
+    (doff > dl) ||
+    (soff > sl) ||
+    (cnt > (dl - doff)) ||
+    (cnt > (sl - soff))) {
+    return xae_raise("Index out of bounds");
+  } else {
+    return u8_vec_copy(d, doff, s, soff, cnt);
+  }
+}
+
+/// Bulk byte fill on a u8-vec validating receiver, bounds, and fixnum byte before calling native.
+[[nodiscard]] AlVal xae_b_u8_vec_fill(auto args, [[maybe_unused]] auto genv) {
+  (void)(xae_arity4(args, "u8-vec-fill"));
+  const auto d = xae_expect_u8vec(al_head(args), "u8-vec-fill");
+  const auto off = xae_expect_cidx(al_nth(int64_t{1}, args), "u8-vec-fill");
+  const auto cnt = xae_expect_cidx(al_nth(int64_t{2}, args), "u8-vec-fill");
+  const auto dl = al_len(d);
+  if ((off < int64_t{0}) || (cnt < int64_t{0}) || (off > dl) || (cnt > (dl - off))) {
+    return xae_raise("Index out of bounds");
+  } else {
+    const auto b = xae_expect_idx(al_nth(int64_t{3}, args), "u8-vec-fill");
+    return u8_vec_fill(d, off, cnt, b);
+  }
+}
+
 /// Registers the word builtins in the global binding map built by xae-make-env-ex.
 [[nodiscard]] XaeSymMap xae_word_reg_builtins(XaeSymMap m) {
   return xae_reg_builtins(
@@ -470,7 +547,15 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
       al_sym("crc32-ieee-str"),
       al_sym("crc32-ieee-u8-vec"),
       al_sym("adler32-update"),
-      al_sym("adler32-combine")
+      al_sym("adler32-combine"),
+      al_sym("u8-vec-u16-at"),
+      al_sym("u8-vec-u32-at"),
+      al_sym("u8-vec-u56-at"),
+      al_sym("u8-vec-set-u16"),
+      al_sym("u8-vec-set-u32"),
+      al_sym("u8-vec-set-u56"),
+      al_sym("u8-vec-copy"),
+      al_sym("u8-vec-fill")
     )
   );
 }
@@ -538,6 +623,22 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
     return xae_b_adler32_update(arg_vals, genv);
   } else if (al_equal(xar_case_k, al_sym("adler32-combine"))) {
     return xae_b_adler32_combine(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-u16-at"))) {
+    return xae_u8_word_at(arg_vals, "u8-vec-u16-at", int64_t{2}, u8_vec_u16_at);
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-u32-at"))) {
+    return xae_u8_word_at(arg_vals, "u8-vec-u32-at", int64_t{4}, u8_vec_u32_at);
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-u56-at"))) {
+    return xae_u8_word_at(arg_vals, "u8-vec-u56-at", int64_t{7}, u8_vec_u56_at);
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-set-u16"))) {
+    return xae_u8_set_word(arg_vals, "u8-vec-set-u16", int64_t{2}, u8_vec_set_u16);
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-set-u32"))) {
+    return xae_u8_set_word(arg_vals, "u8-vec-set-u32", int64_t{4}, u8_vec_set_u32);
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-set-u56"))) {
+    return xae_u8_set_word(arg_vals, "u8-vec-set-u56", int64_t{7}, u8_vec_set_u56);
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-copy"))) {
+    return xae_b_u8_vec_copy(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-fill"))) {
+    return xae_b_u8_vec_fill(arg_vals, genv);
   } else {
     return xae_raise(al_cat("Unknown builtin: ", al_str(bname)));
   }

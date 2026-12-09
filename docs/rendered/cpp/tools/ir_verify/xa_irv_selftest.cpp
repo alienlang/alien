@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 91 fns, 0 structs | 26 effectful]
+// [Alien pure view (cpp) | 92 fns, 0 structs | 26 effectful]
 // effects: sys-exec=1, spawn=1
 
 #include <any>
@@ -1701,6 +1701,108 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
   };
 }
 
+/// Builtin closure-name fixture covering strbuf, bytes scanners, fd reads/writes, FFI, and u8-vec word/copy/fill.
+// local
+[[nodiscard]] AlPair xav_air_pos_builtin_clo_fixture() {
+  return al_cons("air-pos-r28-builtin-clo-strbuf-fd", sexp(
+    al_sym("air-module"),
+    al_sym("m"),
+    sexp(
+      al_sym("func"),
+      al_sym("f"),
+      nullptr,
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(
+        al_sym("block"),
+        al_sym("entry"),
+        nullptr,
+        sexp(
+          al_sym("="),
+          sexp(al_sym("a"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("strbuf-new")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("b"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("bytes-find-non-ascii")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("c"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("sys-fd-read-ptr")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("d"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-copy-str")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("e"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("ffi-memcpy")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("f"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-copy-str-2d")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("g"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-blit-2d")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("h"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("bytes-find-html-special")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("i"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-u16-at")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("j"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-u32-at")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("k"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-u56-at")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("l"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-set-u16")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("m"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-set-u32")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("n"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-set-u56")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("o"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-copy")))
+        ),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("p"), al_sym("val")),
+          sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-fill")))
+        ),
+        sexp(al_sym("ret"), al_sym("a"))
+      )
+    )
+  ));
+}
+
 /// Positive MIR fixtures 03, entries 32-51 of xav-air-mir-positive-tests, in original suite order.
 // local
 [[nodiscard]] std::vector<AlVal> xav_air_mir_pos_group_03() {
@@ -2195,63 +2297,7 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
       al_list(int64_t{19}, int64_t{5}),
       al_list(int64_t{21})
     ),
-    al_cons("air-pos-r28-builtin-clo-strbuf-fd", sexp(
-      al_sym("air-module"),
-      al_sym("m"),
-      sexp(
-        al_sym("func"),
-        al_sym("f"),
-        nullptr,
-        al_sym("->"),
-        sexp(al_sym("val")),
-        sexp(
-          al_sym("block"),
-          al_sym("entry"),
-          nullptr,
-          sexp(
-            al_sym("="),
-            sexp(al_sym("a"), al_sym("val")),
-            sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("strbuf-new")))
-          ),
-          sexp(
-            al_sym("="),
-            sexp(al_sym("b"), al_sym("val")),
-            sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("bytes-find-non-ascii")))
-          ),
-          sexp(
-            al_sym("="),
-            sexp(al_sym("c"), al_sym("val")),
-            sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("sys-fd-read-ptr")))
-          ),
-          sexp(
-            al_sym("="),
-            sexp(al_sym("d"), al_sym("val")),
-            sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-copy-str")))
-          ),
-          sexp(
-            al_sym("="),
-            sexp(al_sym("e"), al_sym("val")),
-            sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("ffi-memcpy")))
-          ),
-          sexp(
-            al_sym("="),
-            sexp(al_sym("f"), al_sym("val")),
-            sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-copy-str-2d")))
-          ),
-          sexp(
-            al_sym("="),
-            sexp(al_sym("g"), al_sym("val")),
-            sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("u8-vec-blit-2d")))
-          ),
-          sexp(
-            al_sym("="),
-            sexp(al_sym("h"), al_sym("val")),
-            sexp(al_sym("h.clo.new"), sexp(al_sym("sym"), al_sym("bytes-find-html-special")))
-          ),
-          sexp(al_sym("ret"), al_sym("a"))
-        )
-      )
-    )),
+    xav_air_pos_builtin_clo_fixture(),
     xav_amir_pos(
       "air-mir-pos-r61-leasib-scale3-fx",
       "xfn_n3r61_pos_1",
@@ -5116,7 +5162,7 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
     al_cons("air-mir-neg-w7-allocclo-const", "xfn_w7c_6@9: rt_alloc_clo code pointer rdi is not the address of a user function entry"),
     al_cons("air-mir-neg-w7-entry-heap-launder", "xfn_w7c_7@5: unverified jmp-r target r11"),
     al_cons("air-mir-neg-w7-funcall-argv0-alu", "xfn_w7c_8@9: closure dispatcher rt_b_funcall called with a forged closure in argv[0]"),
-    al_cons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@10: unverified jmp-r target r11"),
+    al_cons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@13: unverified jmp-r target r11"),
     al_cons("air-mir-neg-w7-param-offset-closure", "xfn_w7c_10@7: unverified jmp-r target r11"),
     al_cons("air-mir-neg-w7-env-not-guarded", "xfn_w7c_11@6: jmp-r through r11 with a closure environment r10 that is not a guarded closure"),
     al_cons("air-mir-neg-w7-arity-word-target", "xfn_w7c_12@6: unverified jmp-r target r11"),
