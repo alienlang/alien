@@ -708,7 +708,7 @@
   (cond ((null ks) t) ((has m (car ks)) nil) (t (none-in-map (cdr ks) m))))
 
 ;; Entry point: runs all 9 osh-3 verification groups.
-(def main () -> i64 (!io !fs-ro)
+(def xa-cli-main () -> i64 (!io !fs-ro)
   (let* ((ok t)
          (ok (and (test-keystore-fixture) ok))
          (ok (and (test-ui-decode) ok))
@@ -723,5 +723,3 @@
       (progn (print "[PASS] run_os_desktop_svc_test: all 9 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT and MOD groups OK")
              0)
       1)))
-
-(main)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 116 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 117 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2791,7 +2791,8 @@ def xa_be_a64_emit_fused_mul_addsub(m, ctx, st):
 # Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
 # (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 # local
-def xa_be_a64_lower_blk_insts_op(insts, i, n, bstart, air_fn, ctx, st, ins, op0, c0):
+def xa_be_a64_lower_blk_insts_op(insts, i, n, bstart, air_fn, ctx, st0, ins, op0, c0):
+    st = xa_be_a64_ev_mark(ctx, i, st0)
     rot = (
         xa_be_a64_try_rotate(insts, i, n, air_fn, ctx, st)
         if (al_num_eq(c0, 108) and (al_len(op0) > 2) and al_num_eq(al_at(op0, 2), 115))
@@ -3046,7 +3047,7 @@ def xa_be_a64_lower_blks_loop(ord, air_fn, ctx, st):
         ivinfo = xa_air_ra_res_ivinfo(al_at(ctx, 5))
         bsh = xa_air_ra_ivinfo_blk_spans(ivinfo).get(bid)
         bstart = (0 if (bsh is None) else head(bsh))
-        st0 = xa_be_a64_emit([sym("lbl"), blbl], st)
+        st0 = xa_be_a64_emit([sym("lbl"), blbl], xa_be_a64_ev_mark(ctx, al_wrap((-1 - bid)), st))
         jmap = (al_at(ctx, 11) if (al_len(ctx) > 11) else None)
         jlbl = (None if (jmap is None) else jmap.get(bid))
         st0a = (st0 if (jlbl is None) else xa_be_a64_emit([sym("lbl"), jlbl], st0))
@@ -3079,12 +3080,22 @@ def xa_be_a64_lower_blks_loop(ord, air_fn, ctx, st):
             else None
         )
         emit_n = (al_wrap((ni - 2)) if pairp(bfus) else (al_wrap((ni - 1)) if al_eq(bfus, sym("fuse")) else ni))
-        st2 = xa_be_a64_lower_blk_insts(insts, 0, emit_n, bstart, air_fn, ctx, st1)
+        st2 = xa_be_a64_ev_mark(ctx, ni, xa_be_a64_lower_blk_insts(insts, 0, emit_n, bstart, air_fn, ctx, st1))
         st3 = ((
             lambda fk, fm:
                 (xa_be_a64_lower_tbz_br(nth(0, fm), nth(1, fm), nth(2, fm), bid, term, next_bid, air_fn, ctx, st2) if al_eq(fk, sym("tbz")) else (xa_be_a64_lower_tst_br(fm, bid, term, next_bid, air_fn, ctx, st2) if al_eq(fk, sym("tst")) else xa_be_a64_lower_shift_cmp_br(fm, bid, term, next_bid, air_fn, ctx, st2)))
         )(head(bfus), tail(bfus)) if pairp(bfus) else (xa_be_a64_lower_fused_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_eq(bfus, sym("fuse")) else xa_be_a64_lower_term(bid, term, next_bid, air_fn, ctx, st2)))
         return xa_be_a64_lower_blks_loop(tail(ord), air_fn, ctx, st3)
+
+# `st` with the evidence marker `(air-mark k)` on both code streams when `ctx` records AIR emission ranges for the
+# dump evidence (slot 15): `k >= 0` opens instruction `k` of the current block (the terminator is `k = ninsts`),
+# `k < 0` opens block `-1 - k`. xa-be-a64-ev-strip removes every marker before the post-emission passes.
+def xa_be_a64_ev_mark(ctx, k, st):
+    if ((al_len(ctx) > 15) and (not (al_at(ctx, 15) is None))):
+        m = [sym("air-mark"), k]
+        return cons(cons(m, head(st)), cons(cons(m, head(tail(st))), tail(tail(st))))
+    else:
+        return st
 
 # Defer non-entry `cold` blocks after hot blocks to improve I-cache locality and keep branches short.
 def xa_be_a64_partition_cold_order_ex(ord, blks, bjoin_m, hot_acc, cold_acc):
