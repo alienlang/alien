@@ -3921,7 +3921,10 @@
                    "v9-r1-inline-svg-dos-capped-16mib" p))
          ;; 14. [Opus B H1] POST login form action is refused & type=password is marked password and masked on canvas
          (pwd-html "<form method=\"post\" action=\"/login\"><input id=\"pw\" type=\"password\" name=\"pw\"><button type=\"submit\">Sign In</button></form>")
-         (pg-pwd (we/web-load-page-v9 "https://auth.example.com/" pwd-html "" (map) (map "pw" "hunter2") "" 400 200 nil nil nil nil nil nil nil lims))
+         (pg-pwd0 (we/web-load-page-v9 "https://auth.example.com/" pwd-html "" (map) (map) "" 400 200 nil nil nil nil nil nil nil lims))
+         (pw-cid (we/webcontrol-id (at (we/webpage-controls pg-pwd0) 0)))
+         (pw-key (cat "p:" (sub pw-cid 2 (len pw-cid))))
+         (pg-pwd (we/web-load-page-v9 "https://auth.example.com/" pwd-html "" (map) (map pw-key "hunter2") "" 400 200 nil nil nil nil nil nil nil lims))
          (p (check (and (>= (len (we/webpage-controls pg-pwd)) 2)
                         (equal (we/webcontrol-kind (at (we/webpage-controls pg-pwd) 0)) "password")
                         (equal (we/webcontrol-form-action (at (we/webpage-controls pg-pwd) 0)) "")
@@ -4449,9 +4452,14 @@ endstream endobj
                      "--v2" "var(--v1) var(--v1) var(--v1) var(--v1)" "--v3" "var(--v2) var(--v2) var(--v2) var(--v2)"
                      "--v4" "var(--v3) var(--v3) var(--v3) var(--v3)" "--v5" "var(--v4) var(--v4) var(--v4) var(--v4)"
                      "--v6" "var(--v5) var(--v5) var(--v5) var(--v5)"))
+         (pg-pwd0 (we/web-load-page-v9 "https://example.com/pwd"
+                    "<form><input type=\"password\" id=\"pw\" name=\"pw\" value=\"s3cr3t!\"></form>"
+                    "" (map) (map) "" 800 600 nil nil nil nil nil nil nil lims))
+         (pw11-cid (we/webcontrol-id (at (we/webpage-controls pg-pwd0) 0)))
+         (pw11-key (cat "p:" (sub pw11-cid 2 (len pw11-cid))))
          (pg-pwd (we/web-load-page-v9 "https://example.com/pwd"
                    "<form><input type=\"password\" id=\"pw\" name=\"pw\" value=\"s3cr3t!\"></form>"
-                   "" (map) (map "pw" "s3cr3t!") "" 800 600 nil nil nil nil nil nil nil lims))
+                   "" (map) (map pw11-key "s3cr3t!") "" 800 600 nil nil nil nil nil nil nil lims))
          (fpwd (we/web-focus-next-control-json pg-pwd "" "Tab"))
          (p (check (and (equal (wgt/css-var-resolve "var(--a)" (put (put (map) "--a" "var(--b)") "--b" "var(--a)")) "")
                         (equal (wgt/css-var-resolve "var(--v6)" dag-v) "")
@@ -4495,26 +4503,31 @@ endstream endobj
          ;; 21. Checkbox click toggle
          (ctl-html "<!doctype html><html><body><form><input id=\"cb1\" type=\"checkbox\"><input id=\"r1\" type=\"radio\" name=\"grp\" value=\"a\"><input id=\"r2\" type=\"radio\" name=\"grp\" value=\"b\"></form></body></html>")
          (pg-c0 (we/web-load-page "https://ctl.example.com/" ctl-html 320 180 nil nil nil nil nil nil nil lims))
-         (cb0 (v11-find-ctl (we/webpage-controls pg-c0) 0 (len (we/webpage-controls pg-c0)) "cb1"))
+         (cs-c0 (we/webpage-controls pg-c0))
+         (cb0 (if (>= (len cs-c0) 1) (at cs-c0 0) nil))
+         (r10 (if (>= (len cs-c0) 2) (at cs-c0 1) nil))
+         (rd0 (if (>= (len cs-c0) 3) (at cs-c0 2) nil))
+         (cb-id (if (null cb0) "" (we/webcontrol-id cb0)))
+         (r1-id (if (null r10) "" (we/webcontrol-id r10)))
+         (rd-id (if (null rd0) "" (we/webcontrol-id rd0)))
          (ck-cb (if (null cb0) (vec pg-c0 "" "" nil)
                   (we/web-click-page pg-c0 (+ (we/webcontrol-x cb0) 4) (+ (we/webcontrol-y cb0) 4) 0 nil nil nil nil nil nil lims)))
-         (cb1 (v11-find-ctl (we/webpage-controls (at ck-cb 0)) 0 (len (we/webpage-controls (at ck-cb 0))) "cb1"))
+         (cb1 (v11-find-ctl (we/webpage-controls (at ck-cb 0)) 0 (len (we/webpage-controls (at ck-cb 0))) cb-id))
          (p (check (and (not (null cb0)) (at ck-cb 3) (not (null cb1)) (not (equal (we/webcontrol-value cb0) (we/webcontrol-value cb1))))
                    "v11-checkbox-click-toggle" p))
          ;; 22. Radio click toggle
-         (rd0 (v11-find-ctl (we/webpage-controls pg-c0) 0 (len (we/webpage-controls pg-c0)) "r2"))
          (ck-rd (if (null rd0) (vec pg-c0 "" "" nil)
                   (we/web-click-page pg-c0 (+ (we/webcontrol-x rd0) 4) (+ (we/webcontrol-y rd0) 4) 0 nil nil nil nil nil nil lims)))
-         (rd1 (v11-find-ctl (we/webpage-controls (at ck-rd 0)) 0 (len (we/webpage-controls (at ck-rd 0))) "r2"))
+         (rd1 (v11-find-ctl (we/webpage-controls (at ck-rd 0)) 0 (len (we/webpage-controls (at ck-rd 0))) rd-id))
          (p (check (and (not (null rd0)) (at ck-rd 3) (not (null rd1)) (not (equal (we/webcontrol-value rd0) (we/webcontrol-value rd1))))
                    "v11-radio-click-toggle" p))
          ;; 23. Keyboard web-focus-next-control-json Tab / Shift+Tab cycling
          (ft1 (we/web-focus-next-control-json pg-c0 "" "Tab"))
-         (ft2 (we/web-focus-next-control-json pg-c0 "cb1" "Tab"))
-         (ft3 (we/web-focus-next-control-json pg-c0 "cb1" "Shift+Tab"))
-         (p (check (and (>= (string-find ft1 "\"ctl\":\"cb1\"" 0) 0)
-                        (>= (string-find ft2 "\"ctl\":\"r1\"" 0) 0)
-                        (>= (string-find ft3 "\"ctl\":\"r2\"" 0) 0))
+         (ft2 (we/web-focus-next-control-json pg-c0 cb-id "Tab"))
+         (ft3 (we/web-focus-next-control-json pg-c0 cb-id "Shift+Tab"))
+         (p (check (and (>= (string-find ft1 (cat "\"ctl\":\"" cb-id "\"") 0) 0)
+                        (>= (string-find ft2 (cat "\"ctl\":\"" r1-id "\"") 0) 0)
+                        (>= (string-find ft3 (cat "\"ctl\":\"" rd-id "\"") 0) 0))
                    "v11-keyboard-focus-next-control-tab-shifttab" p))
          ;; 24. web-reader-mode-json extracts title/words/HTML cleanly and strips <script>
          (rd-html "<!doctype html><html><head><title>V11 Essay</title></head><body><article><h1>V11 Essay</h1><p>Verified pure browser architecture for the modern web.</p><script>alert(1)</script></article></body></html>")

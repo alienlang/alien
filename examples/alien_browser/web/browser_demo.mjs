@@ -938,8 +938,7 @@ async function fetchUrlPdfBytes(rawUrl, signal) {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const cl = parseInt(resp.headers.get("content-length") || "0", 10) || 0;
       if (cl > MAX_PDF_BYTES) throw new Error("PDF exceeds 4 MiB limit");
-      const bytes = new Uint8Array(await resp.arrayBuffer());
-      if (!bytes.length || bytes.length > MAX_PDF_BYTES) throw new Error("PDF size out of bounds");
+      const bytes = await readBoundedBytes(resp, MAX_PDF_BYTES);
       return { bytes, via: t.via, type: (resp.headers.get("content-type") || "").toLowerCase() };
     } catch (err) {
       if (signal && signal.aborted) throw err;
@@ -1082,6 +1081,84 @@ export function isJpeg(bytes, type) {
 // Per-image pixel budget so `total` images fit the Wasm page cap of 4,194,304 px (at most 1 MP each).
 export function imagePxBudget(total) {
   return Math.max(16384, Math.min(1048576, Math.floor(4194304 / Math.max(1, total))));
+}
+
+// True when a cached Wasm frame buffer is live and safe to re-blit for overlays (Find highlights, etc.).
+export function hasLiveFrame(hasFrame, doc, wasm) {
+  return Boolean(hasFrame && doc && wasm && wasm.frame && wasm.frame.ptr > 0);
+}
+
+// Resolve a clicked href against `baseUrl`, returning null when a non-aml: page targets an internal `aml:` URL.
+export function resolveFollowHref(navUrl, baseUrl) {
+  if (!navUrl) return null;
+  const target = resolveHref(navUrl, baseUrl);
+  if (/^aml:/i.test(target) && !String(baseUrl || "").toLowerCase().startsWith("aml:")) return null;
+  return target;
+}
+
+// Close any active form overlay (without committing) and clear stale form values whenever new HTML is rendered.
+export function resetFieldForNewHtml(state, nextSrc, closeFieldFn) {
+  if (state.renderedSrc !== nextSrc) {
+    if (state.field) closeFieldFn(false);
+    state.formVals = {};
+    state.renderedSrc = nextSrc;
+    return true;
+  }
+  return false;
+}
+
+// True when Wasm `browser_web_set_input_json` refused a stale or unknown control handle.
+export function isUnknownControlReply(reply) {
+  return Boolean(reply && reply.ok === false && reply.error === "unknown control");
+}
+
+// Re-key saved non-password form values (`n:<oldGen>:<nid>`) to the active parse generation `parseGen`
+// strictly when restoring a snapshot of the identical HTML document (history back/forward, tab switch, Wasm recycle).
+export function rekeyFormValsForGen(formVals, parseGen) {
+  if (!formVals || typeof parseGen !== "number" || !Number.isInteger(parseGen) || parseGen < 0) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(formVals)) {
+    const m = /^n:\d+:(\d+)$/.exec(k);
+    if (m) out[`n:${parseGen}:${m[1]}`] = v;
+  }
+  return out;
+}
+
+// Read a Fetch response body up to maxBytes, canceling the stream immediately if a chunked server exceeds the cap.
+export async function readBoundedBytes(resp, maxBytes) {
+  if (!resp.body || typeof resp.body.getReader !== "function") {
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    if (bytes.length > maxBytes || !bytes.length) throw new Error("bad size");
+    return bytes;
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let received = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength) {
+        received += value.byteLength;
+        if (received > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          throw new Error("too large");
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  if (!received) throw new Error("bad size");
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(received);
+  let off = 0;
+  for (const ch of chunks) {
+    out.set(ch, off);
+    off += ch.byteLength;
+  }
+  return out;
 }
 
 // Clip a document to the Wasm input cap without splitting a UTF-8 sequence.
@@ -1261,6 +1338,7 @@ async function boot() {
     subTimer: 0,
     field: null, // open floating form-field editor
     fieldTimer: 0,
+    renderedSrc: null,
     find: { open: false, q: "", matches: [], idx: 0, timer: 0 },
     sel: { dragging: false, x0: 0, y0: 0, x1: 0, y1: 0, text: "", rects: [], suppressClick: false, raf: 0 },
     audio: { ctx: null, src: null, buf: null, info: null, playing: false, label: "" },
@@ -1392,7 +1470,7 @@ async function boot() {
 
   // Re-blit the last Wasm frame (still in linear memory) so overlays update without a repaint.
   function redrawOverlay() {
-    if (S.hasFrame && S.doc && W && W.frame && W.frame.ptr > 0) blit();
+    if (hasLiveFrame(S.hasFrame, S.doc, W)) blit();
   }
 
   function renderArgsHtml() {
@@ -1409,7 +1487,10 @@ async function boot() {
       S.focusIdx = -1;
       focusedNonTextCtl = null;
       closeField(false);
+    } else if (S.field) {
+      closeField(false);
     }
+    S.renderedSrc = d.kind === "html" ? d.src : null;
     const need = S.phys.w * S.phys.h * 4;
     const t0 = performance.now();
     let r;
@@ -1602,7 +1683,9 @@ async function boot() {
   // ----- navigation -----
 
   function snapshot() {
-    return S.doc ? { ...S.doc, scrollY: S.scrollY, stateN: S.stateN, formVals: { ...S.formVals } } : null;
+    return S.doc
+      ? { ...S.doc, scrollY: S.scrollY, stateN: S.stateN, formVals: { ...S.formVals }, formValsSrc: S.doc.src }
+      : null;
   }
 
   // Show a new document: cancel the previous page's subresource loads, drop its Wasm-side CSS/image/form caches,
@@ -1734,6 +1817,7 @@ async function boot() {
           updateNavButtons();
           show(pdoc, 0, 0);
         } else {
+          resetFieldForNewHtml(S, pdoc.src, closeField);
           S.doc = pdoc;
           setUrlBar(pdoc.url, pdoc.via);
           renderDoc();
@@ -1758,6 +1842,7 @@ async function boot() {
       const finalDoc = { kind: remoteAml ? "aml" : "html", url: finalUrl, src: html, title: "", via, themed: !!themed, fetchMs: performance.now() - t0 };
       if (pushed) {
         const keepY = S.scrollY;
+        resetFieldForNewHtml(S, finalDoc.kind === "html" ? finalDoc.src : null, closeField);
         S.doc = finalDoc;
         setUrlBar(finalDoc.url, finalDoc.via);
         renderDoc();
@@ -1835,7 +1920,8 @@ async function boot() {
       scrollTo(0);
       return true;
     }
-    const target = resolveHref(navUrl, S.doc.url);
+    const target = resolveFollowHref(navUrl, S.doc.url);
+    if (!target) return false;
     if (inNewTab && tabs.length < MAX_TABS) newTab(target);
     else navigate(target);
     return true;
@@ -2827,8 +2913,7 @@ async function boot() {
         const resp = await fetch(t.url, { ...t.opts, signal: c.signal, redirect: "follow", credentials: "omit" });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         if ((parseInt(resp.headers.get("content-length") || "0", 10) || 0) > maxBytes) throw new Error("too large");
-        const bytes = new Uint8Array(await resp.arrayBuffer());
-        if (bytes.length > maxBytes || !bytes.length) throw new Error("bad size");
+        const bytes = await readBoundedBytes(resp, maxBytes);
         return { bytes, type: (resp.headers.get("content-type") || "").toLowerCase() };
       } catch (err) {
         if (signal.aborted) throw err;
@@ -2903,7 +2988,8 @@ async function boot() {
     try {
       const { bytes, type } = await fetchSubBytes(url, st.ctl.signal, SUB_IMG_BYTES);
       if (!st.live()) return;
-      const isSvg = /svg/i.test(type || "") || /^\s*(?:<\?xml|<svg)\b/i.test(TD.decode(bytes.subarray(0, 96)));
+      const headText = TD.decode(bytes.subarray(0, 4096)).replace(/^\uFEFF/, "").replace(/^(?:\s|<!--[\s\S]*?-->)*/, "");
+      const isSvg = /svg/i.test(type || "") || /^(?:<\?xml|<svg)\b/i.test(headText);
       let rc = addImage(url, bytes);
       if (rc !== 0 && !isSvg) {
         const png = await transcodeToPng(bytes, type, imagePxBudget(st.imgTotal)).catch(() => null);
@@ -2986,14 +3072,30 @@ async function boot() {
   // ----- form inputs -----
 
   function setInput(ctl, value, submit) {
-    return W.withStrings([ctl, value], (c, v) => W.callJson("browser_web_set_input_json", [...c, ...v, submit ? 1 : 0]));
+    const r = W.withStrings([ctl, value], (c, v) => W.callJson("browser_web_set_input_json", [...c, ...v, submit ? 1 : 0]));
+    if (isUnknownControlReply(r)) {
+      if (S.field && S.field.ctl === ctl) closeField(false);
+      if (S.formVals && Object.prototype.hasOwnProperty.call(S.formVals, ctl)) delete S.formVals[ctl];
+    }
+    return r;
   }
 
-  // Re-apply saved form values after a document is rendered (history entries and tab switches).
+  // Re-apply saved form values after a document is rendered (history entries, tab switches, Wasm recycle).
+  // Re-keys `n:<oldGen>:<nid>` to the active `meta.parse_gen` only when re-rendering the identical snapshot source.
   function restoreFormVals() {
     const d = S.doc;
-    const ent = Object.entries(S.formVals || {});
-    if (!d || d.kind !== "html" || !ent.length || !W.e.browser_web_set_input_json) return;
+    const raw = S.formVals || {};
+    const ent0 = Object.entries(raw);
+    if (!d || d.kind !== "html" || !ent0.length || !W.e.browser_web_set_input_json) return;
+    if (d.formValsSrc !== undefined && d.formValsSrc !== d.src) {
+      S.formVals = {};
+      return;
+    }
+    const gen = d.meta && typeof d.meta.parse_gen === "number" ? d.meta.parse_gen : null;
+    const vals = gen !== null ? rekeyFormValsForGen(raw, gen) : raw;
+    S.formVals = vals;
+    const ent = Object.entries(vals);
+    if (!ent.length) return;
     for (const [ctl, v] of ent) setInput(ctl, v, false);
     repaint();
   }
@@ -3096,7 +3198,7 @@ async function boot() {
     S.field = null;
     clearTimeout(S.fieldTimer);
     const val = f.el.value;
-    if (f.kind === "password") f.el.value = "";
+    if (!commit || f.kind === "password") f.el.value = "";
     fieldPill.hidden = true;
     if (commit) {
       if (f.kind !== "password") S.formVals[f.ctl] = val;
@@ -3249,6 +3351,7 @@ async function boot() {
       const kind = isAmlSource(src) ? "aml" : "html";
       const base = S.doc ? S.doc.url : HOME_URL;
       const keepState = S.doc && S.doc.kind === kind ? S.stateN : 0;
+      resetFieldForNewHtml(S, kind === "html" ? src : null, closeField);
       S.doc = { kind, url: base, base: S.doc ? S.doc.base : undefined, src, title: S.doc ? S.doc.title : "", live: true };
       S.stateN = keepState;
       markupKind.textContent = kind === "aml" ? "AML" : "HTML";
