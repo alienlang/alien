@@ -1,4 +1,5 @@
-/* Structural validation harness for tests/ml_mobile/test_format.aln and tests/run_sanitizers_test.aln. A fixture
+/* Structural validation harness for tests/ml_mobile/test_format.aln, tests/ml_mobile/test_plan.aln and
+ * tests/run_sanitizers_test.aln. A fixture
  * file is a sequence of records, each holding exactly the parts the validator reads (Section 7.3: open copies
  * them into the slab before validating them):
  *   u32 mode      0: the prefix (step 2), then the TENSORS bytes (step 6) when the prefix is accepted;
