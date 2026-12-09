@@ -393,7 +393,10 @@
         ((store-matches-lane? e dst-pat callee a0-pat a1-pat) t)
         ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
          (or (live-lane-in-binds? (car tl) (cdr tl) dst-pat callee a0-pat a1-pat)
-             (live-lane-in-seq? (cdr tl) dst-pat callee a0-pat a1-pat)))
+             (and (not (binds-shadow-var? (car tl) a0-pat))
+                  (not (binds-shadow-var? (car tl) a1-pat))
+                  (not (binds-shadow-var? (car tl) dst-pat))
+                  (live-lane-in-seq? (cdr tl) dst-pat callee a0-pat a1-pat))))
         ((and (stringp hd) (equal hd "bind"))
          (or (live-lane-store? (nth 1 tl) dst-pat callee a0-pat a1-pat)
              (live-lane-in-seq? (cdr (cdr tl)) dst-pat callee a0-pat a1-pat)))
@@ -429,16 +432,27 @@
         ((eq ct 'true) (live-lane-in-seq? body dp c a0 a1))
         (t (or (live-lane-in-seq? body dp c a0 a1) (live-lane-in-cond? (cdr clauses) dp c a0 a1)))))))
 
-;; Helper walking non-discarded live bindings for live-lane-store?.
+;; Helper walking non-discarded live bindings for live-lane-store? (stops if a0/a1/dp var is shadowed).
 (def- live-lane-in-binds? ((binds (list any)) (body (list any)) (dp any) (c str) (a0 any) (a1 any)) -> bool
   (if (null binds)
     nil
     (let* ((b (car binds)) (rest (cdr binds))
            (vname (if (pairp b) (bind-name (car b)) "_"))
-           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
-      (if (and (not (equal vname "_")) (live-lane-store? rhs dp c a0 a1) (var-reaches-live? rest body vname))
-        t
-        (live-lane-in-binds? rest body dp c a0 a1)))))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+           (shadows? (or (and (stringp a0) (equal vname a0))
+                         (and (stringp a1) (not (equal a1 "")) (equal vname a1))
+                         (and (stringp dp) (equal vname dp)))))
+      (cond
+        ((and (not (equal vname "_")) (live-lane-store? rhs dp c a0 a1) (var-reaches-live? rest body vname)) t)
+        (shadows? nil)
+        (t (live-lane-in-binds? rest body dp c a0 a1))))))
+
+;; True iff any binding in binds shadows variable vname (when vname is a string).
+(def- binds-shadow-var? ((binds (list any)) (vname any)) -> bool
+  (cond
+    ((or (null binds) (not (stringp vname)) (equal vname "")) nil)
+    ((let ((b (car binds))) (and (pairp b) (equal (bind-name (car b)) vname))) t)
+    (t (binds-shadow-var? (cdr binds) vname))))
 
 ;; True iff AST e contains atom tok anywhere.
 (def- ast-has-token? ((e any) (tok str)) -> bool
@@ -931,6 +945,10 @@
                                     "(h-area-row4! src srow h3 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w))))))"
                                     "(h-area-row4! src srow h3 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w)))))))"))
              (miss19 (check-all-caller-links pf pu pn im mf mr my ml mz-dec2))
+             ;; 20) Shadowing swap (tmp-s0 s0) (s0 s1) (s1 tmp-s0) inside h-area-row4! store let*
+             (mz-shw (replace-once mz "(let* (((h0 !i32-vec) (i32-vec-set hbuf ho (mg/area-h-q8 s0 src-w)))"
+                                      "(let* ((tmp-s0 s0) (s0 s1) (s1 tmp-s0) ((h0 !i32-vec) (i32-vec-set hbuf ho (mg/area-h-q8 s0 src-w)))"))
+             (miss20 (check-all-caller-links pf pu pn im mf mr my ml mz-shw))
              (_ (sh/rm-rf tmp)))
         (cond
           ((fx= (at r1 0) 0) (progn (print-err "[FAIL] media proof self-test: import Std spoof was accepted") 1))
@@ -952,7 +970,8 @@
           ((null miss17) (progn (print-err "[FAIL] media proof self-test: swapped s0/s1 bind in h-area-row4! was accepted") 1))
           ((null miss18) (progn (print-err "[FAIL] media proof self-test: bodyless (not (cond (t))) RGBA dispatch was accepted") 1))
           ((null miss19) (progn (print-err "[FAIL] media proof self-test: dead-cond decoy bind with swapped s0/s1 was accepted") 1))
-          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=19") 0)))))))
+          ((null miss20) (progn (print-err "[FAIL] media proof self-test: shadowed s0/s1 swap inside store let* was accepted") 1))
+          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=20") 0)))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
