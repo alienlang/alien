@@ -35,7 +35,7 @@
     os-ui-svc-routing-inventory os-ui-svc-permanent-confinement-ok-p os-ui-svc-op-allowed-p
     os-ui-svc-interim-delegated-ok-p os-ui-svc-egress-gate-p os-ui-svc-resolve-principal-dom os-ui-svc-new
     os-ui-svc-with-ref-state os-ui-svc-set-time os-ui-svc-set-domain os-ui-svc-register-grant
-    os-ui-svc-register-fs-slot os-ui-svc-register-fs-obj os-ui-svc-register-oneshot-slot os-ui-svc-revoke-fs-slot os-ui-svc-set-non-expand
+    os-ui-svc-register-fs-slot os-ui-svc-register-fs-obj os-ui-svc-register-oneshot-slot os-ui-svc-revoke-fs-slot os-ui-svc-set-non-expand os-ui-svc-register-supervised-tab
     os-ui-svc-record-presentation os-ui-svc-unlock-commit os-ui-svc-latch-neutral os-ui-svc-check-watchdog-gap os-ui-svc-reap-expired os-ui-svc-pub-init
     os-ui-svc-pub-commit os-ui-svc-pub-read-check os-ui-svc-pub-destroy os-ui-svc-derive-prepare
     os-ui-svc-derive-commit os-ui-svc-derive-cancel-all os-ui-svc-buf-reserve os-ui-svc-buf-accept-custody
@@ -363,6 +363,51 @@
   ;; Record whether kernel egress non-expansion / P5 certificate holds for endpoint (dom, gen) (fails closed!).
   (def os-ui-svc-set-non-expand ((st UiKernelState) (dom i64) (gen i64) (ok bool)) -> UiKernelState
     (st-set-fs st (put (uikernelstate-fs-catalog st) (cat "nonexp:" (str dom) ":" (str gen)) ok)))
+  ;; Register a supervised untrusted tab domain (>= 100, net_recv_ok = 0) bound to supervisor (sup-dom, sup-gen);
+  ;; refuses overwriting an existing domain or mismatched live supervisor gen, and registers tab principal name.
+  (def os-ui-svc-register-supervised-tab ((st UiKernelState) (sup-dom i64) (sup-gen i64) (tab-dom i64) (net-recv-ok i64)) -> (res/Result UiKernelState str)
+    (let ((srow (if (has (uikernelstate-rows st) sup-dom) (get (uikernelstate-rows st) sup-dom) nil))
+          (sds (if (has (uikernelstate-domains st) sup-dom) (get (uikernelstate-domains st) sup-dom) nil)))
+      (cond
+        ((or (null srow) (null sds) (not (fx= (prof/uidomrow-sub-mode srow) 1))) (res/Err "ERR_RIGHTS: caller lacks sub_mode=1"))
+        ((not (fx= (acc/domainstate-gen sds) sup-gen)) (res/Err "ERR_STALE: supervisor generation mismatch"))
+        ((or (fx< tab-dom 100) (not (fx= net-recv-ok 0))) (res/Err "ERR_RIGHTS: tab must be >=100 with net_recv_ok=0"))
+        ((has (uikernelstate-domains st) tab-dom) (res/Err "ERR_EXIST: tab domain already registered"))
+        (t
+         (let* ((tname (cat "tab-" (str tab-dom)))
+                (ds1 (put (uikernelstate-domains st) tab-dom (acc/make-domainstate tab-dom tname 1 t 0 0 2 0)))
+                (dn1 (put (uikernelstate-dom-names st) tname tab-dom))
+                (fc1 (put (uikernelstate-fs-catalog st) (cat "sup_tab:" (str tab-dom)) (vec sup-dom sup-gen 0))))
+           (res/Ok (make-uikernelstate
+                     (uikernelstate-boot-id st) (uikernelstate-display-epoch st) (uikernelstate-now-ms st)
+                     (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st)
+                     (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-rows st) ds1
+                     (put (uikernelstate-egress-epochs st) tab-dom 1) (uikernelstate-caps st) (uikernelstate-display st)
+                     (uikernelstate-ring st) (uikernelstate-wm st) (uikernelstate-shell st) (uikernelstate-ledger st)
+                     (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st)
+                     (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st)
+                     (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st)
+                     (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st)
+                     (uikernelstate-inspector-grants st) (uikernelstate-next-id st) dn1 (uikernelstate-op-gens st)
+                     (uikernelstate-ref-state st) (uikernelstate-effects st) (uikernelstate-pending-draw-id st)
+                     (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st)
+                     (uikernelstate-recompose-needed st) (uikernelstate-is-hw st) (uikernelstate-takeover-qual st) fc1)))))))
+  ;; True iff tab-dom is registered as supervised by exact live instance (sup-dom, sup-gen) with net_recv_ok = 0.
+  (def- supervised-tab-ok-p ((st UiKernelState) (sup-dom i64) (sup-gen i64) (tab-dom i64)) -> bool
+    (let ((k (cat "sup_tab:" (str tab-dom))) (fc (uikernelstate-fs-catalog st)))
+      (and (fx>= tab-dom 100) (has fc k)
+           (let ((v (get fc k)))
+             (and (vecp v) (fx>= (vec-len v) 3) (fx= (vec-ref v 0) sup-dom)
+                  (fx= (vec-ref v 1) sup-gen) (fx= (vec-ref v 2) 0))))))
+  ;; Look up parent surface's real live InputCap rights mask for (dom, gen), or 0 when absent.
+  (def- parent-input-mask ((tab caps/UiCapTable) (dom i64) (gen i64) (psid i64)) -> i64
+    (if (not (has (caps/uicaptable-surf-inputs tab) psid)) 0
+      (let ((isid (get (caps/uicaptable-surf-inputs tab) psid)))
+        (if (not (has (caps/uicaptable-slots tab) isid)) 0
+          (let ((r (get (caps/uicaptable-slots tab) isid)))
+            (if (and (caps/uicaprecord-active r) (fx= (caps/uicaprecord-owner-dom r) dom)
+                     (fx= (caps/uicaprecord-owner-gen r) gen))
+              (caps/uicaprecord-rights r) 0))))))
   ;; Attach a reference microkernel state for delegated os_ref_life calls.
   (def os-ui-svc-with-ref-state ((st UiKernelState) (rst any)) -> UiKernelState
     (st-upd-meta st (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-egress-epochs st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) rst (uikernelstate-effects st) (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st)))
@@ -547,6 +592,10 @@
              (t
               (let* ((cap (res/ok-val rcap))
                      (tgt (live-cap-target st cap))
+                     (psid (caps/uicaprecord-target-id cap))
+                     (psr (disp/os-display-surface (uikernelstate-display st) psid))
+                     (p-kind (if (res/ok-p psr) (disp/surface-kind (res/ok-val psr)) 5))
+                     (p-in (parent-input-mask (uikernelstate-caps st) sender-dom sender-gen psid))
                      (c-untrust (if (acc/domainstate-untrusted rds) 1 0))
                      (c-holder (if (acc/domainstate-untrusted rds) (ui/HOLDER-UNTRUSTED) (ui/HOLDER-APP)))
                      (c-flags (if (acc/domainstate-untrusted rds) (caps/FLAG-UNTRUSTED) (caps/uicaprecord-flags cap)))
@@ -555,8 +604,8 @@
                             sender-dom sender-dom sender-gen sender-gen
                             (caps/uicaprecord-target-epoch cap) (caps/uicaptarget-epoch tgt)
                             (caps/uicaprecord-slot-epoch cap) (caps/uicaprecord-slot-epoch cap)
-                            (caps/uicaprecord-cap-kind cap) (caps/uicaptarget-kind tgt)
-                            (caps/uicaprecord-rights cap) 0 (caps/uicaprecord-depth cap)
+                            (caps/uicaprecord-cap-kind cap) p-kind
+                            (caps/uicaprecord-rights cap) p-in (caps/uicaprecord-depth cap)
                             (caps/uicaprecord-flags cap) (caps/uicaprecord-lease-exp cap)
                             rights in-mask (fx+ (caps/uicaprecord-depth cap) 1) c-flags lease-exp
                             c-holder c-untrust 1 1
@@ -1170,6 +1219,92 @@
   (def- m-i64 ((m any) (k str) (d i64)) -> i64 (if (and (mapp m) (has m k) (fixnump (get m k))) (get m k) d))
   ;; Helper: read string from map with default fallback.
   (def- m-str ((m any) (k str) (d str)) -> str (if (and (mapp m) (has m k) (stringp (get m k))) (get m k) d))
+  ;; Helper: handle live ui_surface_derive (Section 3.1/5.1/9.4: caller with sub_mode=1 derives a KIND-SUB
+  ;; sub-surface into a registered supervised untrusted tab bound to (did, gen) with net_recv_ok=0; atomic
+  ;; rollback on any display/cap/commit failure; initializes configure + publication; leaks zero global surface_id).
+  (def- handle-surface-derive-op ((st UiKernelState) (did i64) (gen i64) (args (vec any))) -> (pair UiKernelState UiOutcome)
+    (let* ((sh (vec-ref args 0)) (to-dom (vec-ref args 1)) (rect (vec-ref args 2))
+           (rights (vec-ref args 3)) (in-mask (vec-ref args 4)) (lease (vec-ref args 5))
+           (rx (vec-ref rect 0)) (ry (vec-ref rect 1)) (rw (vec-ref rect 2)) (rh (vec-ref rect 3))
+           (sup-ok (supervised-tab-ok-p st did gen to-dom)))
+      (cond
+        ((or (not sup-ok) (not (has (uikernelstate-domains st) to-dom)))
+         (comm-err st "ERR_RIGHTS: ui_surface_derive requires a tab principal supervised by caller instance with net_recv_ok=0"))
+        ((or (fx< rx 0) (fx< ry 0) (fx<= rw 0) (fx<= rh 0))
+         (comm-err st "ERR_ARG: child rect out of parent bounds"))
+        (t
+         (let* ((rds (get (uikernelstate-domains st) to-dom)) (to-gen (acc/domainstate-gen rds))
+                (pc (check-live-cap st did gen sh (ui/CAP-SURFACE) (caps/RIGHT-DERIVE-SUB))))
+           (if (or (res/err-p pc) (not (acc/domainstate-untrusted rds)))
+             (comm-err st (if (res/err-p pc) (res/err-err pc) "ERR_RIGHTS: recipient must be untrusted"))
+             (let* ((cap (res/ok-val pc)) (psid (caps/uicaprecord-target-id cap))
+                    (psr (disp/os-display-surface (uikernelstate-display st) psid)))
+               (if (res/err-p psr) (comm-err st (res/err-err psr))
+                 (let* ((psurf (res/ok-val psr)) (p-kind (disp/surface-kind psurf))
+                        (p-in (parent-input-mask (uikernelstate-caps st) did gen psid))
+                        (rp (os-ui-svc-derive-prepare st did gen to-dom to-gen sh psid rect rights in-mask lease sup-ok 0 0 0)))
+                   (if (res/err-p rp) (comm-err st (res/err-err rp))
+                     (let* ((st1 (car (res/ok-val rp))) (pid (cdr (res/ok-val rp)))
+                            (srow (get (uikernelstate-rows st1) did))
+                            (rm (disp/os-display-create-sub (uikernelstate-display st1) psid to-dom to-gen
+                                  (ui/KIND-SUB) did (prof/uidomrow-max-surfaces srow)
+                                  (fx+ (disp/surface-x psurf) rx) (fx+ (disp/surface-y psurf) ry) rw rh)))
+                       (if (res/err-p rm) (comm-err st (res/err-err rm))
+                         (let* ((made (res/ok-val rm)) (csid (disp/uisurfacemade-surface-id made))
+                                (rcfg (disp/os-display-configure (disp/uisurfacemade-display made) csid)))
+                           (if (res/err-p rcfg) (comm-err st "ERR_STATE: sub-surface initial configure failed")
+                             (let* ((d1 (res/ok-val rcfg)) (csurf (res/ok-val (disp/os-display-surface d1 csid)))
+                                    (to-row (prof/make-uidomrow to-dom "tab" "Tab" (ui/HOLDER-UNTRUSTED) 1 0 0 0 0 0 0 0 1 4096000 0 "" ""))
+                                    (lv (caps/make-uicaplive (uikernelstate-boot-id st1) (uikernelstate-display-epoch st1) (uikernelstate-now-ms st1) 0))
+                                    (cm (caps/os-ui-caps-derive-sub (uikernelstate-caps st1) lv did gen sh
+                                          (live-cap-target st1 cap) p-kind p-in to-row to-gen t sup-ok
+                                          csid (disp/surface-surf-epoch csurf) rights in-mask lease)))
+                               (if (res/err-p cm) (comm-err st (res/err-err cm))
+                                 (let ((rc (os-ui-svc-derive-commit st1 pid 0 0 0 (uikernelstate-now-ms st1))))
+                                   (if (res/err-p rc) (comm-err st (res/err-err rc))
+                                     (let* ((st2 (res/ok-val rc)) (m1 (res/ok-val cm))
+                                            (rev-id (uikernelstate-next-id st2))
+                                            (st3 (st-upd st2 (uikernelstate-domains st2) (caps/uicapminted-table m1) d1
+                                                   (uikernelstate-ledger st2) (uikernelstate-media st2) (uikernelstate-focus st2)
+                                                   (uikernelstate-queues st2) (uikernelstate-gestures st2)
+                                                   (fx+ rev-id 1)))
+                                            (cseq (disp/surface-configure-seq csurf))
+                                            (st4 (os-ui-svc-pub-init st3 csid (disp/surface-surf-epoch csurf) cseq))
+                                            (rkey (cat "sub_rev:" (str did) ":" (str gen) ":" (str rev-id)))
+                                            (st5 (st-set-fs st4 (put (uikernelstate-fs-catalog st4) rkey
+                                                                     (vec to-dom to-gen (caps/uicapminted-handle m1) csid)))))
+                                       (ok-out st5 (map "revoke_handle" rev-id
+                                                        "tab_surface_handle" (caps/uicapminted-handle m1)
+                                                        "configure_seq" cseq)))))))))))))))))))))
+  ;; Helper: handle parent-scoped supervised child revocation (revokes tab's cap, destroys sub-surface & pub,
+  ;; bumps tab domain generation cleanly without touching supervisor's own cap handle namespace).
+  (def- handle-sub-revoke-op ((st UiKernelState) (did i64) (gen i64) (rev-id i64)) -> (pair UiKernelState UiOutcome)
+    (let* ((rkey (cat "sub_rev:" (str did) ":" (str gen) ":" (str rev-id)))
+           (fc (uikernelstate-fs-catalog st)))
+      (if (not (has fc rkey))
+        (let ((rr (caps/os-ui-caps-revoke (uikernelstate-caps st) did gen rev-id)))
+          (if (res/err-p rr) (comm-err st (res/err-err rr))
+            (ok-out (st-upd st (uikernelstate-domains st) (res/ok-val rr) (uikernelstate-display st)
+                      (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st)
+                      (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-next-id st))
+                    (map "revoked" t))))
+        (let* ((v (get fc rkey)) (tdom (vec-ref v 0)) (tgen (vec-ref v 1)) (thand (vec-ref v 2)) (csid (vec-ref v 3))
+               (rr (caps/os-ui-caps-revoke (uikernelstate-caps st) tdom tgen thand))
+               (ct1 (if (res/ok-p rr) (res/ok-val rr) (uikernelstate-caps st)))
+               (ct2 (caps/os-ui-caps-reclaim-target ct1 csid))
+               (rd (disp/os-display-destroy (uikernelstate-display st) csid))
+               (d1 (if (res/ok-p rd) (res/ok-val rd) (uikernelstate-display st)))
+               (st0 (os-ui-svc-derive-cancel-all (os-ui-svc-pub-destroy st csid) csid))
+               (tds (if (has (uikernelstate-domains st0) tdom) (get (uikernelstate-domains st0) tdom) nil))
+               (doms1 (if (null tds) (uikernelstate-domains st0)
+                        (put (uikernelstate-domains st0) tdom
+                             (acc/make-domainstate tdom (acc/domainstate-name tds) (fx+ (acc/domainstate-gen tds) 1)
+                               t 0 0 2 0))))
+               (st1 (st-upd st0 doms1 ct2 d1 (uikernelstate-ledger st0) (uikernelstate-media st0)
+                      (uikernelstate-focus st0) (uikernelstate-queues st0) (uikernelstate-gestures st0)
+                      (uikernelstate-next-id st0)))
+               (st2 (st-set-fs st1 (del (uikernelstate-fs-catalog st1) rkey))))
+          (ok-out st2 (map "revoked" t "tab_gen" (if (null tds) tgen (fx+ (acc/domainstate-gen tds) 1))))))))
   ;; Helper: dispatch surface & window operations with full cap, egress-gate and display/WM checks.
   (def- dispatch-surface-ops ((st UiKernelState) (did i64) (gen i64) (op str) (args (vec any))) -> (pair UiKernelState UiOutcome)
     (let ((ds (get (uikernelstate-domains st) did))
@@ -1219,8 +1354,7 @@
                       (ok-out (st-upd st0 (uikernelstate-domains st0) ct1 (res/ok-val rd) (uikernelstate-ledger st0) (uikernelstate-media st0) (uikernelstate-focus st0) (uikernelstate-queues st0) (uikernelstate-gestures st0) (uikernelstate-next-id st0)) (map "destroyed" t))))))))))
         ((equal op "ui_surface_revoke")
          (if (or (fx< (vec-len args) 1) (not (fixnump (vec-ref args 0)))) (comm-err st "ERR_ARG: child cap slot required")
-           (let ((rr (caps/os-ui-caps-revoke (uikernelstate-caps st) did gen (vec-ref args 0))))
-             (if (res/err-p rr) (comm-err st (res/err-err rr)) (ok-out (st-upd st (uikernelstate-domains st) (res/ok-val rr) (uikernelstate-display st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-next-id st)) (map "revoked" t))))))
+           (handle-sub-revoke-op st did gen (vec-ref args 0))))
         ((equal op "ui_surface_reserve_rects")
          (if (or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0))) (not (vecp (vec-ref args 1))))
            (comm-err st "ERR_ARG: ui_surface_reserve_rects requires integer slot and rect vec")
@@ -1264,8 +1398,7 @@
         ((equal op "ui_surface_derive")
          (if (or (not (fx= (vec-len args) 6)) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1))) (not (vec4-i64-p (vec-ref args 2))) (not (fixnump (vec-ref args 3))) (not (fixnump (vec-ref args 4))) (not (fixnump (vec-ref args 5))))
            (comm-err st "ERR_ARG: ui_surface_derive requires exact 6 typed args")
-           (let ((pc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-SURFACE) (caps/RIGHT-DERIVE-SUB))))
-             (if (res/err-p pc) (comm-err st (res/err-err pc)) (comm-err st "ERR_RIGHTS: supervised tab domains gated on Section 3.1 browser gate")))))
+           (handle-surface-derive-op st did gen args)))
         (t (comm-err st (cat "ERR_NOSYS: unsupported surface op: " op))))))
   ;; Helper: dispatch input, media and speaker ops with full live checks.
   (def- dispatch-media-ops ((st UiKernelState) (did i64) (gen i64) (op str) (args (vec any))) -> (pair UiKernelState UiOutcome)
