@@ -1,0 +1,694 @@
+#!/usr/bin/env alien-run
+;;; tests/run_alienhal_flash_test.aln -- Raw-flash read-only & Section 6.5 RAM FsBackend verification suite
+;;;
+;;; Verifies track ahal-2b (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 4.2, 4.5, 5.5 SPINE-9(o), 6.2-6.5, 11 item 3):
+;;;   1. Raw-flash geometry, discovery & board-map partition refusals (>16 MiB without 4B, writable chip, overlap).
+;;;   2. boot-slot-read (SPINE-9(o)), signed-image-read, NAND ECC 0..3, bus-lock race, zero forbidden bus ops.
+;;;   3. V1 raw-flash FsBackend refusal surface (ERR_RO, zero bus operations on ALIENFS-STORE reservations).
+;;;   4. RAM FsBackend Rules 1, 2, 10, 12 (geometry, no silent evidence downgrade, open-ro/promote-rw/gen, open-raw).
+;;;   5. RAM FsBackend Rules 2, 3, 7, 9, 10, 11 (TWO-PHASE & ATOMIC-UNIT-WRITE exclusivity, tokens, key blocks, wipe).
+;;;   6. RAM FsBackend Rules 4, 5, 6, 8 (flush frontier, DevErrClean/Indet covered writes, power-fail, read ECC).
+;;;   7. Deterministic power-cut injection with arbitrary reordering at write/flush/erase boundaries & fuzz.
+
+(import result :as res)
+(import os_hal_types :as ht)
+(import os_hal_core :as core)
+(import os_hal_flash_ro :as fro)
+(import os_hal_flash :as fl)
+(import os_hal_sim_flash :as sim)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; One named check.
+(def- ck ((name str) (okp bool)) -> (pair str bool)
+  (cons name okp))
+
+;; Count failures of checks cs, printing each failing name.
+(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond
+    ((null cs) fails)
+    ((cdr (car cs)) (tally sect (cdr cs) fails))
+    (t (progn (print-err (cat "[FAIL] " sect ": " (car (car cs)))) (tally sect (cdr cs) (fx+ fails 1))))))
+
+;; Run one section, print its summary and return (vec checks fails).
+(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
+  (let ((f (tally name cs 0)))
+    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
+    (vec (length cs) f)))
+
+;; True iff outcome is valid DevOk.
+(def- ok-p ((o ht/DevOutcome)) -> bool
+  (and (core/hal-outcome-valid-p o) (fx= (ht/dev-outcome-tag o) 0)))
+
+;; True iff outcome has error tag tg and exact error token tok.
+(def- err-p ((o ht/DevOutcome) (tg i64) (tok str)) -> bool
+  (and (core/hal-outcome-valid-p o) (fx= (ht/dev-outcome-tag o) tg) (equal (ht/dev-outcome-token o) tok)))
+
+;; Extract DvBytes value or "".
+(def- dv-bytes ((o ht/DevOutcome)) -> str
+  (match (ht/dev-outcome-value o) ((ht/DvBytes s) s) (_ "")))
+
+;; Build a deterministic byte pattern of length n starting at s0.
+(def- pat-bytes ((n i64) (s0 i64) (acc str)) -> str
+  (if (fx<= n 0) acc (pat-bytes (fx- n 1) (fxand (fx+ (fx* s0 31) 17) 255) (cat acc (bytes-byte s0)))))
+
+;; Repeat byte b n times via doubling.
+(def- rep-byte ((b i64) (n i64)) -> str
+  (rep-loop (bytes-byte b) n ""))
+
+;; Exponential-doubling loop for rep-byte.
+(def- rep-loop ((chunk str) (n i64) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= (fxand n 1) 1) (rep-loop (cat chunk chunk) (fxshr n 1) (cat acc chunk)))
+    (t (rep-loop (cat chunk chunk) (fxshr n 1) acc))))
+
+;; Drive an os_hal_flash_ro step loop against SimFlash, returning (vec FlashRoStep SimFlash).
+(def- run-ro-step ((st fro/FlashRoStep) (m sim/SimFlash) (iter i64)) -> (vec any)
+  (if (or (fro/flashrostep-done st) (fx>= iter 4096))
+    (vec st m)
+    (let* ((evr (sim/sim-flash-eval-ops m (fro/flashrostep-ops st)))
+           (st1 (fro/flash-ro-step (fro/flashrostep-dev st) (sim/simflasheval-ev evr))))
+      (run-ro-step st1 (sim/simflasheval-model evr) (fx+ iter 1)))))
+
+;; Drive an os_hal_flash step loop against SimFlash, returning (vec FlashStep SimFlash).
+(def- run-fl-step ((st fl/FlashStep) (m sim/SimFlash) (iter i64)) -> (vec any)
+  (if (or (fl/flashstep-done st) (fx>= iter 4096))
+    (vec st m)
+    (let* ((evr (sim/sim-flash-eval-ops m (fl/flashstep-ops st)))
+           (st1 (fl/flash-step (fl/flashstep-dev st) (sim/simflasheval-ev evr))))
+      (run-fl-step st1 (sim/simflasheval-model evr) (fx+ iter 1)))))
+
+;; Drive an os_hal_flash_ro step loop via flash-ro-step-checked against HalReg + SimFlash.
+(def- run-ro-checked ((reg core/HalReg) (tk i64) (st fro/FlashRoStep) (m sim/SimFlash) (iter i64)) -> (vec any)
+  (if (or (fro/flashrostep-done st) (fx>= iter 4096))
+    (vec st m)
+    (let* ((evr (sim/sim-flash-eval-ops m (fro/flashrostep-ops st)))
+           (st1 (fro/flash-ro-step-checked reg tk (fro/flashrostep-dev st) (sim/simflasheval-ev evr))))
+      (run-ro-checked reg tk st1 (sim/simflasheval-model evr) (fx+ iter 1)))))
+
+;; Standard valid NOR-3B partition table for os_hal_flash_ro.
+(def- std-ro-regions () -> (list fro/FlashRoRegion)
+  (list (fro/make-flashroregion 1 (fro/FLASH-RO-ROLE-BOOT-SLOT) 0 0 8192 0 8192)
+        (fro/make-flashroregion 2 (fro/FLASH-RO-ROLE-BOOT-SLOT) 1 8192 8192 8192 16384)
+        (fro/make-flashroregion 3 (fro/FLASH-RO-ROLE-SIGNED-IMAGE) 0 16384 32768 16384 49152)
+        (fro/make-flashroregion 4 (fro/FLASH-RO-ROLE-ALIENFS-RESV) 0 65536 65536 0 0)))
+
+;; Standard valid partition table for os_hal_flash.
+(def- std-fl-regions () -> (list fl/FlashRegion)
+  (list (fl/make-flashregion 1 (fl/FLASH-ROLE-BOOT-SLOT) 0 0 8192 0 8192)
+        (fl/make-flashregion 2 (fl/FLASH-ROLE-BOOT-SLOT) 1 8192 8192 8192 16384)
+        (fl/make-flashregion 3 (fl/FLASH-ROLE-SIGNED-IMAGE) 0 16384 32768 16384 49152)
+        (fl/make-flashregion 4 (fl/FLASH-ROLE-ALIENFS-RESV) 0 65536 65536 0 0)))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: Raw-flash geometry, discovery & partition-table refusals
+;; ---------------------------------------------------------------------------
+
+;; Test chip qualification, >16 MiB refusal, writable refusal, partition disjointness and V7 reservations.
+(def- test-section-1 () -> (vec i64) !io
+  (let* ((m-nor3 (sim/sim-flash-nor-3b 16777216 (pat-bytes 512 11 "")))
+         (m-nor4 (sim/sim-flash-nor-4b 33554432 (pat-bytes 512 22 "")))
+         (m-bad16 (sim/sim-flash-nor-bad-gt16 33554432 ""))
+         (m-rw (sim/sim-flash-with-writable m-nor3 nil))
+         (m-nand (sim/sim-flash-nand 134217728 131072 2048 ""))
+         (c-nor3 (sim/sim-flash-make-chip m-nor3))
+         (c-nor4 (sim/sim-flash-make-chip m-nor4))
+         (c-bad16 (sim/sim-flash-make-chip m-bad16))
+         (c-rw (sim/sim-flash-make-chip m-rw))
+         (c-nand (sim/sim-flash-make-chip m-nand))
+         (ov-regs (list (fro/make-flashroregion 1 1 0 0 8192 0 0)
+                        (fro/make-flashroregion 2 1 1 4096 8192 0 0)))
+         (unaligned-regs (list (fro/make-flashroregion 1 1 0 512 4096 0 0)))
+         (oob-regs (list (fro/make-flashroregion 1 1 0 16773120 8192 0 0)))
+         (dup-slot-regs (list (fro/make-flashroregion 1 1 0 0 4096 0 0)
+                              (fro/make-flashroregion 2 1 0 4096 4096 0 0)))
+         (dup-id-regs (list (fro/make-flashroregion 7 1 0 0 4096 0 0)
+                            (fro/make-flashroregion 7 2 0 4096 4096 0 0)))
+         (resv-ok (fl/make-flashregion 99 (fl/FLASH-ROLE-ALIENFS-RESV) 0 131072 65536 0 0))
+         (resv-ov (fl/make-flashregion 100 (fl/FLASH-ROLE-ALIENFS-RESV) 0 16384 65536 0 0)))
+    (section "1. raw-flash geometry & partition validation"
+             (list (ck "nor3 chip ok (ro)" (fro/flash-ro-chip-ok-p c-nor3))
+                   (ck "nor4 >16MiB with 4B ops ok (ro)" (fro/flash-ro-chip-ok-p c-nor4))
+                   (ck "nand chip ok (ro)" (fro/flash-ro-chip-ok-p c-nand))
+                   (ck "nor >16MiB without 4B refused ERR_KIND (ro)"
+                       (equal (fro/flash-ro-chip-check c-bad16) "ERR_KIND"))
+                   (ck "nor >16MiB without 4B refused ERR_KIND (fl)"
+                       (equal (fl/flash-chip-check c-bad16) "ERR_KIND"))
+                   (ck "writable chip refused ERR_RO (ro)"
+                       (equal (fro/flash-ro-chip-check c-rw) "ERR_RO"))
+                   (ck "writable chip refused ERR_RO (fl)"
+                       (equal (fl/flash-chip-check c-rw) "ERR_RO"))
+                   (ck "std partition table valid (ro)" (fro/flash-ro-regions-ok-p c-nor3 (std-ro-regions)))
+                   (ck "std partition table valid (fl)" (fl/flash-regions-ok-p c-nor3 (std-fl-regions)))
+                   (ck "overlapping regions refused" (not (fro/flash-ro-regions-ok-p c-nor3 ov-regs)))
+                   (ck "unaligned region refused" (not (fro/flash-ro-regions-ok-p c-nor3 unaligned-regs)))
+                   (ck "out-of-density region refused" (not (fro/flash-ro-regions-ok-p c-nor3 oob-regs)))
+                   (ck "duplicate boot-slot index refused" (not (fro/flash-ro-regions-ok-p c-nor3 dup-slot-regs)))
+                   (ck "duplicate part-id refused" (not (fro/flash-ro-regions-ok-p c-nor3 dup-id-regs)))
+                   (ck "empty partition table refused" (not (fro/flash-ro-regions-ok-p c-nor3 nil)))
+                   (ck "V7 disjoint ALIENFS reservation admitted"
+                       (fl/flash-reservation-admit-p c-nor3 (std-fl-regions) resv-ok))
+                   (ck "V7 overlapping ALIENFS reservation refused"
+                       (not (fl/flash-reservation-admit-p c-nor3 (std-fl-regions) resv-ov)))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 2: boot-slot-read, signed-image-read, NAND ECC & bus-lock race
+;; ---------------------------------------------------------------------------
+
+;; Test NOR/NAND reads, ECC classes 0..3, bus-lock race and zero forbidden bus frames.
+(def- test-section-2 () -> (vec i64) !io
+  (let* ((img (cat (pat-bytes 128 31 "") (cat (rep-byte 170 8064) (pat-bytes 128 73 ""))))
+         (m-nor3 (sim/sim-flash-nor-3b 16777216 img))
+         (c-nor3 (sim/sim-flash-make-chip m-nor3))
+         (d-ro (res/ok-val (fro/flash-ro-dev-init 10 c-nor3 (std-ro-regions))))
+         (d-fl (res/ok-val (fl/flash-dev-init 11 c-nor3 (std-fl-regions))))
+         ;; 1. boot-slot-read on slot 0 and slot 1
+         (r0 (run-ro-step (fro/boot-slot-read-begin d-ro 0 0 64) m-nor3 0))
+         (st0 (at r0 0)) (m1 (at r0 1))
+         (r1 (run-fl-step (fl/boot-slot-read-begin d-fl 1 0 64) m1 0))
+         (st1 (at r1 0)) (m2 (at r1 1))
+         ;; 2. Bus-lock race: begin boot-slot-read, then attempt overlapping reads before finishing
+         (race-s0 (fro/boot-slot-read-begin (fro/flashrostep-dev st0) 0 0 32))
+         (race-dup-bs (fro/boot-slot-read-begin (fro/flashrostep-dev race-s0) 1 0 32))
+         (race-dup-si (fro/signed-image-read-begin (fro/flashrostep-dev race-s0) 0 0 32))
+         (race-done (run-ro-step race-s0 m2 0))
+         (race-after (run-ro-step (fro/signed-image-read-begin (fro/flashrostep-dev (at race-done 0)) 0 0 32)
+                                  (at race-done 1) 0))
+         ;; 3. Bounds & missing-slot refusals (overflow-safe)
+         (oob-neg (fro/boot-slot-read-begin d-ro 0 -1 16))
+         (oob-zero (fro/boot-slot-read-begin d-ro 0 0 0))
+         (oob-end (fro/boot-slot-read-begin d-ro 0 8160 64))
+         (oob-max (fro/boot-slot-read-begin d-ro 0 4503599627370495 16))
+         (no-slot (fro/boot-slot-read-begin d-ro 9 0 16))
+         ;; 4. NOR 4-byte read above 16 MiB
+         (m-nor4 (sim/sim-flash-nor-4b 33554432 ""))
+         (c-nor4 (sim/sim-flash-make-chip m-nor4))
+         (regs4 (list (fro/make-flashroregion 1 1 0 16777216 8192 0 0)))
+         (d4 (res/ok-val (fro/flash-ro-dev-init 12 c-nor4 regs4)))
+         (r4 (run-ro-step (fro/boot-slot-read-begin d4 0 0 32) m-nor4 0))
+         ;; 5. SPI-NAND ECC classes 0, 1, 2, 3
+         (mn0 (sim/sim-flash-nand 134217728 131072 2048 (pat-bytes 4096 55 "")))
+         (mn1 (sim/sim-flash-with-page-ecc mn0 1 1))
+         (mn2 (sim/sim-flash-with-page-ecc mn1 64 2))
+         (mn3 (sim/sim-flash-with-page-ecc mn2 128 3))
+         (cn (sim/sim-flash-make-chip mn3))
+         (nregs (list (fro/make-flashroregion 1 1 0 0 131072 0 0)
+                      (fro/make-flashroregion 2 2 0 131072 131072 0 0)
+                      (fro/make-flashroregion 3 2 1 262144 131072 0 0)))
+         (dn (res/ok-val (fro/flash-ro-dev-init 20 cn nregs)))
+         (ne0 (run-ro-step (fro/boot-slot-read-begin dn 0 0 64) mn3 0))
+         (ne1 (run-ro-step (fro/boot-slot-read-begin (fro/flashrostep-dev (at ne0 0)) 0 2048 64) (at ne0 1) 0))
+         (ne2 (run-ro-step (fro/signed-image-read-begin (fro/flashrostep-dev (at ne1 0)) 0 0 64) (at ne1 1) 0))
+         (ne3 (run-ro-step (fro/signed-image-read-begin (fro/flashrostep-dev (at ne2 0)) 1 0 64) (at ne2 1) 0))
+         (dn-fin (fro/flashrostep-dev (at ne3 0)))
+         (mn-fin (at ne3 1))
+         ;; 6. Checked hal-drive step (live ticket vs stale ticket)
+         (g0 (core/hal-reg-empty 1 100 1 1 1))
+         (g1 (core/halres-reg (core/hal-add-device g0 10 2 1)))
+         (g2 (core/halres-reg (core/hal-attach g1 1 1 1)))
+         (rr (core/hal-reserve g2 1))
+         (g3 (core/halres-reg rr))
+         (tk (core/halact-a (car (core/halres-acts rr))))
+         (chk-ok (run-ro-checked g3 tk (fro/boot-slot-read-begin d-ro 0 0 32) m-nor3 0))
+         (chk-stale (run-ro-checked g3 9999 (fro/boot-slot-read-begin d-ro 0 0 32) m-nor3 0))
+         ;; 7. Negative opcode-assertion probe on SimFlash
+         (m-mut (sim/sim-flash-check-opcode
+                  (sim/sim-flash-check-opcode
+                    (sim/sim-flash-check-opcode m-nor3 (sim/SIM-OP-PP))
+                    (sim/SIM-OP-SE))
+                  (sim/SIM-OP-WRSR))))
+    (section "2. boot-slot-read, ECC 0..3 & bus-lock race"
+             (list (ck "boot-slot-read slot 0 exact bytes"
+                       (and (ok-p (fro/flashrostep-out st0))
+                            (equal (dv-bytes (fro/flashrostep-out st0)) (sub img 0 64))))
+                   (ck "boot-slot-read slot 1 exact bytes (os_hal_flash)"
+                       (and (ok-p (fl/flashstep-out st1))
+                            (equal (dv-bytes (fl/flashstep-out st1)) (sub img 8192 8256))))
+                   (ck "bus lock held mid-read" (fro/flash-ro-locked-p (fro/flashrostep-dev race-s0)))
+                   (ck "concurrent boot-slot-read refused ERR_STATE 0 ops"
+                       (and (err-p (fro/flashrostep-out race-dup-bs) 1 "ERR_STATE")
+                            (null (fro/flashrostep-ops race-dup-bs))))
+                   (ck "concurrent signed-image-read refused ERR_STATE 0 ops"
+                       (and (err-p (fro/flashrostep-out race-dup-si) 1 "ERR_STATE")
+                            (null (fro/flashrostep-ops race-dup-si))))
+                   (ck "lock released after read completes"
+                       (and (ok-p (fro/flashrostep-out (at race-done 0)))
+                            (not (fro/flash-ro-locked-p (fro/flashrostep-dev (at race-done 0))))))
+                   (ck "subsequent signed-image-read succeeds after unlock"
+                       (ok-p (fro/flashrostep-out (at race-after 0))))
+                   (ck "negative offset refused" (err-p (fro/flashrostep-out oob-neg) 1 "ERR_ARG"))
+                   (ck "zero length refused" (err-p (fro/flashrostep-out oob-zero) 1 "ERR_ARG"))
+                   (ck "range past region end refused" (err-p (fro/flashrostep-out oob-end) 1 "ERR_ARG"))
+                   (ck "overflow offset ACC_MAX_ID refused" (err-p (fro/flashrostep-out oob-max) 1 "ERR_ARG"))
+                   (ck "unknown boot slot refused ERR_ENOENT" (err-p (fro/flashrostep-out no-slot) 1 "ERR_ENOENT"))
+                   (ck "NOR 4-byte read above 16 MiB succeeds"
+                       (and (ok-p (fro/flashrostep-out (at r4 0)))
+                            (fx= (sim/simflash-mut-frames (at r4 1)) 0)))
+                   (ck "NAND ECC class 0 clean DevOk"
+                       (and (ok-p (fro/flashrostep-out (at ne0 0)))
+                            (fx= (fro/flash-ro-ecc-class (ht/dev-outcome-diag (fro/flashrostep-out (at ne0 0)))) 0)))
+                   (ck "NAND ECC class 1 corrected DevOk"
+                       (and (ok-p (fro/flashrostep-out (at ne1 0)))
+                            (fx= (fro/flash-ro-ecc-class (ht/dev-outcome-diag (fro/flashrostep-out (at ne1 0)))) 1)))
+                   (ck "NAND ECC class 2 refresh DevOk"
+                       (and (ok-p (fro/flashrostep-out (at ne2 0)))
+                            (fx= (fro/flash-ro-ecc-class (ht/dev-outcome-diag (fro/flashrostep-out (at ne2 0)))) 2)))
+                   (ck "NAND ECC class 3 uncorrectable DevErrClean ERR_DEV_FAULT diag=3"
+                       (and (err-p (fro/flashrostep-out (at ne3 0)) 1 "ERR_DEV_FAULT")
+                            (fx= (ht/dev-outcome-diag (fro/flashrostep-out (at ne3 0))) 3)))
+                   (ck "NAND ECC counters accumulated cleanly"
+                       (and (fx= (fro/flashrodev-ecc-corr dn-fin) 1)
+                            (fx= (fro/flashrodev-ecc-refresh dn-fin) 1)
+                            (fx= (fro/flashrodev-ecc-uncorr dn-fin) 1)
+                            (fx= (fro/flashrodev-reads-ok dn-fin) 3)))
+                   (ck "hal-drive checked read succeeds with live ticket"
+                       (ok-p (fro/flashrostep-out (at chk-ok 0))))
+                   (ck "hal-drive checked read refuses stale ticket"
+                       (err-p (fro/flashrostep-out (at chk-stale 0)) 1 "ERR_DEV_FAULT"))
+                   (ck "ZERO forbidden program/erase/NV-write frames on NOR & NAND bus models"
+                       (and (fx= (sim/simflash-mut-frames (at race-after 1)) 0)
+                            (fx> (sim/simflash-ro-frames (at race-after 1)) 0)
+                            (fx= (sim/simflash-mut-frames mn-fin) 0)
+                            (fx> (sim/simflash-ro-frames mn-fin) 0)))
+                   (ck "SimFlash mut-frames detector catches PP/SE/WRSR"
+                       (fx= (sim/simflash-mut-frames m-mut) 3))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 3: V1 raw-flash FsBackend refusal surface (Section 6.2)
+;; ---------------------------------------------------------------------------
+
+;; Verify every FsBackend and raw-flash mutation entrypoint refuses ERR_RO with zero bus ops.
+(def- test-section-3 () -> (vec i64) !io
+  (let* ((m (sim/sim-flash-nor-3b 16777216 ""))
+         (d (res/ok-val (fl/flash-dev-init 30 (sim/sim-flash-make-chip m) (std-fl-regions))))
+         (r-open (fl/flash-fs-open-ro d 4 101))
+         (r-prom (fl/flash-fs-promote-rw d 4 101))
+         (r-prog (fl/flash-fs-mutate-refuse d 4 2 0 256))
+         (r-eras (fl/flash-fs-mutate-refuse d 4 3 0 4096))
+         (r-inv (fl/flash-fs-mutate-refuse d 4 4 0 256))
+         (r-flsh (fl/flash-fs-flush-refuse d 4))
+         (r-key0 (fl/flash-fs-key-refuse d 4 0))
+         (r-key1 (fl/flash-fs-key-refuse d 4 1))
+         (r-blnk (fl/flash-fs-blank-refuse d 4 0 4096))
+         (r-nv (fl/flash-fs-nvreg-refuse d 1)))
+    (section "3. v1 raw-flash FsBackend ERR_RO refusal"
+             (list (ck "open-ro on ALIENFS-STORE reservation -> ERR_RO, 0 ops"
+                       (and (err-p (fl/flashfsrefusal-out r-open) 1 "ERR_RO") (null (fl/flashfsrefusal-ops r-open))))
+                   (ck "promote-rw -> ERR_RO, 0 ops"
+                       (and (err-p (fl/flashfsrefusal-out r-prom) 1 "ERR_RO") (null (fl/flashfsrefusal-ops r-prom))))
+                   (ck "mutate PROGRAM -> ERR_RO, 0 ops"
+                       (and (err-p (fl/flashfsrefusal-out r-prog) 1 "ERR_RO") (null (fl/flashfsrefusal-ops r-prog))))
+                   (ck "mutate ERASE -> ERR_RO, 0 ops"
+                       (and (err-p (fl/flashfsrefusal-out r-eras) 1 "ERR_RO") (null (fl/flashfsrefusal-ops r-eras))))
+                   (ck "mutate INVALIDATE-PROGRAM -> ERR_RO, 0 ops"
+                       (and (err-p (fl/flashfsrefusal-out r-inv) 1 "ERR_RO") (null (fl/flashfsrefusal-ops r-inv))))
+                   (ck "flush -> ERR_RO, 0 ops"
+                       (and (err-p (fl/flashfsrefusal-out r-flsh) 1 "ERR_RO") (null (fl/flashfsrefusal-ops r-flsh))))
+                   (ck "write-key-block 0/1 -> ERR_RO, 0 ops"
+                       (and (err-p (fl/flashfsrefusal-out r-key0) 1 "ERR_RO")
+                            (err-p (fl/flashfsrefusal-out r-key1) 1 "ERR_RO")
+                            (null (fl/flashfsrefusal-ops r-key0)) (null (fl/flashfsrefusal-ops r-key1))))
+                   (ck "is-range-blank -> ERR_RO, 0 ops"
+                       (and (err-p (fl/flashfsrefusal-out r-blnk) 1 "ERR_RO") (null (fl/flashfsrefusal-ops r-blnk))))
+                   (ck "non-volatile register write -> ERR_RO, 0 ops"
+                       (and (err-p (fl/flashfsrefusal-out r-nv) 1 "ERR_RO") (null (fl/flashfsrefusal-ops r-nv))))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: RAM FsBackend geometry, evidence refusal & mount protocol (Rules 1, 2, 10, 12)
+;; ---------------------------------------------------------------------------
+
+;; Verify geometry checks, no silent evidence downgrade, open-ro/promote-rw/attach-gen and open-raw.
+(def- test-section-4 () -> (vec i64) !io
+  (let* ((g-bad-eb (sim/make-fsgeom 2048 512 16384 3 1 nil t))
+         (g-bad-pu (sim/make-fsgeom 4096 300 16384 3 1 nil t))
+         (g-bad-sz (sim/make-fsgeom 4096 512 8192 3 1 nil t))
+         (g-unqual (sim/make-fsgeom 4096 512 32768 (sim/FS-EV-ATOMIC-UNIT) (sim/FS-CTRL-TWO-PHASE) nil t))
+         (g-tp (sim/make-fsgeom 4096 512 32768 (sim/FS-EV-TWO-PHASE) (sim/FS-CTRL-TWO-PHASE) nil t))
+         ;; Unqualified ATOMIC-UNIT-WRITE: open-ro ok, promote-rw -> ERR_KIND (no downgrade!), 0 writes
+         (fs-uq (res/ok-val (sim/ramfs-init "RAMFS-MEDIA-0001" 1 g-unqual 1001 2002)))
+         (uq-ro (sim/ramfs-open-ro fs-uq 77))
+         (uq-rw (sim/ramfs-promote-rw (sim/ramfsres-fs uq-ro) 77 1))
+         ;; Qualified TWO-PHASE mount protocol
+         (fs0 (res/ok-val (sim/ramfs-init "RAMFS-MEDIA-0002" 2 g-tp 3003 4004)))
+         (ro1 (sim/ramfs-open-ro fs0 88))
+         (fs1 (sim/ramfsres-fs ro1))
+         (ro-clash (sim/ramfs-open-ro fs1 99))
+         (pr-bad-tok (sim/ramfs-promote-rw fs1 99 1))
+         (pr-bad-gen (sim/ramfs-promote-rw fs1 88 2))
+         (pr-ok (sim/ramfs-promote-rw fs1 88 1))
+         (fs2 (sim/ramfsres-fs pr-ok))
+         ;; Write pending, then bump attachment-generation() -> ends rw, publish fails, new write ERR_STALE
+         (wr1 (sim/ramfs-write-begin fs2 88 0 (pat-bytes 512 9 "")))
+         (fs3 (sim/ramfs-bump-generation (sim/ramfsres-fs wr1)))
+         (wr-stale (sim/ramfs-write-begin fs3 88 512 (pat-bytes 512 10 "")))
+         (pub-stale (sim/ramfs-publish-authority fs3 1))
+         ;; Re-mount with held token 88 at new generation 2
+         (ro2 (sim/ramfs-open-ro fs3 88))
+         (pr2 (sim/ramfs-promote-rw (sim/ramfsres-fs ro2) 88 (sim/ramfs-attachment-generation fs3)))
+         (pub-ok (sim/ramfs-publish-authority (sim/ramfsres-fs pr2) 2))
+         ;; open-raw supervisor-only
+         (raw-no (sim/ramfs-open-raw fs2 nil 0 64))
+         (raw-ok (sim/ramfs-open-raw fs2 t 0 64)))
+    (section "4. RAM FsBackend geometry, evidence & mount protocol"
+             (list (ck "erase-blk < 4096 refused" (not (sim/ramfs-geom-ok-p g-bad-eb)))
+                   (ck "non-pow2 prog-unit refused" (not (sim/ramfs-geom-ok-p g-bad-pu)))
+                   (ck "usable-bytes < 4*eblk refused" (not (sim/ramfs-geom-ok-p g-bad-sz)))
+                   (ck "ATOMIC-UNIT-WRITE on TWO-PHASE-only ctrl: open-ro ok, 0 writes"
+                       (and (ok-p (sim/ramfsres-out uq-ro)) (fx= (sim/ramfs-media-writes (sim/ramfsres-fs uq-ro)) 0)))
+                   (ck "ATOMIC-UNIT-WRITE on TWO-PHASE-only ctrl: promote-rw ERR_KIND (no downgrade!), 0 writes"
+                       (and (err-p (sim/ramfsres-out uq-rw) 1 "ERR_KIND")
+                            (fx= (sim/ramfs-media-writes (sim/ramfsres-fs uq-rw)) 0)))
+                   (ck "open-ro acquires exclusive token with 0 media writes"
+                       (and (ok-p (sim/ramfsres-out ro1)) (fx= (sim/ramfs-media-writes fs1) 0)))
+                   (ck "competing open-ro with different token refused ERR_STATE"
+                       (err-p (sim/ramfsres-out ro-clash) 1 "ERR_STATE"))
+                   (ck "promote-rw with wrong token refused ERR_STALE, 0 writes"
+                       (and (err-p (sim/ramfsres-out pr-bad-tok) 1 "ERR_STALE")
+                            (fx= (sim/ramfs-media-writes (sim/ramfsres-fs pr-bad-tok)) 0)))
+                   (ck "promote-rw with stale generation refused ERR_STALE, 0 writes"
+                       (and (err-p (sim/ramfsres-out pr-bad-gen) 1 "ERR_STALE")
+                            (fx= (sim/ramfs-media-writes (sim/ramfsres-fs pr-bad-gen)) 0)))
+                   (ck "promote-rw with matching token & generation succeeds"
+                       (ok-p (sim/ramfsres-out pr-ok)))
+                   (ck "bump-generation turns pending write indeterminate & ends rw"
+                       (and (fx= (sim/ramfs-attachment-generation fs3) 2)
+                            (not (sim/ramfs-mounted-rw fs3))
+                            (fx= (sim/ramwrite-wstate (car (sim/ramfs-pending fs3))) (sim/FS-WSTATE-INDET-ERR))))
+                   (ck "new write after generation bump fails ERR_STALE"
+                       (err-p (sim/ramfsres-out wr-stale) 1 "ERR_STALE"))
+                   (ck "publish-authority with old generation fails ERR_STALE"
+                       (err-p (sim/ramfsres-out pub-stale) 1 "ERR_STALE"))
+                   (ck "re-open-ro + promote-rw at gen 2 + publish succeeds"
+                       (and (ok-p (sim/ramfsres-out pr2)) (ok-p (sim/ramfsres-out pub-ok))))
+                   (ck "open-raw refuses non-supervisor ERR_RIGHTS"
+                       (err-p (sim/ramfsres-out raw-no) 1 "ERR_RIGHTS"))
+                   (ck "open-raw succeeds for supervisor"
+                       (and (ok-p (sim/ramfsres-out raw-ok))
+                            (equal (dv-bytes (sim/ramfsres-out raw-ok)) (rep-byte 255 64))))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 5: Erase evidence, exclusivity, tokens, key blocks & wipe reporting
+;; ---------------------------------------------------------------------------
+
+;; Verify TWO-PHASE / ATOMIC-UNIT-WRITE exclusivity, erase tokens, is-range-blank, key blocks & wipe.
+(def- test-section-5 () -> (vec i64) !io
+  (let* ((g-tp (sim/make-fsgeom 4096 512 32768 (sim/FS-EV-TWO-PHASE) (sim/FS-CTRL-TWO-PHASE) nil t))
+         (g-ftl (sim/make-fsgeom 4096 512 32768 (sim/FS-EV-ATOMIC-UNIT) (sim/FS-CTRL-ATOMIC-UNIT) t nil))
+         (f0 (res/ok-val (sim/ramfs-init "RAMFS-MEDIA-0003" 3 g-tp 5005 6006)))
+         (f1 (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro f0 55)) 55 1)))
+         (d512 (pat-bytes 512 41 ""))
+         (blnk-before (sim/ramfs-is-range-blank f1 0 512))
+         (w1 (sim/ramfs-write f1 55 0 d512))
+         (f2 (sim/ramfsres-fs w1))
+         ;; Pending write makes range non-blank & readback returns written bytes
+         (blnk-pending (sim/ramfs-is-range-blank f2 0 512))
+         (rd1 (sim/ramfs-read f2 55 0 512))
+         ;; Overwrite without erase refused ERR_STATE
+         (w-ov (sim/ramfs-write f2 55 0 d512))
+         ;; Erase while pending write undrained refused ERR_STATE (exclusivity!)
+         (e-undrained (sim/ramfs-erase-begin f2 55 0))
+         ;; Flush drains write, then begin TWO-PHASE erase
+         (f3 (sim/ramfsres-fs (sim/ramfs-flush f2 55)))
+         (eb0 (sim/ramfs-erase-begin f3 55 0))
+         (et0 (sim/ramfsres-etok eb0))
+         (f4 (sim/ramfsres-fs eb0))
+         ;; Write to block 0 during active erase refused ERR_STATE (exclusivity!)
+         (w-during-e (sim/ramfs-write f4 55 512 d512))
+         (blnk-during-e (sim/ramfs-is-range-blank f4 0 4096))
+         ;; Step 1: ZERO-PASS -> ZERO-FLUSHED (durable all-0x00, et0 NOT completed yet)
+         (es1 (sim/ramfs-erase-step f4))
+         (f5 (sim/ramfsres-fs es1))
+         (zero-dur (equal (sim/ramfs-durable-block f5 0) (rep-byte 0 4096)))
+         (et0-mid (sim/ramfs-erase-completed f5 et0))
+         ;; Step 2 & 3: FF-PASS -> DONE (durable all-0xFF, et0 completed, blank true)
+         (es2 (sim/ramfs-erase-step f5))
+         (es3 (sim/ramfs-erase-step (sim/ramfsres-fs es2)))
+         (f6 (sim/ramfsres-fs es3))
+         (et0-done (sim/ramfs-erase-completed f6 et0))
+         (blnk-after (sim/ramfs-is-range-blank f6 0 4096))
+         ;; Incomplete token from aborted erase is NEVER satisfied by a later erase of same block!
+         (eb-abort (sim/ramfs-erase-begin f6 55 1))
+         (et-abort (sim/ramfsres-etok eb-abort))
+         (f7 (sim/ramfsres-fs (sim/ramfs-erase-step (sim/ramfs-set-power-fail (sim/ramfsres-fs eb-abort) t))))
+         (f8 (sim/ramfs-set-power-fail f7 nil))
+         (e-later (sim/ramfs-erase f8 55 1))
+         (et-later (sim/ramfsres-etok e-later))
+         (f9 (sim/ramfsres-fs e-later))
+         ;; write-key-block(0) -> block 2, write-key-block(1) -> block 3; wipe reporting
+         (wk0 (sim/ramfs-write-key-block f9 55 0 (pat-bytes 512 71 "")))
+         (wk1 (sim/ramfs-write-key-block (sim/ramfsres-fs wk0) 55 1 (pat-bytes 512 72 "")))
+         (wk-bad (sim/ramfs-write-key-block (sim/ramfsres-fs wk1) 55 2 (pat-bytes 512 73 "")))
+         (f10 (sim/ramfsres-fs (sim/ramfs-flush (sim/ramfsres-fs wk1) 55)))
+         (rd-k0 (sim/ramfs-read f10 55 8192 512))
+         (rd-k1 (sim/ramfs-read f10 55 12288 512))
+         (ek0 (sim/ramfs-erase f10 55 2))
+         (f11 (sim/ramfsres-fs ek0))
+         (wipe-half (sim/ramfs-wipe-physical-p f11 (sim/ramfsres-etok ek0) et-abort))
+         (ek1 (sim/ramfs-erase f11 55 3))
+         (f12 (sim/ramfsres-fs ek1))
+         (wipe-phys (sim/ramfs-wipe-physical-p f12 (sim/ramfsres-etok ek0) (sim/ramfsres-etok ek1)))
+         ;; FTL-backed ATOMIC-UNIT-WRITE (media-retains-erased = t): wipe is LOGICAL even when both completed
+         (ft0 (res/ok-val (sim/ramfs-init "RAMFS-MEDIA-0004" 4 g-ftl 7007 8008)))
+         (ft1 (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro ft0 66)) 66 1)))
+         (fte0 (sim/ramfs-erase ft1 66 2))
+         (fte1 (sim/ramfs-erase (sim/ramfsres-fs fte0) 66 3))
+         (wipe-ftl (sim/ramfs-wipe-physical-p (sim/ramfsres-fs fte1) (sim/ramfsres-etok fte0) (sim/ramfsres-etok fte1))))
+    (section "5. erase evidence, tokens, key blocks & wipe"
+             (list (ck "initially blank" blnk-before)
+                   (ck "non-blank while write pending" (not blnk-pending))
+                   (ck "read after write returns exact bytes"
+                       (and (ok-p (sim/ramfsres-out rd1)) (equal (dv-bytes (sim/ramfsres-out rd1)) d512)))
+                   (ck "overwrite without erase refused ERR_STATE" (err-p (sim/ramfsres-out w-ov) 1 "ERR_STATE"))
+                   (ck "erase refused while earlier write to block undrained"
+                       (err-p (sim/ramfsres-out e-undrained) 1 "ERR_STATE"))
+                   (ck "write to block refused during active erase"
+                       (err-p (sim/ramfsres-out w-during-e) 1 "ERR_STATE"))
+                   (ck "is-range-blank false during active erase" (not blnk-during-e))
+                   (ck "TWO-PHASE zero-pass flush makes block durably 0x00, token not yet complete"
+                       (and zero-dur (not et0-mid)))
+                   (ck "TWO-PHASE completion marks token complete & range blank"
+                       (and et0-done blnk-after))
+                   (ck "later erase NEVER satisfies earlier aborted erase token"
+                       (and (not (sim/ramfs-erase-completed f9 et-abort))
+                            (sim/ramfs-erase-completed f9 et-later)))
+                   (ck "write-key-block(0) writes block 2, (1) writes block 3, (2) refused"
+                       (and (ok-p (sim/ramfsres-out wk0)) (ok-p (sim/ramfsres-out wk1))
+                            (err-p (sim/ramfsres-out wk-bad) 1 "ERR_ARG")
+                            (equal (dv-bytes (sim/ramfsres-out rd-k0)) (pat-bytes 512 71 ""))
+                            (equal (dv-bytes (sim/ramfsres-out rd-k1)) (pat-bytes 512 72 ""))))
+                   (ck "wipe is logical when only one mirror completed" (not wipe-half))
+                   (ck "wipe is physical when both mirrors completed & non-retaining" wipe-phys)
+                   (ck "FTL media-retains-erased=t reports logical wipe despite both erases completing"
+                       (and (sim/ramfs-erase-completed (sim/ramfsres-fs fte1) (sim/ramfsres-etok fte0))
+                            (sim/ramfs-erase-completed (sim/ramfsres-fs fte1) (sim/ramfsres-etok fte1))
+                            (not wipe-ftl)))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 6: Flush frontier, Root 23, power-fail warning & read ECC (Rules 4, 5, 6, 8)
+;; ---------------------------------------------------------------------------
+
+;; Verify flush composition, command-free empty flush, power-fail before/after issue & read ECC.
+(def- test-section-6 () -> (vec i64) !io
+  (let* ((g-vc (sim/make-fsgeom 4096 512 32768 (sim/FS-EV-TWO-PHASE) (sim/FS-CTRL-TWO-PHASE) nil t))
+         (g-nv (sim/make-fsgeom 4096 512 32768 (sim/FS-EV-TWO-PHASE) (sim/FS-CTRL-TWO-PHASE) nil nil))
+         (f0 (res/ok-val (sim/ramfs-init "RAMFS-MEDIA-0005" 5 g-vc 111 222)))
+         (f1 (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro f0 44)) 44 1)))
+         ;; 1. Empty flush on volatile cache -> command-free DevOk, 0 flush cmds
+         (fl-empty (sim/ramfs-flush f1 44))
+         (fc-empty (sim/ramfs-flush-cmds (sim/ramfsres-fs fl-empty)))
+         ;; 2. Non-volatile cache flush -> command-free DevOk, 0 flush cmds
+         (fn0 (res/ok-val (sim/ramfs-init "RAMFS-MEDIA-0006" 6 g-nv 112 223)))
+         (fn1 (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro fn0 45)) 45 1)))
+         (fn2 (sim/ramfsres-fs (sim/ramfs-write fn1 45 0 (pat-bytes 512 5 ""))))
+         (fl-nv (sim/ramfs-flush fn2 45))
+         ;; 3. Covered DevErrClean write does NOT fail flush
+         (w-cln (sim/ramfs-write f1 44 0 (pat-bytes 512 6 "")))
+         (f-cln (sim/ramfs-fail-pending-write (sim/ramfsres-fs w-cln) 1 nil))
+         (fl-cln (sim/ramfs-flush f-cln 44))
+         ;; 4. Covered DevErrIndeterminate write fails flush as DevErrIndeterminate ERR_DEV_FAULT
+         (w-ind (sim/ramfs-write f1 44 0 (pat-bytes 512 7 "")))
+         (f-ind (sim/ramfs-fail-pending-write (sim/ramfsres-fs w-ind) 1 t))
+         (fl-ind (sim/ramfs-flush f-ind 44))
+         ;; 5. Flush racing attachment-generation bump -> DevErrIndeterminate ERR_STALE
+         (w-gen (sim/ramfs-write f1 44 0 (pat-bytes 512 8 "")))
+         (fb-gen (sim/ramfs-flush-begin (sim/ramfsres-fs w-gen) 44))
+         (fl-gen (sim/ramfs-flush-complete (sim/ramfs-bump-generation (sim/ramfsres-fs fb-gen))))
+         ;; 6. Power-fail before write (not-issued -> DevErrClean) vs after flush issued (DevErrIndeterminate)
+         (f-pf (sim/ramfs-set-power-fail f1 t))
+         (w-pf-pre (sim/ramfs-write f-pf 44 0 (pat-bytes 512 9 "")))
+         (w-pf2 (sim/ramfs-write f1 44 0 (pat-bytes 512 10 "")))
+         (fb-pf (sim/ramfs-flush-begin (sim/ramfsres-fs w-pf2) 44))
+         (fi-pf (sim/ramfs-flush-issue (sim/ramfsres-fs fb-pf)))
+         (fc-pf (sim/ramfs-flush-complete (sim/ramfs-set-power-fail (sim/ramfsres-fs fi-pf) t)))
+         ;; 7. Read ECC classes 0, 1, 2, 3
+         (fe1 (sim/ramfs-set-blk-ecc (sim/ramfs-set-blk-ecc (sim/ramfs-set-blk-ecc f1 1 1) 2 2) 3 3))
+         (re0 (sim/ramfs-read fe1 44 0 64))
+         (re1 (sim/ramfs-read (sim/ramfsres-fs re0) 44 4096 64))
+         (re2 (sim/ramfs-read (sim/ramfsres-fs re1) 44 8192 64))
+         (re3 (sim/ramfs-read (sim/ramfsres-fs re2) 44 12288 64)))
+    (section "6. flush frontier, Root 23, power-fail & ECC"
+             (list (ck "empty flush is command-free DevOk"
+                       (and (ok-p (sim/ramfsres-out fl-empty)) (fx= fc-empty 0)))
+                   (ck "non-volatile-cache flush is command-free DevOk"
+                       (and (ok-p (sim/ramfsres-out fl-nv)) (fx= (sim/ramfs-flush-cmds (sim/ramfsres-fs fl-nv)) 0)))
+                   (ck "covered DevErrClean write does not fail flush"
+                       (and (ok-p (sim/ramfsres-out fl-cln))
+                            (fx= (core/flushreport-covered (sim/ramfsres-report fl-cln)) 0)))
+                   (ck "covered DevErrIndeterminate write fails flush DevErrIndeterminate ERR_DEV_FAULT"
+                       (and (err-p (sim/ramfsres-out fl-ind) 3 "ERR_DEV_FAULT")
+                            (fx= (core/flushreport-covered (sim/ramfsres-report fl-ind)) 2)))
+                   (ck "flush racing generation bump completes DevErrIndeterminate ERR_STALE"
+                       (err-p (sim/ramfsres-out fl-gen) 3 "ERR_STALE"))
+                   (ck "power-fail before write issue -> DevErrClean (not-issued), 0 media writes"
+                       (and (err-p (sim/ramfsres-out w-pf-pre) 1 "ERR_DEV_FAULT")
+                            (fx= (sim/ramfs-media-writes (sim/ramfsres-fs w-pf-pre)) 0)))
+                   (ck "power-fail after flush issue -> DevErrIndeterminate"
+                       (err-p (sim/ramfsres-out fc-pf) 3 "ERR_DEV_FAULT"))
+                   (ck "ECC class 0/1/2 reads succeed & count correctables"
+                       (and (ok-p (sim/ramfsres-out re0)) (ok-p (sim/ramfsres-out re1))
+                            (ok-p (sim/ramfsres-out re2))
+                            (fx= (sim/ramfs-ecc-corr-count (sim/ramfsres-fs re2)) 2)))
+                   (ck "ECC class 3 uncorrectable read -> DevErrClean ERR_DEV_FAULT diag=3"
+                       (and (err-p (sim/ramfsres-out re3) 1 "ERR_DEV_FAULT")
+                            (fx= (ht/dev-outcome-diag (sim/ramfsres-out re3)) 3)))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 7: Power-cut injection with arbitrary reordering & deterministic fuzz
+;; ---------------------------------------------------------------------------
+
+;; Check all 16 reordering subsets of 4 pending writes between flushes.
+(def- check-write-cuts ((fs sim/RamFs) (mask i64) (d0 str) (d1 str) (d2 str) (d3 str)) -> bool
+  (if (fx>= mask 16)
+    t
+    (let* ((fc (sim/ramfs-power-cut fs mask))
+           (b0 (sim/ramfs-durable-block fc 0))
+           (b1 (sim/ramfs-durable-block fc 1))
+           (b2 (sim/ramfs-durable-block fc 2))
+           (b3 (sim/ramfs-durable-block fc 3))
+           (ff (rep-byte 255 512))
+           (ok0 (equal (sub b0 0 512) (if (fx= (fxand mask 1) 1) d0 ff)))
+           (ok1 (equal (sub b1 0 512) (if (fx= (fxand mask 2) 2) d1 ff)))
+           (ok2 (equal (sub b2 0 512) (if (fx= (fxand mask 4) 4) d2 ff)))
+           (ok3 (equal (sub b3 0 512) (if (fx= (fxand mask 8) 8) d3 ff))))
+      (if (and ok0 ok1 ok2 ok3 (fx= (sim/ramfs-attachment-generation fc) 2))
+        (check-write-cuts fs (fx+ mask 1) d0 d1 d2 d3)
+        nil))))
+
+;; Check TWO-PHASE erase cuts across phase 1, 2, 3 and multiple subset masks.
+(def- check-tp-erase-cuts ((fs-pre sim/RamFs) (old-blk str) (masks (list i64))) -> bool
+  (if (null masks)
+    t
+    (let* ((mk (car masks))
+           (eb0 (sim/ramfs-erase-begin fs-pre 33 0))
+           (et0 (sim/ramfsres-etok eb0))
+           (c1 (sim/ramfs-power-cut (sim/ramfsres-fs eb0) mk))
+           (es1 (sim/ramfs-erase-step (sim/ramfsres-fs eb0)))
+           (c2 (sim/ramfs-power-cut (sim/ramfsres-fs es1) mk))
+           (es2 (sim/ramfs-erase-step (sim/ramfsres-fs es1)))
+           (c3 (sim/ramfs-power-cut (sim/ramfsres-fs es2) mk))
+           (ok-all (and (sim/ramfs-erase-evidence-ok-p c1 0 old-blk 1)
+                        (sim/ramfs-erase-evidence-ok-p c2 0 old-blk 2)
+                        (sim/ramfs-erase-evidence-ok-p c3 0 old-blk 2)
+                        (not (sim/ramfs-erase-completed c1 et0))
+                        (not (sim/ramfs-erase-completed c2 et0))
+                        (not (sim/ramfs-erase-completed c3 et0)))))
+      (if ok-all (check-tp-erase-cuts fs-pre old-blk (cdr masks)) nil))))
+
+;; Deterministic 64-iteration fuzz over raw-flash reads and RAM FsBackend write/erase/flush/cut cycles.
+(def- fuzz-loop ((i i64) (st-seed i64) (d-ro fro/FlashRoDev) (m sim/SimFlash) (fs sim/RamFs)) -> bool
+  (if (fx>= i 64)
+    (and (fx= (sim/simflash-mut-frames m) 0) (fx> (sim/simflash-ro-frames m) 0))
+    (let* ((s1 (fxand (fx+ (fx* st-seed 1103515245) 12345) 2147483647))
+           (slot (fxand s1 1))
+           (rlen (fx+ 16 (fxand (fxshr s1 3) 48)))
+           (ro-r (run-ro-step (fro/boot-slot-read-begin d-ro slot 0 rlen) m 0))
+           (d-ro1 (fro/flashrostep-dev (at ro-r 0)))
+           (m1 (at ro-r 1))
+           (blk (fxand (fxshr s1 8) 3))
+           (mtok (fx+ 100 i))
+           (ro-m (sim/ramfs-open-ro fs mtok))
+           (ag (sim/ramfs-attachment-generation (sim/ramfsres-fs ro-m)))
+           (pr-m (sim/ramfs-promote-rw (sim/ramfsres-fs ro-m) mtok ag))
+           (fa (sim/ramfsres-fs pr-m))
+           (er (sim/ramfs-erase fa mtok blk))
+           (fb (sim/ramfsres-fs er))
+           (wr (sim/ramfs-write fb mtok (fx* blk 4096) (pat-bytes 512 (fxand s1 255) "")))
+           (fc (sim/ramfsres-fs wr))
+           (fd (if (fx= (fxand s1 16) 0)
+                 (sim/ramfsres-fs (sim/ramfs-flush fc mtok))
+                 (sim/ramfs-power-cut fc (fxand s1 255))))
+           (fe (if (sim/ramfs-mounted-ro fd) (sim/ramfsres-fs (sim/ramfs-unmount fd mtok)) fd)))
+      (if (and (ok-p (fro/flashrostep-out (at ro-r 0)))
+               (ok-p (sim/ramfsres-out er))
+               (ok-p (sim/ramfsres-out wr))
+               (fx= (sim/simflash-mut-frames m1) 0))
+        (fuzz-loop (fx+ i 1) s1 d-ro1 m1 fe)
+        nil))))
+
+;; Run power-cut injection, atomic-unit-write cut checks and 64-iteration deterministic fuzz.
+(def- test-section-7 () -> (vec i64) !io
+  (let* ((g-tp (sim/make-fsgeom 4096 512 32768 (sim/FS-EV-TWO-PHASE) (sim/FS-CTRL-TWO-PHASE) nil t))
+         (g-au (sim/make-fsgeom 4096 512 32768 (sim/FS-EV-ATOMIC-UNIT) (sim/FS-CTRL-ATOMIC-UNIT) nil t))
+         (f0 (res/ok-val (sim/ramfs-init "RAMFS-MEDIA-0007" 7 g-tp 9001 9002)))
+         (f1 (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro f0 33)) 33 1)))
+         (d0 (pat-bytes 512 11 "")) (d1 (pat-bytes 512 22 ""))
+         (d2 (pat-bytes 512 33 "")) (d3 (pat-bytes 512 44 ""))
+         (fw (sim/ramfsres-fs
+               (sim/ramfs-write
+                 (sim/ramfsres-fs
+                   (sim/ramfs-write
+                     (sim/ramfsres-fs
+                       (sim/ramfs-write
+                         (sim/ramfsres-fs (sim/ramfs-write f1 33 0 d0))
+                         33 4096 d1))
+                     33 8192 d2))
+                 33 12288 d3)))
+         (wc-ok (check-write-cuts fw 0 d0 d1 d2 d3))
+         ;; Prepare flushed non-blank block 0 for TWO-PHASE erase cut tests
+         (f-pre (sim/ramfsres-fs (sim/ramfs-flush (sim/ramfsres-fs (sim/ramfs-write f1 33 0 d0)) 33)))
+         (old-b0 (sim/ramfs-durable-block f-pre 0))
+         (tp-cuts-ok (check-tp-erase-cuts f-pre old-b0 (list 0 1 5 170 255)))
+         ;; ATOMIC-UNIT-WRITE erase cut: either old data or all-0xFF, never torn
+         (fa0 (res/ok-val (sim/ramfs-init "RAMFS-MEDIA-0008" 8 g-au 9101 9102)))
+         (fa1 (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro fa0 34)) 34 1)))
+         (fa2 (sim/ramfsres-fs (sim/ramfs-flush (sim/ramfsres-fs (sim/ramfs-write fa1 34 0 d0)) 34)))
+         (old-au (sim/ramfs-durable-block fa2 0))
+         (au-eb (sim/ramfs-erase-begin fa2 34 0))
+         (au-c0 (sim/ramfs-power-cut (sim/ramfsres-fs au-eb) 0))
+         (au-c1 (sim/ramfs-power-cut (sim/ramfsres-fs au-eb) 1))
+         ;; Deterministic 64-iteration fuzz
+         (m-fz (sim/sim-flash-nor-3b 16777216 (pat-bytes 16384 99 "")))
+         (d-fz (res/ok-val (fro/flash-ro-dev-init 40 (sim/sim-flash-make-chip m-fz) (std-ro-regions))))
+         (fz-fs (res/ok-val (sim/ramfs-init "RAMFS-MEDIA-0009" 9 g-tp 9201 9202)))
+         (fz-ok (fuzz-loop 0 42 d-fz m-fz fz-fs)))
+    (section "7. power-cut reordering & deterministic fuzz"
+             (list (ck "all 16 pending-write reordering cut subsets hold" wc-ok)
+                   (ck "TWO-PHASE erase cuts across phases 1/2/3 preserve erase-evidence invariant" tp-cuts-ok)
+                   (ck "ATOMIC-UNIT-WRITE cut mask=0 preserves full old block (zero tear)"
+                       (and (sim/ramfs-erase-evidence-ok-p au-c0 0 old-au 4)
+                            (equal (sim/ramfs-durable-block au-c0 0) old-au)))
+                   (ck "ATOMIC-UNIT-WRITE cut mask=1 transitions atomically to all-0xFF (zero tear)"
+                       (and (sim/ramfs-erase-evidence-ok-p au-c1 0 old-au 4)
+                            (equal (sim/ramfs-durable-block au-c1 0) (rep-byte 255 4096))))
+                   (ck "64-iteration deterministic raw-flash + RAM FsBackend fuzz clean" fz-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Run all 7 sections and exit non-zero on any failure.
+(def xa-cli-main () -> i64 !io
+  (let* ((s1 (test-section-1))
+         (s2 (test-section-2))
+         (s3 (test-section-3))
+         (s4 (test-section-4))
+         (s5 (test-section-5))
+         (s6 (test-section-6))
+         (s7 (test-section-7))
+         (tot (fx+ (at s1 0) (fx+ (at s2 0) (fx+ (at s3 0) (fx+ (at s4 0) (fx+ (at s5 0) (fx+ (at s6 0) (at s7 0))))))))
+         (fls (fx+ (at s1 1) (fx+ (at s2 1) (fx+ (at s3 1) (fx+ (at s4 1) (fx+ (at s5 1) (fx+ (at s6 1) (at s7 1)))))))))
+    (print (cat "run_alienhal_flash_test: " (str tot) " checks, " (str fls) " failed"))
+    (if (fx= fls 0) 0 1)))
