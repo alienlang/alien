@@ -17,6 +17,7 @@
 (import ml.num :as num)
 (import ml.runtime :as rt)
 (import ml.qwen3_serve :as q3)
+(import ml.llama3_serve :as l3)
 (import ml.ep8_moe_train :as ep8)
 
 ;; Unwraps (ok . v) or aborts with labelled context.
@@ -123,6 +124,7 @@
          (rank (ep8/ep8dist-rank dist)) (world (ep8/ep8dist-world dist))
          (c (cell-model-cfg nl)) (tcfg (cell-train-cfg))
          (ntok (fx* batch seq)) (glob-toks (fx* world ntok))
+         (_trim0 (l3/l3-call! sess "L3_TRIM_POOL"))
          (t-cold0 (now-ms))
          (m (must (cat "init " cname) (ep8/ep8-init-synthetic! sess c tcfg dist 20261208)))
          (tr0 (must (cat "tr " cname) (ep8/ep8-trainer-new! sess m batch seq)))
@@ -141,6 +143,7 @@
     (ep8/ep8-trainer-free! sess tr)
     (ep8/ep8-model-free! sess m)
     (ep8/ep8-check-clean! sess)
+    (l3/l3-call! sess "L3_TRIM_POOL")
     (if (fx= rank 0)
       (progn
         (print-err (cat "  [ALIEN EP=4] " cname ": med=" (f4 med-ms) " ms/step (" (f4 tps)
