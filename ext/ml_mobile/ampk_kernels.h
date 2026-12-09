@@ -18,12 +18,18 @@ typedef int (*ampk_quant_a8_32_fn)(const float *x, size_t k, uint8_t *out);
 /* Dot product of one row of nb Q8_0 (or Q4_0) blocks with nb A8_32 blocks (Section 5.5). */
 typedef float (*ampk_dot_qa8_fn)(const uint8_t *w, const uint8_t *a, size_t nb);
 
+/* Layout-1 (R=4, C=Bq) 4-row group dot product of Q8_0 or XOR-0x88 Q4_0 with nb A8_32 blocks
+ * (Sections 4.3, 5.5 and 8.1). wq points to row group g's quant data, ws to its FP16 scale array. */
+typedef void (*ampk_dot_qa8_l1_fn)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+
 /* Dot product of two binary32 vectors of length n with the eight-partial rule (Section 5.5). */
 typedef float (*ampk_dot_f32_fn)(const float *x, const float *y, size_t n);
 
 int ampk_quant_a8_32_scalar(const float *x, size_t k, uint8_t *out);
 float ampk_dot_q8_0_a8_32_scalar(const uint8_t *w, const uint8_t *a, size_t nb);
 float ampk_dot_q4_0_a8_32_scalar(const uint8_t *w, const uint8_t *a, size_t nb);
+void ampk_dot_q8_0_l1_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+void ampk_dot_q4_0_l1_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
 float ampk_dot_f32_scalar(const float *x, const float *y, size_t n);
 
 /* One CPU tier: its name and its kernel entry points (Section 8 dispatch picks one per process). */
@@ -32,6 +38,8 @@ typedef struct {
     ampk_quant_a8_32_fn quant_a8_32;
     ampk_dot_qa8_fn dot_q8_0;
     ampk_dot_qa8_fn dot_q4_0;
+    ampk_dot_qa8_l1_fn dot_q8_0_l1;
+    ampk_dot_qa8_l1_fn dot_q4_0_l1;
     ampk_dot_f32_fn dot_f32;
 } ampk_tier;
 
@@ -43,10 +51,14 @@ extern const ampk_tier ampk_tier_dotprod;
 int ampk_quant_a8_32_neon(const float *x, size_t k, uint8_t *out);
 float ampk_dot_q8_0_a8_32_neon(const uint8_t *w, const uint8_t *a, size_t nb);
 float ampk_dot_q4_0_a8_32_neon(const uint8_t *w, const uint8_t *a, size_t nb);
+void ampk_dot_q8_0_l1_a8_32_neon(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+void ampk_dot_q4_0_l1_a8_32_neon(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
 float ampk_dot_f32_neon(const float *x, const float *y, size_t n);
 int ampk_quant_a8_32_dotprod(const float *x, size_t k, uint8_t *out);
 float ampk_dot_q8_0_a8_32_dotprod(const uint8_t *w, const uint8_t *a, size_t nb);
 float ampk_dot_q4_0_a8_32_dotprod(const uint8_t *w, const uint8_t *a, size_t nb);
+void ampk_dot_q8_0_l1_a8_32_dotprod(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+void ampk_dot_q4_0_l1_a8_32_dotprod(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
 float ampk_dot_f32_dotprod(const float *x, const float *y, size_t n);
 #endif
 
