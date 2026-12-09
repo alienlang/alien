@@ -881,7 +881,7 @@ xa_air_opt_licm_cand_op(Ins, Dsts, Dty, Op, Cx, Sel, PrefixOk) ->
             case (Cls =:= 'tc-load') of true -> xa_air_opt_licm_sandbox_tc_p(Op, Args); false -> nil end;
         false -> nil
     end,
-    VlP = case (al_truthy(PrefixOk) orelse (not al_truthy(al_at(Cx, 11)))) of
+    VlP = case (not al_truthy(al_at(Cx, 11))) of
         true ->
             case (Op =:= "l.load") of
                 true ->

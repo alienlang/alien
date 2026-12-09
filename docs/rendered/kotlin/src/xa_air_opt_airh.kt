@@ -4870,8 +4870,11 @@ fun xaAirOptHKnownCloLocal(funcs: Any?): Any? {
 fun xaAirOptHInlineM4bFns(funcs: Any?, dataKinds: Any?): Any? {
     return xaAirW13bPromoteMod(
         xaAirIpaRetSroa(
-            xaAirOptHInlineLocalFns(
-                xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+            xaAirOptHInlineLeafLoopsFns(
+                xaAirOptHInlineLocalFns(
+                    xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+                    dataKinds
+                ),
                 dataKinds
             ),
             dataKinds
@@ -4891,8 +4894,11 @@ fun xaAirOptHInlineMod(hmod: Any?): Any? {
         val dataKinds = ((xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), emptyMap())) + ("keep-frames" to true))
         val nfuns = xaAirW13bPromoteMod(
             xaAirIpaRetSroa(
-                xaAirOptHInlineLocalFns(
-                    xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+                xaAirOptHInlineLeafLoopsFns(
+                    xaAirOptHInlineLocalFns(
+                        xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+                        dataKinds
+                    ),
                     dataKinds
                 ),
                 dataKinds

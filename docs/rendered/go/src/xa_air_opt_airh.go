@@ -5108,8 +5108,11 @@ func xaAirOptHKnownCloLocal(funcs any) any {
 func xaAirOptHInlineM4bFns(funcs any, dataKinds any) any {
 	return xaAirW13bPromoteMod(
 		xaAirIpaRetSroa(
-			xaAirOptHInlineLocalFns(
-				xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+			xaAirOptHInlineLeafLoopsFns(
+				xaAirOptHInlineLocalFns(
+					xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+					dataKinds,
+				),
 				dataKinds,
 			),
 			dataKinds,
@@ -5129,8 +5132,11 @@ func xaAirOptHInlineMod(hmod any) any {
 		dataKinds := alPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{}), alSym("keep-frames"), true)
 		nfuns := xaAirW13bPromoteMod(
 			xaAirIpaRetSroa(
-				xaAirOptHInlineLocalFns(
-					xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+				xaAirOptHInlineLeafLoopsFns(
+					xaAirOptHInlineLocalFns(
+						xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+						dataKinds,
+					),
 					dataKinds,
 				),
 				dataKinds,

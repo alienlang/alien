@@ -3226,6 +3226,18 @@ private func xrtWave1CoreJobs(_ repo: Any?, _ needCd: Any?, _ wd: Any?, _ selfEx
                 xrtAlnScript(repo, "tests/compiler/bytes_find_html_special_test.aln", nil),
                 envS
             ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "o2-licm-loopsroa-soundness",
+            "",
+            [
+                repo,
+                needCd,
+                "o2licmsroa",
+                xrtAlnScript(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", nil),
+                envS
+            ]
         )
     ]
 }

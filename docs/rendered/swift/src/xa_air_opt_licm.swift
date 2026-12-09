@@ -768,7 +768,7 @@ func xaAirOptLicmCandOp(_ ins: Any?, _ dsts: Any?, _ dty: Any?, _ op: Any?, _ cx
     let cls = xaAirOptLicmOpClass(op)
     let args = xaAirInstArgs(ins)
     let sbP = (!(cx[5] != nil) && cls == "tc-load" && xaAirOptLicmSandboxTcP(op, args) != nil)
-    let vlP = ((prefixOk != nil || !(cx[11] != nil)) &&
+    let vlP = (!(cx[11] != nil) &&
         op == "l.load" &&
         dty == "i64" &&
         xaAirOptLicmVecLenArgsP(args, cx[3]) != nil)
