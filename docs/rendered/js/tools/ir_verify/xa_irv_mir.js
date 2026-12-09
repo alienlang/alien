@@ -1118,12 +1118,12 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 242n) ||
+      (op > 244n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..242: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..244: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -2720,7 +2720,7 @@ function xavAmirNhrScanInsts(insts, idx, blkStart, imap, l2b, strictNoalloc, all
     );
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 242n) ||
+      (op > 244n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
@@ -2728,7 +2728,14 @@ function xavAmirNhrScanInsts(insts, idx, blkStart, imap, l2b, strictNoalloc, all
       return [null, 0n];
     } else {
       const [rmask, wmask, _xrm, _xwm] = xavAmirRwMasks(ins);
-      const [d1, tk1] = (((op === 53n) || (op === 54n) || (op === 55n) || (op === 59n) || (op === 177n) || (op === 178n)) ? [null, 0n] : ((op === 60n) ? (() => {
+      const [d1, tk1] = (((op === 53n) ||
+  (op === 54n) ||
+  (op === 55n) ||
+  (op === 243n) ||
+  (op === 244n) ||
+  (op === 59n) ||
+  (op === 177n) ||
+  (op === 178n)) ? [null, 0n] : ((op === 60n) ? (() => {
   const tlbl = (
     (pairp(jtbls) && (!(imap === null)))
       ? xavAmirJtblFindMov(imap, blkStart, al_wrap((idx - 1n)), xavI1(ins), 3n)
@@ -4375,6 +4382,11 @@ function xavAmirEscapeSrc(ins) {
     {
       return xavI1(ins);
     }
+    case 243n:
+    case 244n:
+    {
+      return 0n;
+    }
     default:
     {
       return -1n;
@@ -4761,6 +4773,21 @@ function xavAmirImplicitMemErr(ins, fpm) {
         return "rep movs writes through a rip-relative label address in rdi";
       } else if (((al_len(fpm) > 0n) && (!((al_map_get_or(fpm, 37n, 0n) & 64n) === 0n)))) {
         return "rep movs reads through a rip-relative label address in rsi";
+      } else {
+        return "";
+      }
+    }
+    case 243n:
+    case 244n:
+    {
+      if ((!((xavFpMask(fpm) & 128n) === 0n))) {
+        return "rep stos through a frame-derived rdi";
+      } else if (al_truthy(xavTcAnyP(fpm, 128n, 0n))) {
+        return "rep stos through a thread-context rdi";
+      } else if (((al_len(fpm) > 0n) && (!((al_map_get_or(fpm, 36n, 0n) & 128n) === 0n)))) {
+        return "rep stos through a local code label or jump-table rdi";
+      } else if (((al_len(fpm) > 0n) && (!((al_map_get_or(fpm, 37n, 0n) & 128n) === 0n)))) {
+        return "rep stos writes through a rip-relative label address in rdi";
       } else {
         return "";
       }

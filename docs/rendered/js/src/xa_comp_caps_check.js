@@ -1718,7 +1718,7 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
             (al_equal(argc, 4n) &&
               al_truthy(xaStrIn(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) ||
             (al_equal(argc, 5n) &&
-              al_truthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at"))))) {
+              al_truthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range"))))) {
             return xaUqEvalRoArgs(args, env, dead, uid, kstk, state);
           } else if ((xaUqRoUpdIdx(bhn, argc) >= 0n)) {
             return xaUqEvalRoUpd(bhn, args, xaUqRoUpdIdx(bhn, argc), env, dead, uid, kstk, state);

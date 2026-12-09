@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1758,8 +1758,9 @@ pub fn xa_be_a64_peep_sink_movz(rev_blks: Val, lbl_m: Val, lin_m: Val, bl_use: V
 
 /// Global 29-bit fixnum liveness + backward DCE + cross-insn retargeting + dead-temp fusion + movz sinking pass.
 /// Non-catch `bl`/`blr`/traps keep GC roots `x19..x22` and `x26..x28` live (`477630463`/`477626369`; `rt_gc_entry` scans them); catch adds `x23..x25`.
-pub fn xa_be_a64_peep_dce_retarget(ir: Val, flag_m: Val, call_use_m: Val) -> Val {
-    let sp0 = xa_be_a64_peep_split_blks(
+/// `raw-mv-p` keeps `x1..x7` live at every `(ret)` even when `(str-x 31 28 224)` ran earlier in the same block.
+pub fn xa_be_a64_peep_dce_retarget_ex(ir: Val, flag_m: Val, call_use_m: Val, raw_mv_p: Val) -> Val {
+    let sp0 = xa_be_a64_peep_split_blks_ex(
         ir,
         0,
         None,
@@ -1770,6 +1771,7 @@ pub fn xa_be_a64_peep_dce_retarget(ir: Val, flag_m: Val, call_use_m: Val) -> Val
         477630463,
         477626369,
         call_use_m,
+        raw_mv_p,
         None,
         HashMap::new(),
         None
@@ -1778,7 +1780,7 @@ pub fn xa_be_a64_peep_dce_retarget(ir: Val, flag_m: Val, call_use_m: Val) -> Val
     let bl_use = (if al_truthy(&(ladr_p)) { 536350719 } else { 477630463 });
     let trap_live = (if al_truthy(&(ladr_p)) { 536346625 } else { 477626369 });
     let sp = if al_truthy(&(ladr_p)) {
-        xa_be_a64_peep_split_blks(
+        xa_be_a64_peep_split_blks_ex(
             ir,
             0,
             None,
@@ -1789,6 +1791,7 @@ pub fn xa_be_a64_peep_dce_retarget(ir: Val, flag_m: Val, call_use_m: Val) -> Val
             536350719,
             536346625,
             call_use_m,
+            raw_mv_p,
             None,
             HashMap::new(),
             None
@@ -1811,6 +1814,11 @@ pub fn xa_be_a64_peep_dce_retarget(ir: Val, flag_m: Val, call_use_m: Val) -> Val
         };
         xa_be_a64_peep_bwd_all(rblks1, lbl_m, lin_m, bl_use, trap_live, call_use_m, flag_m, None)
     }
+}
+
+/// Legacy wrapper for `xa-be-a64-peep-dce-retarget-ex` (`raw-mv-p = nil`).
+pub fn xa_be_a64_peep_dce_retarget(ir: Val, flag_m: Val, call_use_m: Val) -> Val {
+    xa_be_a64_peep_dce_retarget_ex(ir, flag_m, call_use_m, None)
 }
 
 /// Fast pre-scan for `[x28+224]` MV-marker CFG pass: returns `(cons has-clr-p x28-escaped-p)`.
@@ -2872,7 +2880,8 @@ pub fn xa_be_a64_peep_strip_dead_blks(ir: Val) -> Val {
 
 /// Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
 /// unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
-pub fn xa_be_a64_peephole_core_sv(ir_list: Val, safe_slot_min: Val, has_jtbl_p: Val, call_use_m: Val, sv_m: Val) -> Val {
+/// When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
+pub fn xa_be_a64_peephole_core_sv_ex(ir_list: Val, safe_slot_min: Val, has_jtbl_p: Val, call_use_m: Val, sv_m: Val, raw_mv_p: Val) -> Val {
     if ir_list.is_none() {
         ir_list
     } else {
@@ -2888,7 +2897,14 @@ pub fn xa_be_a64_peephole_core_sv(ir_list: Val, safe_slot_min: Val, has_jtbl_p: 
         );
         let ir1s = xa_be_a64_peep_strip_unref_lbls(ir1, nth(0, info));
         let x16_ok = (!(al_truthy(&(xa_be_a64_peep_x16_ue_p(ir1s, None)))));
-        let cfg = vec![nth(0, info), nth(1, info), nth(2, info), nth(3, info), sv_m, x16_ok];
+        let cfg = vec![
+            nth(0, info),
+            nth(1, info),
+            (if al_truthy(&(raw_mv_p)) { HashMap::new() } else { nth(2, info) }),
+            nth(3, info),
+            sv_m,
+            x16_ok
+        ];
         let ir2 = xa_be_a64_peep_run_r6(
             ir1s,
             cfg,
@@ -2918,9 +2934,14 @@ pub fn xa_be_a64_peephole_core_sv(ir_list: Val, safe_slot_min: Val, has_jtbl_p: 
                 HashMap::new()
             )
         );
-        let ir3 = xa_be_a64_peep_dce_retarget(ir2d, flag_m2, call_use_m);
+        let ir3 = xa_be_a64_peep_dce_retarget_ex(ir2d, flag_m2, call_use_m, raw_mv_p);
         xa_be_a64_peep_mvclr_opt(ir3, sv_m)
     }
+}
+
+/// Legacy wrapper for `xa-be-a64-peephole-core-sv-ex` (`raw-mv-p = nil`).
+pub fn xa_be_a64_peephole_core_sv(ir_list: Val, safe_slot_min: Val, has_jtbl_p: Val, call_use_m: Val, sv_m: Val) -> Val {
+    xa_be_a64_peephole_core_sv_ex(ir_list, safe_slot_min, has_jtbl_p, call_use_m, sv_m, None)
 }
 
 /// Run jump-threading, label stripping, local peephole, and global 29-bit liveness DCE/retarget/fusion (without final LDP/STP pairing).

@@ -137,6 +137,8 @@ pub fn xa_o2_noalloc_builtin_p(hn: Val, args: Val, hasraw: Val) -> Val {
         xa_o2_noalloc_builtin1_p(hn)
     } else if (argc == 2) {
         xa_o2_noalloc_builtin2_p(hn, args, hasraw)
+    } else if ((argc == 5) && (hn == "u8-vec-eq-range")) {
+        true
     } else {
         if (argc == 3) {
             xa_str_in(hn, "bytes-find-byte", "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")

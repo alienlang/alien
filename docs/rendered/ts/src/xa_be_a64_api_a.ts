@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 86 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1214,8 +1214,11 @@ export function xaBeA64RcsMaskSr(xs: unknown, offM: unknown, acc: unknown): unkn
   }
 }
 
-/** Partition masked IR into basic blocks for callee-saved interference liveness (excluding `cs-mask` from `ret` exits). */
-export function xaBeA64RcsSplitBlks(xs: unknown, bid: unknown, curRev: unknown, curNonlbl: unknown, seenClr: unknown, buse: unknown, bdef: unknown, csMask: unknown, callUseM: unknown, lblM: unknown, acc: unknown): unknown {
+/**
+ * Partition masked IR into basic blocks for callee-saved interference liveness (excluding `cs-mask` from `ret` exits).
+ * When `raw-mv-p` is true, `(ret)` keeps `x1..x7` live even after `(str-x 31 28 224)`.
+ */
+export function xaBeA64RcsSplitBlksEx(xs: unknown, bid: unknown, curRev: unknown, curNonlbl: unknown, seenClr: unknown, buse: unknown, bdef: unknown, csMask: unknown, callUseM: unknown, rawMvP: unknown, lblM: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     const acc1 = ((curRev === null) ? acc : cons([bid, curRev, buse, bdef, null, 536870911n, null], acc));
     return cons(acc1, lblM);
@@ -1229,15 +1232,15 @@ export function xaBeA64RcsSplitBlks(xs: unknown, bid: unknown, curRev: unknown, 
         const l = nth(1n, ins);
         if (al_truthy(curNonlbl)) {
           const nbid = al_wrap((bid + 1n));
-          return xaBeA64RcsSplitBlks(r1, nbid, [ins], null, null, 0n, 0n, csMask, callUseM, mapPut(lblM, l, nbid), cons([bid, curRev, buse, bdef, null, 0n, true], acc));
+          return xaBeA64RcsSplitBlksEx(r1, nbid, [ins], null, null, 0n, 0n, csMask, callUseM, rawMvP, mapPut(lblM, l, nbid), cons([bid, curRev, buse, bdef, null, 0n, true], acc));
         } else {
-          return xaBeA64RcsSplitBlks(r1, bid, cons(ins, curRev), null, seenClr, buse, bdef, csMask, callUseM, mapPut(lblM, l, bid), acc);
+          return xaBeA64RcsSplitBlksEx(r1, bid, cons(ins, curRev), null, seenClr, buse, bdef, csMask, callUseM, rawMvP, mapPut(lblM, l, bid), acc);
         }
       }
       case sym("b"):
       case sym("b-far"):
       {
-        return xaBeA64RcsSplitBlks(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, csMask, callUseM, lblM, cons([bid, cons(ins, curRev), buse, bdef, [nth(1n, ins)], 0n, null], acc));
+        return xaBeA64RcsSplitBlksEx(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, csMask, callUseM, rawMvP, lblM, cons([bid, cons(ins, curRev), buse, bdef, [nth(1n, ins)], 0n, null], acc));
       }
       case sym("bcond"):
       case sym("bcond-far"):
@@ -1260,22 +1263,22 @@ export function xaBeA64RcsSplitBlks(xs: unknown, bid: unknown, curRev: unknown, 
             ? nth(3n, ins)
             : nth(2n, ins)
         );
-        return xaBeA64RcsSplitBlks(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, csMask, callUseM, lblM, cons([bid, cons(ins, curRev), buse1, bdef, [tgt], 0n, true], acc));
+        return xaBeA64RcsSplitBlksEx(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, csMask, callUseM, rawMvP, lblM, cons([bid, cons(ins, curRev), buse1, bdef, [tgt], 0n, true], acc));
       }
       case sym("ret"):
       {
-        const ex = ((al_truthy(seenClr) ? 536346625n : 536346879n) & (536870911n ^ csMask));
-        return xaBeA64RcsSplitBlks(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, csMask, callUseM, lblM, cons([bid, cons(ins, curRev), buse, bdef, null, ex, null], acc));
+        const ex = (((al_truthy(seenClr) && (!al_truthy(rawMvP))) ? 536346625n : 536346879n) & (536870911n ^ csMask));
+        return xaBeA64RcsSplitBlksEx(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, csMask, callUseM, rawMvP, lblM, cons([bid, cons(ins, curRev), buse, bdef, null, ex, null], acc));
       }
       case sym("brk"):
       {
-        return xaBeA64RcsSplitBlks(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, csMask, callUseM, lblM, cons([bid, cons(ins, curRev), buse, bdef, null, 0n, null], acc));
+        return xaBeA64RcsSplitBlksEx(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, csMask, callUseM, rawMvP, lblM, cons([bid, cons(ins, curRev), buse, bdef, null, 0n, null], acc));
       }
       case sym("br"):
       {
         const u = xaBeA64PeepGbit(nth(1n, ins));
         const buse1 = (buse | (u & (536870911n ^ bdef)));
-        return xaBeA64RcsSplitBlks(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, csMask, callUseM, lblM, cons([bid, cons(ins, curRev), buse1, bdef, null, 536870911n, null], acc));
+        return xaBeA64RcsSplitBlksEx(r1, al_wrap((bid + 1n)), null, null, null, 0n, 0n, csMask, callUseM, rawMvP, lblM, cons([bid, cons(ins, curRev), buse1, bdef, null, 536870911n, null], acc));
       }
       default:
       {
@@ -1285,10 +1288,15 @@ export function xaBeA64RcsSplitBlks(xs: unknown, bid: unknown, curRev: unknown, 
         const buse1 = (buse | (u & (536870911n ^ bdef)));
         const bdef1 = (bdef | d);
         const sc1 = ((al_eq(op, sym("str-x")) && al_equal(nth(2n, ins), 28n) && al_equal(nth(3n, ins), 224n)) ? al_equal(nth(1n, ins), 31n) : ((al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) ? null : seenClr));
-        return xaBeA64RcsSplitBlks(r1, bid, cons(ins, curRev), true, sc1, buse1, bdef1, csMask, callUseM, lblM, acc);
+        return xaBeA64RcsSplitBlksEx(r1, bid, cons(ins, curRev), true, sc1, buse1, bdef1, csMask, callUseM, rawMvP, lblM, acc);
       }
     }
   }
+}
+
+/** Legacy wrapper for `xa-be-a64-rcs-split-blks-ex` (`raw-mv-p = nil`). */
+export function xaBeA64RcsSplitBlks(xs: unknown, bid: unknown, curRev: unknown, curNonlbl: unknown, seenClr: unknown, buse: unknown, bdef: unknown, csMask: unknown, callUseM: unknown, lblM: unknown, acc: unknown): unknown {
+  return xaBeA64RcsSplitBlksEx(xs, bid, curRev, curNonlbl, seenClr, buse, bdef, csMask, callUseM, null, lblM, acc);
 }
 
 /** Compute block `live-out` for callee-saved interference (masking out `cs-mask` on external tailcall exits). */
@@ -2422,8 +2430,9 @@ export function xaBeA64RcsStripFrame(xs: unknown, seenPro: unknown, acc: unknown
  * Post-liveness AArch64 callee-saved GPR remapper (`x19..x25` in uncounted frames, `x23..x25` raw saves in counted frames):
  * remaps non-interfering callee-saved GPRs into free caller-saved `x9..x15`/`x8..x0`, drops their saves/restores,
  * and recovers a 100% frameless leaf when all callee saves, calls, and frame accesses are eliminated.
+ * When `raw-mv-p` is true, keeps `x1..x7` interfering with `(ret)` even after `(str-x 31 28 224)`.
  */
-export function xaBeA64RemapCalleeSaved(ir: unknown, fr: unknown, cloSelfVids: unknown, hasFpGetP: unknown, callUseM: unknown): unknown {
+export function xaBeA64RemapCalleeSavedEx(ir: unknown, fr: unknown, cloSelfVids: unknown, hasFpGetP: unknown, callUseM: unknown, rawMvP: unknown): unknown {
   if (((ir === null) ||
     al_truthy(xaBeA64FrFramelessP(fr)) ||
     (!(xaBeA64FrProfFid(fr) === null)) ||
@@ -2454,7 +2463,7 @@ export function xaBeA64RemapCalleeSaved(ir: unknown, fr: unknown, cloSelfVids: u
         } else {
           const hasCall = tail(chk);
           const irM = xaBeA64RcsMaskSr(ir, csOffM, null);
-          const sp = xaBeA64RcsSplitBlks(irM, 0n, null, null, null, 0n, 0n, csMask, callUseM, new Map(), null);
+          const sp = xaBeA64RcsSplitBlksEx(irM, 0n, null, null, null, 0n, 0n, csMask, callUseM, rawMvP, new Map(), null);
           const revBlks = head(sp);
           const lblM = tail(sp);
           if ((revBlks === null)) {
@@ -2491,6 +2500,11 @@ export function xaBeA64RemapCalleeSaved(ir: unknown, fr: unknown, cloSelfVids: u
       }
     }
   }
+}
+
+/** Legacy wrapper for `xa-be-a64-remap-callee-saved-ex` (`raw-mv-p = nil`). */
+export function xaBeA64RemapCalleeSaved(ir: unknown, fr: unknown, cloSelfVids: unknown, hasFpGetP: unknown, callUseM: unknown): unknown {
+  return xaBeA64RemapCalleeSavedEx(ir, fr, cloSelfVids, hasFpGetP, callUseM, null);
 }
 
 /** Recognize a v31 pair store used only immediately after the canonical prologue's nil broadcast. */

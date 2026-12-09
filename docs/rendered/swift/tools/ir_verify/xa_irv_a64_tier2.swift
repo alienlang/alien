@@ -2402,7 +2402,7 @@ private func xavT2StepTokX64(_ ins: Any?, _ idx: Int64, _ rmap: Any?, _ proSp: A
                 }
             }())
             return t1.merging(["g:" + String(dst): "inst:" + String(idx)]) { _, new in new }
-        } else if (op == 54 || op == 55) {
+        } else if (op == 54 || op == 55 || op == 243 || op == 244) {
             return xavT2StepTokX64Default(
                 ins,
                 idx,

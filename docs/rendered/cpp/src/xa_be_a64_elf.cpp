@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 123 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2659,8 +2659,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Global 29-bit fixnum liveness + backward DCE + cross-insn retargeting + dead-temp fusion + movz sinking pass.
 /// Non-catch `bl`/`blr`/traps keep GC roots `x19..x22` and `x26..x28` live (`477630463`/`477626369`; `rt_gc_entry` scans them); catch adds `x23..x25`.
-[[nodiscard]] AlVal xa_be_a64_peep_dce_retarget(auto ir, auto flag_m, auto call_use_m) {
-  const auto sp0 = xa_be_a64_peep_split_blks(
+/// `raw-mv-p` keeps `x1..x7` live at every `(ret)` even when `(str-x 31 28 224)` ran earlier in the same block.
+[[nodiscard]] AlVal xa_be_a64_peep_dce_retarget_ex(auto ir, auto flag_m, auto call_use_m, auto raw_mv_p) {
+  const auto sp0 = xa_be_a64_peep_split_blks_ex(
     ir,
     int64_t{0},
     nullptr,
@@ -2671,6 +2672,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     int64_t{477630463},
     int64_t{477626369},
     call_use_m,
+    raw_mv_p,
     nullptr,
     AlMap{},
     nullptr
@@ -2680,7 +2682,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto trap_live = (al_truthy(ladr_p) ? int64_t{536346625} : int64_t{477626369});
   const auto sp = [&]() -> AlVal {
     if (al_truthy(ladr_p)) {
-      return xa_be_a64_peep_split_blks(
+      return xa_be_a64_peep_split_blks_ex(
         ir,
         int64_t{0},
         nullptr,
@@ -2691,6 +2693,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{536350719},
         int64_t{536346625},
         call_use_m,
+        raw_mv_p,
         nullptr,
         AlMap{},
         nullptr
@@ -2729,6 +2732,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
       nullptr
     );
   }
+}
+
+/// Legacy wrapper for `xa-be-a64-peep-dce-retarget-ex` (`raw-mv-p = nil`).
+[[nodiscard]] AlVal xa_be_a64_peep_dce_retarget(auto ir, auto flag_m, auto call_use_m) {
+  return xa_be_a64_peep_dce_retarget_ex(ir, flag_m, call_use_m, nullptr);
 }
 
 /// Fast pre-scan for `[x28+224]` MV-marker CFG pass: returns `(cons has-clr-p x28-escaped-p)`.
@@ -4234,7 +4242,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
 /// unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
-[[nodiscard]] AlVal xa_be_a64_peephole_core_sv(auto ir_list, auto safe_slot_min, auto has_jtbl_p, auto call_use_m, auto sv_m) {
+/// When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
+[[nodiscard]] AlVal xa_be_a64_peephole_core_sv_ex(auto ir_list, auto safe_slot_min, auto has_jtbl_p, auto call_use_m, auto sv_m, auto raw_mv_p) {
   if (al_is_null(ir_list)) {
     return ir_list;
   } else {
@@ -4246,7 +4255,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto cfg = std::vector<AlVal>{
       al_nth(int64_t{0}, info),
       al_nth(int64_t{1}, info),
-      al_nth(int64_t{2}, info),
+      al_if(al_truthy(raw_mv_p), [&]() { return AlMap{}; }, [&]() { return al_nth(int64_t{2}, info); }),
       al_nth(int64_t{3}, info),
       sv_m,
       x16_ok,
@@ -4270,9 +4279,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
     );
     const auto ir2d = xa_be_a64_peep_strip_dead_blks(ir2);
     const auto flag_m2 = al_nth(int64_t{1}, xa_be_a64_peep_label_info_ex(ir2d, AlMap{}, AlMap{}, AlMap{}, AlMap{}, AlMap{}));
-    const auto ir3 = xa_be_a64_peep_dce_retarget(ir2d, flag_m2, call_use_m);
+    const auto ir3 = xa_be_a64_peep_dce_retarget_ex(ir2d, flag_m2, call_use_m, raw_mv_p);
     return xa_be_a64_peep_mvclr_opt(ir3, sv_m);
   }
+}
+
+/// Legacy wrapper for `xa-be-a64-peephole-core-sv-ex` (`raw-mv-p = nil`).
+[[nodiscard]] AlVal xa_be_a64_peephole_core_sv(auto ir_list, auto safe_slot_min, auto has_jtbl_p, auto call_use_m, auto sv_m) {
+  return xa_be_a64_peephole_core_sv_ex(
+    ir_list,
+    safe_slot_min,
+    has_jtbl_p,
+    call_use_m,
+    sv_m,
+    nullptr
+  );
 }
 
 /// Run jump-threading, label stripping, local peephole, and global 29-bit liveness DCE/retarget/fusion (without final LDP/STP pairing).

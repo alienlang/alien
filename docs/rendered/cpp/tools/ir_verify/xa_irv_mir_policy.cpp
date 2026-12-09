@@ -966,7 +966,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (op == int64_t{59}) ||
       (op == int64_t{53}) ||
       (op == int64_t{54}) ||
-      (op == int64_t{55})) {
+      (op == int64_t{55}) ||
+      (op == int64_t{243}) ||
+      (op == int64_t{244})) {
       return std::make_tuple(int64_t{-1}, nullptr);
     } else if (!((xav_gpr_write_superset(ins) & xav_bitm(dst_reg)) == int64_t{0})) {
       return std::make_tuple(int64_t{-1}, nullptr);
@@ -2296,7 +2298,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return int64_t{4};
       } else if (al_equal(nm, "rt_b_uring_ring_pwrite_sync") ||
         al_equal(nm, "rt_b_u8_vec_copy_str_2d") ||
-        al_equal(nm, "rt_b_u8_vec_copy")) {
+        al_equal(nm, "rt_b_u8_vec_copy") ||
+        al_equal(nm, "rt_b_u8_vec_eq_range")) {
         return int64_t{5};
       } else if (al_equal(nm, "rt_b_unix_read_line_bounded") ||
         al_equal(nm, "rt_b_unix_write_bounded") ||
@@ -3496,6 +3499,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return "rep movs over the frame while a call-clobbered spill is live";
     }
+  } else if ((op == int64_t{243}) || (op == int64_t{244})) {
+    if (al_is_null(xav_fp_base_ea(int64_t{7}, rsp, framed, fpm))) {
+      return "";
+    } else {
+      return "rep stos over the frame while a call-clobbered spill is live";
+    }
   } else if (op == int64_t{19}) {
     if (xav_amir_clob_range_p(rslots, al_fx_add(rsp, int64_t{8}), int64_t{8})) {
       return "pop of a call-clobbered spill slot";
@@ -3571,6 +3580,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_cat("call-clobbered register ", xav_reg_name(esc), " escapes register file");
     } else if (((op == int64_t{54}) || (op == int64_t{55})) && (!((c0 & int64_t{194}) == int64_t{0}))) {
       return "rep movs through call-clobbered rcx/rsi/rdi";
+    } else if (((op == int64_t{243}) || (op == int64_t{244})) && (!((c0 & int64_t{131}) == int64_t{0}))) {
+      return "rep stos through call-clobbered rax/rcx/rdi";
     } else if ((op == int64_t{53}) && (!((c0 & int64_t{1989}) == int64_t{0}))) {
       return "call-clobbered register passed to syscall";
     } else {

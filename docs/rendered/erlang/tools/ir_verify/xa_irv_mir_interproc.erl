@@ -349,26 +349,34 @@ xav_amir_may_write_slot_p(Ins, Off) ->
                                     case (Op =:= 55) of
                                         AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                         _ ->
-                                            case (Op =:= 72) of
+                                            case (Op =:= 243) of
                                                 AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                                 _ ->
-                                                    case (Op =:= 73) of
+                                                    case (Op =:= 244) of
                                                         AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                                         _ ->
-                                                            case (Op =:= 74) of
+                                                            case (Op =:= 72) of
                                                                 AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                                                                 _ ->
-                                                                    case (not ((xav_gpr_write_superset(Ins) band 32) =:= 0)) of
+                                                                    case (Op =:= 73) of
                                                                         AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
                                                                         _ ->
-                                                                            begin
-                                                                                {values, Mk, B, D, W} = xav_amir_mem_info(Ins),
-                                                                                ((Mk =:= 7) orelse
-                                                                                    (((Mk =:= 3) orelse (Mk =:= 4) orelse (Mk =:= 5)) andalso
-                                                                                        ((not (B =:= 5)) orelse
-                                                                                            (not al_truthy(fixnump(D))) orelse
-                                                                                            (not al_truthy(fixnump(W))) orelse
-                                                                                            ((D < al_wrap((Off + 8))) andalso (Off < al_wrap((D + W)))))))
+                                                                            case (Op =:= 74) of
+                                                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                _ ->
+                                                                                    case (not ((xav_gpr_write_superset(Ins) band 32) =:= 0)) of
+                                                                                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                        _ ->
+                                                                                            begin
+                                                                                                {values, Mk, B, D, W} = xav_amir_mem_info(Ins),
+                                                                                                ((Mk =:= 7) orelse
+                                                                                                    (((Mk =:= 3) orelse (Mk =:= 4) orelse (Mk =:= 5)) andalso
+                                                                                                        ((not (B =:= 5)) orelse
+                                                                                                            (not al_truthy(fixnump(D))) orelse
+                                                                                                            (not al_truthy(fixnump(W))) orelse
+                                                                                                            ((D < al_wrap((Off + 8))) andalso (Off < al_wrap((D + W)))))))
+                                                                                            end
+                                                                                    end
                                                                             end
                                                                     end
                                                             end
@@ -482,6 +490,8 @@ xav_amir_trap_leaf_blk_p(Imap, Idx, End, SawTrap) ->
                     (Op =:= 53) orelse
                     (Op =:= 54) orelse
                     (Op =:= 55) orelse
+                    (Op =:= 243) orelse
+                    (Op =:= 244) orelse
                     (Op =:= 148)) of
                     true -> nil;
                     false -> case ((Op =:= 1) andalso ((xav_i2(Ins) =:= 4) orelse (xav_i2(Ins) =:= 5))) of
@@ -752,6 +762,8 @@ xav_amir_isr_slot_ok_p(Imap, I, N, SaveIdx, Slot, Reg, SeenReload) ->
                 (Op =:= 53) orelse
                 (Op =:= 54) orelse
                 (Op =:= 55) orelse
+                (Op =:= 243) orelse
+                (Op =:= 244) orelse
                 (Op =:= 59) orelse
                 (Op =:= 60) orelse
                 (Op =:= 103) orelse
@@ -851,6 +863,8 @@ xav_amir_tsv_ins_ok_p(Imap, I, Si, Off, R, Lmap) ->
     case ((Op =:= 53) orelse
         (Op =:= 54) orelse
         (Op =:= 55) orelse
+        (Op =:= 243) orelse
+        (Op =:= 244) orelse
         (Op =:= 72) orelse
         (Op =:= 73) orelse
         (Op =:= 74)) of
@@ -3065,6 +3079,8 @@ end)),
             (Op =:= 71) orelse
             (Op =:= 54) orelse
             (Op =:= 55) orelse
+            (Op =:= 243) orelse
+            (Op =:= 244) orelse
             (not (Xw =:= 0)))) of
         true -> {values, S, xav_env_unbounded()};
         false -> case (Mk >= 1) of
@@ -4751,6 +4767,8 @@ xav_amir_ipra_scan_insts(Insts, Idx, BlkStart, Imap, L2b, MirNhr, Jtbls, W0, Dep
             case ((Op =:= 53) orelse
                 (Op =:= 54) orelse
                 (Op =:= 55) orelse
+                (Op =:= 243) orelse
+                (Op =:= 244) orelse
                 (Op =:= 59) orelse
                 (Op =:= 70) orelse
                 (Op =:= 71) orelse

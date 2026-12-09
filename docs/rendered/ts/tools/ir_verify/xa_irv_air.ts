@@ -1628,6 +1628,9 @@ export function xavAirTcSlotRows(): readonly unknown[] {
   return [
     ["arena-base", null, 1n, null],
     ["arena-depth", null, 1n, null],
+    ["arena-epoch", null, 1n, null],
+    ["arena-epoch-gen", null, 1n, null],
+    ["arena-epochs", null, 64n, null],
     ["arena-stack", null, 256n, null],
     ["base", null, 1n, null],
     ["caps-mask", null, 1n, null],
@@ -2130,6 +2133,7 @@ export function xavAirBuiltinCloNames(): XaiStrList {
     "u8-vec-copy",
     "u8-vec-copy-str-2d",
     "u8-vec-fill",
+    "u8-vec-eq-range",
     "u8-vec-hamming-rows",
     "u8-vec-set-u16",
     "u8-vec-set-u32",

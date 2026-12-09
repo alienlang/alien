@@ -2131,7 +2131,7 @@ xav_check_inst_operands(Ins, FnName, Idx, Op, Alen) ->
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid push-i imm32")
         end;
-        AlCase_4 when AlCase_4 =:= 21; AlCase_4 =:= 50; AlCase_4 =:= 51; AlCase_4 =:= 52; AlCase_4 =:= 53; AlCase_4 =:= 54; AlCase_4 =:= 55; AlCase_4 =:= 68; AlCase_4 =:= 75; AlCase_4 =:= 103; AlCase_4 =:= 104; AlCase_4 =:= 105; AlCase_4 =:= 227; AlCase_4 =:= 228; AlCase_4 =:= 229; AlCase_4 =:= 230; AlCase_4 =:= 231; AlCase_4 =:= 232; AlCase_4 =:= 233; AlCase_4 =:= 234; AlCase_4 =:= 237 -> case (Alen =:= 1) of
+        AlCase_4 when AlCase_4 =:= 21; AlCase_4 =:= 50; AlCase_4 =:= 51; AlCase_4 =:= 52; AlCase_4 =:= 53; AlCase_4 =:= 54; AlCase_4 =:= 55; AlCase_4 =:= 68; AlCase_4 =:= 75; AlCase_4 =:= 103; AlCase_4 =:= 104; AlCase_4 =:= 105; AlCase_4 =:= 227; AlCase_4 =:= 228; AlCase_4 =:= 229; AlCase_4 =:= 230; AlCase_4 =:= 231; AlCase_4 =:= 232; AlCase_4 =:= 233; AlCase_4 =:= 234; AlCase_4 =:= 237; AlCase_4 =:= 243; AlCase_4 =:= 244 -> case (Alen =:= 1) of
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": unexpected operands on 0-arg op " ++ al_str(Op))
         end;

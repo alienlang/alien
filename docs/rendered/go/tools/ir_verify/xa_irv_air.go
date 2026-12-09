@@ -1754,6 +1754,9 @@ func xavAirTcSlotRows() []any {
 	return []any{
 		[]any{"arena-base", nil, 1, nil},
 		[]any{"arena-depth", nil, 1, nil},
+		[]any{"arena-epoch", nil, 1, nil},
+		[]any{"arena-epoch-gen", nil, 1, nil},
+		[]any{"arena-epochs", nil, 64, nil},
 		[]any{"arena-stack", nil, 256, nil},
 		[]any{"base", nil, 1, nil},
 		[]any{"caps-mask", nil, 1, nil},
@@ -2254,6 +2257,7 @@ func xavAirBuiltinCloNames() XaiStrList {
 		"u8-vec-copy",
 		"u8-vec-copy-str-2d",
 		"u8-vec-fill",
+		"u8-vec-eq-range",
 		"u8-vec-hamming-rows",
 		"u8-vec-set-u16",
 		"u8-vec-set-u32",

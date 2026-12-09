@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2086,8 +2086,9 @@ func xaBeA64PeepSinkMovz(revBlks any, lblM any, linM any, blUse any, trapLive an
 
 // Global 29-bit fixnum liveness + backward DCE + cross-insn retargeting + dead-temp fusion + movz sinking pass.
 // Non-catch `bl`/`blr`/traps keep GC roots `x19..x22` and `x26..x28` live (`477630463`/`477626369`; `rt_gc_entry` scans them); catch adds `x23..x25`.
-func xaBeA64PeepDceRetarget(ir any, flagM any, callUseM any) any {
-	sp0 := xaBeA64PeepSplitBlks(
+// `raw-mv-p` keeps `x1..x7` live at every `(ret)` even when `(str-x 31 28 224)` ran earlier in the same block.
+func xaBeA64PeepDceRetargetEx(ir any, flagM any, callUseM any, rawMvP any) any {
+	sp0 := xaBeA64PeepSplitBlksEx(
 		ir,
 		0,
 		nil,
@@ -2098,6 +2099,7 @@ func xaBeA64PeepDceRetarget(ir any, flagM any, callUseM any) any {
 		477630463,
 		477626369,
 		callUseM,
+		rawMvP,
 		nil,
 		map[any]any{},
 		nil,
@@ -2107,7 +2109,7 @@ func xaBeA64PeepDceRetarget(ir any, flagM any, callUseM any) any {
 	trapLive := func() any { if alTruthy(ladrP) { return 536346625 }; return 477626369 }()
 	sp := func() any {
 		if alTruthy(ladrP) {
-			return xaBeA64PeepSplitBlks(
+			return xaBeA64PeepSplitBlksEx(
 				ir,
 				0,
 				nil,
@@ -2118,6 +2120,7 @@ func xaBeA64PeepDceRetarget(ir any, flagM any, callUseM any) any {
 				536350719,
 				536346625,
 				callUseM,
+				rawMvP,
 				nil,
 				map[any]any{},
 				nil,
@@ -2147,6 +2150,11 @@ func xaBeA64PeepDceRetarget(ir any, flagM any, callUseM any) any {
 		rblks1 := func() any { if alTruthy(ladrP) { return revBlks }; return xaBeA64PeepSinkMovz(revBlks, lblM, linM, blUse, trapLive, callUseM) }()
 		return xaBeA64PeepBwdAll(rblks1, lblM, linM, blUse, trapLive, callUseM, flagM, nil)
 	}
+}
+
+// Legacy wrapper for `xa-be-a64-peep-dce-retarget-ex` (`raw-mv-p = nil`).
+func xaBeA64PeepDceRetarget(ir any, flagM any, callUseM any) any {
+	return xaBeA64PeepDceRetargetEx(ir, flagM, callUseM, nil)
 }
 
 // Fast pre-scan for `[x28+224]` MV-marker CFG pass: returns `(cons has-clr-p x28-escaped-p)`.
@@ -3483,7 +3491,8 @@ func xaBeA64PeepStripDeadBlks(ir any) any {
 
 // Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
 // unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
-func xaBeA64PeepholeCoreSv(irList any, safeSlotMin any, hasJtblP any, callUseM any, svM any) any {
+// When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
+func xaBeA64PeepholeCoreSvEx(irList any, safeSlotMin any, hasJtblP any, callUseM any, svM any, rawMvP any) any {
 	if (irList == nil) {
 		return irList
 	} else {
@@ -3499,7 +3508,14 @@ func xaBeA64PeepholeCoreSv(irList any, safeSlotMin any, hasJtblP any, callUseM a
 		)
 		ir1s := xaBeA64PeepStripUnrefLbls(ir1, nth(0, info))
 		x16Ok := (!(alTruthy(xaBeA64PeepX16UeP(ir1s, nil))))
-		cfg := []any{nth(0, info), nth(1, info), nth(2, info), nth(3, info), svM, x16Ok}
+		cfg := []any{
+			nth(0, info),
+			nth(1, info),
+			func() any { if alTruthy(rawMvP) { return map[any]any{} }; return nth(2, info) }(),
+			nth(3, info),
+			svM,
+			x16Ok,
+		}
 		ir2 := xaBeA64PeepRunR6(
 			ir1s,
 			cfg,
@@ -3529,9 +3545,14 @@ func xaBeA64PeepholeCoreSv(irList any, safeSlotMin any, hasJtblP any, callUseM a
 				map[any]any{},
 			),
 		)
-		ir3 := xaBeA64PeepDceRetarget(ir2d, flagM2, callUseM)
+		ir3 := xaBeA64PeepDceRetargetEx(ir2d, flagM2, callUseM, rawMvP)
 		return xaBeA64PeepMvclrOpt(ir3, svM)
 	}
+}
+
+// Legacy wrapper for `xa-be-a64-peephole-core-sv-ex` (`raw-mv-p = nil`).
+func xaBeA64PeepholeCoreSv(irList any, safeSlotMin any, hasJtblP any, callUseM any, svM any) any {
+	return xaBeA64PeepholeCoreSvEx(irList, safeSlotMin, hasJtblP, callUseM, svM, nil)
 }
 
 // Run jump-threading, label stripping, local peephole, and global 29-bit liveness DCE/retarget/fusion (without final LDP/STP pairing).

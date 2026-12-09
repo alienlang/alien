@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 59 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 60 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3535,6 +3535,116 @@ pub fn xa_air_rt_w1f_fbip_u8_vec_fill_routine() -> Val {
     ]
 }
 
+/// Checked byte-range equality between two u8-vecs: (u8-vec-eq-range a a-off b b-off count) -> bool.
+/// Validates both u8-vec receivers and unsigned bounds, charges Tier-1 sandbox fuel, and tailcalls the SIMD comparator.
+pub fn xa_air_rt_w1f_u8_vec_eq_range_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_b_u8_vec_eq_range",
+        vec![
+            vec![sym("a"), sym("val")],
+            vec![sym("aoff_v"), sym("val")],
+            vec![sym("b"), sym("val")],
+            vec![sym("boff_v"), sym("val")],
+            vec![sym("cnt_v"), sym("val")]
+        ],
+        sym("->"),
+        vec![sym("val")],
+        vec![
+            sym("let"),
+            vec![
+                vec![sym("aw"), sym("i64"), vec![sym("val->i64"), sym("a")]],
+                vec![sym("bw"), sym("i64"), vec![sym("val->i64"), sym("b")]]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("and"), sym("aw"), 7], 5],
+                vec![sym("tailcall"), "rt_w1d_err_not_u8v_val", sym("aw")]
+            ],
+            vec![
+                sym("if"),
+                vec![
+                    sym("!="),
+                    vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("aw")], -5], 248],
+                    248
+                ],
+                vec![sym("tailcall"), "rt_w1d_err_not_u8v_val", sym("aw")]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("and"), sym("bw"), 7], 5],
+                vec![sym("tailcall"), "rt_w1d_err_not_u8v_val", sym("bw")]
+            ],
+            vec![
+                sym("if"),
+                vec![
+                    sym("!="),
+                    vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("bw")], -5], 248],
+                    248
+                ],
+                vec![sym("tailcall"), "rt_w1d_err_not_u8v_val", sym("bw")]
+            ],
+            vec![
+                sym("if"),
+                vec![
+                    sym("!="),
+                    vec![
+                        sym("and"),
+                        vec![
+                            sym("or"),
+                            vec![sym("val->i64"), sym("aoff_v")],
+                            vec![sym("or"), vec![sym("val->i64"), sym("boff_v")], vec![sym("val->i64"), sym("cnt_v")]]
+                        ],
+                        7
+                    ],
+                    0
+                ],
+                vec![sym("tailcall"), "rt_prim_oob_val"]
+            ],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("aoff"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("aoff_v")], 3]],
+                    vec![sym("boff"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("boff_v")], 3]],
+                    vec![sym("cnt"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("cnt_v")], 3]],
+                    vec![sym("alen"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("aw")], 3]],
+                    vec![sym("blen"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("bw")], 3]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("u>"), sym("aoff"), sym("alen")],
+                        vec![sym("u>"), sym("boff"), sym("blen")],
+                        vec![sym("u>"), sym("cnt"), vec![sym("-"), sym("alen"), sym("aoff")]],
+                        vec![sym("u>"), sym("cnt"), vec![sym("-"), sym("blen"), sym("boff")]]
+                    ],
+                    vec![sym("tailcall"), "rt_prim_oob_val"]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                    vec![sym("call-void"), "rt_w1d_sb_charge", vec![sym("+"), 1, vec![sym("shr"), sym("cnt"), 6]]]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("cnt"), 0], vec![sym("ret"), vec![sym("true")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("and"), vec![sym("=="), sym("aw"), sym("bw")], vec![sym("=="), sym("aoff"), sym("boff")]],
+                    vec![sym("ret"), vec![sym("true")]]
+                ],
+                vec![
+                    sym("tailcall"),
+                    "rt_w1d_eq_bytes_val",
+                    vec![sym("+"), vec![sym("+"), sym("aw"), 11], sym("aoff")],
+                    sym("cnt"),
+                    vec![sym("+"), vec![sym("+"), sym("bw"), 11], sym("boff")],
+                    sym("cnt")
+                ]
+            ]
+        ]
+    ]
+}
+
 /// Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, and u8-vec word/copy/fill routines into one flat list.
 pub fn xa_air_rt_w1f_routines() -> Val {
     vec![
@@ -3585,7 +3695,8 @@ pub fn xa_air_rt_w1f_routines() -> Val {
         xa_air_rt_w1f_fbip_u8_vec_copy_routine(),
         xa_air_rt_w1f_u8_fill_routine(),
         xa_air_rt_w1f_u8_vec_fill_routine(),
-        xa_air_rt_w1f_fbip_u8_vec_fill_routine()
+        xa_air_rt_w1f_fbip_u8_vec_fill_routine(),
+        xa_air_rt_w1f_u8_vec_eq_range_routine()
     ]
 }
 

@@ -2845,7 +2845,7 @@ func xavT2StepTokX64(ins any, idx int64, rmap any, proSp any, lblToAir any, tmap
 				}
 			}()
 			return alPut(t1, alCat("g:", alStr(dst)), alCat("inst:", alStr(idx)))
-		} else if (alEqual(op, 54) || alEqual(op, 55)) {
+		} else if (alEqual(op, 54) || alEqual(op, 55) || alEqual(op, 243) || alEqual(op, 244)) {
 			return xavT2StepTokX64Default(
 				ins,
 				idx,

@@ -2191,6 +2191,9 @@ fun xaBuiltinInfoU8(name: Any?): Any? {
         name == "u8-vec-fill" -> {
             return listOf(4L, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill")
         }
+        name == "u8-vec-eq-range" -> {
+            return listOf(5L, "rt_b_u8_vec_eq_range", "rt_clo_u8_vec_eq_range")
+        }
         name == "u8-vec-find" -> {
             return listOf(3L, "rt_b_u8_vec_find", "rt_clo_u8_vec_find")
         }
@@ -4985,6 +4988,9 @@ fun xaTypBuiltinRetBool(hname: Any?, argc: Any?): Any? {
             } else {
                 return 0L
             }
+        }
+        (argc == 5L && hname == "u8-vec-eq-range") -> {
+            return "bool"
         }
         else -> {
             return 0L

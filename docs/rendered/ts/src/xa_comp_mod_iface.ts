@@ -3484,6 +3484,8 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
     case 103n:
     case 104n:
     case 105n:
+    case 243n:
+    case 244n:
     {
       return acc;
     }

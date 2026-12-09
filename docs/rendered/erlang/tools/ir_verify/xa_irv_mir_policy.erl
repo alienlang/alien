@@ -373,7 +373,13 @@ xav_amir_jtbl_load_site(Imap, S, Cur, DstReg, Rem) ->
                     end;
                 false -> {values, -1, nil}
             end;
-            false -> case ((Op =:= 9) orelse (Op =:= 59) orelse (Op =:= 53) orelse (Op =:= 54) orelse (Op =:= 55)) of
+            false -> case ((Op =:= 9) orelse
+                (Op =:= 59) orelse
+                (Op =:= 53) orelse
+                (Op =:= 54) orelse
+                (Op =:= 55) orelse
+                (Op =:= 243) orelse
+                (Op =:= 244)) of
                 true -> {values, -1, nil};
                 false -> case (not ((xav_gpr_write_superset(Ins) band xav_bitm(DstReg)) =:= 0)) of
                     true -> {values, -1, nil};
@@ -1508,7 +1514,8 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                     true -> 4;
                     false -> case ((Nm =:= "rt_b_uring_ring_pwrite_sync") orelse
                         (Nm =:= "rt_b_u8_vec_copy_str_2d") orelse
-                        (Nm =:= "rt_b_u8_vec_copy")) of
+                        (Nm =:= "rt_b_u8_vec_copy") orelse
+                        (Nm =:= "rt_b_u8_vec_eq_range")) of
                         true -> 5;
                         false -> case ((Nm =:= "rt_b_unix_read_line_bounded") orelse
                             (Nm =:= "rt_b_unix_write_bounded") orelse
@@ -2582,30 +2589,36 @@ xav_amir_clob_slot_err(Ins, Mkind, Base, Disp, Width, Rsp, Framed, Fpm, Rslots) 
                     true -> "";
                     false -> "rep movs over the frame while a call-clobbered spill is live"
                 end;
-                false -> case (Op =:= 19) of
-                    true -> case al_truthy(xav_amir_clob_range_p(Rslots, al_wrap((Rsp + 8)), 8)) of
-                        true -> "pop of a call-clobbered spill slot";
-                        false -> ""
+                false -> case ((Op =:= 243) orelse (Op =:= 244)) of
+                    true -> case al_null(xav_fp_base_ea(7, Rsp, Framed, Fpm)) of
+                        true -> "";
+                        false -> "rep stos over the frame while a call-clobbered spill is live"
                     end;
-                    false -> case ((Mkind >= 1) andalso (Mkind =< 5)) of
-                        true -> Be = xav_fp_base_ea(Base, Rsp, Framed, Fpm),
-                        case (Be =:= raw) of
-                            true -> "frame access of unknown offset while a call-clobbered spill is live";
-                            false -> case (not is_number(Be)) of
-                                true -> "";
-                                false -> Roff = al_wrap((al_wrap((Be + Disp)) + 8)),
-                                case (not al_truthy(xav_amir_clob_range_p(Rslots, Roff, Width))) of
+                    false -> case (Op =:= 19) of
+                        true -> case al_truthy(xav_amir_clob_range_p(Rslots, al_wrap((Rsp + 8)), 8)) of
+                            true -> "pop of a call-clobbered spill slot";
+                            false -> ""
+                        end;
+                        false -> case ((Mkind >= 1) andalso (Mkind =< 5)) of
+                            true -> Be = xav_fp_base_ea(Base, Rsp, Framed, Fpm),
+                            case (Be =:= raw) of
+                                true -> "frame access of unknown offset while a call-clobbered spill is live";
+                                false -> case (not is_number(Be)) of
                                     true -> "";
-                                    false -> case (((Op =:= 2) orelse (Op =:= 3) orelse (Op =:= 142) orelse (Op =:= 96)) andalso
-                                        (Width =:= 8) andalso
-                                        ((Roff band 7) =:= 0)) of
+                                    false -> Roff = al_wrap((al_wrap((Be + Disp)) + 8)),
+                                    case (not al_truthy(xav_amir_clob_range_p(Rslots, Roff, Width))) of
                                         true -> "";
-                                        false -> "partial, vector or atomic access to a call-clobbered spill slot"
+                                        false -> case (((Op =:= 2) orelse (Op =:= 3) orelse (Op =:= 142) orelse (Op =:= 96)) andalso
+                                            (Width =:= 8) andalso
+                                            ((Roff band 7) =:= 0)) of
+                                            true -> "";
+                                            false -> "partial, vector or atomic access to a call-clobbered spill slot"
+                                        end
                                     end
                                 end
-                            end
-                        end;
-                        false -> ""
+                            end;
+                            false -> ""
+                        end
                     end
                 end
             end
@@ -2654,9 +2667,12 @@ xav_amir_clob_dead_err(Ins, Mkind, Base, Rsp, Framed, Fpm, C0) ->
                             true -> ("call-clobbered register " ++ xav_reg_name(Esc) ++ " escapes register file");
                             false -> case (((Op =:= 54) orelse (Op =:= 55)) andalso (not ((C0 band 194) =:= 0))) of
                                 true -> "rep movs through call-clobbered rcx/rsi/rdi";
-                                false -> case ((Op =:= 53) andalso (not ((C0 band 1989) =:= 0))) of
-                                    true -> "call-clobbered register passed to syscall";
-                                    false -> ""
+                                false -> case (((Op =:= 243) orelse (Op =:= 244)) andalso (not ((C0 band 131) =:= 0))) of
+                                    true -> "rep stos through call-clobbered rax/rcx/rdi";
+                                    false -> case ((Op =:= 53) andalso (not ((C0 band 1989) =:= 0))) of
+                                        true -> "call-clobbered register passed to syscall";
+                                        false -> ""
+                                    end
                                 end
                             end
                         end

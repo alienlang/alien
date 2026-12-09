@@ -2221,7 +2221,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   [[maybe_unused]] const auto _x_th_77 = xa_rt_data_q("rt_has_sha_ni", int64_t{0}, _x_th_76);
   [[maybe_unused]] const auto _x_th_78 = xa_rt_data_q("rt_has_sse42", int64_t{0}, _x_th_77);
   [[maybe_unused]] const auto _x_th_79 = xa_rt_data_q("rt_nur_rsv_base", int64_t{0}, _x_th_78);
-  return xa_rt_data_q("rt_nur_rsv_end", int64_t{0}, _x_th_79);
+  [[maybe_unused]] const auto _x_th_80 = xa_rt_data_q("rt_nur_rsv_end", int64_t{0}, _x_th_79);
+  return xa_rt_data_q("rt_arena_epoch_gen", int64_t{0}, _x_th_80);
 }
 
 /// Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.

@@ -615,8 +615,8 @@ func xavAmirCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ lo
     } else {
         let op = ins.0
         let alen = xavListLen(ins)
-        if (!numberp(op) || op < 0 || op > 242 || op == 146 || op == 147 || op == 149 || op == 182) {
-            return fnName + "@" + String(idx) + ": MIR opcode out of range 0..242: " + String(op)
+        if (!numberp(op) || op < 0 || op > 244 || op == 146 || op == 147 || op == 149 || op == 182) {
+            return fnName + "@" + String(idx) + ": MIR opcode out of range 0..244: " + String(op)
         } else {
             switch op {
             case 0, 5, 6, 7, 8, 9, 15, 16, 17, 47, 180:
@@ -1729,12 +1729,19 @@ private func xavAmirNhrScanInsts(_ insts: [Any], _ idx: Int64, _ blkStart: Int64
         let ins = insts.0
         let op = ins.0
         let nextBs = ((numberp(op) && (op == 0 || op == 5 || op == 6 || op == 7 || op == 8 || op == 21 || op == 60)) ? idx + 1 : blkStart)
-        if (!numberp(op) || op < 0 || op > 242 || op == 146 || op == 147 || op == 149 || op == 182) {
+        if (!numberp(op) || op < 0 || op > 244 || op == 146 || op == 147 || op == 149 || op == 182) {
             return (nil, 0)
         } else {
             let (rmask, wmask, _xrm, _xwm) = xavAmirRwMasks(ins)
             let (d1, tk1) = ({
-                if (op == 53 || op == 54 || op == 55 || op == 59 || op == 177 || op == 178) {
+                if (op == 53 ||
+                    op == 54 ||
+                    op == 55 ||
+                    op == 243 ||
+                    op == 244 ||
+                    op == 59 ||
+                    op == 177 ||
+                    op == 178) {
                     return (nil, 0)
                 } else if op == 60 {
                     let tlbl = ((pairp(jtbls) && imap != nil) ? xavAmirJtblFindMov(imap, blkStart, idx - 1, xavI1(ins), 3) : nil)
@@ -3056,6 +3063,8 @@ func xavAmirEscapeSrc(_ ins: [Any]) -> Int64 {
         return xavI2(ins)
     case 18:
         return xavI1(ins)
+    case 243, 244:
+        return 0
     default:
         return -1
     }
@@ -3373,6 +3382,18 @@ func xavAmirImplicitMemErr(_ ins: [Any], _ fpm: XaiFpMap) -> String {
             return "rep movs writes through a rip-relative label address in rdi"
         } else if (Int64(fpm.count) > 0 && !((fpm[37, default: 0] & 64) == 0)) {
             return "rep movs reads through a rip-relative label address in rsi"
+        } else {
+            return ""
+        }
+    case 243, 244:
+        if !((xavFpMask(fpm) & 128) == 0) {
+            return "rep stos through a frame-derived rdi"
+        } else if xavTcAnyP(fpm, 128, 0) != nil {
+            return "rep stos through a thread-context rdi"
+        } else if (Int64(fpm.count) > 0 && !((fpm[36, default: 0] & 128) == 0)) {
+            return "rep stos through a local code label or jump-table rdi"
+        } else if (Int64(fpm.count) > 0 && !((fpm[37, default: 0] & 128) == 0)) {
+            return "rep stos writes through a rip-relative label address in rdi"
         } else {
             return ""
         }

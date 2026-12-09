@@ -3020,6 +3020,9 @@ pub fn xaire_packed_rt_spec(rname: String) -> Val {
         "rt_b_u8_vec_fill" | "rt_fbip_u8_vec_fill" => {
             cons(4, u8_vec_fill)
         }
+        "rt_b_u8_vec_eq_range" => {
+            cons(5, u8_vec_eq_range)
+        }
         "rt_b_u8_vec_sum" => {
             cons(1, u8_vec_sum)
         }

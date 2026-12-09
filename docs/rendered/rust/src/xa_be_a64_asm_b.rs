@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2101,6 +2101,9 @@ pub fn xa_be_a64_peep_aligned8_lbl_p(lbl: Val) -> Val {
                                     16 => {
                                         (lbl == "rt_actor_buckets")
                                     }
+                                    18 => {
+                                        (lbl == "rt_arena_epoch_gen")
+                                    }
                                     _ => {
                                         None
                                     }
@@ -2526,7 +2529,8 @@ pub fn xa_be_a64_peep_retargetable_p(ins: Val) -> Val {
 
 /// Partition `ir` into basic blocks `(bid rev-insns buse bdef succ-lbls exit-live fallthrough-p)`,
 /// computing `buse`/`bdef` incrementally in one pass and tracking local `adr-lbl` (catch handlers) without a pre-scan.
-pub fn xa_be_a64_peep_split_blks(xs: Val, bid: Val, cur_rev: Val, cur_nonlbl: Val, seen_clr: Val, buse: Val, bdef: Val, bl_use: Val, trap_live: Val, call_use_m: Val, has_ladr: Val, lbl_m: Val, acc: Val) -> Val {
+/// When `raw-mv-p` is true, `(ret)` always preserves `x0..x7` (`536346879`) even if `(str-x 31 28 224)` ran earlier.
+pub fn xa_be_a64_peep_split_blks_ex(xs: Val, bid: Val, cur_rev: Val, cur_nonlbl: Val, seen_clr: Val, buse: Val, bdef: Val, bl_use: Val, trap_live: Val, call_use_m: Val, raw_mv_p: Val, has_ladr: Val, lbl_m: Val, acc: Val) -> Val {
     if xs.is_none() {
         let acc1 = if cur_rev.is_none() {
             acc
@@ -2543,12 +2547,12 @@ pub fn xa_be_a64_peep_split_blks(xs: Val, bid: Val, cur_rev: Val, cur_nonlbl: Va
             let l = nth(1, ins);
             if al_truthy(&(cur_nonlbl)) {
                 let nbid = al_wrap((bid + 1));
-                xa_be_a64_peep_split_blks(r1, nbid, vec![ins], None, None, 0, 0, bl_use, trap_live, call_use_m, has_ladr, map_put(lbl_m, l, nbid), cons(vec![bid, cur_rev, buse, bdef, None, 0, true], acc))
+                xa_be_a64_peep_split_blks_ex(r1, nbid, vec![ins], None, None, 0, 0, bl_use, trap_live, call_use_m, raw_mv_p, has_ladr, map_put(lbl_m, l, nbid), cons(vec![bid, cur_rev, buse, bdef, None, 0, true], acc))
             } else {
-                xa_be_a64_peep_split_blks(r1, bid, cons(ins, cur_rev), None, seen_clr, buse, bdef, bl_use, trap_live, call_use_m, has_ladr, map_put(lbl_m, l, bid), acc)
+                xa_be_a64_peep_split_blks_ex(r1, bid, cons(ins, cur_rev), None, seen_clr, buse, bdef, bl_use, trap_live, call_use_m, raw_mv_p, has_ladr, map_put(lbl_m, l, bid), acc)
             }
         } else if __xar_case_k == sym("b") || __xar_case_k == sym("b-far") {
-            xa_be_a64_peep_split_blks(r1, al_wrap((bid + 1)), None, None, None, 0, 0, bl_use, trap_live, call_use_m, has_ladr, lbl_m, cons(vec![bid, cons(ins, cur_rev), buse, bdef, vec![nth(1, ins)], 0, None], acc))
+            xa_be_a64_peep_split_blks_ex(r1, al_wrap((bid + 1)), None, None, None, 0, 0, bl_use, trap_live, call_use_m, raw_mv_p, has_ladr, lbl_m, cons(vec![bid, cons(ins, cur_rev), buse, bdef, vec![nth(1, ins)], 0, None], acc))
         } else if __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbnz-far") {
             let ud = xa_be_a64_peep_live_ud(ins, bl_use, trap_live, call_use_m);
             let buse1 = (buse | ((ud & 536870911) & (536870911 ^ bdef)));
@@ -2560,16 +2564,16 @@ pub fn xa_be_a64_peep_split_blks(xs: Val, bid: Val, cur_rev: Val, cur_nonlbl: Va
             } else {
                 nth(2, ins)
             };
-            xa_be_a64_peep_split_blks(r1, al_wrap((bid + 1)), None, None, None, 0, 0, bl_use, trap_live, call_use_m, has_ladr, lbl_m, cons(vec![bid, cons(ins, cur_rev), buse1, bdef, vec![tgt], 0, true], acc))
+            xa_be_a64_peep_split_blks_ex(r1, al_wrap((bid + 1)), None, None, None, 0, 0, bl_use, trap_live, call_use_m, raw_mv_p, has_ladr, lbl_m, cons(vec![bid, cons(ins, cur_rev), buse1, bdef, vec![tgt], 0, true], acc))
         } else if __xar_case_k == sym("ret") {
-            let ex = (if al_truthy(&(seen_clr)) { 536346625 } else { 536346879 });
-            xa_be_a64_peep_split_blks(r1, al_wrap((bid + 1)), None, None, None, 0, 0, bl_use, trap_live, call_use_m, has_ladr, lbl_m, cons(vec![bid, cons(ins, cur_rev), buse, bdef, None, ex, None], acc))
+            let ex = (if (al_truthy(&(seen_clr)) && (!al_truthy(&(raw_mv_p)))) { 536346625 } else { 536346879 });
+            xa_be_a64_peep_split_blks_ex(r1, al_wrap((bid + 1)), None, None, None, 0, 0, bl_use, trap_live, call_use_m, raw_mv_p, has_ladr, lbl_m, cons(vec![bid, cons(ins, cur_rev), buse, bdef, None, ex, None], acc))
         } else if __xar_case_k == sym("brk") {
-            xa_be_a64_peep_split_blks(r1, al_wrap((bid + 1)), None, None, None, 0, 0, bl_use, trap_live, call_use_m, has_ladr, lbl_m, cons(vec![bid, cons(ins, cur_rev), buse, bdef, None, 0, None], acc))
+            xa_be_a64_peep_split_blks_ex(r1, al_wrap((bid + 1)), None, None, None, 0, 0, bl_use, trap_live, call_use_m, raw_mv_p, has_ladr, lbl_m, cons(vec![bid, cons(ins, cur_rev), buse, bdef, None, 0, None], acc))
         } else if __xar_case_k == sym("br") {
             let u = xa_be_a64_peep_gbit(nth(1, ins));
             let buse1 = (buse | (u & (536870911 ^ bdef)));
-            xa_be_a64_peep_split_blks(r1, al_wrap((bid + 1)), None, None, None, 0, 0, bl_use, trap_live, call_use_m, has_ladr, lbl_m, cons(vec![bid, cons(ins, cur_rev), buse1, bdef, None, 536870911, None], acc))
+            xa_be_a64_peep_split_blks_ex(r1, al_wrap((bid + 1)), None, None, None, 0, 0, bl_use, trap_live, call_use_m, raw_mv_p, has_ladr, lbl_m, cons(vec![bid, cons(ins, cur_rev), buse1, bdef, None, 536870911, None], acc))
         } else {
             let ud = xa_be_a64_peep_live_ud(ins, bl_use, trap_live, call_use_m);
             let u = (ud & 536870911);
@@ -2589,8 +2593,13 @@ pub fn xa_be_a64_peep_split_blks(xs: Val, bid: Val, cur_rev: Val, cur_nonlbl: Va
                 )
             };
             let sc1 = (if (al_eq(op, sym("str-x")) && (nth(2, ins) == 28) && (nth(3, ins) == 224)) { (nth(1, ins) == 31) } else { (if (al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) { None } else { seen_clr }) });
-            xa_be_a64_peep_split_blks(r1, bid, cons(ins, cur_rev), true, sc1, buse1, bdef1, bl_use, trap_live, call_use_m, ladr1, lbl_m, acc)
+            xa_be_a64_peep_split_blks_ex(r1, bid, cons(ins, cur_rev), true, sc1, buse1, bdef1, bl_use, trap_live, call_use_m, raw_mv_p, ladr1, lbl_m, acc)
         }
     }
+}
+
+/// Legacy single-ABI wrapper for `xa-be-a64-peep-split-blks-ex` (`raw-mv-p = nil`).
+pub fn xa_be_a64_peep_split_blks(xs: Val, bid: Val, cur_rev: Val, cur_nonlbl: Val, seen_clr: Val, buse: Val, bdef: Val, bl_use: Val, trap_live: Val, call_use_m: Val, has_ladr: Val, lbl_m: Val, acc: Val) -> Val {
+    xa_be_a64_peep_split_blks_ex(xs, bid, cur_rev, cur_nonlbl, seen_clr, buse, bdef, bl_use, trap_live, call_use_m, None, has_ladr, lbl_m, acc)
 }
 

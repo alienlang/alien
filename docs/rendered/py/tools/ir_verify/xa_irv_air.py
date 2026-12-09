@@ -1381,6 +1381,9 @@ def xav_air_tc_slot_rows() -> list[Any]:
     return [
         ["arena-base", None, 1, None],
         ["arena-depth", None, 1, None],
+        ["arena-epoch", None, 1, None],
+        ["arena-epoch-gen", None, 1, None],
+        ["arena-epochs", None, 64, None],
         ["arena-stack", None, 256, None],
         ["base", None, 1, None],
         ["caps-mask", None, 1, None],
@@ -1878,6 +1881,7 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "u8-vec-copy",
         "u8-vec-copy-str-2d",
         "u8-vec-fill",
+        "u8-vec-eq-range",
         "u8-vec-hamming-rows",
         "u8-vec-set-u16",
         "u8-vec-set-u32",
