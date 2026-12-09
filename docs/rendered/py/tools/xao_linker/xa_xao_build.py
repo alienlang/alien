@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 62 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 62 effectful]
 # effects: sys-exec=9, spawn=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2055,16 +2055,12 @@ def xal_preflight_and_key(cache_dir: str, out_elf: str, target: str, tc_mode: st
         pstat, pdir, kp, sec, sinfo = xal_preflight_build(cache_dir, out_elf)
         return (pstat, pdir, kp, sec, sinfo, None)
 
-# Encode typechecking, verification, float contraction, `-O2`, and `--acr`/`--acr-coop` into the build-mode cache key.
-def xal_compiler_build_mode_ex(tc_mode: str, verify_ir: bool, fpc: str, o2: bool, acr_mode: str) -> str:
+# Encode typechecking, verification, float contraction, `-O2`, `--acr`/`--acr-coop`, and AArch64 LSE into the cache key.
+def xal_compiler_build_mode_ex(tc_mode: str, verify_ir: bool, fpc: str, o2: bool, acr_mode: str, a64_lse: str) -> str:
     m0 = xal_compiler_build_mode(tc_mode, verify_ir, fpc)
     m1 = ((m0 + "+O2") if al_truthy(o2) else m0)
-    if al_equal(acr_mode, "acr"):
-        return (m1 + "+acr")
-    elif al_equal(acr_mode, "acr-coop"):
-        return (m1 + "+acr-coop")
-    else:
-        return m1
+    m2 = ((m1 + "+acr") if al_equal(acr_mode, "acr") else ((m1 + "+acr-coop") if al_equal(acr_mode, "acr-coop") else m1))
+    return xal_compiler_build_mode_lse(m2, a64_lse)
 
 # Detect the `+O2` optimization suffix in a compiler build mode.
 def xal_o2_mode_p(mode: str) -> bool:
@@ -2079,16 +2075,30 @@ def xal_acr_mode_of(mode: str) -> str:
     else:
         return ""
 
+# Recover the AArch64 LSE override flag (`"--no-a64-lse"`, `"--a64-lse"`, or `nil`) from a compiler build mode.
+# local
+def xal_a64_lse_dd_flag(mode: str) -> Any:
+    if (string_find(mode, "+no-a64-lse", 0) >= 0):
+        return "--no-a64-lse"
+    elif (string_find(mode, "+a64-lse", 0) >= 0):
+        return "--a64-lse"
+    else:
+        return None
+
 # Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
 def xal_build_dd_flags_ext(mode: str) -> XalStrlist:
     acr = xal_acr_mode_of(mode)
+    lse = xal_a64_lse_dd_flag(mode)
     return append(
         (["--verify-ir"] if al_truthy(xal_verify_ir_mode_p(mode)) else None),
         append(
             (["--fp-contract=fast"] if (string_find(mode, "+fp-contract=fast", 0) >= 0) else None),
             append(
                 (["-O2"] if al_truthy(xal_o2_mode_p(mode)) else None),
-                (["--acr"] if al_equal(acr, "acr") else (["--acr-coop"] if al_equal(acr, "acr-coop") else None))
+                append(
+                    (["--acr"] if al_equal(acr, "acr") else (["--acr-coop"] if al_equal(acr, "acr-coop") else None)),
+                    ([lse] if al_truthy(lse) else None)
+                )
             )
         )
     )
@@ -2406,17 +2416,36 @@ def xal_run_miss_build_checked(user_paths, fstats, src_map, mkey, plan_path, man
     rt_raw = xal_read_authentic(secret, rt_x2)
     rt_hit = al_bool((not (rt_raw is None)))
     rt_entry = ("xa-compile-rt-xao-a64" if al_equal(target, "aarch64-linux") else ("xa-compile-rt-acr-xao-air-x64" if al_truthy(acr_p) else "xa-compile-rt-xao-air-x64"))
+    rt_bmode = (
+        ("+no-a64-lse" if (string_find(tc_mode, "+no-a64-lse", 0) >= 0) else ("+a64-lse" if (string_find(tc_mode, "+a64-lse", 0) >= 0) else None))
+        if al_truthy(is_a64)
+        else None
+    )
     rt_job = (
-        [
-            sym("base"),
-            compiler_bin,
-            rt_entry,
-            ("_runtime_acr" if al_truthy(acr_p) else "_runtime"),
-            cache_dir,
-            rt_x2,
-            200000,
-            secret
-        ]
+        (
+            [
+                sym("base"),
+                compiler_bin,
+                rt_entry,
+                ("_runtime_acr" if al_truthy(acr_p) else "_runtime"),
+                cache_dir,
+                rt_x2,
+                200000,
+                secret,
+                rt_bmode
+            ]
+            if al_truthy(rt_bmode)
+            else [
+                sym("base"),
+                compiler_bin,
+                rt_entry,
+                ("_runtime_acr" if al_truthy(acr_p) else "_runtime"),
+                cache_dir,
+                rt_x2,
+                200000,
+                secret
+            ]
+        )
         if (not al_truthy(rt_hit))
         else None
     )

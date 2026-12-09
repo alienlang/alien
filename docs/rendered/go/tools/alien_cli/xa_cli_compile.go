@@ -369,7 +369,9 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 								}
 							}()
 							fpc := alGet(opts, "fp-contract")
-							cmd := reverse(func() any { if (fpc == nil) { return r7 }; return alCons(alCat("--fp-contract=", fpc), r7) }())
+							r8 := func() any { if (fpc == nil) { return r7 }; return alCons(alCat("--fp-contract=", fpc), r7) }()
+							lseF := func() any { if alTruthy(xacA64TargetP(opts)) { return xacA64LseFlag(opts) }; return nil }()
+							cmd := reverse(func() any { if (lseF == nil) { return r8 }; return alCons(lseF, r8) }())
 							ex := sysExec(cmd, "")
 							rc := nth(0, ex)
 							out := nth(1, ex)
@@ -1376,7 +1378,9 @@ func xacAppleAcrObjArgv(opts XacOpts, compiler string, objPath string) XacStrlis
 	r2s := xacPushOptFlag(r2c, "--strict-c-abi", alGet(opts, "strict-c-abi"))
 	lseF := func() any { if alTruthy(xacAnyA64TargetP(opts)) { return xacA64LseFlag(opts) }; return nil }()
 	r2d := func() any { if (!(lseF == nil)) { return alCons(lseF, r2s) }; return r2s }()
-	r3 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r2d)
+	fpc := alGet(opts, "fp-contract")
+	r2e := func() any { if (fpc == nil) { return r2d }; return alCons(alCat("--fp-contract=", fpc), r2d) }()
+	r3 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r2e)
 	r4 := xacPushOptKv(r3, "--file", alGet(opts, "file"))
 	return reverse(r4)
 }

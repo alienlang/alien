@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 142 fns, 0 structs | 14 effectful]
+// [Alien pure view (rust) | 145 fns, 0 structs | 16 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1405,8 +1405,17 @@ pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib
 /// `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 // !caps: (!io !try !jit)
 pub fn xa_obj_prep_lmod(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, allow_stash: Val) -> Val {
+    xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash, None)
+}
+
+/// `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
+// !caps: (!io !try !jit)
+pub fn xa_obj_prep_lmod_fpc(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, allow_stash: Val, fp_contract: Val) -> Val {
     let mt_opts = xa_mt_opts_mk_cli(td, true, lib_p, pfx, minos, sdk, xa_be_a64_cli_lse_p());
-    let cmod0 = xa_xao_cmod_fp_contract(xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash));
+    let cmod0 = xa_xao_cmod_fp_contract_mode(
+        xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash),
+        fp_contract
+    );
     let ffi = xa_cmod_ffi(cmod0);
     let exts = (if pairp(ffi) { head(ffi) } else { None });
     let exps = (if pairp(ffi) { tail(ffi) } else { None });
@@ -1525,6 +1534,12 @@ pub fn xa_compile_air_obj_opts_stash(forms: Val, tgt_desc: Val, out_obj_path: Va
 /// Materialize and verify user AIR before dispatching to the checked native object backend.
 // !caps: (!io !fs !try !jit)
 pub fn xa_compile_air_obj_opts_ir(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, nursery_bytes: Val, allow_stash: Val, check_p: Val) -> Val {
+    xa_compile_air_obj_opts_ir_fpc(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, allow_stash, check_p, None)
+}
+
+/// `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`).
+// !caps: (!io !fs !try !jit)
+pub fn xa_compile_air_obj_opts_ir_fpc(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, nursery_bytes: Val, allow_stash: Val, check_p: Val, fp_contract: Val) -> Val {
     let td = (if stringp(tgt_desc) { xa_tgt_lookup(tgt_desc) } else { tgt_desc });
     let _tchk = if td.is_none() {
         panic!("{}", concat("Target error: unknown target: ", tgt_desc.to_string()))
@@ -1549,7 +1564,7 @@ pub fn xa_compile_air_obj_opts_ir(forms: Val, tgt_desc: Val, out_obj_path: Val, 
     } else {
         true
     };
-    let prep = xa_obj_prep_lmod(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash);
+    let prep = xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash, fp_contract);
     let ffi = (if al_truthy(&(has_hdr)) { cons(nth(5, prep), nth(6, prep)) } else { None });
     let _verify = (if al_truthy(&(check_p)) { xa_air_m4b_verify_user(nth(1, prep)) } else { true });
     let obj_bytes = xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes, check_p);
@@ -1650,72 +1665,78 @@ pub fn xa_obj_read_forms_loop(paths: Val, acc: Val) -> Val {
     }
 }
 
-/// Parse --call xa-compile-air-obj-cli -- ... argv into an options map.
+/// Parse --call xa-compile-air-obj-cli -- ... argv into an options map (accepts nil opts as an empty map).
 pub fn xa_obj_cli_parse(av: Val, opts: Val) -> Val {
+    let opts_2 = (if opts.is_none() { HashMap::new() } else { opts });
     if av.is_none() {
-        opts
+        opts_2
     } else {
         let a = head(av);
         let rest = tail(av);
         if (a == "--target") {
-            xa_obj_cli_parse(tail(rest), map_put(opts, "target", head(rest)))
+            xa_obj_cli_parse(tail(rest), map_put(opts_2, "target", head(rest)))
         } else if (a == "--out-obj") {
-            xa_obj_cli_parse(tail(rest), map_put(opts, "out-obj", head(rest)))
+            xa_obj_cli_parse(tail(rest), map_put(opts_2, "out-obj", head(rest)))
         } else if (a == "--gc-size") {
             if rest.is_none() {
                 panic!("{}", "xa-compile-air-obj-cli: missing --gc-size value");
             } else {
-                xa_obj_cli_parse(tail(rest), map_put(opts, "gc-size", head(rest)))
+                xa_obj_cli_parse(tail(rest), map_put(opts_2, "gc-size", head(rest)))
             }
         } else if (a == "--lib") {
-            xa_obj_cli_parse(rest, map_put(opts, "lib", true))
+            xa_obj_cli_parse(rest, map_put(opts_2, "lib", true))
         } else if (a == "--lib-prefix") {
-            xa_obj_cli_parse(tail(rest), map_put(opts, "lib-prefix", head(rest)))
+            xa_obj_cli_parse(tail(rest), map_put(opts_2, "lib-prefix", head(rest)))
         } else if (a == "--emit-header") {
-            xa_obj_cli_parse(tail(rest), map_put(opts, "emit-header", head(rest)))
+            xa_obj_cli_parse(tail(rest), map_put(opts_2, "emit-header", head(rest)))
         } else if (a == "--emit-modulemap") {
-            xa_obj_cli_parse(tail(rest), map_put(opts, "emit-modulemap", head(rest)))
+            xa_obj_cli_parse(tail(rest), map_put(opts_2, "emit-modulemap", head(rest)))
         } else if (a == "--minos") {
-            xa_obj_cli_parse(tail(rest), map_put(opts, "minos", head(rest)))
+            xa_obj_cli_parse(tail(rest), map_put(opts_2, "minos", head(rest)))
         } else if (a == "--sdk-version") {
-            xa_obj_cli_parse(tail(rest), map_put(opts, "sdk-version", head(rest)))
+            xa_obj_cli_parse(tail(rest), map_put(opts_2, "sdk-version", head(rest)))
         } else if (a == "-O1") {
-            xa_obj_cli_parse(rest, map_put(opts, "o2", None))
+            xa_obj_cli_parse(rest, map_put(opts_2, "o2", None))
         } else if (a == "-O2") {
-            xa_obj_cli_parse(rest, map_put(opts, "o2", true))
+            xa_obj_cli_parse(rest, map_put(opts_2, "o2", true))
         } else if (a == "--caps") {
-            xa_obj_cli_parse(tail(rest), map_put(opts, "caps", head(rest)))
+            xa_obj_cli_parse(tail(rest), map_put(opts_2, "caps", head(rest)))
         } else if (a == "--no-typecheck") {
-            xa_obj_cli_parse(rest, map_put(opts, "tc", true))
+            xa_obj_cli_parse(rest, map_put(opts_2, "tc", true))
         } else if (a == "--strict-types") {
-            xa_obj_cli_parse(rest, map_put(opts, "tc", sym("strict")))
+            xa_obj_cli_parse(rest, map_put(opts_2, "tc", sym("strict")))
         } else if (a == "--strict-c-abi") {
-            xa_obj_cli_parse(rest, map_put(opts, "strict-c-abi", true))
+            xa_obj_cli_parse(rest, map_put(opts_2, "strict-c-abi", true))
         } else if (a == "--shake") {
-            xa_obj_cli_parse(rest, map_put(opts, "shake", true))
+            xa_obj_cli_parse(rest, map_put(opts_2, "shake", true))
         } else if (a == "--no-shake") {
-            xa_obj_cli_parse(rest, map_put(opts, "shake", None))
+            xa_obj_cli_parse(rest, map_put(opts_2, "shake", None))
         } else if (a == "--check-contracts") {
-            xa_obj_cli_parse(rest, map_put(opts, "contracts", true))
+            xa_obj_cli_parse(rest, map_put(opts_2, "contracts", true))
         } else if (a == "--verify-ir") {
-            xa_obj_cli_parse(rest, map_put(opts, "verify-ir", true))
+            xa_obj_cli_parse(rest, map_put(opts_2, "verify-ir", true))
         } else if ((a == "--fp-contract=fast") || (a == "--fp-contract=off")) {
-            xa_obj_cli_parse(rest, opts)
+            xa_obj_cli_parse(rest, map_put(opts_2, "fp-contract", (&a[14..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
         } else if (a == "--eval-host") {
-            xa_obj_cli_parse(rest, map_put(opts, "eval-host", true))
+            xa_obj_cli_parse(rest, map_put(opts_2, "eval-host", true))
         } else if ((a == "--a64-lse") || (a == "--no-a64-lse")) {
-            xa_obj_cli_parse(rest, map_put(opts, "a64-lse", (a == "--a64-lse")))
+            xa_obj_cli_parse(rest, map_put(opts_2, "a64-lse", (a == "--a64-lse")))
         } else if (a == "--file") {
-            xa_obj_cli_parse(tail(rest), map_put(opts, "file", head(rest)))
+            xa_obj_cli_parse(tail(rest), map_put(opts_2, "file", head(rest)))
         } else if (a == "--aln-manifest") {
-            xa_obj_cli_parse(tail(rest), map_put(opts, "manifest", head(rest)))
+            xa_obj_cli_parse(tail(rest), map_put(opts_2, "manifest", head(rest)))
         } else if ((a.len() > 7) &&
             ((&a[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "--wasm-")) {
-            xa_obj_cli_wasm_opt(a, rest, opts)
+            xa_obj_cli_wasm_opt(a, rest, opts_2)
         } else {
-            xa_dwarf_obj_cli_opt(a, rest, opts)
+            xa_dwarf_obj_cli_opt(a, rest, opts_2)
         }
     }
+}
+
+/// Return the value of option `k` parsed by `xa-obj-cli-parse` over argv list `av`.
+pub fn xa_obj_cli_parse_get(av: Val, k: Val) -> Val {
+    (xa_obj_cli_parse(av, None)).get(k)
 }
 
 /// Parse a plain decimal wasm32 page count in 1..65536, failing closed on any non-digit or out-of-range value.
@@ -1864,7 +1885,7 @@ pub fn xa_compile_air_obj_cli() -> Val {
         opts.get("gc-size")
     };
     let nursery_bytes = xa_obj_main_nursery_bytes_td(gcsz, td);
-    xa_compile_air_obj_opts_ir(xa_obj_read_forms_loop(paths, None), td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, opts.get("eval-host"), opts.get("verify-ir"));
+    xa_compile_air_obj_opts_ir_fpc(xa_obj_read_forms_loop(paths, None), td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, opts.get("eval-host"), opts.get("verify-ir"), opts.get("fp-contract"));
     xa_dwarf_obj_cli_post(opts, out_obj)
 }
 

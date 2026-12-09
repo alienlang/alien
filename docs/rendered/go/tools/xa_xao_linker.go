@@ -148,7 +148,7 @@ func alTail(x any) any { return x.(AlPair).Tail }
 
 // Return the single-line CLI usage string for alien-link.
 func xalUsageLine() string {
-	return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help"
+	return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help"
 }
 
 // Check whether the leading CLI argument requests help (--help or -h).
@@ -211,15 +211,20 @@ func xaCliMain() int64 {
 			workers := alAt(opts, 4)
 			bssSz := alAt(opts, 5)
 			asJson := alAt(opts, 6)
+			a64Lse := alVecGetOr(opts, 14, "")
 			mode := xalCompilerBuildModeEx(
 				alAt(opts, 9),
 				alAt(opts, 10),
 				alVecGetOr(opts, 11, ""),
 				alVecGetOr(opts, 12, nil),
 				alVecGetOr(opts, 13, ""),
+				a64Lse,
 			)
 			target := alAt(opts, 8)
-			if (alEqual(man, "") || alEqual(outElf, "") || alEqual(comp, "")) {
+			if ((!(alEqual(a64Lse, ""))) && (!(alEqual(target, "aarch64-linux")))) {
+				print(alCat("ERROR: ", func() any { if alEqual(a64Lse, "off") { return "--no-a64-lse" }; return "--a64-lse" }(), " is only supported on --target aarch64-linux"))
+				return 1
+			} else if (alEqual(man, "") || alEqual(outElf, "") || alEqual(comp, "")) {
 				print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set")
 				return 1
 			} else {
