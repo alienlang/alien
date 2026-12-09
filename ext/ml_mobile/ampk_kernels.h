@@ -108,6 +108,38 @@ void ampk_dot_q4_0_l2_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws, const uin
                                  size_t m, size_t nb, float *out);
 #endif
 
+#if defined(__wasm_simd128__)
+extern const ampk_tier ampk_tier_wasm;
+
+int ampk_quant_a8_32_wasm(const float *x, size_t k, uint8_t *out);
+int ampk_quant_a8_256_wasm(const float *x, size_t k, uint8_t *out);
+float ampk_dot_q8_0_a8_32_wasm(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_q4_0_a8_32_wasm(const uint8_t *w, const uint8_t *a, size_t nb);
+void ampk_dot_q8_0_l1_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+void ampk_dot_q4_0_l1_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+void ampk_dot_q8_0_l2_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                 size_t m, size_t nb, float *out);
+void ampk_dot_q4_0_l2_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                 size_t m, size_t nb, float *out);
+float ampk_dot_q4_k_a8_256_wasm(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_q4_k_l3_a8_256_wasm(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb);
+float ampk_dot_q6_k_a8_256_wasm(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_q6_k_l3_a8_256_wasm(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb);
+float ampk_dot_f32_wasm(const float *x, const float *y, size_t n);
+
+#if defined(__wasm_relaxed_simd__) || defined(AMPK_WASM_RELAXED_BUILD)
+extern const ampk_tier ampk_tier_wasm_relaxed;
+
+float ampk_dot_q4_0_a8_32_wasm_relaxed(const uint8_t *w, const uint8_t *a, size_t nb);
+void ampk_dot_q4_0_l1_a8_32_wasm_relaxed(const uint8_t *wq, const uint8_t *ws, const uint8_t *a,
+                                         size_t nb, float out[4]);
+void ampk_dot_q4_0_l2_a8_32_wasm_relaxed(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                         size_t m, size_t nb, float *out);
+float ampk_dot_q4_k_a8_256_wasm_relaxed(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_q4_k_l3_a8_256_wasm_relaxed(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb);
+#endif
+#endif
+
 /* The compiled-in tier with this name, or a null pointer (ampk_tiers.c). */
 const ampk_tier *ampk_find_tier(const char *name);
 
