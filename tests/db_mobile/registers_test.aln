@@ -1,0 +1,463 @@
+;;; Pure tests for lib/db_mobile/registers.aln (HLC ceiling C = 2^44 - 2^36 ms, all receive branches & skew bounds,
+;;; write-version superseding, P1/P2 cell & row join structural & algebraic laws, -0.0 canonicalization & rejection,
+;;; non-key RowGranRow tuples incl. non-first PK derivation, prefix-free 120-bit SHA-256 golden vectors, and 61-bit
+;;; mix(pk) golden + 16-level radix digits). Pure (--caps none --strict-types).
+;;; Prints 0 when every group passes, else 1-based failing group index.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.registers :as rg)
+
+;; Fail-closed assertion helper.
+(def- chk ((_name str) (ok bool)) -> bool ok)
+
+;; Extract RegErr code (0 when Ok).
+(def- (err-code a) ((r (res/Result a rg/RegErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (rg/reg-err-code e))))
+
+;; Unwrap i64 Result or -1.
+(def- ok-i64 ((r (res/Result i64 rg/RegErr))) -> i64 (match r ((res/Ok n) n) ((res/Err _) -1)))
+
+;; True iff DbVal is DbReal whose IEEE-754 bytes equal +0.0 (lo=0, hi=0; NOT -0.0).
+(def- is-pos-zero-val-p ((v dbt/DbVal)) -> bool
+  (match v
+    ((dbt/DbReal r)
+     (let ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) r))))
+       (and (fx= (bytes-u32-at b 0) 0) (fx= (bytes-u32-at b 4) 0))))
+    (_ nil)))
+
+;; Build a synced MobileTable with 4 columns: (id:i64, name:str<=32 not null, score:f64?, note:str<=32?).
+(def- mk-tbl4 ((gran val/SyncGran) (sm sym)) -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "name" 'str nil ""))
+         (c2 (dbt/make-coldef "score" 'f64 t ""))
+         (c3 (dbt/make-coldef "note" 'str t ""))
+         (sc (dbt/make-tableschema 1 "docs" 1 "id" (list c0 c1 c2 c3) nil sm))
+         (cids (vec-set (vec-set (vec-set (vec-set (vec-make 4 0) 0 1) 1 2) 2 3) 3 4))
+         (lims (vec-set (vec-set (vec-set (vec-set (vec-make 4 (val/col-limit-none))
+                                                   0 (val/col-limit-int-range -1000 1000))
+                                          1 (val/col-limit-bytes 32))
+                                 2 (val/col-limit-none))
+                        3 (val/col-limit-bytes 32))))
+    (val/make-mobiletable sc cids lims gran nil 0)))
+
+;; Build a SyncRow MobileTable with NON-FIRST primary key (pk-idx = 1): (name:str<=32 not null, id:i64, note:str<=32?).
+(def- mk-row-tbl-pk1 () -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "name" 'str nil ""))
+         (c1 (dbt/make-coldef "id" 'i64 nil ""))
+         (c2 (dbt/make-coldef "note" 'str t ""))
+         (sc (dbt/make-tableschema 1 "pk1" 1 "id" (list c0 c1 c2) nil 'row))
+         (cids (vec-set (vec-set (vec-set (vec-make 3 0) 0 1) 1 2) 2 3))
+         (lims (vec-set (vec-set (vec-set (vec-make 3 (val/col-limit-none)) 0 (val/col-limit-bytes 32))
+                                 1 (val/col-limit-int-range -1000 1000))
+                        2 (val/col-limit-bytes 32))))
+    (val/make-mobiletable sc cids lims (val/SyncRow) nil 0)))
+
+;; Structural equality on CellRow (verifies live register state/ver + exact non-bottom column count + digest).
+(def- cellrow-eq-p ((a rg/CellRow) (b rg/CellRow)) -> bool
+  (let ((la (rg/cellrow-live a)) (lb (rg/cellrow-live b)))
+    (and (fx= (rg/cellrow-pk a) (rg/cellrow-pk b))
+         (fx= (rg/regver-cmp (rg/livereg-ver la) (rg/livereg-ver lb)) 0)
+         (eq (match (rg/livereg-state la) ((rg/LiveDeleted) t) ((rg/LiveAlive) nil))
+             (match (rg/livereg-state lb) ((rg/LiveDeleted) t) ((rg/LiveAlive) nil)))
+         (fx= (len (map-keys (rg/cellrow-cols a))) (len (map-keys (rg/cellrow-cols b))))
+         (rg/digest-eq (rg/cell-row-digest 1 a) (rg/cell-row-digest 1 b)))))
+
+;; Structural equality on RowGranRow (verifies pk, version, alive/deleted tag, and digest).
+(def- rowgran-eq-p ((a rg/RowGranRow) (b rg/RowGranRow)) -> bool
+  (and (fx= (rg/rowgranrow-pk a) (rg/rowgranrow-pk b))
+       (fx= (rg/regver-cmp (rg/rowgranrow-ver a) (rg/rowgranrow-ver b)) 0)
+       (eq (match (rg/rowgranrow-val a) ((rg/RowRegDeleted) t) ((rg/RowRegAlive _) nil))
+           (match (rg/rowgranrow-val b) ((rg/RowRegDeleted) t) ((rg/RowRegAlive _) nil)))
+       (rg/digest-eq (rg/row-gran-digest 1 a) (rg/row-gran-digest 1 b))))
+
+;; Reconstruct (hi31, lo30) from all 16 radix digits of mk (100% tail-recursive).
+(def- reconstruct-from-digits ((mk rg/MixedKey) (lvl i64) (hi i64) (lo i64)) -> rg/MixedKey
+  (cond
+    ((fx> lvl 15) (rg/make-mixedkey hi lo))
+    ((fx<= lvl 6)
+     (let ((d (rg/mixedkey-digit mk lvl)))
+       (reconstruct-from-digits mk (fx+ lvl 1) (fxor hi (fxshl d (fx- 27 (fxshl lvl 2)))) lo)))
+    ((fx= lvl 7)
+     (let ((d (rg/mixedkey-digit mk 7)))
+       (reconstruct-from-digits mk 8 (fxor hi (fxshr d 1)) (fxor lo (fxshl (fxand d 1) 29)))))
+    ((fx<= lvl 14)
+     (let ((d (rg/mixedkey-digit mk lvl)))
+       (reconstruct-from-digits mk (fx+ lvl 1) hi (fxor lo (fxshl d (fx- 25 (fxshl (fx- lvl 8) 2)))))))
+    (t (reconstruct-from-digits mk 16 hi (fxor lo (rg/mixedkey-digit mk 15))))))
+
+;; Group 1: HLC packing, monotonicity, all receive branches & boundaries, quarantine, ceiling C, write-version (P4).
+(def- g-hlc () -> bool
+  (let* ((c-max (fx- (rg/HLC-CEILING-MS) 1))
+         (skew (rg/HLC-DEFAULT-MAX-SKEW-MS))
+         (h-last (rg/make-hlc c-max 65535))
+         (h-ceil (rg/make-hlc (rg/HLC-CEILING-MS) 0))
+         (h-ov (rg/make-hlc 1000 65535))
+         (h-loc (rg/make-hlc 1000 5))
+         (h-at-skew (rg/make-hlc (fx+ 1000 skew) 3))
+         (h-far (rg/make-hlc (fx+ 1000 (fx+ skew 1)) 7)))
+    (and (chk "RegErr codes/messages, HLC pack/unpack, regver-cmp replica tie-break, and ceiling C rejection"
+              (and (fx= (rg/reg-err-code (rg/RegBadArg)) 1) (fx= (rg/reg-err-code (rg/RegBadStamp)) 2)
+                   (fx= (rg/reg-err-code (rg/RegClockExhausted)) 3) (fx= (rg/reg-err-code (rg/RegSchemaErr)) 4)
+                   (fx= (rg/reg-err-code (rg/RegInvalidRow)) 5)
+                   (fx> (len (rg/reg-err-msg (rg/RegClockExhausted))) 5)
+                   (fx= (rg/HLC-CEILING-MS) 17523466567680)
+                   (fx= (rg/regver-cmp (rg/make-regver 100 2) (rg/make-regver 100 1)) 1)
+                   (fx= (rg/regver-cmp (rg/make-regver 100 1) (rg/make-regver 100 2)) -1)
+                   (fx= (rg/regver-cmp (rg/make-regver 100 1) (rg/make-regver 100 1)) 0)
+                   (match (rg/hlc-pack h-last)
+                     ((res/Ok p)
+                      (match (rg/hlc-unpack p)
+                        ((res/Ok u) (fx= (rg/hlc-cmp u h-last) 0)) ((res/Err _) nil)))
+                     ((res/Err _) nil))
+                   (fx= (err-code (rg/hlc-pack h-ceil)) 2)
+                   (fx= (err-code (rg/hlc-pack (rg/make-hlc -1 0))) 2)
+                   (fx= (err-code (rg/hlc-unpack (fxshl (rg/HLC-CEILING-MS) 16))) 2)
+                   (fx= (err-code (rg/hlc-unpack -1)) 2)))
+         (chk "local-event monotonicity, counter overflow (0xFFFF -> ms+1,0), bad pt, and ceiling C exhaustion"
+              (and (fx= (err-code (rg/hlc-local-event h-loc -1)) 1)
+                   (match (rg/hlc-local-event h-loc 900)
+                     ((res/Ok h) (and (fx= (rg/hlc-ms h) 1000) (fx= (rg/hlc-counter h) 6))) (_ nil))
+                   (match (rg/hlc-local-event h-loc 2000)
+                     ((res/Ok h) (and (fx= (rg/hlc-ms h) 2000) (fx= (rg/hlc-counter h) 0))) (_ nil))
+                   (match (rg/hlc-local-event h-ov 1000)
+                     ((res/Ok h) (and (fx= (rg/hlc-ms h) 1001) (fx= (rg/hlc-counter h) 0))) (_ nil))
+                   (fx= (err-code (rg/hlc-local-event h-last c-max)) 3)
+                   (fx= (err-code (rg/hlc-local-event h-loc (rg/HLC-CEILING-MS))) 3)))
+         (chk "receive: eq-both/local/remote, pt-wins, overflow, skew exact boundary, C-clamp, & bad args"
+              (and (fx= (err-code (rg/hlc-receive h-loc h-loc -1 skew)) 1)
+                   (fx= (err-code (rg/hlc-receive h-loc h-loc 1000 -1)) 1)
+                   (fx= (err-code (rg/hlc-receive h-loc h-ceil 1000 skew)) 2)
+                   ;; eq-both (l' == l == lm): c=5 < cm=9 -> 10 AND c=9 > cm=5 -> 10 (kills cm+1 mutant)!
+                   (match (rg/hlc-receive h-loc (rg/make-hlc 1000 9) 950 skew)
+                     ((res/Ok r) (and (not (rg/hlcreceiveresult-quarantined r))
+                                      (fx= (rg/hlc-ms (rg/hlcreceiveresult-clock r)) 1000)
+                                      (fx= (rg/hlc-counter (rg/hlcreceiveresult-clock r)) 10))) (_ nil))
+                   (match (rg/hlc-receive (rg/make-hlc 1000 9) h-loc 950 skew)
+                     ((res/Ok r) (and (fx= (rg/hlc-ms (rg/hlcreceiveresult-clock r)) 1000)
+                                      (fx= (rg/hlc-counter (rg/hlcreceiveresult-clock r)) 10))) (_ nil))
+                   ;; Exact c1 == 65535 boundary (MUST NOT overflow to ms+1, 0!):
+                   (match (rg/hlc-receive (rg/make-hlc 1000 1) (rg/make-hlc 1000 65534) 1000 0)
+                     ((res/Ok r) (and (fx= (rg/hlc-ms (rg/hlcreceiveresult-clock r)) 1000)
+                                      (fx= (rg/hlc-counter (rg/hlcreceiveresult-clock r)) 65535))) (_ nil))
+                   ;; eq-local-only (l' == l > lm): counter = local.c + 1 = 6
+                   (match (rg/hlc-receive h-loc (rg/make-hlc 900 99) 950 skew)
+                     ((res/Ok r) (and (fx= (rg/hlc-ms (rg/hlcreceiveresult-clock r)) 1000)
+                                      (fx= (rg/hlc-counter (rg/hlcreceiveresult-clock r)) 6))) (_ nil))
+                   ;; eq-remote-only (l' == lm > l) at EXACT skew boundary pt + max-skew -> NOT quarantined!
+                   (match (rg/hlc-receive h-loc h-at-skew 1000 skew)
+                     ((res/Ok r) (and (not (rg/hlcreceiveresult-quarantined r))
+                                      (fx= (rg/hlc-ms (rg/hlcreceiveresult-clock r)) (fx+ 1000 skew))
+                                      (fx= (rg/hlc-counter (rg/hlcreceiveresult-clock r)) 4))) (_ nil))
+                   ;; pt-wins (pt > max(l, lm)): counter = 0
+                   (match (rg/hlc-receive h-loc (rg/make-hlc 1000 9) 5000 skew)
+                     ((res/Ok r) (and (fx= (rg/hlc-ms (rg/hlcreceiveresult-clock r)) 5000)
+                                      (fx= (rg/hlc-counter (rg/hlcreceiveresult-clock r)) 0))) (_ nil))
+                   ;; Counter overflow (0xFFFF + 1 -> ms+1, 0):
+                   (match (rg/hlc-receive h-loc h-ov 1000 skew)
+                     ((res/Ok r) (and (fx= (rg/hlc-ms (rg/hlcreceiveresult-clock r)) 1001)
+                                      (fx= (rg/hlc-counter (rg/hlcreceiveresult-clock r)) 0))) (_ nil))
+                   ;; Far-future stamp > pt + max-skew -> quarantined, local clock unchanged:
+                   (match (rg/hlc-receive h-loc h-far 1000 skew)
+                     ((res/Ok r) (and (rg/hlcreceiveresult-quarantined r)
+                                      (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock r) h-loc) 0))) (_ nil))
+                   ;; pt == C (exact ceiling!) -> NEVER fails valid message, clamps local clock!
+                   (match (rg/hlc-receive h-loc h-loc (rg/HLC-CEILING-MS) skew)
+                     ((res/Ok r) (and (rg/hlcreceiveresult-ceiling-clamped r)
+                                      (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock r) h-loc) 0))) (_ nil))
+                   ;; Remote at (C-1, 0xFFFF) within skew -> clamps local clock without failing!
+                   (match (rg/hlc-receive h-loc h-last c-max skew)
+                     ((res/Ok r) (and (not (rg/hlcreceiveresult-quarantined r))
+                                      (rg/hlcreceiveresult-ceiling-clamped r)
+                                      (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock r) h-loc) 0))) (_ nil))))
+         (chk "write-version: no-overwritten, ev>sup, quarantined sup without moving local clock, C-exhaust"
+              (and (fx= (err-code (rg/hlc-write-version h-loc 1000 (rg/hlc-zero) nil 0)) 1)
+                   (match (rg/hlc-write-version h-loc 2000 (rg/hlc-zero) nil 42)
+                     ((res/Ok w) (and (fx= (rg/hlc-ms (rg/writeverresult-local-clock w)) 2000)
+                                      (fx= (rg/regver-hlc (rg/writeverresult-version w))
+                                           (ok-i64 (rg/hlc-pack (rg/make-hlc 2000 0)))))) (_ nil))
+                   (match (rg/hlc-write-version h-loc 2000 (rg/make-hlc 500 1) t 42)
+                     ((res/Ok w) (fx= (rg/regver-hlc (rg/writeverresult-version w))
+                                      (ok-i64 (rg/hlc-pack (rg/make-hlc 2000 0))))) (_ nil))
+                   (match (rg/hlc-write-version h-loc 1000 h-far t 42)
+                     ((res/Ok w)
+                      (let* ((lc (rg/writeverresult-local-clock w))
+                             (wv (rg/writeverresult-version w))
+                             (want (ok-i64 (rg/hlc-pack (rg/make-hlc (rg/hlc-ms h-far) 8)))))
+                        (and (fx= (rg/hlc-ms lc) 1000) (fx= (rg/hlc-counter lc) 6)
+                             (fx= (rg/regver-hlc wv) want) (fx= (rg/regver-replica wv) 42)))) (_ nil))
+                   (fx= (err-code (rg/hlc-write-version h-loc 1000 h-last t 42)) 3))))))
+
+;; Group 2: Cell-granularity join (direct delete/ERASED state checks, -0.0 commutativity, bottom filter, §9.9, golden).
+(def- g-cell-join-val () -> bool
+  (let* ((tbl (mk-tbl4 (val/SyncCell) 'cell))
+         (tbl-row (mk-tbl4 (val/SyncRow) 'row))
+         (v1 (rg/make-regver (ok-i64 (rg/hlc-pack (rg/make-hlc 100 0))) 1))
+         (v2 (rg/make-regver (ok-i64 (rg/hlc-pack (rg/make-hlc 200 0))) 1))
+         (v3 (rg/make-regver (ok-i64 (rg/hlc-pack (rg/make-hlc 300 0))) 1))
+         (neg-z (f64* -1.0 0.0))
+         (nan-v (f64/ 0.0 0.0))
+         (a-alive (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveAlive))
+                    (put (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "alice"))))
+                         4 (rg/make-cellreg v1 (rg/CellValVal (dbt/DbText "stale"))))))
+         (b-del (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveDeleted))
+                  (put (put (map) 2 (rg/make-cellreg v2 (rg/CellValErased)))
+                       4 (rg/make-cellreg v2 (rg/CellValErased)))))
+         (c-upd (rg/make-cellrow 10 (rg/make-livereg v1 (rg/LiveAlive))
+                  (put (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "zoe_2"))))
+                       4 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "note"))))))
+         (ab (rg/cell-row-join a-alive b-del))
+         (ba (rg/cell-row-join b-del a-alive))
+         ;; Equal-version -0.0 vs +0.0 cell registers -> MUST produce identical +0.0 bits in BOTH join orders!
+         (rz-neg (rg/make-cellreg v2 (rg/CellValVal (dbt/DbReal neg-z))))
+         (rz-pos (rg/make-cellreg v2 (rg/CellValVal (dbt/DbReal 0.0))))
+         (j-np (rg/cell-reg-join rz-neg rz-pos))
+         (j-pn (rg/cell-reg-join rz-pos rz-neg))
+         ;; Bottom entry symmetry test (r-bot3 vs r-nocol3): BOTH join orders drop bottom entry and validate!
+         (r-nocol (rg/make-cellrow -1 (rg/make-livereg v2 (rg/LiveAlive))
+                    (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "ok"))))))
+         (r-bot (rg/make-cellrow -1 (rg/make-livereg v2 (rg/LiveAlive))
+                  (put (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "ok"))))
+                       4 (rg/cellreg-bottom))))
+         (r-del-same (rg/make-cellrow -1 (rg/make-livereg v2 (rg/LiveDeleted))
+                       (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "ok"))))))
+         ;; Prefix-collision regression: exact 13-byte payload u32(0) || u64(1) || 0xFF makes preimages collide
+         ;; byte-for-byte WITHOUT the 0x00 presence tag; with 0x00 tag digests MUST differ!
+         (coll-pay (strbuf-to-str (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u32! (strbuf-new 13) 0) 1) 255)))
+         (c-bot-live (rg/make-cellrow 1 (rg/livereg-bottom)
+                       (put (map) 1 (rg/make-cellreg (rg/make-regver 1 1)
+                                                     (rg/CellValVal (dbt/DbBytes coll-pay))))))
+         (c-real-live (rg/make-cellrow 1 (rg/make-livereg (rg/make-regver 16777216 16777216) (rg/LiveAlive))
+                        (put (map) 83951616 (rg/make-cellreg (rg/make-regver 13 1) (rg/CellValErased)))))
+         (c-negz-row (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveAlive))
+                       (put (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "ok"))))
+                            3 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbReal neg-z))))))
+         (c-posz-row (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveAlive))
+                       (put (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "ok"))))
+                            3 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbReal 0.0))))))
+         ;; Golden 1 independent SHA-256 digest of r-nocol (tid=1, pk=-1, live=v2, col2="ok"@v2):
+         (d-gold (rg/cell-row-digest 1 r-nocol)))
+    (and (chk "cell join: direct LiveDeleted & CellValErased dominance, -0.0 -> +0.0 both orders, bottom filter"
+              (and (cellrow-eq-p ab ba)
+                   (cellrow-eq-p (rg/cell-row-join (rg/cell-row-join a-alive b-del) c-upd)
+                                 (rg/cell-row-join a-alive (rg/cell-row-join b-del c-upd)))
+                   (cellrow-eq-p (rg/cell-row-join a-alive a-alive) a-alive)
+                   ;; Directly verify LiveDeleted won (not masked by ERASED!) AND CellValErased won col 2!
+                   (match (rg/livereg-state (rg/cellrow-live ab)) ((rg/LiveDeleted) t) (_ nil))
+                   (match (rg/cellreg-val (get (rg/cellrow-cols ab) 2)) ((rg/CellValErased) t) (_ nil))
+                   (null (rg/cell-row-read tbl 0 ab))
+                   ;; Directly verify +0.0 bits from BOTH join orders of -0.0 & +0.0:
+                   (match (rg/cellreg-val j-np) ((rg/CellValVal v) (is-pos-zero-val-p v)) (_ nil))
+                   (match (rg/cellreg-val j-pn) ((rg/CellValVal v) (is-pos-zero-val-p v)) (_ nil))
+                   ;; Symmetric bottom-entry dropping: BOTH (join r-bot r-nocol) & (join r-nocol r-bot) validate!
+                   (fx= (err-code (rg/cell-row-validate tbl (rg/cell-row-join r-bot r-nocol))) 0)
+                   (fx= (err-code (rg/cell-row-validate tbl (rg/cell-row-join r-nocol r-bot))) 0)
+                   ;; Equal version v2: "zoe_2" beats "alice" in canonical byte order & PK slot equals DbInt(10):
+                   (let ((r (rg/cell-row-read tbl 0 (rg/cell-row-join a-alive c-upd))))
+                     (and (not (null r))
+                          (match (vec-ref (dbt/dbrow-vals r) 0) ((dbt/DbInt k) (fx= k 10)) (_ nil))
+                          (match (vec-ref (dbt/dbrow-vals r) 1) ((dbt/DbText s) (equal s "zoe_2")) (_ nil))))
+                   ;; Stale col 4 (ver v1 < live.ver v2) reads as DbNull, & raw -0.0 reads as +0.0:
+                   (let ((ra-rd (rg/cell-row-read tbl 0 a-alive))
+                         (rz-rd (rg/cell-row-read tbl 0 c-negz-row)))
+                     (and (not (null ra-rd))
+                          (match (vec-ref (dbt/dbrow-vals ra-rd) 3) ((dbt/DbNull) t) (_ nil))
+                          (not (null rz-rd))
+                          (is-pos-zero-val-p (vec-ref (dbt/dbrow-vals rz-rd) 2))))
+                   ;; Read fails closed on bottom liveness and out-of-range pk-idx (-1, 99):
+                   (null (rg/cell-row-read tbl 0 (rg/cell-row-empty 10)))
+                   (null (rg/cell-row-read tbl -1 r-nocol))
+                   (null (rg/cell-row-read tbl 99 r-nocol))))
+         (chk "§9.9 cell validation: rejects -0.0, NaN, bad UTF-8, >max-bytes, PK col, ERASED>live, replica=0, gran"
+              (let ((old-er (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveAlive))
+                              (put (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "ok"))))
+                                   4 (rg/make-cellreg v1 (rg/CellValErased)))))
+                    (bad-er-eq (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveAlive))
+                                 (put (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "ok"))))
+                                      4 (rg/make-cellreg v2 (rg/CellValErased)))))
+                    (bad-er-hi (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveDeleted))
+                                 (put (map) 4 (rg/make-cellreg v3 (rg/CellValErased)))))
+                    (bad-pkcol (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveDeleted))
+                                 (put (map) 1 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbInt 10))))))
+                    (bad-negz (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveAlive))
+                                (put (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "ok"))))
+                                     3 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbReal neg-z))))))
+                    (bad-nan (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveAlive))
+                               (put (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "ok"))))
+                                    3 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbReal nan-v))))))
+                    (bad-utf (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveAlive))
+                               (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText (bytes-byte 255)))))))
+                    (bad-len (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveAlive))
+                               (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal
+                                 (dbt/DbText "012345678901234567890123456789012"))))))
+                    (bad-null (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveAlive))
+                                (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbNull))))))
+                    (bad-del-null (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveDeleted))
+                                    (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbNull))))))
+                    ;; Alive row missing required non-nullable col 2 (absent or ver < live.ver) hits required-loop!
+                    (bad-miss-req (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveAlive)) (map)))
+                    (bad-stale-req (rg/make-cellrow 10 (rg/make-livereg v2 (rg/LiveAlive))
+                                     (put (map) 2 (rg/make-cellreg v1 (rg/CellValVal (dbt/DbText "old"))))))
+                    (bad-rep0 (rg/make-cellrow 10 (rg/make-livereg (rg/make-regver 100 0) (rg/LiveDeleted)) (map))))
+                (and (fx= (err-code (rg/cell-row-validate tbl old-er)) 0)
+                     (fx= (err-code (rg/cell-row-validate tbl b-del)) 0)
+                     (fx= (err-code (rg/cell-row-validate tbl-row b-del)) 4)
+                     (fx= (err-code (rg/cell-row-validate tbl bad-er-eq)) 5)
+                     (fx= (err-code (rg/cell-row-validate tbl bad-er-hi)) 5)
+                     (fx= (err-code (rg/cell-row-validate tbl bad-pkcol)) 5)
+                     (fx= (err-code (rg/cell-row-validate tbl bad-negz)) 5)
+                     (fx= (err-code (rg/cell-row-validate tbl bad-nan)) 5)
+                     (fx= (err-code (rg/cell-row-validate tbl bad-utf)) 5)
+                     (fx= (err-code (rg/cell-row-validate tbl bad-len)) 5)
+                     (fx= (err-code (rg/cell-row-validate tbl bad-null)) 5)
+                     (fx= (err-code (rg/cell-row-validate tbl bad-del-null)) 5)
+                     (fx= (err-code (rg/cell-row-validate tbl bad-miss-req)) 5)
+                     (fx= (err-code (rg/cell-row-validate tbl bad-stale-req)) 5)
+                     (fx= (err-code (rg/cell-row-validate tbl bad-rep0)) 5)
+                     (fx= (err-code (rg/cell-row-validate tbl
+                                      (rg/make-cellrow 9999 (rg/make-livereg v2 (rg/LiveDeleted)) (map)))) 5))))
+         (chk "120-bit cell-row-digest: independent SHA-256 golden, distinct tid/live/neg-pk, prefix-free tag"
+              (and (fx= (rg/rowdigest-hi60 d-gold) 786455043627729036)
+                   (fx= (rg/rowdigest-lo60 d-gold) 253381570448638660)
+                   (rg/digest-eq d-gold (rg/cell-row-digest 1 r-bot))
+                   ;; Alive vs Deleted at identical version MUST NOT collide; tid 1 vs 2 MUST NOT collide!
+                   (not (rg/digest-eq d-gold (rg/cell-row-digest 1 r-del-same)))
+                   (not (rg/digest-eq d-gold (rg/cell-row-digest 2 r-nocol)))
+                   ;; Negative pk -1 vs 2^60 - 1 MUST NOT collide:
+                   (not (rg/digest-eq d-gold
+                          (rg/cell-row-digest 1 (rg/make-cellrow (dbt/DB-I61-MAX) (rg/cellrow-live r-nocol)
+                                                  (rg/cellrow-cols r-nocol)))))
+                   ;; -0.0 and +0.0 produce identical canonical digests (kills push-canon-val! canonicalize mutant)!
+                   (rg/digest-eq (rg/cell-row-digest 1 c-negz-row) (rg/cell-row-digest 1 c-posz-row))
+                   ;; Prefix-free 0x00/0x01 liveness tag eliminates bottom-vs-live preimage collision!
+                   (not (rg/digest-eq (rg/cell-row-digest 1 c-bot-live) (rg/cell-row-digest 1 c-real-live))))))))
+
+;; Verify unmix-pk(mix-pk(pk)) == pk and 16-level digit reconstruction for every pk in xs (tail-rec).
+(def- check-mix-list ((xs (list i64))) -> bool
+  (if (null xs)
+    t
+    (let* ((pk (car xs))
+           (mk (rg/mix-pk pk))
+           (rec (reconstruct-from-digits mk 0 0 0)))
+      (if (and (fx= (rg/unmix-pk mk) pk)
+               (fx= (rg/mixedkey-cmp mk rec) 0)
+               (fx= (rg/mixedkey-digit mk -1) -1)
+               (fx= (rg/mixedkey-digit mk 16) -1))
+        (check-mix-list (cdr xs))
+        nil))))
+
+;; Group 3: Non-key RowGranRow tuples (incl. pk-idx=1!), -0.0 commutativity, SHA-256 golden, and mix-pk golden.
+(def- g-row-gran-and-mix () -> bool
+  (let* ((tbl (mk-tbl4 (val/SyncRow) 'row))
+         (tbl-cell (mk-tbl4 (val/SyncCell) 'cell))
+         (tbl-pk1 (mk-row-tbl-pk1))
+         (v1 (rg/make-regver (ok-i64 (rg/hlc-pack (rg/make-hlc 100 0))) 1))
+         (v2 (rg/make-regver (ok-i64 (rg/hlc-pack (rg/make-hlc 200 0))) 1))
+         (neg-z (f64* -1.0 0.0))
+         ;; Conforming NON-KEY tuples for tbl (id, name, score, note) -> [name] or [name, DbNull, DbNull]:
+         (nk1 (vec-set (vec-make 1 (dbt/DbNull)) 0 (dbt/DbText "hi")))
+         (nk3 (vec-set (vec-make 3 (dbt/DbNull)) 0 (dbt/DbText "hi")))
+         (nk-zz (vec-set (vec-make 1 (dbt/DbNull)) 0 (dbt/DbText "zz")))
+         ;; Type-valid over-wide tuple (length 4 > nc - 1 = 3: valid prefix [DbText "hi", DbNull, DbNull, DbNull])!
+         (nk-over (vec-set (vec-make 4 (dbt/DbNull)) 0 (dbt/DbText "hi")))
+         ;; Wrong-type tuple (DbInt in str col 1) and empty tuple (missing required non-null col 1):
+         (nk-badty (vec-set (vec-make 1 (dbt/DbNull)) 0 (dbt/DbInt 99)))
+         (nk-empty (vec-make 0 (dbt/DbNull)))
+         ;; Signed-zero tuples for equal-version join commutativity:
+         (nk-negz (vec-set (vec-set (vec-make 2 (dbt/DbNull)) 0 (dbt/DbText "hi")) 1 (dbt/DbReal neg-z)))
+         (nk-posz (vec-set (vec-set (vec-make 2 (dbt/DbNull)) 0 (dbt/DbText "hi")) 1 (dbt/DbReal 0.0)))
+         ;; Padded-vs-unpadded associativity triple at equal version v2 (kills removing trimmed-len):
+         (nk-zpad (vec-set (vec-make 2 (dbt/DbNull)) 0 (dbt/DbText "z")))
+         (nk-z (vec-set (vec-make 1 (dbt/DbNull)) 0 (dbt/DbText "z")))
+         (nk-y1 (vec-set (vec-set (vec-make 2 (dbt/DbNull)) 0 (dbt/DbText "y")) 1 (dbt/DbReal 1.0)))
+         (rz-pad (rg/make-rowgranrow 5 v2 (rg/RowRegAlive nk-zpad)))
+         (rz-sh (rg/make-rowgranrow 5 v2 (rg/RowRegAlive nk-z)))
+         (ry-1 (rg/make-rowgranrow 5 v2 (rg/RowRegAlive nk-y1)))
+         (ra (rg/make-rowgranrow 5 v2 (rg/RowRegAlive nk1)))
+         (ra3 (rg/make-rowgranrow 5 v2 (rg/RowRegAlive nk3)))
+         (rb (rg/make-rowgranrow 5 v2 (rg/RowRegAlive nk-zz)))
+         (rd (rg/make-rowgranrow 5 v2 (rg/RowRegDeleted)))
+         (rbot (rg/make-rowgranrow 1 (rg/regver-bottom) (rg/RowRegAlive nk1)))
+         (rold (rg/make-rowgranrow 5 v1 (rg/RowRegAlive nk1)))
+         (r-negz (rg/make-rowgranrow 5 v2 (rg/RowRegAlive nk-negz)))
+         (r-posz (rg/make-rowgranrow 5 v2 (rg/RowRegAlive nk-posz)))
+         (d-rgold (rg/row-gran-digest 1 ra))
+         (d-rdel (rg/row-gran-digest 1 rd))
+         (d-rbot (rg/row-gran-digest 1 rbot))
+         (mk42 (rg/mix-pk 42))
+         (pks (list (dbt/DB-I61-MIN) -999999999999 -1 0 1 42 123456789 (dbt/DB-I61-MAX))))
+    (and (chk "row-gran join: commutative/assoc/idempotent, zz>hi winner, BOTH orders delete & -0.0 -> +0.0, trimmed"
+              (and (rowgran-eq-p (rg/row-gran-join ra rb) (rg/row-gran-join rb ra))
+                   (rowgran-eq-p (rg/row-gran-join (rg/row-gran-join ra rb) rd)
+                                 (rg/row-gran-join ra (rg/row-gran-join rb rd)))
+                   (rowgran-eq-p (rg/row-gran-join ra ra) ra)
+                   ;; Directly verify "zz" beats "hi" on equal version v2:
+                   (match (rg/rowgranrow-val (rg/row-gran-join ra rb))
+                     ((rg/RowRegAlive vs) (match (vec-ref vs 0) ((dbt/DbText s) (equal s "zz")) (_ nil)))
+                     (_ nil))
+                   ;; Directly verify trailing-null trimming makes join(ra, ra3) & join(ra3, ra) same vec-len (1)
+                   ;; AND preserves strict P1 associativity across padded vs unpadded equal-version tuples!
+                   (match (rg/rowgranrow-val (rg/row-gran-join ra3 ra))
+                     ((rg/RowRegAlive vs) (fx= (vec-len vs) 1)) (_ nil))
+                   (rowgran-eq-p (rg/row-gran-join (rg/row-gran-join rz-pad rz-sh) ry-1)
+                                 (rg/row-gran-join rz-pad (rg/row-gran-join rz-sh ry-1)))
+                   (rowgran-eq-p (rg/row-gran-join rz-pad ry-1) (rg/row-gran-join rz-sh ry-1))
+                   ;; Verify BOTH orders (ra, rd) AND (rd, ra) return RowRegDeleted!
+                   (match (rg/rowgranrow-val (rg/row-gran-join ra rd)) ((rg/RowRegDeleted) t) (_ nil))
+                   (match (rg/rowgranrow-val (rg/row-gran-join rd ra)) ((rg/RowRegDeleted) t) (_ nil))
+                   (null (rg/row-gran-read tbl (rg/row-gran-join ra rd)))
+                   (null (rg/row-gran-read tbl rbot))
+                   (not (null (rg/row-gran-read tbl (rg/row-gran-join rold ra))))
+                   ;; Direct read-path normalization of raw -0.0 -> +0.0:
+                   (let ((rd-z (rg/row-gran-read tbl r-negz)))
+                     (and (not (null rd-z)) (is-pos-zero-val-p (vec-ref (dbt/dbrow-vals rd-z) 2))))
+                   ;; Equal-version -0.0 vs +0.0 join returns bit-exact +0.0 in BOTH orders!
+                   (match (rg/rowgranrow-val (rg/row-gran-join r-negz r-posz))
+                     ((rg/RowRegAlive vs) (is-pos-zero-val-p (vec-ref vs 1))) (_ nil))
+                   (match (rg/rowgranrow-val (rg/row-gran-join r-posz r-negz))
+                     ((rg/RowRegAlive vs) (is-pos-zero-val-p (vec-ref vs 1))) (_ nil))))
+         (chk "row-gran non-key tuples (pk-idx=0 & pk-idx=1), alive/del/bot SHA-256 goldens, & full §9.9 checks"
+              (and (fx= (rg/rowdigest-hi60 d-rgold) 475462131866294070)
+                   (fx= (rg/rowdigest-lo60 d-rgold) 455770100675061108)
+                   (fx= (rg/rowdigest-hi60 d-rdel) 370915028583101545)
+                   (fx= (rg/rowdigest-lo60 d-rdel) 461417875592046195)
+                   (fx= (rg/rowdigest-hi60 d-rbot) 108463868941763309)
+                   (fx= (rg/rowdigest-lo60 d-rbot) 267186272496106105)
+                   (rg/digest-eq d-rgold (rg/row-gran-digest 1 ra3))
+                   (not (rg/digest-eq d-rgold (rg/row-gran-digest 2 ra)))
+                   (rg/digest-eq (rg/digest-xor d-rgold d-rgold) (rg/rowdigest-zero))
+                   (fx= (err-code (rg/row-gran-validate tbl ra)) 0)
+                   (fx= (err-code (rg/row-gran-validate tbl ra3)) 0)
+                   (fx= (err-code (rg/row-gran-validate tbl rd)) 0)
+                   (fx= (err-code (rg/row-gran-validate tbl-cell rd)) 4)
+                   ;; Non-first PK (pk-idx = 1): [DbText "hi"] expands to [DbText "hi", DbInt 5, DbNull]!
+                   (fx= (err-code (rg/row-gran-validate tbl-pk1 ra)) 0)
+                   (let ((r1 (rg/row-gran-read tbl-pk1 ra)))
+                     (and (not (null r1))
+                          (match (vec-ref (dbt/dbrow-vals r1) 0) ((dbt/DbText s) (equal s "hi")) (_ nil))
+                          (match (vec-ref (dbt/dbrow-vals r1) 1) ((dbt/DbInt k) (fx= k 5)) (_ nil))
+                          (match (vec-ref (dbt/dbrow-vals r1) 2) ((dbt/DbNull) t) (_ nil))))
+                   ;; Type-valid over-wide tuple (len 4 > nc-1 = 3) rejected by BOTH validate (5) AND read (nil)!
+                   (fx= (err-code (rg/row-gran-validate tbl (rg/make-rowgranrow 5 v2 (rg/RowRegAlive nk-over)))) 5)
+                   (null (rg/row-gran-read tbl (rg/make-rowgranrow 5 v2 (rg/RowRegAlive nk-over))))
+                   ;; Wrong type, empty missing non-null, bad PK domain, bottom/rep0 ver, & raw -0.0 rejected (5)!
+                   (fx= (err-code (rg/row-gran-validate tbl (rg/make-rowgranrow 5 v2 (rg/RowRegAlive nk-badty)))) 5)
+                   (fx= (err-code (rg/row-gran-validate tbl (rg/make-rowgranrow 5 v2 (rg/RowRegAlive nk-empty)))) 5)
+                   (fx= (err-code (rg/row-gran-validate tbl (rg/make-rowgranrow 9999 v2 (rg/RowRegDeleted)))) 5)
+                   (fx= (err-code (rg/row-gran-validate tbl rbot)) 5)
+                   (fx= (err-code (rg/row-gran-validate tbl (rg/make-rowgranrow 5 (rg/make-regver 100 0)
+                                                              (rg/RowRegDeleted)))) 5)
+                   (fx= (err-code (rg/row-gran-validate tbl r-negz)) 5)))
+         (chk "61-bit mix-pk golden (pk=42), exact bijection, and 16-level mixedkey-digit reconstruction"
+              (and (fx= (rg/mixedkey-hi31 mk42) 766491888)
+                   (fx= (rg/mixedkey-lo30 mk42) 63841826)
+                   (check-mix-list pks))))))
+
+;; Return 0 when all groups pass, else 1-based failing group index.
+(def main () -> i64
+  (cond
+    ((not (g-hlc)) 1)
+    ((not (g-cell-join-val)) 2)
+    ((not (g-row-gran-and-mix)) 3)
+    (t 0)))
