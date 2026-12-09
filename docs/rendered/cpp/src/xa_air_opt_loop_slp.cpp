@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 193 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -358,6 +358,12 @@ template <typename T> inline bool al_is_pair(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
@@ -551,6 +557,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_opt_lv_dv(auto r, auto cx, int64_t c, int64_t d);
 [[nodiscard]] AlVal xa_air_opt_lv_dv1(auto r, auto cx, int64_t c, int64_t d);
 [[nodiscard]] AlVal xa_air_opt_lv_dv2(auto r, auto cx, int64_t c, int64_t d);
+[[nodiscard]] AlVal xa_air_opt_lv_st_mbce_ok();
 
 /// Normalized relation (rel . t-on-true) of a header comparison `cop` read as `A rel B` with A its first operand, or
 /// its second when `swapped` (`(l.lt B A)` is `not (A <= B)`); nil for any other opcode.
@@ -6418,7 +6425,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             (xa_air_opt_loop_st_n(m, "lv_mw2", al_sym("lv-wfh")) == int64_t{1})),
           "lv-mw2-slp"
         ),
-        xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(m, "lv_mw2"), "lv-mw2-unforce")
+        xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(m, "lv_mw2"), "lv-mw2-unforce"),
+        xa_air_opt_licm_st_check(xa_air_opt_lv_st_mbce_ok(), "lv-mbce-merged-latch-ovf-tramp")
       ),
       xa_air_opt_bw_selftest()
     );
@@ -6881,5 +6889,224 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_air_opt_loop_ffi_conds(al_tail(fcks), lp, iv, fx, am, ep, al_head(r), al_tail(r));
     }
   }
+}
+
+/// True when `args` forwards `ps` unchanged (`((var p0) ... (var pk))`) and (when `uses` is non-nil) every param has
+/// at most one operand use.
+[[nodiscard]] AlVal xa_air_opt_lv_id_fwd_p(auto ps, auto args, auto uses) {
+  if (al_is_null(ps) && al_is_null(args)) {
+    return true;
+  } else if (al_is_null(ps) || al_is_null(args)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto pn = xa_air_v_param_name(al_head(ps));
+    return al_and(
+      al_equal(al_head(args), al_list(al_sym("var"), pn)),
+      [&]() -> AlVal {
+        return al_or(
+          al_is_null(uses),
+          [&]() -> AlVal {
+            return [&]() -> AlVal {
+              const auto c = al_get(uses, pn);
+              return (al_is_int(c) && (c <= int64_t{1}));
+            }();
+          }
+        );
+      }
+    );
+  }())) {
+    return xa_air_opt_lv_id_fwd_p(al_tail(ps), al_tail(args), uses);
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when any non-entry block has parameters, 0 insts, no attrs, and a `jump` forwarding its params unchanged.
+[[nodiscard]] AlVal xa_air_opt_lv_any_tramp_p(auto blocks, auto b, auto nb) {
+  if (b >= nb) {
+    return nullptr;
+  } else {
+    const auto blk = al_vec_ref(blocks, b);
+    const auto ps = xa_air_blk_params(blk);
+    const auto term = xa_air_blk_term(blk);
+    const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
+    if (al_is_pair(ps) &&
+      (xa_air_v_ninsts(xa_air_blk_insts(blk)) == int64_t{0}) &&
+      al_is_null(xa_air_blk_attrs(blk)) &&
+      (!al_is_null(term)) &&
+      al_equal(al_str(xa_air_term_op(term)), "jump") &&
+      al_is_pair(targs) &&
+      al_is_null(al_tail(targs)) &&
+      al_eq(xa_air_v_op_tag(al_head(targs)), al_sym("blk-ref")) &&
+      al_truthy(xa_air_opt_lv_id_fwd_p(ps, xa_air_v_op_arg2(al_head(targs)), nullptr))) {
+      return true;
+    } else {
+      return xa_air_opt_lv_any_tramp_p(blocks, al_fx_add(b, int64_t{1}), nb);
+    }
+  }
+}
+
+/// Map of back-edge identity jump trampolines `B -> T` (`b > 0`, 0 insts, no attrs, not irregular, `T != B`, `T`
+/// strictly dominates `B` so `B` dominates no other block and is never a preheader, and `B` forwards single-use params).
+[[nodiscard]] AlVal xa_air_opt_lv_id_tramps(auto blocks, auto b, auto nb, auto idom, auto irr, auto uses, auto blkidx, auto m) {
+  if (b >= nb) {
+    return m;
+  } else {
+    const auto blk = al_vec_ref(blocks, b);
+    const auto ps = xa_air_blk_params(blk);
+    const auto term = xa_air_blk_term(blk);
+    const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
+    const auto bref = [&]() -> AlVal {
+      if (al_is_pair(ps) &&
+        (!(al_has(irr, b))) &&
+        (xa_air_v_ninsts(xa_air_blk_insts(blk)) == int64_t{0}) &&
+        al_is_null(xa_air_blk_attrs(blk)) &&
+        (!al_is_null(term)) &&
+        al_equal(al_str(xa_air_term_op(term)), "jump") &&
+        al_is_pair(targs) &&
+        al_is_null(al_tail(targs)) &&
+        al_eq(xa_air_v_op_tag(al_head(targs)), al_sym("blk-ref"))) {
+        return al_head(targs);
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto tn = al_if(al_is_null(bref), [&]() { return nullptr; }, [&]() { return xa_air_v_op_arg1(bref); });
+    const auto ti = al_if(al_is_null(tn), [&]() { return nullptr; }, [&]() { return al_get(blkidx, tn); });
+    return xa_air_opt_lv_id_tramps(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      idom,
+      irr,
+      uses,
+      blkidx,
+      [&]() -> AlVal {
+        if (al_is_int(ti) &&
+          (!(ti == b)) &&
+          al_truthy(xa_air_v_dom_p(ti, b, idom)) &&
+          al_truthy(xa_air_opt_lv_id_fwd_p(ps, xa_air_v_op_arg2(bref), uses))) {
+          return al_put(m, xa_air_blk_name(blk), tn);
+        } else {
+          return m;
+        }
+      }()
+    );
+  }
+}
+
+/// Follows trampoline chains in `tm` from `nm` up to `left` steps; returns nil if a cycle or step cap is hit.
+[[nodiscard]] AlVal xa_air_opt_lv_tramp_tgt(auto nm, auto tm, auto seen, int64_t left) {
+  const auto nx = al_get(tm, nm);
+  if (al_is_null(nx)) {
+    return nm;
+  } else if ((left <= int64_t{0}) || al_has(seen, nx)) {
+    return nullptr;
+  } else {
+    return xa_air_opt_lv_tramp_tgt(nx, tm, al_put(seen, nm, true), al_fx_sub(left, int64_t{1}));
+  }
+}
+
+/// Resolves every key `ks` of `tm` to its final target, dropping any cycle or self-mapping entry.
+[[nodiscard]] AlVal xa_air_opt_lv_tramp_res(auto ks, auto tm, auto acc) {
+  if (al_is_null(ks)) {
+    return acc;
+  } else {
+    const auto t1 = xa_air_opt_lv_tramp_tgt(
+      al_head(ks),
+      tm,
+      al_put(AlMap{}, al_head(ks), true),
+      int64_t{16}
+    );
+    return xa_air_opt_lv_tramp_res(
+      al_tail(ks),
+      tm,
+      al_if((al_is_null(t1) || al_equal(t1, al_head(ks))), [&]() { return acc; }, [&]() { return al_put(acc, al_head(ks), t1); })
+    );
+  }
+}
+
+/// Retargets terminators of `blocks[b..nb-1]` through trampoline map `tm`.
+[[nodiscard]] AlVal xa_air_opt_lv_tramp_rw(auto blocks, auto b, auto nb, auto tm, auto acc) {
+  if (b >= nb) {
+    return xa_air_list_to_vec(al_reverse(acc));
+  } else {
+    return xa_air_opt_lv_tramp_rw(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      tm,
+      al_cons(xa_air_opt_loop_retarget(al_vec_ref(blocks, b), tm, nullptr, nullptr), acc)
+    );
+  }
+}
+
+/// Collapses back-edge parameterized identity jump trampolines (merged-latch forwarders left by loop BCE) on `loop-opt`
+/// functions of at most 600 blocks (the loop pass's growth limit) after PWF; keeps preheaders (`T` strictly dominates `B`).
+[[nodiscard]] AlVal xa_air_opt_lv_id_tramp_fn(auto fn) {
+  const auto b0 = xa_air_fn_blocks(fn);
+  const auto n0 = (al_is_vec(b0) ? al_len(b0) : int64_t{0});
+  if ((n0 < int64_t{3}) ||
+    (n0 > int64_t{600}) ||
+    (!al_truthy(xa_air_opt_loop_enabled_p(fn))) ||
+    (!(al_truthy(xa_air_opt_lv_any_tramp_p(b0, int64_t{1}, n0))))) {
+    return fn;
+  } else {
+    const auto pr0 = xa_air_opt_prune_unreachable_core(b0, xa_air_fn_blkidx(fn));
+    const auto f0 = al_if(al_truthy(al_nth(int64_t{2}, pr0)), [&]() { return xa_air_opt_rebuild_fn(fn, al_head(pr0)); }, [&]() { return fn; });
+    const auto blks = xa_air_fn_blocks(f0);
+    const auto nb = al_len(blks);
+    const auto bi = xa_air_fn_blkidx(f0);
+    const auto cfg = xa_air_pwf_cfg(blks, int64_t{0}, nb, bi, AlMap{}, AlMap{});
+    const auto idom = al_nth(int64_t{2}, xa_air_opt_blks_pri(blks, bi));
+    const auto tm0 = xa_air_opt_lv_id_tramps(
+      blks,
+      int64_t{1},
+      nb,
+      idom,
+      al_tail(cfg),
+      xa_air_pwf_uses(blks, int64_t{0}, nb, AlMap{}),
+      bi,
+      AlMap{}
+    );
+    const auto tm = al_if((al_len(tm0) == int64_t{0}), [&]() { return tm0; }, [&]() { return xa_air_opt_lv_tramp_res(al_map_keys(tm0), tm0, AlMap{}); });
+    if (al_len(tm) == int64_t{0}) {
+      return fn;
+    } else {
+      const auto f1 = xa_air_opt_rebuild_fn(f0, xa_air_opt_lv_tramp_rw(blks, int64_t{0}, nb, tm, nullptr));
+      const auto pr1 = xa_air_opt_prune_unreachable_core(xa_air_fn_blocks(f1), xa_air_fn_blkidx(f1));
+      const auto f2 = al_if(al_truthy(al_nth(int64_t{2}, pr1)), [&]() { return xa_air_opt_rebuild_fn(f1, al_head(pr1)); }, [&]() { return f1; });
+      if (al_truthy(xa_air_opt_loop_fn_ok_p(f2))) {
+        return f2;
+      } else {
+        return fn;
+      }
+    }
+  }
+}
+
+/// Verifies merged-latch BCE on an entry-block 2-latch loop with invariant params + trampoline collapse, merged-latch
+/// overflow-checked (`l.add.ovf`) IV step forcing, and non-splitting of sibling-branch variable-stride loops.
+[[nodiscard]] AlVal xa_air_opt_lv_st_mbce_ok() {
+  const auto s1 = al_cat("(air-module mbce_st (attrs privileged) ", "(func mbce_hist ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt) ", "(block entry ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) (attrs loop-header) (= (x i64) (l.val.bits i)) (= (lim i64) (l.val.bits n)) (= (c b1) (l.ge x lim)) (br c done body)) ", "(block body () (= (lv i64) (l.load (type i64) v (i 3))) (= (lv8 i64) (l.shl lv (i 3))) (= (ok1 b1) (l.ult x lv8)) (br ok1 r1 oob)) ", "(block r1 () (= (e1 i64) (l.loadx (type i64) v x (i 1) (i 11))) (= (m b1) (l.eq e1 (i 1))) (br m hit skip)) ", "(block hit () (= (lw i64) (l.load (type i64) w (i 3))) (= (lw8 i64) (l.shl lw (i 3))) (= (ok2 b1) (l.ult x lw8)) (br ok2 r2 oob)) ", "(block r2 () (= (e2 i64) (l.loadx (type i64) w x (i 1) (i 11))) (= (a2 i64) (l.add acc e2)) (= (x1 i64) (l.val.bits i)) (= (x2 i64) (l.add x1 (i 8))) (= (nx val) (l.fix.word x2) (attr tag0 t)) (jump entry v w nx n a2)) ", "(block skip () (= (x3 i64) (l.add x (i 8))) (= (nx2 val) (l.fix.word x3) (attr tag0 t)) (jump entry v w nx2 n acc)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))) ", "(func mbce_ovf ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn) loop-opt) ", "(block entry ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) (jump hdr i acc)) ", "(block hdr ((bi val (fix)) (a i64)) (attrs loop-header) (= (x i64) (l.val.bits bi)) (= (lim i64) (l.val.bits n)) (= (c b1) (l.ge x lim)) (br c done b0)) ", "(block b0 () (= (lv i64) (l.load (type i64) v (i 3))) (= (lv8 i64) (l.shl lv (i 3))) (= (ok b1) (l.ult x lv8)) (br ok b1 oob)) ", "(block b1 () (= (e i64) (l.loadx (type i64) v x (i 1) (i 11))) (= (m b1) (l.eq e (i 0))) (br m l1 l2)) ", "(block l1 () (= ((w1 i64) (f1 b1)) (l.add.ovf x (i 8))) (br f1 s1 f1b)) (block f1b () (= (u1 val) (l.fix.word w1) (attr tag0 t)) (jump m1 u1)) ", "(block s1 () (attrs cold) (= (u1s val) (call.rt (sym rt_add_ovf) bi (i 8))) (jump m1 u1s)) (block m1 ((n1 val)) (jump hdr n1 a)) ", "(block l2 () (= (a2 i64) (l.add a e)) (= ((w2 i64) (f2 b1)) (l.add.ovf x (i 8))) (br f2 s2 f2b)) (block f2b () (= (u2 val) (l.fix.word w2) (attr tag0 t)) (jump m2 u2)) ", "(block s2 () (attrs cold) (= (u2s val) (call.rt (sym rt_add_ovf) bi (i 8))) (jump m2 u2s)) (block m2 ((n2 val)) (jump hdr n2 a2)) ", "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret a))) ", "(func mbce_sib ((v val ((kind i64-vec))) (i i64) (n i64) (acc i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt) (block entry ((v val ((kind i64-vec))) (i i64) (n i64) (acc i64)) (jump hdr i acc)) ", "(block hdr ((k i64) (a i64)) (attrs loop-header) (= (c b1) (l.ge k n)) (br c done b0)) (block b0 () (= (ln i64) (l.load (type i64) v (i 3))) (= (o0 b1) (l.ult k ln)) (br o0 b1 oob)) ", "(block b1 () (= (e0 i64) (l.loadx (type i64) v k (i 8) (i 11))) (= (m b1) (l.eq e0 (i 0))) (br m s2 b2)) (block b2 () (= (o1 b1) (l.ult k ln)) (br o1 b3 oob)) (block b3 () (= (o2 b1) (l.ult k ln)) (br o2 b4 oob)) ", "(block b4 () (= (o3 b1) (l.ult k ln)) (br o3 b5 oob)) (block b5 () (= (k1 i64) (l.add k (i 1))) (= (a1 i64) (l.add a e0)) (jump hdr k1 a1)) (block s2 () (= (k2 i64) (l.add k (i 2))) (jump hdr k2 a)) ", "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret a))))");
+  const auto pr = xa_air_parse_str(s1);
+  const auto m0 = al_if(al_truthy(xa_air_err_p(pr)), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_mod(al_tail(pr)); });
+  const auto f1 = al_if(al_is_null(m0), [&]() { return nullptr; }, [&]() { return xa_air_opt_lv_id_tramp_fn(xa_air_opt_licm_st_find_fn(m0, "mbce_hist")); });
+  const auto f2 = al_if(al_is_null(m0), [&]() { return nullptr; }, [&]() { return xa_air_opt_lv_id_tramp_fn(xa_air_opt_licm_st_find_fn(m0, "mbce_ovf")); });
+  const auto f3 = al_if(al_is_null(m0), [&]() { return nullptr; }, [&]() { return xa_air_opt_licm_st_find_fn(m0, "mbce_sib"); });
+  const auto m1 = al_if((al_is_null(f1) || al_is_null(f2) || al_is_null(f3)), [&]() { return nullptr; }, [&]() { return xa_air_mk_mod("mbce_st", nullptr, al_list(f1, f2, f3), xa_air_mod_attrs(m0)); });
+  return ((!al_is_null(m1)) &&
+    (!(al_is_null(al_head(xa_air_verify_mod_opts(m1, true))))) &&
+    (xa_air_opt_loop_st_n(m1, "mbce_hist", al_sym("loop-header")) == int64_t{2}) &&
+    (xa_air_opt_loop_st_n(m1, "mbce_hist", "l.ult") == int64_t{2}) &&
+    (!(al_truthy(xa_air_opt_lv_any_tramp_p(
+      xa_air_fn_blocks(f1),
+      int64_t{1},
+      al_len(xa_air_fn_blocks(f1))
+    )))) &&
+    (xa_air_opt_loop_st_n(m1, "mbce_ovf", al_sym("loop-header")) == int64_t{2}) &&
+    (xa_air_opt_loop_st_n(m1, "mbce_ovf", "l.ult") == int64_t{1}) &&
+    (xa_air_opt_loop_st_n(m1, "mbce_ovf", "call.rt") == int64_t{2}) &&
+    (xa_air_opt_loop_st_n(m1, "mbce_sib", al_sym("loop-header")) == int64_t{1}));
 }
 

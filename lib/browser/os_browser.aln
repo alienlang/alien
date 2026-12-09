@@ -23,6 +23,7 @@
           browserosstate-next-nav-id browserosstate-next-gesture-id browserosstate-token-seed
           browserosstate-clip-grants browserosstate-storage-used
           browser-os-manifest browser-os-boot
+          browser-os-manifest-v2 browser-os-boot-v2
           RecycleOutcome RecycleOk RecycleRetired
           os-browser-alloc-frame os-browser-release-frame os-browser-send-frame
           os-browser-drain-slot os-browser-recycle-slot os-browser-recycle-slot-ext
@@ -225,6 +226,48 @@
            "quota_total" 4194304
            "max_files" 256
            "restart_budget" 1000000)))
+
+  ;; Append 12 per-slot `ch-<slot>-net-in` channels (4096 B, owner="net", allowed_dst=[slot]) for anet-v2-3.
+  (def- slot-net-objs-v2 ((ss (list str)) (acc (list (map str any)))) -> (list (map str any))
+    (if (null ss)
+      (reverse acc)
+      (let* ((u (car ss))
+             (ch (mk-ch (cat "ch-" u "-net-in") (cat u "-net-in") "net" (vec u))))
+        (slot-net-objs-v2 (cdr ss) (cons ch acc)))))
+
+  ;; Append 24 default_caps rows for `ch-<slot>-net-in` ("net" sole CAP-SEND=8, <slot> CAP-RECV=16).
+  (def- slot-net-caps-v2 ((ss (list str)) (acc (list (map str any)))) -> (list (map str any))
+    (if (null ss)
+      (reverse acc)
+      (let* ((u (car ss))
+             (cid (cat "ch-" u "-net-in")))
+        (slot-net-caps-v2 (cdr ss) (cons (mk-c cid u 16 "") (cons (mk-c cid "net" 8 "") acc))))))
+
+  ;; Convert vector `v` into a list preserving exact order.
+  (def- v2l ((v any) (i i64) (n i64) (acc (list any))) -> (list any)
+    (if (fx>= i n) (reverse acc) (v2l v (fx+ i 1) n (cons (at v i) acc))))
+
+  ;; Additive AlienOS Networking v2 (`anet-v2-3`, docs/ALIEN-OS-NETWORKING-V2-DESIGN.md §1.2) manifest:
+  ;; 20 domains, 60 <= 64 objects (47 + 12 ch-<slot>-net-in + 1 ch-net-dec), 218 <= 256 caps.
+  (def browser-os-manifest-v2 () -> (map str any)
+    (let* ((base (browser-os-manifest))
+           (ss (pool-slots))
+           (ch-dec (mk-ch "ch-net-dec" "net-dec" "net" (vec "decode")))
+           (objs0 (get base "objects"))
+           (caps0 (get base "default_caps"))
+           (objs1 (apply vec (append (v2l objs0 0 (len objs0) nil) (cons ch-dec (slot-net-objs-v2 ss nil)))))
+           (caps1 (apply vec (append (v2l caps0 0 (len caps0) nil)
+                                     (cons (mk-c "ch-net-dec" "net" 8 "")
+                                           (cons (mk-c "ch-net-dec" "decode" 16 "") (slot-net-caps-v2 ss nil)))))))
+      (put (put base "objects" objs1) "default_caps" caps1)))
+
+  ;; Boot a fresh AlienOS Browser instance over os_ref using the 60-object, 218-cap `anet-v2-3` manifest.
+  (def browser-os-boot-v2 ((boot-id i64) (entropy-seed str)) -> (res/Result BrowserOsState str)
+    (let ((b (r/ref-boot boot-id 0 (browser-os-manifest-v2))))
+      (if (not (at b 0))
+        (res/Err (str (at b 1)))
+        (res/Ok (make-browserosstate (at b 1) (map) (map) (map) 1 1 (sha256 (cat (str boot-id) ":" entropy-seed))
+                                     (map) (map))))))
 
   ;; Boot a fresh AlienOS Browser instance over os_ref.
   (def browser-os-boot ((boot-id i64) (entropy-seed str)) -> (res/Result BrowserOsState str)
@@ -571,26 +614,38 @@
                 (vec "" "" "" "" "") (get kst "caps"))))
 
   ;; Drain all pending frames addressed to `svc-dom` on `chan-obj`, releasing every frame immediately.
-  ;; `slot` is (find-cap-slot kst svc-dom chan-obj 16), precomputed by the caller for the first round.
+  ;; `slot` is precomputed by the caller; reuses `slot` whenever `"caps"` map identity is unchanged,
+  ;; and exits immediately once `chan-obj`'s queue is empty (zero redundant 192-cap scans).
   (def- drain-chan-slot ((kst (map str any)) (svc-dom str) (chan-obj str) (guard i64) (slot str)) -> (map str any)
-    (if (or (<= guard 0) (= (len slot) 0))
-      kst
-      (let* ((p (r/ref-principal-of kst svc-dom))
-             (tr (life/ref-trap kst p "ipc_recv" (vec slot))))
-        (if (or (not (at tr 1)) (null (at tr 2)))
-          kst
-          (let* ((kst1 (at tr 0))
-                 (h (str (at tr 2)))
-                 (tr2 (life/ref-trap kst1 p "mem_unmap" (vec h)))
-                 (kst2 (if (at tr2 1) (at tr2 0) kst1))
-                 (g1 (- guard 1)))
-            (drain-chan-slot kst2 svc-dom chan-obj g1 (if (<= g1 0) "" (find-cap-slot kst2 svc-dom chan-obj 16))))))))
+    (let ((qs (get kst "queues")))
+      (if (or (<= guard 0) (= (len slot) 0) (not (mapp qs)) (not (chan-has-queued? qs chan-obj)))
+        kst
+        (let* ((p (r/ref-principal-of kst svc-dom))
+               (tr (life/ref-trap kst p "ipc_recv" (vec slot))))
+          (if (or (not (at tr 1)) (null (at tr 2)))
+            kst
+            (let* ((kst1 (at tr 0))
+                   (h (str (at tr 2)))
+                   (tr2 (life/ref-trap kst1 p "mem_unmap" (vec h)))
+                   (kst2 (if (at tr2 1) (at tr2 0) kst1))
+                   (g1 (- guard 1))
+                   (next-slot (cond ((<= g1 0) "")
+                                    ((and (eq (get kst2 "caps") (get kst "caps"))
+                                          (eq (get kst2 "domains") (get kst "domains"))) slot)
+                                    (t (find-cap-slot kst2 svc-dom chan-obj 16)))))
+              (drain-chan-slot kst2 svc-dom chan-obj g1 next-slot)))))))
 
-  ;; Drain one service channel, reusing the fused-pass slot while the kernel state is still the scanned one.
+  ;; Drain one service channel, reusing the fused-pass slot whenever both `"caps"` and `"domains"` are unchanged,
+  ;; and skipping immediately if `chan-obj` is already empty.
   (def- drain-next ((kprev (map str any)) (kcur (map str any)) (slots (vec str)) (i i64) (svc-dom str) (chan-obj str))
       -> (map str any)
-    (drain-chan-slot kcur svc-dom chan-obj 65
-      (if (eq kprev kcur) (at slots i) (find-cap-slot kcur svc-dom chan-obj 16))))
+    (let ((qs (get kcur "queues")))
+      (if (or (not (mapp qs)) (not (chan-has-queued? qs chan-obj)))
+        kcur
+        (drain-chan-slot kcur svc-dom chan-obj 65
+          (if (and (eq (get kprev "caps") (get kcur "caps")) (eq (get kprev "domains") (get kcur "domains")))
+            (at slots i)
+            (find-cap-slot kcur svc-dom chan-obj 16))))))
 
   ;; True when channel object `oid` currently has at least one queued IPC frame in `queues`.
   (def- chan-has-queued? ((qs (map str any)) (oid str)) -> bool
