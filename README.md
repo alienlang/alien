@@ -70,7 +70,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#5-database-aliendb">5. Database (AlienDB)</a></strong> (<a href="docs/ALIEN-DB-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • An embedded-to-distributed AlienQL database scaling from mobile apps to Raft clusters.<br>
-      • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>3.72x</strong> RocksDB 10M WAL ingest, <strong>82.75 KiB</strong> Wasm (176x Node / 174x Bun PK lookups vs sql.js), <strong>429</strong> public Lean proofs.
+      • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>3.72x</strong> RocksDB 10M WAL ingest, <strong>82.75 KiB</strong> Wasm (176x Node / 174x Bun PK lookups vs sql.js), <strong>424</strong> sealed Lean proofs.
     </td>
   </tr>
   <tr>
@@ -596,7 +596,7 @@ def loss_and_grads(params, x, target):
 
 ## 5. Database (AlienDB)
 
-**AlienDB (`lib/db/`, 63 modules, 39,318 LOC: 27 core/lite + 36 opt-in)** scales from a zero-runtime embedded library (**82.75 KiB** gzip lite `wasm32`, `84,741 B` gz / `200,607 B` raw, `16`-page `1.0 MiB` startup, `3.97x` smaller than `sql.js`; or **200.2 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
+**AlienDB (`lib/db/`, 63 modules, 39,365 LOC: 27 core/lite + 36 opt-in)** scales from a zero-runtime embedded library (**82.75 KiB** gzip lite `wasm32`, `84,741 B` gz / `200,607 B` raw, `16`-page `1.0 MiB` startup, `3.97x` smaller than `sql.js`; or **200.2 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Transactional, cluster & bulk-ingest throughput ([full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
@@ -614,9 +614,9 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - **4.46x** (Node) / **4.42x** (Bun) faster 100-row Wasm WAL commit persist than a `sql.js` export (`44.7x` fewer bytes)
   - **8.7x-13.2x** faster Wasm WAL cold reloads from `ADBW` v3 binary snapshots
 - **Machine-checked safety & crash resilience:**
-  - **429 public proofs**, **0 `sorry`**:
+  - **434 public proofs**, **0 `sorry`**:
     - **356** sealed Lean 4.36.0 model theorems ([`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean))
-    - **63** theorems over real `alien-lean`-extracted library code across 11 shipped modules, with a zero-drift extraction gate ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))
+    - **68** theorems over real `alien-lean`-extracted library code across 11 shipped modules, with a zero-drift extraction gate ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))
     - **10** `--verify` contracts
   - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer, branch merges, Wasm WAL, live HTAP deltas, online vacuum, distributed joins, change streams, and encrypted backups.
   - **12,100** chaos-swarm trials (zero lingering processes, real `strace` `EIO`/`ENOSPC`/`kill` faults, plus live `kill -9` Raft/2PC/Jepsen runs)
@@ -848,11 +848,11 @@ ORDER BY region ASC;
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **511 KiB** (**207 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
 - **Formally verified & hardened:**
-  - **2,074 public (2,301 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
-  - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **225** public (**256** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
+  - **2,110 public (2,347 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
+  - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **227** public (**258** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
   - **1,634** public decision-kernel proofs across AlienFS, Boot, HW-HAL, Desktop, and AlienNet
   - **106** extracted Layer-0 declarations (**0 `sorry`**)
-  - **1,664** negative MIR exploit tests (`1,055` x86-64 + `609` AArch64)
+  - **1,668** negative MIR exploit tests (`1,055` x86-64 + `613` AArch64)
   - **200k-step** differential fuzzer
 
 <p align="center">

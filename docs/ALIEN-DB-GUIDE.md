@@ -27,7 +27,7 @@
 - **Pay-for-what-you-use modularity**: a 27-module core / lite profile that never imports the 36 opt-in extensions (enforced by `tests/db/w12_lite_import_gate_test.aln`), so an app needing only tables, indexes, and a WAL ships zero vector, FTS, JSONB GIN, graph, agent-memory, or cluster code ([section 2](#pay-for-what-you-use-core-vs-opt-in-modules)).
 - **Live Zero-ETL HTAP**: opt-in `db.dw_htap_delta` streams committed OLTP micro-batches and `ADBW` WAL replay into an AlienDW `DwDeltaTable`, and `db.dw_dist_htap` merges multi-shard CDC into one table so analytical queries see every commit without a rebuild ([section 8](#opt-in-live-zero-etl-htap-into-aliendw-dwdeltatable-dbdw_htap_delta)).
 - **Online maintenance & encrypted backups**: opt-in `db.pager_vacuum` compacts pager files online ([section 5](#opt-in-online-vacuum-dbpager_vacuum)), and `db.backup_enc` seals `ADBE` v1 authenticated encrypted backups ([section 8](#opt-in-encrypted-backups-dbbackup_enc-adbe-v1)).
-- **Extracted-code proofs & self-tested apps**: 63 Lean theorems run directly over `alien-lean` extractions of 11 shipped `lib/db` modules ([section 10](#10-formal-verification-deterministic-chaos--differential-fuzzing)), and two full applications in `examples/db/` run in CI ([section 9](#dogfooding-apps-examplesdb)).
+- **Extracted-code proofs & self-tested apps**: 68 Lean theorems run directly over `alien-lean` extractions of 11 shipped `lib/db` modules ([section 10](#10-formal-verification-deterministic-chaos--differential-fuzzing)), and two full applications in `examples/db/` run in CI ([section 9](#dogfooding-apps-examplesdb)).
 
 AlienDB executes **AlienQL (AQL)** only: the native typed path (`deftable` / `defquery-*` / `deftxn`, `db.store`, the composable `db.aql` engine with `db.cidx` composite indexes, distributed AQL over live `ALNR` shards (`db.acr_dist_aql_alnr`), the `ALNR` v1 RPC server, and the pager, `pager_schema`, vector, FTS, JSONB and graph APIs).
 
@@ -35,7 +35,7 @@ There is no SQL execution engine and no PostgreSQL wire protocol; SQL text exist
 
 For full architectural rationale, binary format layouts, and formal proof tables, see the [AlienDB Design Specification](ALIEN-DB-DESIGN.md).
 
-**AlienDB Pay-For-What-You-Use Architecture** (`63` `lib/db/*.aln` modules · `39,318 LOC` · `63/63` `--strict-types -O2`: `27` core/lite + `36` opt-in, plus `7` `lib/db_mobile/*.aln` mobile storage modules · `5,058 LOC`; AlienQL only, SQL is rendered, never executed):
+**AlienDB Pay-For-What-You-Use Architecture** (`63` `lib/db/*.aln` modules · `39,365 LOC` · `63/63` `--strict-types -O2`: `27` core/lite + `36` opt-in, plus `18` `lib/db_mobile/*.aln` mobile storage modules · `16,427 LOC`; AlienQL only, SQL is rendered, never executed):
 
 <blockquote>
 
@@ -51,12 +51,12 @@ For full architectural rationale, binary format layouts, and formal proof tables
 
 <blockquote>
 
-**`OPT-IN` · 36 extensions + 7 `lib/db_mobile/` modules**
+**`OPT-IN` · 36 extensions + 18 `lib/db_mobile/` modules**
 
 Linked only when imported (opt-in modules import core, never the reverse):
 
 - **Edge:** `embed_wasm_wal` (`ADBW` v3 binary snapshots), `embed_wasm`, `embed_wasm_host_rows`
-- **Mobile storage (`lib/db_mobile/`):** `ADMN` v1 manifests, `ADMS` v1 segments, `ADMQ`/`ADMR` v1 codecs, crash recovery & admission control (`7` modules, `5,058 LOC`)
+- **Mobile storage (`lib/db_mobile/`):** `ADMN` v1 manifests, `ADMS` v1 segments, `ADMQ`/`ADMR` v1 codecs, crash recovery, Merkle/ADMC v1 sync, BM25 search & admission control (`18` modules, `16,427 LOC`)
 - **Storage:** `pager_vacuum`, `backup_enc` (`ADBE` v1), `vector_1m_io`
 - **HTAP:** `dw_dist_htap`, `dw_htap_delta`, `dw_live_bridge`, `dw_bridge`
 - **Cluster (`11` ACR modules):** `ALNR`, Raft, 2PC, distributed AQL/joins, change streams, mTLS
@@ -68,7 +68,7 @@ Linked only when imported (opt-in modules import core, never the reverse):
 
 **`VERIFIED & CHAOS-TESTED`**
 
-- **Formal proofs:** `429` public proofs (`356` Lean 4.36.0 model theorems + `63` theorems over `alien-lean` extractions of `11` shipped `lib/db` modules with `0`-drift gate + `10` `--verify` contracts; `0 sorry`, Init-only)
+- **Formal proofs:** `434` public proofs (`356` Lean 4.36.0 model theorems + `68` theorems over `alien-lean` extractions of `11` shipped `lib/db` modules with `0`-drift gate + `10` `--verify` contracts; `0 sorry`, Init-only)
 - **Chaos & fuzzing:** `12,100` chaos-swarm trials (`0` lingering processes) and `4,000+` fuzz seeds
 - **CI coverage:** `62/62` CI suites (`make test-db`)
 
@@ -122,7 +122,7 @@ build/alien --acr -O2 --lib-dir lib --file tests/db/raft_tcp_test.aln --run main
 build/alien -O2 --lib-dir lib --file tests/db/graph_test.aln --run main
 
 # 6. Formal verification: native verifier + 10 --verify contracts + 356 model theorems (AlienDbSafety.lean)
-#    + 63 extracted-code theorems across 11 shipped modules (AlienDbExtractedProof.lean) = 429 public proofs, 0 sorry; `make verify-db` runs all three
+#    + 68 extracted-code theorems across 11 shipped modules (AlienDbExtractedProof.lean) = 434 public proofs, 0 sorry; `make verify-db` runs all three
 build/alien --strict-types --caps none --file tests/db/verify_txns.aln --verify-native --json
 build/alien --strict-types --caps none --file tests/db/verify_txns.aln --verify --json
 build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbSafety.lean
@@ -187,7 +187,7 @@ make test-db   # all 62 suites in tests/db/, in parallel
 
 ## 2. Module Map
 
-All AlienDB library code lives under `lib/db/` as **63 opt-in modules** (`39,318 LOC`; the largest files are `pager.aln` at `1,995 LOC` and `wal.aln` at `1,994 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
+All AlienDB library code lives under `lib/db/` as **63 opt-in modules** (`39,365 LOC`; the largest files are `wal.aln` at `1,996 LOC` and `pager.aln` at `1,995 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
 - **Strict build & format gate (`63/63 PASS`):** every module builds under `--strict-types -O2` and passes `alien-fmt --check`:
   - ACR modules build with `--acr` (with `acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, and `acr_dist_stream` built as `--acr` ELFs for `!exec`).
@@ -198,12 +198,12 @@ All AlienDB library code lives under `lib/db/` as **63 opt-in modules** (`39,318
 
 AlienDB splits its 63 modules into two strict profiles so nothing outside the core is linked unless your program imports it:
 
-- **Core / lite** (27 modules, 17,788 LOC)
+- **Core / lite** (27 modules, 17,790 LOC)
   - **Engine & AQL:** `types`, `btree`, `cidx`, `store`, `dense`, `dsl`, `ssi`, `aql`, `aql_opt`
   - **Storage & pager:** `wal`, `wal_fast`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`
   - **Embedding & network:** `embed_c`, `embed_reactive`, `embed_reactive_core`, `embed_wasm_accounts`, `embed_lite_core`, `embed_lite_wasm`, `embed_lite_c`, `acr_alnr_srv`
   - **Use it for:** Typed tables, MVCC, SI and SSI, composite indexes, AQL with the cost-based optimizer, WALs, the larger-than-RAM pager, PITR, lite embedding, and the `ALNR` v1 server
-- **Opt-in** (36 modules, 21,530 LOC)
+- **Opt-in** (36 modules, 21,575 LOC)
   - **Storage, HTAP & edge:** `backup_enc`, `pager_vacuum`, `dw_bridge`, `dw_live_bridge`, `dw_htap_delta`, `dw_dist_htap`, `embed_wasm`, `embed_wasm_host_rows`, `embed_wasm_wal`
   - **Multimodal & SQL export:** `aql_multi`, `branch`, `sql_render`, `graph`, `graph_sql`, `vector`, `vector_quant`, `vector_1m`, `vector_1m_io`, `fts`, `fts_codec`, `jsonb`, `jsonb_gin`, `ai_memory`, `pitr_multi`, `pager_schema_jsonb`
   - **Cluster (11 ACR modules):** `acr_raft_tcp`, `acr_mtls`, `acr_dist_alnr_node`, `acr_dist_alnr_side`, `acr_dist_alnr`, `acr_dist_aql_push`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, `acr_dist_stream`, `acr_alnr_client`, `vector_acr`
@@ -962,7 +962,7 @@ node examples/db/offline_wasm_demo.mjs /tmp/offline.wasm
   - **Scope & Guarantee**: **10 mechanically extracted Lean 4 theorems (`0 sorry`)** compiled directly from the Alien AST.
 - **Hand-Modeled Lean 4 Safety Proofs (`--verify-acr-file`)**
   - **Artifact**: `bench/verify/db/AlienDbSafety.lean`
-  - **Proof count & audit**: **356 sealed public theorems** (`154` private helpers, `510` total; `0 sorry`, `0` custom axioms, `#print axioms` audited on every public theorem under Lean 4.36.0). Combined with the `63` extracted-code theorems and `10` `--verify` contracts, AlienDB totals **`429` public proofs** (`419` sealed Lean 4.36.0 theorems).
+  - **Proof count & audit**: **356 sealed public theorems** (`154` private helpers, `510` total; `0 sorry`, `0` custom axioms, `#print axioms` audited on every public theorem under Lean 4.36.0). Combined with the `68` extracted-code theorems and `10` `--verify` contracts, AlienDB totals **`434` public proofs** (`424` sealed Lean 4.36.0 theorems).
   - **Core storage, MVCC, SSI & graph**: secondary index coherence, WAL crash-recovery atomicity and fail-closed FSM, MVCC immutability, FCW SI lease/schema guards, Cahill et al. True SSI (write-skew, read-only, phantom-range, sticky-GC), relational optimizer rewrites, and AlienGraph count exactness & refill safety.
   - **2PC, mmap & delta replay**: stateful cross-shard 2PC `CoordLog` recovery and conservation, stateful `MmapTable` lifecycle ABA immunity and reader/close mutual exclusion, and multi-key delta+WAL replay with fail-closed LZ4 decoding.
   - **Distributed SSI, AQL & `cidx`**: broadcast/left join equivalence with `NULL` padding, distributed SSI cross-shard pivot aborts, elastic shard merge linearizability, `cidx` order-preserving NUL-free keys, `aql` hash/sort-merge/nested-loop join equivalence, aggregate shard homomorphism, and materialized-view refresh.
@@ -983,7 +983,7 @@ node examples/db/offline_wasm_demo.mjs /tmp/offline.wasm
     - `dw_dist_htap` vector watermarks plus `ADBE` suite dispatch, header-bound HKDF info, zero key/salt rejection, fixnum length guard, unique chunk nonces, and anti-rollback (10).
 - **Extracted-Code Lean 4 Proofs**
   - **Artifacts**: `bench/verify/db/AlienDbExtracted.lean` (extracted by `alien-lean` from 11 shipped `lib/db` modules), `bench/verify/db/AlienDbExtractedProof.lean`, `bench/verify/db/check-db-extraction.aln`
-  - **Proof count & audit**: **63 sealed public theorems** (`42` private lemmas, `105` total; `0 sorry`, Init-only, every public theorem `#print axioms` audited) stated directly over the extracted Alien definitions with no hand-written model in between.
+  - **Proof count & audit**: **68 sealed public theorems** (`48` private lemmas, `116` total; `0 sorry`, Init-only, every public theorem `#print axioms` audited) stated directly over the extracted Alien definitions with no hand-written model in between.
   - **Scope (storage & edge):** `backup_enc` `ADBE` v1 bounds; `embed_wasm_wal` `ADBW` v2/v3 frame and overflow bounds; `types` u60/i61 caps; `pager_wb` `APG1` `fixp`/`layout_word` injectivity; `pager_vacuum` error-code distinctness; `pager_inline` entry/word bounds.
   - **Scope (HTAP, Wasm & cluster):** `dw_dist_htap` `ShardRange` ownership and disjointness; `embed_reactive_core` PAL buffer disjointness and 128-bit sum; `embed_wasm_accounts` row-count cap and linear-memory bounds; `acr_dist_alnr` interval routing and `move-ranges`; `sql_render` SQLi identifier whitelist.
   - **Drift gate**: `check-db-extraction.aln --check` re-runs `alien-lean` and fails on any byte drift; `make verify-db` runs it before checking both Lean files.
@@ -1048,7 +1048,7 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 
 **`PROOFS & RELIABILITY`**
 
-- **Machine-checked proofs:** `429` public proofs (`356` model + `63` extracted-code across `11` modules + `10` `--verify`, `0 sorry`)
+- **Machine-checked proofs:** `434` public proofs (`356` model + `68` extracted-code across `11` modules + `10` `--verify`, `0 sorry`)
 - **Strict build gate:** `63/63` `lib/db` modules passing `--strict-types -O2` and `62/62` CI suites
 - **Chaos testing:** `12,100` chaos-swarm trials (`0` lingering processes)
 

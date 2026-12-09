@@ -1772,6 +1772,8 @@
                               (cat repo "/bench/verify/acr")
                               (cat repo "/bench/verify/os/extract")
                               (cat repo "/bench/verify/ml_mobile")
+                              (cat repo "/bench/verify/db")
+                              (cat repo "/bench/verify/audio_rt")
                               (cat repo "/lib/browser")
                               (cat repo "/lib/touch"))))
          ;; Root AlienPrelude.lean: 2 public theorems (plus block/line comments & string literals).
@@ -1790,9 +1792,13 @@
                      "private noncomputable lemma acr_priv : True := trivial\n")))
          (_po1 (write-file (cat repo "/bench/verify/os/Base.lean")
                  "theorem os_base : True := trivial\n"))
-         (_po2 (write-file (cat repo "/bench/verify/os/extract/Ext.lean")
+         (_po2 (write-file (cat repo "/bench/verify/os/extract/UnifiedRefinementProofs.lean")
                  (cat "theorem os_ext : True := trivial\n"
                       "private theorem os_ext_p : True := trivial\n")))
+         (_pd (write-file (cat repo "/bench/verify/db/AlienDbExtractedProof.lean")
+                "theorem db_ex : True := trivial\n"))
+         (_pau (write-file (cat repo "/bench/verify/audio_rt/Adsp.lean")
+                 "theorem adsp_ok : True := trivial\n"))
          (_pm (write-file (cat repo "/bench/verify/ml_mobile/Contracts.lean")
                 (cat "def aFxWrap := 0\n"
                      "theorem pre_one : True := trivial\n"
@@ -1810,7 +1816,8 @@
          (_dr (write-file (cat repo "/docs/README.md")
                 (cat "# Docs\n\n"
                      "- [Verification](verification-and-security.md)\n"
-                     "- [CLI](cli-and-tooling.md)\n")))
+                     "- [CLI](cli-and-tooling.md)\n"
+                     "- [OS Extract](ALIEN-OS-FORMAL-EXTRACT.md)\n")))
          (_rm (write-file (cat repo "/README.md")
                 "# Repo\n\n- Directories: `lib/browser/`, `lib/touch/`\n")))
     t))
@@ -1846,7 +1853,19 @@
          (_cli-bad (write-file (cat repo "/docs/cli-and-tooling.md")
                      (cat "# CLI\n\n"
                           "- Browser & Touch: `lib/browser/verify_sec_theorems.lean` (2 public / 3 total), "
-                          "`lib/touch/verify_touch_theorems.lean` (1 public / 4 total).\n")))
+                          "`lib/touch/verify_touch_theorems.lean` (1 public / 4 total).\n"
+                          "- ACR: `bench/verify/acr/Acr.lean` (9 public / 9 total).\n"
+                          "- **`make verify-ml-mobile`:**\n"
+                          "  - Runs (**9 public / 9 total** deduplicated theorems).\n"
+                          "- **`make verify-audio-rt`:**\n"
+                          "  - Runs `run_verify.aln --verify-acr-file` (**9 public** theorems).\n")))
+         (_rm-bad (write-file (cat repo "/README.md")
+                    (cat "# Repo\n\n- Directories: `lib/browser/`, `lib/touch/`\n"
+                         "- **9** theorems ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))\n"
+                         "- **9 public (9 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)\n"
+                         "- **1** public (**1** total) Layer-0 and **9** public (**9** total) extracted S1, unified_x64, and SMP proofs\n")))
+         (_ox-bad (write-file (cat repo "/docs/ALIEN-OS-FORMAL-EXTRACT.md")
+                    "# OS Extract\n\n- (0 across S1, plus 9 in `UnifiedRefinementProofs.lean`: 9 public total).\n"))
          (r-bad (r13-exec (list runner script "--root" repo "--check")))
          (e-bad (nth 2 r-bad))
          (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
@@ -1856,14 +1875,22 @@
                               (r13-contains e-bad "bench/verify/os/ documented 1 files / 1 public / 1 total, live tree has 2 files / 2 public / 3 total")
                               (r13-contains e-bad "stale verify_sec_theorems.lean total theorem count '9' (live file has 3)")
                               (r13-contains e-bad "stale verify_touch_theorems.lean public theorem count '1' (live file has 3)")
-                              (r13-contains e-bad "stale lib/touch/verify_touch_theorems.lean public theorem count '1' (live file has 3)"))
-               "sync-doc-lean catches stale inventory totals, missing summary, buckets, and library-local counts"
+                              (r13-contains e-bad "stale lib/touch/verify_touch_theorems.lean public theorem count '1' (live file has 3)")
+                              (r13-contains e-bad "stale bench/verify/acr/Acr.lean public theorem count '9' (live has 1)")
+                              (r13-contains e-bad "stale bench/verify/ml_mobile/ public theorem count '9' (live has 1)")
+                              (r13-contains e-bad "stale bench/verify/audio_rt/ public theorem count '9' (live has 1)")
+                              (r13-contains e-bad "stale AlienDbExtractedProof.lean public theorem count '9' (live has 1)")
+                              (r13-contains e-bad "stale AlienOS (bench/verify/os/) public theorem count '9' (live has 2)")
+                              (r13-contains e-bad "stale bench/verify/os/extract/ total theorem count '9' (live has 2)")
+                              (r13-contains e-bad "stale UnifiedRefinementProofs.lean public theorem count '9' (live has 1)")
+                              (r13-contains e-bad "stale bench/verify/os/extract/ public total '9' (live has 1)"))
+               "sync-doc-lean catches stale inventory, library-local, and cross-doc counts"
                (cat (nth 1 r-bad) e-bad)))
          ;; Positive: exact counts pass; fences, indented code, and HTML comments are ignored.
          (_vs-ok (write-file (cat repo "/docs/verification-and-security.md")
                    (cat "# Verification\n\n"
                         "### Complete Lean 4 Verification Inventory\n\n"
-                        "In Lean 4, across `bench/verify/**/*.lean`, **5** Lean 4 proof files prove **6 public / 8 total**.\n\n"
+                        "In Lean 4, across `bench/verify/**/*.lean`, **7** Lean 4 proof files prove **8 public / 10 total**.\n\n"
                         "- **Shared Prelude:**\n"
                         "  - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)\n"
                         "  - **Files:** 1\n  - **Public Theorems:** 2\n  - **Total Theorems:** 2\n"
@@ -1879,9 +1906,15 @@
                         "- **ML Mobile:**\n"
                         "  - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/)\n"
                         "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
+                        "- **DB:**\n"
+                        "  - **Directory / Files:** [`bench/verify/db/`](../bench/verify/db/)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
+                        "- **Audio:**\n"
+                        "  - **Directory / Files:** [`bench/verify/audio_rt/`](../bench/verify/audio_rt/)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
                         "- **Total:**\n"
                         "  - **Directory / Files:** `bench/verify/**/*.lean`\n"
-                        "  - **Files:** **5**\n  - **Public Theorems:** **6**\n  - **Total Theorems:** **8**\n\n"
+                        "  - **Files:** **7**\n  - **Public Theorems:** **8**\n  - **Total Theorems:** **10**\n\n"
                         "<!-- `verify_touch_theorems.lean` (**99 public / 99 total**) -->\n\n"
                         "    `verify_touch_theorems.lean` (**88 public / 88 total**)\n\n"
                         "```md\n`verify_touch_theorems.lean` (**77 public / 77 total**)\n```\n\n"
@@ -1891,7 +1924,20 @@
          (_cli-ok (write-file (cat repo "/docs/cli-and-tooling.md")
                     (cat "# CLI\n\n"
                          "- Browser & Touch: `lib/browser/verify_sec_theorems.lean` (2 public / 3 total), "
-                         "`lib/touch/verify_touch_theorems.lean` (3 public / 4 total).\n")))
+                         "`lib/touch/verify_touch_theorems.lean` (3 public / 4 total).\n"
+                         "- ACR: `*Acr.lean` (99 public) and `bench/verify/acr/Acr.lean` checks SHA-256 pin for every public theorem (1 public / 2 total).\n"
+                         "- **`make verify-ml-mobile`:**\n"
+                         "  - Runs (**1 public / 1 total** deduplicated theorems).\n"
+                         "- **`make verify-audio-rt`:**\n"
+                         "  - Runs `run_verify.aln --verify-acr-file` (**1 public** theorems).\n")))
+         (_rm-ok (write-file (cat repo "/README.md")
+                   (cat "# Repo\n\n- Directories: `lib/browser/`, `lib/touch/`\n"
+                        "- **1** theorems ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))\n"
+                        "- **2 public (3 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)\n"
+                        "- **1** public (**1** total) Layer-0 and **1** public (**2** total) extracted S1, unified_x64, and SMP proofs\n"
+                        "<!-- **99 public (99 total)** Init-only Lean 4.36.0 AlienOS proofs -->\n")))
+         (_ox-ok (write-file (cat repo "/docs/ALIEN-OS-FORMAL-EXTRACT.md")
+                   "# OS Extract\n\n- (0 across S1, plus 1 in `UnifiedRefinementProofs.lean`: 1 public total).\n"))
          (r-ok (r13-exec (list runner script "--root" repo "--check")))
          (_2 (r13-assert (fx= (nth 0 r-ok) 0)
                "sync-doc-lean passes with exact inventory, inline prelude dedup, comments, and fences"
