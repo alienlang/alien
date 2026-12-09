@@ -31,7 +31,19 @@
      "tests/fixtures/os_net_closures/t2_host.txt"
      ("os_net_l2l3" "os_net_core_t1" "os_net_tcp" "os_net_virtio" "os_net_native_loop"
       "os_net_entropy_hal" "os_net_wasm" "os_net_wasm_port" "os_net_mock" "os_net_flow_exec"
-      "web.*" "web/*" "browser.*" "browser/*" "touch*" "raster*"))))
+      "web.*" "web/*" "browser.*" "browser/*" "touch*" "raster*"))
+    ("T1"
+     "examples/alien_os/embedded/embedded_net_udp.aln"
+     "tests/fixtures/os_net_closures/t1.txt"
+     ("os_net_tcp" "os_net_dns" "dns" "os_net_http1" "http*" "os_net_flow" "os_net_tls_host"
+      "os_net_host_loop" "os_net_entropy_*" "acr_*" "web.*" "web/*" "browser.*" "browser/*"
+      "crypto*"))
+    ("T2-native"
+     "examples/alien_os/net/net_t2_native.aln"
+     "tests/fixtures/os_net_closures/t2_native.txt"
+     ("os_net_http1" "http*" "os_net_flow" "os_net_tls_host" "os_net_host_loop"
+      "os_net_entropy_host" "crypto_secret" "acr_*" "web.*" "web/*" "os_net_wasm"
+      "os_net_wasm_port" "os_net_mock" "browser.*" "browser/*" "touch*" "raster*"))))
 
 ;; All pure AlienNet modules that must compile with --caps none --strict-types and never reach os_sys.
 (def- net-pure-modules () -> (list str)
@@ -58,7 +70,10 @@
     ("os_net_http1" ("os_net_abi" "http1" "os_net_core_state" "os_net_core" "os_net_core_pipe" "os_net_url" "os_net_access" "result"))
     ("os_net_entropy_host" ("crypto_secret" "result"))
     ("os_net_tls_host" ("os_net_abi" "acr_tls" "acr_tls_asn1" "acr_net" "crypto_hash" "pem" "os_net_entropy_host" "result"))
-    ("os_net_host_loop" ("os_sys" "os_net_abi" "os_access" "os_net_profiles" "os_net_url" "os_net_core_state" "os_net_core" "os_net_core_ifc" "os_net_core_pipe" "os_net_dns" "os_net_http1" "os_net_flow" "os_net_tls_host" "os_net_entropy_host" "os_fs_wire" "os_fs_store" "os_fs_core" "result"))))
+    ("os_net_host_loop" ("os_sys" "os_net_abi" "os_access" "os_net_profiles" "os_net_url" "os_net_core_state" "os_net_core" "os_net_core_ifc" "os_net_core_pipe" "os_net_dns" "os_net_http1" "os_net_flow" "os_net_tls_host" "os_net_entropy_host" "os_fs_wire" "os_fs_store" "os_fs_core" "result"))
+    ("os_net_entropy_hal" ("os_sys" "result"))
+    ("os_net_virtio" ("os_sys" "os_net_abi" "os_access" "os_net_l2l3" "os_net_core_state" "os_net_core" "os_net_core_ifc" "os_net_core_t1" "os_fs_store" "os_fs_core" "result"))
+    ("os_net_native_loop" ("os_sys" "os_net_abi" "os_net_profiles" "os_net_url" "os_net_l2l3" "os_net_virtio" "os_net_dns" "os_net_entropy_hal" "os_net_core_state" "os_net_core" "os_net_core_ifc" "os_net_core_pipe" "os_fs_store" "result"))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Utilities & Comment-Aware Recursive Import Walker
