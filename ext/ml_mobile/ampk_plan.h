@@ -191,17 +191,25 @@ enum ampk_plan_check {
 /* Per-thread Region 4 scratch budget computed from an accepted META prefix (Section 6.3). */
 uint64_t ampk_per_thread_scratch(const ampk_prefix_info *pi);
 
-/* Workspace bytes required by ampk_validate_plan for an accepted prefix (carved from Region 1 at open). */
+/* Workspace bytes required by ampk_validate_plan_full for an accepted prefix (strictly within the Section 6.3
+ * Region 1 formula 8 * programs * buffers + 256 * buffers + 32 * views, including 7 bytes of alignment slack so
+ * any non-null caller pointer is safe). */
 size_t ampk_plan_work_bytes(const ampk_prefix_info *pi);
+
+/* Structural PLAN and MEMPLAN validation (predicates 1 and 2: headers, programs, views, op framing, buffers and
+ * roles). Preserved as the 8-argument entry point for structural-only callers; full validation is
+ * ampk_validate_plan_full below. */
+int ampk_validate_plan(const uint8_t *plan, uint64_t plan_len, const uint8_t *memplan, uint64_t memplan_len,
+                       const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi, ampk_diag *diag);
 
 /* Validate PLAN and MEMPLAN completely (predicates 1 to 7 and Section 7.3 step 6 canonical/tight layouts).
  * Returns AMPK_OK, AMPK_ERR_FORMAT with diag set, or AMPK_ERR_ARG when pi lacks required sections, TENSORS
  * does not match pi, or work is null / smaller than ampk_plan_work_bytes(pi). */
-int ampk_validate_plan(const uint8_t *plan, uint64_t plan_len, const uint8_t *memplan, uint64_t memplan_len,
-                       const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi,
-                       void *work, size_t work_bytes, ampk_diag *diag);
+int ampk_validate_plan_full(const uint8_t *plan, uint64_t plan_len, const uint8_t *memplan, uint64_t memplan_len,
+                            const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi,
+                            void *work, size_t work_bytes, ampk_diag *diag);
 
-/* Internal entry called by ampk_validate_plan after predicates 1 and 2 pass (ext/ml_mobile/ampk_plan_ops.c). */
+/* Internal entry called by ampk_validate_plan_full after predicates 1 and 2 pass (ext/ml_mobile/ampk_plan_ops.c). */
 int ampk_validate_plan_ops(const uint8_t *plan, const uint8_t *memplan, const uint8_t *tensors,
                            const ampk_prefix_info *pi, void *work, size_t work_bytes, ampk_diag *diag);
 
