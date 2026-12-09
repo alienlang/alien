@@ -1205,6 +1205,10 @@ i64 netbroker_sys_net_idx(unsigned d, u64 caller_dom_gen, u64 op, u64 arg) {
 void netbroker_on_irq(void) {
     int woke = 0;
     u64 rf = spin_lock_irqsave(&frame_lock);
+    if (g_nic_resetting) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return;
+    }
     for (unsigned iter = 0; iter < VQ_N * 2u; ++iter) {
         i64 u = vq_take(TXQ, VQ_LEN);
         if (u == -1) break;
@@ -1496,7 +1500,10 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
                 break;
             }
         }
-        if (conn_room < 1u || g_next_wire_op_id >= NET_GEN52_MAX || free_slot < 0) {
+        if (g_nic_resetting || capstone_dma_quarantined() || !g_nic_live) {
+            deny_err = CAP_ERR_NET_RESET;
+            deny_stage = NB_STAGE_TRANSPORT;
+        } else if (conn_room < 1u || g_next_wire_op_id >= NET_GEN52_MAX || free_slot < 0) {
             deny_err = CAP_ERR_LIMIT;
             deny_stage = NB_STAGE_LIMIT;
         } else {
@@ -2000,7 +2007,11 @@ int netbroker_step(void) {
         if (st == NB_DRAINING) {
             if (tx->stage_deadline_ns != 0 && now_ns >= tx->stage_deadline_ns) {
                 did_work = 1;
-                nb_gated_nic_reset_and_drain();
+                if (g_nic_live && !capstone_dma_quarantined()) {
+                    nb_gated_nic_reset_and_drain();
+                } else {
+                    tx->stage_deadline_ns = 0;
+                }
             }
             continue;
         }
