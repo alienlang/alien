@@ -12,6 +12,7 @@
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.wasm_enc :as we)
 (import audio_rt.wasm_layout :as wl)
+(import audio_rt.wasm_dec :as wd)
 (import audio_rt.emit_wasm :as ew)
 
 ;; Unwrap a lowered graph (raises on error).
@@ -217,6 +218,74 @@
          (has (car wvs) needle)
          (match (ew/emit-wasm p-bad nil) ((res/Err _) t) ((res/Ok _) nil)))))
 
+;; True when any string in `xs` contains `needle`.
+(def- any-has ((xs (list str)) (needle str)) -> bool
+  (and (not (null xs)) (or (has (car xs) needle) (any-has (cdr xs) needle))))
+
+;; Return the function index exported under `name`, or -1 when absent.
+(def- find-export-fn ((es (list we/WasmExport)) (name str)) -> i64
+  (cond
+    ((null es) -1)
+    ((and (fx= (we/wasmexport-kind (car es)) 0) (equal (we/wasmexport-name (car es)) name))
+     (we/wasmexport-idx (car es)))
+    (t (find-export-fn (cdr es) name))))
+
+;; Return element `k` of `fs`, or nil when out of range.
+(def- nth-func ((fs (list wd/DecFunc)) (k i64)) -> (? wd/DecFunc)
+  (cond ((or (null fs) (fx< k 0)) nil) ((fx= k 0) (car fs)) (t (nth-func (cdr fs) (fx- k 1)))))
+
+;; True when `xs` starts with the exact `usz == 0` guard and `usz <= staged - ev_idx` upper clamp for local `l-usz`.
+(def- usz-clamp-seq-p ((xs (list wd/WInsn)) (l-usz i64)) -> bool
+  (if (fx< (len xs) 17)
+    nil
+    (let ((v (vec (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)
+                  (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs)
+                  (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs) (nth 16 xs))))
+      (and (match (at v 0) ((wd/WiI32Const _ u) (fx= u 1)) (_ nil))
+           (match (at v 1) ((wd/WiLocalGet k) (fx= k l-usz)) (_ nil))
+           (match (at v 2) ((wd/WiLocalGet k) (fx= k l-usz)) (_ nil))
+           (match (at v 3) ((wd/WiOp op) (fx= op (we/OP-I32-EQZ))) (_ nil))
+           (match (at v 4) ((wd/WiSelect) t) (_ nil))
+           (match (at v 5) ((wd/WiLocalSet k) (fx= k l-usz)) (_ nil))
+           (match (at v 6) ((wd/WiLocalGet _) t) (_ nil))
+           (match (at v 7) ((wd/WiLocalGet _) t) (_ nil))
+           (match (at v 8) ((wd/WiOp op) (fx= op (we/OP-I32-SUB))) (_ nil))
+           (match (at v 9)
+             ((wd/WiLocalSet l-j)
+              (and (match (at v 10) ((wd/WiLocalGet k) (fx= k l-j)) (_ nil))
+                   (match (at v 11) ((wd/WiLocalGet k) (fx= k l-usz)) (_ nil))
+                   (match (at v 12) ((wd/WiLocalGet k) (fx= k l-usz)) (_ nil))
+                   (match (at v 13) ((wd/WiLocalGet k) (fx= k l-j)) (_ nil))
+                   (match (at v 14) ((wd/WiOp op) (fx= op (we/OP-I32-GT-U))) (_ nil))
+                   (match (at v 15) ((wd/WiSelect) t) (_ nil))
+                   (match (at v 16) ((wd/WiLocalSet k) (fx= k l-usz)) (_ nil))))
+             (_ nil))))))
+
+;; Scan instruction list `xs` for the `usz` load at offset 28 followed by both lower (==0) and upper (staged-ev_idx) clamps.
+(def- has-usz-clamp-p ((xs (list wd/WInsn))) -> bool
+  (if (or (null xs) (null (cdr xs)))
+    nil
+    (let ((ok (match (car xs)
+                ((wd/WiMemLoad _ al off _)
+                 (if (and (fx= al 2) (fx= off 28))
+                   (match (car (cdr xs))
+                     ((wd/WiLocalSet l-usz) (usz-clamp-seq-p (cdr (cdr xs)) l-usz))
+                     (_ nil))
+                   nil))
+                (_ nil))))
+      (if ok t (has-usz-clamp-p (cdr xs))))))
+
+;; Decode emitted wasm32 binary for `p` and verify exported `process` clamps `usz` to [1, staged - ev_idx].
+(def- usz-clamp-ok ((p sc/Program) (shared bool)) -> bool
+  (match (ew/emit-wasm p shared)
+    ((res/Err _) nil)
+    ((res/Ok bs)
+     (match (wd/decode-module bs)
+       ((res/Err _) nil)
+       ((res/Ok dm)
+        (let ((fn (nth-func (wd/decmod-funcs dm) (find-export-fn (wd/decmod-exports dm) "process"))))
+          (if (null fn) nil (has-usz-clamp-p (wd/decfunc-insns fn)))))))))
+
 ;; Run all pure wasm_enc, wasm_layout, and emit_wasm checks.
 (def main () -> i64
   (let* ((gm-u (must-lower (kw1/w1-gain-mix-graph nil)))
@@ -226,6 +295,48 @@
          (dl-u (must-lower (kw1/w1-delay-graph nil)))
          (bad-k (ir/make-kernel "adsp_bad" 64 1 1 nil 4 8 4 nil 1024 nil nil))
          (bad-p (sc/program-build bad-k 0 nil nil nil nil nil nil nil nil nil))
+         ;; 6. Hostile WasmMemLayout checks: distinct messages for const_base/const_bytes/aux_end, slab_bytes, total_bytes.
+         (wml-gm (wl/wasm-layout-of gm-u))
+         (wml-trunc (wl/make-wasmmemlayout
+                      (wl/wasmmemlayout-const-base wml-gm) (wl/wasmmemlayout-const-bytes wml-gm)
+                      (wl/wasmmemlayout-aux-end wml-gm) (wl/wasmmemlayout-param-meta-off wml-gm)
+                      (wl/wasmmemlayout-bank-meta-off wml-gm) (wl/wasmmemlayout-slab-base wml-gm)
+                      (wl/wasmmemlayout-slab-bytes wml-gm) (wl/wasmmemlayout-mailbox-off wml-gm)
+                      (wl/wasmmemlayout-mailbox-bytes wml-gm) (wl/wasmmemlayout-table-stages wml-gm)
+                      (wl/wasmmemlayout-bank-stages wml-gm) (wl/wasmmemlayout-bank-l2p wml-gm)
+                      -1 1))
+         (wml-neg-const (wl/make-wasmmemlayout
+                          (wl/wasmmemlayout-const-base wml-gm) -4
+                          (wl/wasmmemlayout-aux-end wml-gm) (wl/wasmmemlayout-param-meta-off wml-gm)
+                          (wl/wasmmemlayout-bank-meta-off wml-gm) (wl/wasmmemlayout-slab-base wml-gm)
+                          (wl/wasmmemlayout-slab-bytes wml-gm) (wl/wasmmemlayout-mailbox-off wml-gm)
+                          (wl/wasmmemlayout-mailbox-bytes wml-gm) (wl/wasmmemlayout-table-stages wml-gm)
+                          (wl/wasmmemlayout-bank-stages wml-gm) (wl/wasmmemlayout-bank-l2p wml-gm)
+                          (wl/wasmmemlayout-total-bytes wml-gm) (wl/wasmmemlayout-pages wml-gm)))
+         (wml-bad-cbase (wl/make-wasmmemlayout
+                          17 16
+                          (wl/wasmmemlayout-aux-end wml-gm) (wl/wasmmemlayout-param-meta-off wml-gm)
+                          (wl/wasmmemlayout-bank-meta-off wml-gm) (wl/wasmmemlayout-slab-base wml-gm)
+                          (wl/wasmmemlayout-slab-bytes wml-gm) (wl/wasmmemlayout-mailbox-off wml-gm)
+                          (wl/wasmmemlayout-mailbox-bytes wml-gm) (wl/wasmmemlayout-table-stages wml-gm)
+                          (wl/wasmmemlayout-bank-stages wml-gm) (wl/wasmmemlayout-bank-l2p wml-gm)
+                          (wl/wasmmemlayout-total-bytes wml-gm) (wl/wasmmemlayout-pages wml-gm)))
+         (wml-bad-aux (wl/make-wasmmemlayout
+                        (wl/wasmmemlayout-const-base wml-gm) 64
+                        (wl/wasmmemlayout-const-base wml-gm) (wl/wasmmemlayout-param-meta-off wml-gm)
+                        (wl/wasmmemlayout-bank-meta-off wml-gm) (wl/wasmmemlayout-slab-base wml-gm)
+                        (wl/wasmmemlayout-slab-bytes wml-gm) (wl/wasmmemlayout-mailbox-off wml-gm)
+                        (wl/wasmmemlayout-mailbox-bytes wml-gm) (wl/wasmmemlayout-table-stages wml-gm)
+                        (wl/wasmmemlayout-bank-stages wml-gm) (wl/wasmmemlayout-bank-l2p wml-gm)
+                        (wl/wasmmemlayout-total-bytes wml-gm) (wl/wasmmemlayout-pages wml-gm)))
+         (wml-neg-slab (wl/make-wasmmemlayout
+                         (wl/wasmmemlayout-const-base wml-gm) (wl/wasmmemlayout-const-bytes wml-gm)
+                         (wl/wasmmemlayout-aux-end wml-gm) (wl/wasmmemlayout-param-meta-off wml-gm)
+                         (wl/wasmmemlayout-bank-meta-off wml-gm) (wl/wasmmemlayout-slab-base wml-gm)
+                         -16 (wl/wasmmemlayout-mailbox-off wml-gm)
+                         (wl/wasmmemlayout-mailbox-bytes wml-gm) (wl/wasmmemlayout-table-stages wml-gm)
+                         (wl/wasmmemlayout-bank-stages wml-gm) (wl/wasmmemlayout-bank-l2p wml-gm)
+                         (wl/wasmmemlayout-total-bytes wml-gm) (wl/wasmmemlayout-pages wml-gm)))
          (ok
            (and
              ;; 1. Full core + SIMD128 opcode golden table.
@@ -254,11 +365,12 @@
              (bytes-eq (we/u64-le-bytes 81985529216486895) (list 239 205 171 137 103 69 35 1) 0)
              ;; 3. Layout invariants (including pairwise data-segment disjointness).
              (layout-ok gm-u) (layout-ok bq-u) (layout-ok sv-u) (layout-ok dl-u)
-             ;; 4. Emit checks (both unshared and shared variants) + distinct bytes.
+             ;; 4. Emit checks (both unshared and shared variants) + distinct bytes + usz upper-clamp check.
              (emit-ok gm-u nil) (emit-ok gm-u t)
              (emit-ok bq-u nil) (emit-ok bq-u t)
              (emit-ok sv-u nil) (emit-ok sv-u t)
              (emit-ok dl-u nil) (emit-ok dl-u t)
+             (usz-clamp-ok gm-u nil) (usz-clamp-ok gm-u t)
              (match (ew/emit-wasm gm-u nil)
                ((res/Ok bu)
                 (match (ew/emit-wasm gm-u t) ((res/Ok bs) (not (equal bu bs))) (_ nil)))
@@ -268,6 +380,11 @@
              (hostile-layout-rejected 4294967296 128 0 "const_align")
              (hostile-layout-rejected 16 8192 0 "slab_align")
              (hostile-layout-rejected 16 128 134217728 "2^27")
+             (any-has (wl/wasm-layout-violations gm-u wml-trunc) "mailbox or total_bytes")
+             (any-has (wl/wasm-layout-violations gm-u wml-neg-const) "const_base/const_bytes/aux_end")
+             (any-has (wl/wasm-layout-violations gm-u wml-bad-cbase) "const_base/const_bytes/aux_end")
+             (any-has (wl/wasm-layout-violations gm-u wml-bad-aux) "const_base/const_bytes/aux_end")
+             (any-has (wl/wasm-layout-violations gm-u wml-neg-slab) "slab_bytes")
              (emit-rejects gm-f nil "unfused")
              (emit-rejects gm-f t "unfused")
              (emit-rejects bad-p nil "rates"))))
