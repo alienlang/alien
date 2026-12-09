@@ -1,8 +1,8 @@
 ;;; Shared resource limits and bounded raster helpers for the native image codecs.
 
 (module image_codec
-  (export CodecLimits codec-limits codec-default-limits codeclimits-max-input
-          codeclimits-max-bytes codeclimits-max-frames codeclimits-max-blocks
+  (export CodecLimits codec-limits codec-limits-webp codec-default-limits codeclimits-max-pixels
+          codeclimits-max-input codeclimits-max-bytes codeclimits-max-frames codeclimits-max-blocks
           raster-bytes codec-image-limits u16le u32le signed32 push-u16le push-u32le rgba8 put-rgba u8-string)
 
   (import result :as res)
@@ -25,6 +25,12 @@
   ;; Defines budgets for a raster, encoded string, animation frame count, and stream structure.
   (def codec-limits ((w i64) (h i64) (pixels i64) (bytes i64) (input i64) (frames i64) (blocks i64)) -> CodecLimits
     (make-codeclimits (clamp w 65535) (clamp h 65535) (clamp pixels 8388608) (clamp bytes 33554432)
+                      (clamp input 67108864) (clamp frames 4096) (clamp blocks 1048576)))
+
+  ;; Additive WebP-only limit constructor allowing explicit opt-in up to 16 Mi pixels / 64 MiB RGBA8
+  ;; without widening codec-limits or codec-default-limits for GIF, BMP, media_decode, or browser callers.
+  (def codec-limits-webp ((w i64) (h i64) (pixels i64) (bytes i64) (input i64) (frames i64) (blocks i64)) -> CodecLimits
+    (make-codeclimits (clamp w 65535) (clamp h 65535) (clamp pixels 16777216) (clamp bytes 67108864)
                       (clamp input 67108864) (clamp frames 4096) (clamp blocks 1048576)))
 
   ;; Defaults bound one decoded RGBA raster to 32 MiB and one encoded string to 64 MiB.
