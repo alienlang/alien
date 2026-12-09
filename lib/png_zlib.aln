@@ -661,7 +661,10 @@
 
   ;; Inflates a single-range PNG IDAT zlib stream src[start..end) bounded strictly by expected bytes.
   (def zlib-inflate-png ((src str) (start i64) (end i64) (expected i64)) -> (res/Result PngInflated str)
-    (zlib-inflate-png-slices src (list (cons start end)) (if (fx>= end start) (fx- end start) 0) expected))
+    (cond
+      ((fx<= expected 0) (res/Err "png: non-positive expected size"))
+      ((or (fx< start 0) (fx< end start) (fx> end (len src))) (res/Err "png: invalid IDAT range"))
+      (t (zlib-inflate-png-slices src (list (cons start end)) (fx- end start) expected))))
 
   ;; Reassembles inflated chunks into a flat string for small self-check verification.
   (def- chunks-to-str ((chunks (vec u8-vec)) (ci i64) (n i64) (sb !strbuf)) -> str
@@ -689,24 +692,36 @@
            ;; 3 non-empty spans + 6 empty spans (> span-cap 4 total, <= 4 non-empty): must decode on large path.
            (sp-empty (list (cons 0 0) (cons 0 c1) (cons c1 c1) (cons c1 c1) (cons c1 c2)
                            (cons c2 c2) (cons c2 c2) (cons c2 zlen) (cons zlen zlen)))
+           ;; Exactly 4 non-empty spans (= span-cap 4): must succeed on large path.
+           (sp-four (list (cons 0 2) (cons 2 4) (cons 4 6) (cons 6 zlen)))
            ;; 5 non-empty spans (> span-cap 4 non-empty): must fail on large path, succeed on one-shot path.
            (sp-five (list (cons 0 2) (cons 2 4) (cons 4 6) (cons 6 8) (cons 8 zlen)))
-           ;; Routing boundary: one-shot-cap = max(plen, zlen) -> flat; one-shot-cap = plen - 1 -> chunked.
+           ;; Independent cutoff crossings: (a) tot-idat > cap while expected <= cap, (b) expected > cap while tot-idat <= cap.
+           (small-p "abcd")
+           (small-z (z/zlib-compress small-p))
+           (rep-p "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+           (rep-z (z/zlib-compress rep-p))
            (bcap (if (fx> plen zlen) plen zlen))
            (r1 (zlib-inflate-png-slices-with zbytes sp-empty zlen plen 4 4))
-           (r2 (zlib-inflate-png-slices-with zbytes sp-five zlen plen 4 4))
-           (r3 (zlib-inflate-png-slices-with zbytes sp-five zlen plen 65536 4))
-           (r4 (zlib-inflate-png-slices-with zbytes (list (cons 0 zlen)) zlen plen bcap 4))
-           (r5 (zlib-inflate-png-slices-with zbytes (list (cons 0 zlen)) zlen plen (fx- plen 1) 4)))
+           (r2 (zlib-inflate-png-slices-with zbytes sp-four zlen plen 4 4))
+           (r3 (zlib-inflate-png-slices-with zbytes sp-five zlen plen 4 4))
+           (r4 (zlib-inflate-png-slices-with zbytes sp-five zlen plen 65536 4))
+           (r5 (zlib-inflate-png-slices-with zbytes (list (cons 0 zlen)) zlen plen bcap 4))
+           (r6 (zlib-inflate-png-slices-with small-z (list (cons 0 (len small-z))) (len small-z) (len small-p) (len small-p) 4))
+           (r7 (zlib-inflate-png-slices-with rep-z (list (cons 0 (len rep-z))) (len rep-z) (len rep-p) (len rep-z) 4)))
       (cond
         ((not (match r1 ((res/Ok v) (selftest-match? v payload t)) ((res/Err _) nil)))
          (res/Err "selftest: empty-padded spans within packed-span cap failed"))
-        ((not (match r2 ((res/Ok _) nil) ((res/Err e) (equal e "png: IDAT packed-span limit exceeded"))))
+        ((not (match r2 ((res/Ok v) (selftest-match? v payload t)) ((res/Err _) nil)))
+         (res/Err "selftest: exact span-cap non-empty spans failed"))
+        ((not (match r3 ((res/Ok _) nil) ((res/Err e) (equal e "png: IDAT packed-span limit exceeded"))))
          (res/Err "selftest: over-cap non-empty spans did not return packed-span limit error"))
-        ((not (match r3 ((res/Ok v) (selftest-match? v payload nil)) ((res/Err _) nil)))
-         (res/Err "selftest: over-cap spans on one-shot route failed"))
         ((not (match r4 ((res/Ok v) (selftest-match? v payload nil)) ((res/Err _) nil)))
+         (res/Err "selftest: over-cap spans on one-shot route failed"))
+        ((not (match r5 ((res/Ok v) (selftest-match? v payload nil)) ((res/Err _) nil)))
          (res/Err "selftest: at-threshold route did not return flat PngInfStr"))
-        ((not (match r5 ((res/Ok v) (selftest-match? v payload t)) ((res/Err _) nil)))
-         (res/Err "selftest: over-threshold route did not return PngInfChunks"))
-        (t (res/Ok 5))))))
+        ((not (match r6 ((res/Ok v) (selftest-match? v small-p t)) ((res/Err _) nil)))
+         (res/Err "selftest: tot-idat-only over threshold did not route to PngInfChunks"))
+        ((not (match r7 ((res/Ok v) (selftest-match? v rep-p t)) ((res/Err _) nil)))
+         (res/Err "selftest: expected-only over threshold did not route to PngInfChunks"))
+        (t (res/Ok 7))))))

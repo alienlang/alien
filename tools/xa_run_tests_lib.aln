@@ -350,7 +350,7 @@
       "tests/x509_regress_test.aln"
       "tests/gif_webp_test.aln" "tests/gif_webp_hostile_test.aln" "tests/gif_oracle_test.aln"
       "tests/media/run_media_tests.aln" "tests/media/golden_test.aln" "tests/media/png_mutants_test.aln"
-      "tests/media/vp8l_mutants_test.aln"
+      "tests/media/vp8l_mutants_test.aln" "tests/media/routing_scale_test.aln"
       "tests/raft_test.aln" "tests/raft_hostile_test.aln"
       "tests/rope_crdt_test.aln" "tests/rope_crdt_hostile_test.aln"
       "tests/rope_crdt_oracle_test.aln"
