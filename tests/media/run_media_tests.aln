@@ -482,7 +482,7 @@
          (r (sh/exec-cmd argv ""))
          (rec (terminal-record (at r 1))))
     (show (at r 1) (at r 2))
-    (if (and (= (at r 0) 0) (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=19 cells=4 neg=4"))
+    (if (and (= (at r 0) 0) (equal rec "MEDIA_WASM_PARITY_ALL_OK modules=20 cells=4 neg=4"))
       (list 0 (+ (count-skips (at r 1) 0 0) (count-skips (at r 2) 0 0)))
       (progn (print "[FAIL] tests/media/wasm_parity_test.aln") (list 1 0)))))
 
@@ -785,6 +785,22 @@
           (progn (print (cat "[PASS] routing_scale_test -O2 (native x86-64): " rec)) (list 0 k)))
         (progn (print "[FAIL] tests/media/routing_scale_test.aln") (show (at r 1) (at r 2)) (list 1 0))))))
 
+;; Runs the Wave 4A production-extracted rev15 (65,535 pairs) and builder-request hint assertions on lib/deflate.aln.
+;; Compiles w4_deflate_bench.aln directly with alien so custom ALIEN_BIN names work without build/ on PATH.
+(def- w4-prod-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((wdir (sh/path-join tmp "w4prod"))
+         (_ (sh/mkdir-p wdir))
+         (drv (sh/path-join wdir "w4_prod_drv"))
+         (b (sh/exec-cmd (list (timeout-path) "120" alien "-O2" "--lib-dir" "lib"
+                               "--file" "bench/media/w4_deflate_bench.aln" "--bin" drv) ""))
+         (r (if (= (at b 0) 0)
+              (sh/exec-cmd (list (timeout-path) "120" drv "--check-prod" wdir alien) "")
+              (vec 1 "" (at b 2))))
+         (rec (terminal-record (at r 1))))
+    (if (and (= (at b 0) 0) (= (at r 0) 0) (equal rec "W4_DEFLATE_PROD_OK rev15=65535 hints=7"))
+      (progn (print (cat "[PASS] " rec)) (list 0 0))
+      (progn (print "[FAIL] bench/media/w4_deflate_bench.aln --check-prod") (show (at r 1) (at r 2)) (list 1 0)))))
+
 ;; Parent entry: self-check, suites in parallel, the wasm32 check, chart and extraction freshness, and optional oracles.
 (def- run-all ((alien str) (tmp str) (full bool) (oracles bool) (req-wasm-rt bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((_ (print (cat "=== mobile media suites (" (if full "full" "fast") " tier) ===")))
@@ -800,9 +816,10 @@
          (wsk (nth 1 wpl))
          (_ (print "=== chart and extraction freshness ==="))
          (cf (charts-fresh)) (ef (extraction-fresh)) (bt (bench-self-test)) (ct (classify-self-test alien tmp))
+         (w4p (w4-prod-check alien tmp))
          (rn (results-negatives tmp))
          (av (availability-checks tmp))
-         (c1 (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 bt) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps))))))))))
+         (c1 (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 bt) (+ (nth 0 w4p) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps)))))))))))
          (o (if oracles (run-oracles tmp alien) (list 0 0)))
          (fails (+ sc (+ (nth 0 fs) (+ w1 (+ c1 (nth 0 o))))))
          (skips (+ (nth 1 scl) (+ wsk (+ (nth 1 rsl) (+ (nth 1 av) (+ (nth 1 rn) (+ (nth 1 fs) (+ (nth 1 o) (+ (nth 1 cf) (+ (nth 1 ef) (+ (nth 1 bt) (nth 1 ct)))))))))))))

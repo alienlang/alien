@@ -597,6 +597,195 @@
       (check "default cap is 16 MiB" (fx= (z/default-max-out-bytes) 16777216))
       (check "100000 empty fixed blocks decode (fixed tables built once)" (ok-is (z/deflate-decompress (bdone (fixed-run (bw0) 100000))) "z")))))
 
+;; Appends a non-final or final dynamic block header using 4-bit code-length codes.
+(def- dyn-head-ex ((w0 Bw) (fin bool) (ll (list i64)) (dl (list i64))) -> Bw
+  (let ((w (bput (bput (bput (bput (bput w0 (if fin 1 0) 1) 2 2) (fx- (length ll) 257) 5) (fx- (length dl) 1) 5) 15 4)))
+    (put-lens (put-lens (put3 w (list 0 0 0 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4)) ll) dl)))
+
+;; Appends k repetitions of Huffman code (code, width) to bit writer w.
+(def- bcode-rep ((w Bw) (code i64) (width i64) (k i64)) -> Bw
+  (if (fx<= k 0) w (bcode-rep (bcode w code width) code width (fx- k 1))))
+
+;; Builds a 16-symbol Kraft-complete 15-bit length assignment: s0 at len 1 (code 0), syms 1..8 at lens 2..9,
+;; s10 at len 10 (code 1022), syms 10..13 at lens 11..14, s14 at len 15 (code 32766), s15 at len 15 (code 32767).
+(def- pairs-15bit ((s0 i64) (s10 i64) (s14 i64) (s15 i64)) -> (list (pair i64 i64))
+  (list (cons s0 1) (cons 1 2) (cons 2 3) (cons 3 4) (cons 4 5) (cons 5 6) (cons 6 7) (cons 7 8)
+        (cons 8 9) (cons s10 10) (cons 10 11) (cons 11 12) (cons 12 13) (cons 13 14) (cons s14 15) (cons s15 15)))
+
+;; Deterministic 32 KiB buffer for pinned 30-case (deflate/zlib/gzip x levels 0..9) encoder SHA-256 verification.
+(def- w4-enc-buf ((seed i64) (i i64) (n i64) (v !u8-vec)) -> str
+  (if (fx>= i n)
+    (bytes-from-tvec v 0 n)
+    (let* ((x (fxxor seed (fxshl (fxand seed 131071) 13)))
+           (y (fxxor x (fxshr x 7)))
+           (s (fxxor y (fxshl (fxand y 65535) 17)))
+           (b (if (fx= (fxand i 3) 0) (fx+ 65 (fxand s 15)) (fxand s 255))))
+      (w4-enc-buf s (fx+ i 1) n (u8-vec-set v i b)))))
+
+;; Formats a 32-byte SHA-256 digest as 64 lowercase hex characters.
+(def- w4-hex64 ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 32)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i)) (hi (fxshr b 4)) (lo (fxand b 15)))
+      (w4-hex64 s (fx+ i 1)
+                (strbuf-push-byte! (strbuf-push-byte! sb (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+                                   (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))))))
+
+;; Computes the combined 64-hex SHA-256 over all 30 full 32-byte SHA-256 digests (deflate/zlib/gzip x levels 0..9).
+(def- w4-enc-all30 ((data str) (lv i64) (sb !strbuf)) -> str
+  (if (fx> lv 9)
+    (w4-hex64 (sha256 (strbuf-to-str sb)) 0 (strbuf-new 64))
+    (let* ((h1 (sha256 (z/deflate-compress-level data lv)))
+           (h2 (sha256 (z/zlib-compress-level data lv)))
+           (h3 (sha256 (z/gzip-compress-level data lv))))
+      (w4-enc-all30 data (fx+ lv 1) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb h1) h2) h3)))))
+
+;; Wraps raw DEFLATE payload in a valid zlib container with Adler-32 trailer computed over plain.
+(def- w4-zlib-wrap ((raw str) (plain str)) -> str
+  (let ((a (z/adler32 plain)))
+    (cat (unhex "789c") raw (bytes-byte (fxshr a 24)) (bytes-byte (fxshr a 16)) (bytes-byte (fxshr a 8)) (bytes-byte a))))
+
+;; Emits k matches of (sym 284 [10b: 1022] + extra 31 [5b] -> len 258, dist 0 [1b: 0] -> dist 1).
+(def- w4-emit-rle258 ((w Bw) (k i64)) -> Bw
+  (if (fx<= k 0) w (w4-emit-rle258 (bcode (bput (bcode w 1022 10) 31 5) 0 1) (fx- k 1))))
+
+;; Builds a dynamic stream whose 15-bit secondary literal 'A' (32766) starts at EXACT bit offset:
+;;   pad-bits=0 -> bp == lim-bits == (n - 7) * 8 (byte-aligned, 56 bits = 7 bytes remain to EOF)
+;;   pad-bits=1 -> bp == lim-bits + 1 == (n - 7) * 8 + 1 (55 bits remain to EOF -> hands off via exit-inf-slow).
+;; Layout from bp: 15b lit 'A' + 1b EOB + 3b final stored header (BFINAL=1, BTYPE=0) + (5 - pad-bits) align bits + 4B 0000ffff.
+(def- w4-build-cursor-case ((ll (list i64)) (dl (list i64)) (pad-bits i64)) -> str
+  (let* (;; Dynamic header bit length for ll(286) + dl(30): 3 + 5 + 5 + 4 + 57 + 316*4 = 1338 bits (1338 % 8 == 2).
+         ;; Non-final fixed block: 3b hdr + 4x 9b lit(144) + 7b EOB = 46b -> 46+1338 = 1384 == (180-7)*8 == lim-bits;
+         ;; with 5x 9b lit(144) = 55b -> 55+1338 = 1393 == (181-7)*8 + 1 == lim-bits + 1.
+         (wf0 (bput (bput (bw0) 0 1) 1 2))
+         (wf1 (fx-lit (fx-lit (fx-lit (fx-lit wf0 144) 144) 144) 144))
+         (wf2 (if (fx= pad-bits 1) (fx-lit wf1 144) wf1))
+         (wf3 (bcode wf2 0 7))
+         (wd1 (dyn-head-ex wf3 nil ll dl))
+         ;; At this point (bw-n wd1) == pad-bits EXACTLY! Emit 15b 'A' + 1b EOB + 3b final stored hdr + align + 4B 0000ffff!
+         (wd2 (bcode (bcode wd1 32766 15) 0 1))
+         (wf-fin (bput (bput wd2 1 1) 0 2))
+         (w-al (bput wf-fin 0 (fxand (fx- 8 (bw-n wf-fin)) 7))))
+    (cat (bdone w-al) (unhex "0000ffff"))))
+
+;; Wave 4A regression suite covering R2/R3 checksums (empty, negative, non-canonical, streaming), FHCRC at h==0 and h>0,
+;; 10,000 leading empty gzip members under 16 MiB cap, all 30 full SHA-256 encoder digests (levels 0..9),
+;; 15-bit secondary literals and exact 43-bit matches, exact olen+ln == lim on the 43-bit match itself,
+;; bp == lim-bits and lim-bits + 1 cursor placement, secondary dist > olen precedence, and exact InflateWork budgets.
+(def- t-w4a ((tl Tally)) -> Tally
+  (let* ((c-123 (z/crc32 "123456789"))
+         (a-wiki (z/adler32 "Wikipedia"))
+         (a-neg1-empty (z/adler32-update -1 ""))
+         (a-neg1-wiki (z/adler32-update -1 "Wikipedia"))
+         (a-nc-seed (fxor (fxshl 65525 16) 65530))
+         (a-nc-empty (z/adler32-update a-nc-seed ""))
+         (a-nc-wiki (z/adler32-update a-nc-seed "Wikipedia"))
+         (a-nc-canon (z/adler32-update (fxor (fxshl 4 16) 9) "Wikipedia"))
+         (c-stream (z/crc32-update (z/crc32-update (z/crc32-update 0 "123") "456") "789"))
+         (a-stream (z/adler32-update (z/adler32-update (z/adler32-update 1 "Wiki") "ped") "ia"))
+         (opt-hcrc (z/make-gzipopts "a.bin" "note" "EX" 12345 t))
+         (gz-h0 (match (z/gzip-compress-opts "hello" 6 opt-hcrc) ((res/Ok s) s) ((res/Err _) "")))
+         (gz-h1 (match (z/gzip-compress-opts "world" 6 (z/make-gzipopts "b.bin" "" "" 99 t)) ((res/Ok s) s) ((res/Err _) "")))
+         (gz-2m (cat gz-h0 gz-h1))
+         (m1-off (len gz-h0))
+         (gz-2m-bad (cat (sub gz-2m 0 (fx+ m1-off 16)) (bytes-byte (fxxor (byte gz-2m (fx+ m1-off 16)) 1)) (sub gz-2m (fx+ m1-off 17) (len gz-2m))))
+         (gz-single-bad (cat (sub gz-h0 0 (fx- (len gz-h0) 6)) (bytes-byte (fxxor (byte gz-h0 (fx- (len gz-h0) 6)) 1)) (sub gz-h0 (fx- (len gz-h0) 5) (len gz-h0))))
+         ;; 10,000 leading empty gzip members under 16 MiB cap (distinguishes h==0 from buggy k==0)
+         (gz-10k (cat (rep (z/gzip-compress "") 10000) (z/gzip-compress "tail-ok")))
+         ;; All 30 full 32-byte SHA-256 encoder digests (deflate/zlib/gzip x levels 0..9)
+         (ebuf (w4-enc-buf 20261209 0 32768 (u8-vec-make 32768 0)))
+         (enc30 (w4-enc-all30 ebuf 0 (strbuf-new 960)))
+         ;; Dynamic 15-bit trees: EOB=256(1b), sym 284(10b, len_base=227, lx=5), 'A'=65(15b:32766), 'B'=66(15b:32767);
+         ;; Dist: d=0(1b), d=29(15b:32767, dist_base=24577, dx=13). Max match = 10+5+15+13 = 43 bits.
+         (ll43 (lens-with 286 (pairs-15bit 256 284 65 66)))
+         (dl43 (lens-with 30 (pairs-15bit 0 9 28 29)))
+         ;; Stream A: 1 'A' + 127x258 RLE + 1 'B' (32,768 B) + 43-bit match (dist=32768, len=258 -> 33,026 B) + 8 'B' tail (120b > 56b) + EOB
+         (w43-a (bcode (w4-emit-rle258 (bcode (dyn-head ll43 dl43) 32766 15) 127) 32767 15))
+         (s43 (bdone (bcode (bcode-rep (bput (bcode (bput (bcode w43-a 1022 10) 31 5) 32767 15) 8191 13) 32767 15 8) 0 1)))
+         (r43 (z/deflate-decompress-limit s43 65536))
+         ;; Stream B: 43-bit match is the LAST token of block 0 (olen 32,768 + ln 258 == 33,026), followed by a 0-byte
+         ;; final stored block (5 bytes + 4-byte zlib trailer = 9 bytes >= 7 so the 43-bit match executes inside inf-codes!).
+         ;; Exact cap 33,026 succeeds; 33,025 fails on the 43-bit match itself!
+         (wb0 (bcode (bput (bcode (bput (bcode (bcode (w4-emit-rle258 (bcode (dyn-head-ex (bw0) nil ll43 dl43) 32766 15) 127) 32767 15) 1022 10) 31 5) 32767 15) 8191 13) 0 1))
+         (wb1 (bput (bput wb0 1 1) 0 2))
+         (raw43-end (cat (bdone (bput wb1 0 (fxand (fx- 8 (bw-n wb1)) 7))) (unhex "0000ffff")))
+         (z43-end (w4-zlib-wrap raw43-end (match r43 ((res/Ok o) (sub o 0 33026)) ((res/Err _) ""))))
+         ;; Secondary dist > olen precedence inside inf-codes
+         (s-dist-oob (bdone (bcode (bcode-rep (bput (bcode (bput (bcode (bcode (dyn-head ll43 dl43) 32766 15) 1022 10) 31 5) 32767 15) 8191 13) 32767 15 8) 0 1)))
+         ;; Exact bp == lim-bits (pad=0, 56b to EOF) & bp == lim-bits + 1 (pad=1, 55b to EOF) with cap=4096 (>= 258!)
+         ;; plus exact-boundary truncation cuts removing the final 6 bytes (leaving only 8b / 7b of the 15b literal!).
+         (s-cur0 (w4-build-cursor-case ll43 dl43 0))
+         (s-cur1 (w4-build-cursor-case ll43 dl43 1))
+         (cur0-want (cat (rep (bytes-byte 144) 4) "A"))
+         (cur1-want (cat (rep (bytes-byte 144) 5) "A"))
+         (trunc-eof (and (err-is (z/deflate-decompress-limit (sub s-cur0 0 (fx- (len s-cur0) 6)) 4096) "deflate: unexpected end of stream")
+                         (err-is (z/deflate-decompress-limit (sub s-cur1 0 (fx- (len s-cur1) 6)) 4096) "deflate: unexpected end of stream")
+                         (err-is (z/deflate-decompress-limit (sub s43 0 (fx- (len s43) 1)) 65536) "deflate: unexpected end of stream")
+                         (err-is (z/deflate-decompress-limit (sub s43 0 (fx- (len s43) 7)) 65536) "deflate: unexpected end of stream")
+                         (err-is (z/deflate-decompress-limit (sub s43 0 (fx- (len s43) 8)) 65536) "deflate: unexpected end of stream")))
+         ;; InflateWork exact data-left=2 exhaustion (cap=1024 -> data-left = 1 + 1024/1024 = 2, empty-left = 0):
+         ;; z-sec2 has 2 data blocks (block 0 = 1 secondary lit 'A', block 1 = 8 'B's) -> exact data-left=0 -> Ok;
+         ;; z-sec3 has 3 data blocks (2x single-secondary-lit 'A' + 8 'B's) -> data-left exhausted -> DeflateWorkBudget;
+         ;; z-emp1 has 1 EOB-only dynamic block + 8 'B's -> empty-left=0 exhausted -> DeflateWorkBudget.
+         (w-d0 (bcode (bcode (dyn-head-ex (bw0) nil ll43 dl43) 32766 15) 0 1))
+         (z-sec2 (w4-zlib-wrap (bdone (bcode (bcode-rep (dyn-head-ex w-d0 t ll43 dl43) 32767 15 8) 0 1)) "ABBBBBBBB"))
+         (w-d1 (bcode (bcode (dyn-head-ex w-d0 nil ll43 dl43) 32766 15) 0 1))
+         (z-sec3 (w4-zlib-wrap (bdone (bcode (bcode-rep (dyn-head-ex w-d1 t ll43 dl43) 32767 15 8) 0 1)) "AABBBBBBBB"))
+         (w-e0 (bcode (dyn-head-ex (bw0) nil ll43 dl43) 0 1))
+         (z-emp1 (w4-zlib-wrap (bdone (bcode (bcode-rep (dyn-head-ex w-e0 t ll43 dl43) 32767 15 8) 0 1)) "BBBBBBBB"))
+         ;; Primary-table fixed reserved symbols 286/30 and 64 KiB invalid BTYPE==3 zlib
+         (bad-fix-l286 (bdone (bcode (fx-start t) 198 8)))
+         (bad-fix-d30 (bdone (bcode (bcode (fx-start t) 1 7) 30 5)))
+         (bad-btype3 (cat (unhex "789c") (bytes-byte 7) (rep (bytes-byte 0) 65536))))
+    (->> tl
+      (check "w4a crc32 RFC 1952 known answer 123456789" (fx= c-123 3421780262))
+      (check "w4a adler32 RFC 1950 known answer Wikipedia" (fx= a-wiki 300286872))
+      (check "w4a crc32-update negative, >=2^32, empty, and streaming seeds"
+             (and (fx= (z/crc32-update -1 "") 4294967295)
+                  (fx= (z/crc32-update 4294967297 "") 1)
+                  (fx= c-stream c-123)))
+      (check "w4a adler32-update negative, non-canonical (empty and non-empty), and streaming seeds"
+             (and (fx= a-neg1-empty 917518)
+                  (fx= a-neg1-wiki (z/adler32-update 917518 "Wikipedia"))
+                  (fx= a-nc-empty (fxor (fxshl 4 16) 9))
+                  (fx= a-nc-wiki a-nc-canon)
+                  (fx= a-stream a-wiki)))
+      (check "w4a gzip FHCRC valid across member 0 (h==0) and member 1 (h>0)" (ok-is (z/gzip-decompress gz-2m) "helloworld"))
+      (check "w4a gzip FHCRC 1-bit flip rejected on member 1 (h>0)" (err-is (z/gzip-decompress gz-2m-bad) "gzip: header crc mismatch"))
+      (check "w4a gzip single-member trailer mismatch uses DeflateCorrupt"
+             (match (z/gzip-decompress-single gz-single-bad 1024 0)
+               ((res/Err (z/DeflateCorrupt m)) (equal m "gzip: invalid trailer"))
+               (_ nil)))
+      (check "w4a 10000 leading empty gzip members under 16 MiB cap (h==0 guard)" (ok-is (z/gzip-decompress-limit gz-10k 16777216) "tail-ok"))
+      (check "w4a all 30 full SHA-256 encoder digests (deflate/zlib/gzip x levels 0..9) match baseline"
+             (equal enc30 "ba7834091f63c693f5ac3eba61f723190dfdb770837eb16e8e5834d3492b955d"))
+      (check "w4a W4-D 15b secondary lit + 43b primary-len/secondary-dist match"
+             (match r43
+               ((res/Ok o) (and (fx= (len o) 33034) (fx= (byte o 0) 65) (fx= (byte o 32767) 66)
+                                (fx= (byte o 32768) 65) (fx= (byte o 33033) 66)))
+               ((res/Err _) nil)))
+      (check "w4a W4-D exact olen+ln == lim on 43b match Ok and lim-1 Err"
+             (and (match (z/zlib-decompress-limit z43-end 33026) ((res/Ok o) (fx= (len o) 33026)) ((res/Err _) nil))
+                  (err-is (z/zlib-decompress-limit z43-end 33025) "deflate: output exceeds limit")))
+      (check "w4a W4-D secondary dist > olen error precedence inside inf-codes"
+             (err-is (z/deflate-decompress-limit s-dist-oob 65536) "deflate: invalid distance too far back"))
+      (check "w4a W4-D exact bp==lim-bits and bp==lim-bits+1 cursor handoff (cap=4096) and EOF truncations"
+             (and (fx= (len s-cur0) 180)
+                  (fx= (len s-cur1) 181)
+                  (ok-is (z/deflate-decompress-limit s-cur0 4096) cur0-want)
+                  (ok-is (z/deflate-decompress-limit s-cur1 4096) cur1-want)
+                  trunc-eof))
+      (check "w4a W4-D InflateWork exact data-left=2 Ok and data-left=3 DeflateWorkBudget"
+             (and (match (z/zlib-decompress-budget z-sec2 1024 0) ((res/Ok o) (equal o "ABBBBBBBB")) (_ nil))
+                  (match (z/zlib-decompress-budget z-sec3 1024 0) ((res/Err (z/DeflateWorkBudget)) t) (_ nil))))
+      (check "w4a W4-D InflateWork EOB-only dynamic block exhausts empty-left=0"
+             (match (z/zlib-decompress-budget z-emp1 1024 0) ((res/Err (z/DeflateWorkBudget)) t) (_ nil)))
+      (check "w4a fixed reserved len 286 and dist 30 rejected"
+             (and (err-is (z/deflate-decompress bad-fix-l286) "deflate: invalid literal/length code")
+                  (err-is (z/deflate-decompress bad-fix-d30) "deflate: invalid distance code")))
+      (check "w4a invalid BTYPE==3 zlib with 64 KiB suffix rejected"
+             (err-is (z/zlib-decompress-limit bad-btype3 67108864) "deflate: invalid block type")))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -610,7 +799,8 @@
               (t-raw-errors)
               (t-zlib)
               (t-gzip)
-              (t-limits))))
+              (t-limits)
+              (t-w4a))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
