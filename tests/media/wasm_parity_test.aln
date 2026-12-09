@@ -271,21 +271,23 @@
          "(export-c \"transcript_ptr\" get-ptr () -> i32)\n"
          "(export-c \"transcript_len\" get-len () -> i32)\n")))
 
-;; Strict fail-closed JS harness verifying WASI fd_write verbatim capture & wasm32-web memory slice + 4096-page cap.
+;; Strict fail-closed JS harness verifying WASI fd_write verbatim capture & wasm32-web memory slice AFTER execution
+;; against the probe-specific max-pages cap (argv[5], default 4096).
 (def- js-harness-src () -> str
   (cat "const fs = require('fs');\n"
        "const mode = process.argv[2], file = process.argv[3], want = process.argv[4];\n"
-       "const MAX_BYTES = 4096 * 65536;\n"
+       "const maxPages = process.argv[5] ? parseInt(process.argv[5], 10) : 4096;\n"
+       "const MAX_BYTES = maxPages * 65536;\n"
        "const mod = new WebAssembly.Module(fs.readFileSync(file));\n"
        "let got = '';\n"
        "if (mode === 'wasm32-web') {\n"
        "  const inst = new WebAssembly.Instance(mod, {});\n"
        "  const rc = inst.exports.main();\n"
        "  if (rc !== 0) { console.error('web main rc=' + rc); process.exit(1); }\n"
-       "  const mem = inst.exports.memory;\n"
-       "  if (!mem || mem.buffer.byteLength > MAX_BYTES) { console.error('web mem cap exceeded'); process.exit(1); }\n"
        "  const ptr = inst.exports.transcript_ptr() | 0;\n"
        "  const len = inst.exports.transcript_len() | 0;\n"
+       "  const mem = inst.exports.memory;\n"
+       "  if (!mem || mem.buffer.byteLength > MAX_BYTES) { console.error('web mem cap exceeded: ' + (mem ? mem.buffer.byteLength : 0) + ' > ' + MAX_BYTES); process.exit(1); }\n"
        "  if (ptr < 0 || len <= 0 || len > 256 || len > mem.buffer.byteLength - ptr) {\n"
        "    console.error('web invalid slice ptr=' + ptr + ' len=' + len);\n"
        "    process.exit(1);\n"
@@ -485,15 +487,19 @@
           (progn (print (cat "[FAIL] wasm32 negative self-tests: ok1=" (str ok1) " ok2=" (str ok2)
                              " ok3=" (str ok3) " ok4=" (str ok4))) (list 1 0)))))))
 
-;; Runs the Wave 7 --wasm-max-pages 512 (32 MiB linear memory) deferred-allocation check on malformed 4032x3024 WebP.
+;; Runs the Wave 7 --wasm-max-pages 512 (32 MiB linear memory) deferred-allocation check on a 4032x3024 WebP
+;; that passes header & group-count checks and fails late on an oversubscribed Huffman tree!
 ;; Because 4032x3024 RGBA8 is 46.51 MiB (> 32 MiB ceiling), returning typed Err proves zero raster allocation!
 (def- run-deferred-512-check ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !exec)
-  (let* ((expr (cat "(match (m/webp-lossless-decode-opts "
-                    "(cat \"RIFF\" (bytes-u32 18) \"WEBPVP8L\" (bytes-u32 6) (bytes-byte 47) (bytes-u32 317968319) (bytes-byte 0)) "
+  (let* (;; Valid 4032x3024 VP8L header (5B), 0 transforms, 0 cache, 0 meta (3b), then normal tree (0) + k=0 (4b -> 4 cl syms)
+         ;; with cl[17]=1, cl[18]=1, cl[0]=1 (oversubscribed cl tree: 3 * 1/2 = 3/2 > 1!) + 4 padding bytes (> 20 bits so group-count check passes!)
+         (expr (cat "(match (m/webp-lossless-decode-opts "
+                    "(cat \"RIFF\" (bytes-u32 24) \"WEBPVP8L\" (bytes-u32 12) (bytes-byte 47) (bytes-u32 317968319) "
+                    "(bytes-byte 0) (bytes-byte 73) (bytes-byte 0) (bytes-u32 0)) "
                     "(m/webp-16mp-limits)) ((res/Ok _) \"FAIL\") ((res/Err e) (cat \"err:\" e)))"))
          (imps "(import result :as res)\n(import webp_lossless :as m)\n")
          (want (cat "MEDIA_WASM_PARITY webp_w7_deferred_512 "
-                    (bytes-to-hex-go (sha256 "err:webp: prefix groups exceed limits") 0 32 (strbuf-new 64))))
+                    (bytes-to-hex-go (sha256 "err:webp: oversubscribed Huffman tree") 0 32 (strbuf-new 64))))
          (wasi-src (sh/path-join tmp "w7_def512_wasi.aln"))
          (web-src (sh/path-join tmp "w7_def512_web.aln"))
          (wasi-wasm (sh/path-join tmp "w7_def512_wasi.wasm"))
@@ -506,28 +512,32 @@
          (be (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--wasm-max-pages" "512"
                                 "--strict-types" "--caps" "ffi" "--lib-dir" "lib"
                                 "--file" web-src "--out-obj" web-wasm) "")))
-    (if (or (not (= (at bw 0) 0)) (not (= (at be 0) 0)))
-      (progn (print (cat "[FAIL] wasm32 512-page deferred-alloc build failed: " (at bw 2) (at be 2))) 1)
-      (let* ((f1 (if (equal (car node-st) "ok")
-                   (let ((r (sh/exec-cmd (list (cdr node-st) js "wasm32-wasi" wasi-wasm want) "")))
-                     (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] node wasi 512-page: " (at r 2))) 1)))
-                   0))
-             (f2 (if (equal (car node-st) "ok")
-                   (let ((r (sh/exec-cmd (list (cdr node-st) js "wasm32-web" web-wasm want) "")))
-                     (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] node web 512-page: " (at r 2))) 1)))
-                   0))
-             (f3 (if (equal (car bun-st) "ok")
-                   (let ((r (sh/exec-cmd (list (cdr bun-st) js "wasm32-wasi" wasi-wasm want) "")))
-                     (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] bun wasi 512-page: " (at r 2))) 1)))
-                   0))
-             (f4 (if (equal (car bun-st) "ok")
-                   (let ((r (sh/exec-cmd (list (cdr bun-st) js "wasm32-web" web-wasm want) "")))
-                     (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] bun web 512-page: " (at r 2))) 1)))
-                   0))
-             (tot (+ (+ f1 f2) (+ f3 f4))))
-        (if (= tot 0)
-          (progn (print "[PASS] wasm32 512-page (32 MiB) deferred-alloc check: malformed 4032x3024 WebP returned typed Err") 0)
-          tot)))))
+    (cond
+      ((or (not (= (at bw 0) 0)) (not (= (at be 0) 0)))
+       (progn (print (cat "[FAIL] wasm32 512-page deferred-alloc build failed: " (at bw 2) (at be 2))) 1))
+      ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
+       (progn (print "[SKIP] wasm32 512-page deferred-alloc check: no node/bun runtime found") 0))
+      (t
+       (let* ((f1 (if (equal (car node-st) "ok")
+                    (let ((r (sh/exec-cmd (list (cdr node-st) js "wasm32-wasi" wasi-wasm want "512") "")))
+                      (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] node wasi 512-page: " (at r 2))) 1)))
+                    0))
+              (f2 (if (equal (car node-st) "ok")
+                    (let ((r (sh/exec-cmd (list (cdr node-st) js "wasm32-web" web-wasm want "512") "")))
+                      (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] node web 512-page: " (at r 2))) 1)))
+                    0))
+              (f3 (if (equal (car bun-st) "ok")
+                    (let ((r (sh/exec-cmd (list (cdr bun-st) js "wasm32-wasi" wasi-wasm want "512") "")))
+                      (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] bun wasi 512-page: " (at r 2))) 1)))
+                    0))
+              (f4 (if (equal (car bun-st) "ok")
+                    (let ((r (sh/exec-cmd (list (cdr bun-st) js "wasm32-web" web-wasm want "512") "")))
+                      (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] bun web 512-page: " (at r 2))) 1)))
+                    0))
+              (tot (+ (+ f1 f2) (+ f3 f4))))
+         (if (= tot 0)
+           (progn (print "[PASS] wasm32 512-page (32 MiB) deferred-alloc check: late oversubscribed 4032x3024 returned typed Err") 0)
+           tot))))))
 
 ;; Strips --require-wasm-rt flag from positional args.
 (def- pos-args ((args (list str)) (acc (list str))) -> (list str)
