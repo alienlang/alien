@@ -596,8 +596,17 @@ static void *blk_thread(void *arg) {
                 }
             }
 
+            int skip_io = 0;
+            if (req.type == 1 || req.type == VIRTIO_BLK_T_FLUSH) {
+                pthread_mutex_lock(&blk.dev.lock);
+                if (req.req_gen != blk.dev.reset_gen || blk.dev.quarantined) skip_io = 1;
+                pthread_mutex_unlock(&blk.dev.lock);
+            }
+
             uint8_t st = 0;
-            if (req.type == 0 || req.type == 1) {
+            if (skip_io) {
+                st = 1;
+            } else if (req.type == 0 || req.type == 1) {
                 uint64_t off = req.sector * 512ull;
                 if (req.sector > blk.sectors || req.total > blk.sectors * 512ull - off) st = 1;
                 else if ((req.type == 0 ? pread(blk.fd, req.buf, (size_t)req.total, (off_t)off)
@@ -929,7 +938,7 @@ static int floor_prepare(void) {
     char lock_path[PATH_MAX + 16];
     int ln = snprintf(lock_path, sizeof lock_path, "%s.lock", floor_dev.path);
     if (ln < 0 || (size_t)ln >= sizeof lock_path) return -1;
-    floor_dev.lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOCTTY, 0600);
+    floor_dev.lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOCTTY | O_NOFOLLOW, 0600);
     struct stat lst;
     if (floor_dev.lock_fd < 0 || fstat(floor_dev.lock_fd, &lst) != 0 || !S_ISREG(lst.st_mode)) {
         fprintf(stderr, "kvm_unified: cannot open floor lock %s\n", lock_path);
@@ -1003,21 +1012,25 @@ static int floor_advance_locked(uint32_t new_svn) {
         floor_dev.status = FLOOR_STATUS_ERR;
         return -1;
     }
-    int tfd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOCTTY, 0600);
+    (void)unlink(tmp_path);
+    int tfd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY, 0600);
     if (tfd < 0) {
         floor_dev.status = FLOOR_STATUS_ERR;
         return -1;
     }
     int ok = write(tfd, buf, sizeof buf) == 12 && fsync(tfd) == 0;
     if (close(tfd) != 0) ok = 0;
-    if (ok && rename(tmp_path, floor_dev.path) != 0) ok = 0;
-    if (ok && fsync(floor_dev.dir_fd) != 0) ok = 0;
-    if (!ok) {
+    if (!ok || rename(tmp_path, floor_dev.path) != 0) {
         unlink(tmp_path);
         floor_dev.status = FLOOR_STATUS_ERR;
         return -1;
     }
+    /* Rename succeeded: new_svn is now live on disk even if directory fsync subsequently fails. */
     floor_dev.cur_svn = new_svn;
+    if (fsync(floor_dev.dir_fd) != 0) {
+        floor_dev.status = FLOOR_STATUS_ERR;
+        return -1;
+    }
     floor_dev.status = FLOOR_STATUS_OK;
     return 0;
 }
@@ -1411,6 +1424,15 @@ static void parse_args(int argc, char **argv) {
     }
     if (!opt.kernel || opt.cpus < 1 || opt.cpus > MAX_CPUS || opt.timeout < 1 || (seen[S_SCRIPT] && seen[S_TEXT]))
         usage();
+    if (!opt.capstone && (seen[S_STALL] || opt.inject_stale_blk_worker)) usage();
+    if (opt.capstone_test) {
+        size_t n = strlen(opt.capstone_test);
+        if (n == 0 || n >= 64) usage();
+        for (size_t i = 0; i < n; ++i) {
+            char c = opt.capstone_test[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) usage();
+        }
+    }
 }
 /* Opens and validates --disk as a regular file (>= 512 bytes) before /dev/kvm is opened; O_NONBLOCK avoids FIFO hang. */
 static int disk_prepare(void) {

@@ -44,7 +44,7 @@ struct Vdev {
     const char *name;
     uint32_t device_id, nq, status, dfsel, gfsel, qsel, isr;
     uint64_t dev_features, gfeat, reset_gen;
-    int accepting, active_workers, capstone_mode, quarantined;
+    int accepting, resetting, active_workers, capstone_mode, quarantined;
     Vq q[2];
     uint8_t *ram;
     uint64_t dma_lo, dma_hi;
@@ -101,7 +101,7 @@ static int vd_queue_ok(Vdev *v, const Vq *q) {
 
 static int vd_live(Vdev *v, unsigned qi) {
     return qi < v->nq && (v->status & (VD_S_DRIVER_OK | VD_S_FAILED | VD_S_NEEDS_RESET)) == VD_S_DRIVER_OK &&
-           v->q[qi].ready && !v->quarantined && !atomic_load(&v->broken);
+           v->q[qi].ready && v->accepting && !v->resetting && !v->quarantined && !atomic_load(&v->broken);
 }
 
 /* Raises the device interrupt: InterruptStatus bit 0, then a rising edge on the IOAPIC pin. */
@@ -146,6 +146,7 @@ static void vd_push_used(Vdev *v, Vq *q, uint32_t id, uint32_t len) {
 }
 
 static void vd_reset(Vdev *v) {
+    v->resetting = 1;
     ++v->reset_gen;
     v->accepting = 0;
     if (v->capstone_mode && v->active_workers > 0) {
@@ -165,13 +166,16 @@ static void vd_reset(Vdev *v) {
             memset(v->q, 0, sizeof v->q);
             if (v->reset) v->reset(v);
             vd_quarantine(v, "reset worker drain timeout");
+            v->resetting = 0;
             return;
         }
     }
-    v->status = v->dfsel = v->gfsel = v->qsel = v->isr = 0;
+    v->status = v->quarantined ? VD_S_NEEDS_RESET : 0;
+    v->dfsel = v->gfsel = v->qsel = v->isr = 0;
     v->gfeat = 0;
     memset(v->q, 0, sizeof v->q);
     if (v->reset) v->reset(v);
+    v->resetting = 0;
 }
 
 static uint32_t vd_read(Vdev *v, uint64_t off) {
@@ -201,7 +205,7 @@ static uint32_t vd_read(Vdev *v, uint64_t off) {
 }
 
 static int vd_write_queue(Vdev *v, uint64_t off, uint32_t val) {
-    if (v->qsel >= v->nq) return -1;
+    if (v->resetting || v->qsel >= v->nq) return -1;
     Vq *q = &v->q[v->qsel];
     if (q->ready && off != VM_QUEUE_READY) return -1;
     switch (off) {
@@ -227,7 +231,7 @@ static int vd_write_status(Vdev *v, uint32_t val) {
         vd_reset(v);
         return 0;
     }
-    if (v->quarantined) return -1;
+    if (v->resetting || v->quarantined) return -1;
     if ((val & v->status) != v->status || (val & ~(VD_S_ACK | VD_S_DRIVER | VD_S_DRIVER_OK | VD_S_FEATURES_OK | VD_S_FAILED)))
         return -1;
     if ((val & VD_S_FEATURES_OK) && !(v->status & VD_S_FEATURES_OK) &&

@@ -175,8 +175,8 @@
          (r2 (sh/exec-timeout 120 nil
                (list "build/alien-run" "--lib-dir" "lib"
                      "examples/alien_os/unified_x64/test_capstone_leaves.aln") ""))
-         (st2 (report (and (fx= (at r2 0) 0) (has-sub (at r2 1) "CAPSTONE-LEAVES-DIFF: passed=78 failed=0"))
-                      "offline: test_capstone_leaves.aln (43/43 x64+a64 MIR + 78/78 differential)"
+         (st2 (report (and (fx= (at r2 0) 0) (has-sub (at r2 1) "CAPSTONE-LEAVES-DIFF: passed=93 failed=0"))
+                      "offline: test_capstone_leaves.aln (44/44 x64+a64 MIR + 93/93 differential)"
                       (if (fx= (at r2 0) 0) "" (why r2)))))
     (list st1 st2)))
 

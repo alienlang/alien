@@ -8,6 +8,7 @@
 ;;;   cap_sha256(msg, mlen, out, out_len, scratch, scratch_len)                  [6 words, scratch >= 512]
 ;;;   cap_crc32c(buf, buf_len, blen)                                             [3 words]
 ;;;   cap_ed25519_verify(pksig, pksig_len, msg, mlen, scratch, scratch_len)      [6 words, pksig=pk||sig >= 96, scratch >= 8192]
+;;;   cap_aosc_valid(buf, buf_len)                                               [2 words, len >= 128]
 ;;;   cap_aosc_check(buf, buf_len)                                               [2 words, len >= 128]
 ;;;   cap_aosslot1_frame_check(hdr, hdr_len, slot_cap)                           [3 words, len >= 20]
 ;;;   cap_aosb1_leaf(chunk, clen, out, out_len, scratch, scratch_len)            [6 words, scratch >= 512]
@@ -296,8 +297,8 @@
         (if (or (= rel_or 0) (= svn 0) (u< seq 1) (u> seq 4503599627370495)) (return 0))
         (return 1)))
 
-    ;; Validates a 128-byte AOSC record; returns active slot (0 or 1) if bootable, -1 corrupt, -2 not bootable.
-    (def cap_aosc_check ((buf (slice u8))) -> i64
+    ;; Validates a 128-byte AOSC record structure and CRC32C; returns 0 if valid, -1 if corrupt.
+    (def cap_aosc_valid ((buf (slice u8))) -> i64
       (if (< (len buf) 128) (return -1))
       (if (!= (call-leaf cap_crc32c buf 124) (load-u32 buf 124)) (return -1))
       (if (or (!= (load-u32 buf 0) 1129533249) (!= (load-u16 buf 4) 1) (> (load-u16 buf 6) 15)) (return -1))
@@ -308,19 +309,27 @@
         (if (or (u< bcb 1) (u> bcb 4503599627370495) (u< boot 1) (u> boot 4503599627370495) (> act 1))
           (return -1))
         (if (or (= (call-leaf aosc_slot_ok buf 0) 0) (= (call-leaf aosc_slot_ok buf 1) 0)) (return -1))
-        (let ((st i64 (at buf (if (= act 0) 25 27)))
-              (tr i64 (at buf (if (= act 0) 26 28))))
-          (if (or (= st 2) (and (= st 1) (> tr 0))) (return act))
-          (return -2))))
+        (return 0)))
+
+    ;; Validates a 128-byte AOSC record and checks active slot bootability (state == GOOD && tries >= 1).
+    ;; Returns active slot (0 or 1) if bootable, -1 if corrupt, -2 if not bootable.
+    (def cap_aosc_check ((buf (slice u8))) -> i64
+      (if (!= (call-leaf cap_aosc_valid buf) 0) (return -1))
+      (let* ((act i64 (at buf 24))
+             (st i64 (at buf (if (= act 0) 25 27)))
+             (tr i64 (at buf (if (= act 0) 26 28))))
+        (if (and (= st 2) (>= tr 1)) (return act))
+        (return -2)))
 
     ;; Validates pre-authentication AOSSLOT1 framing bounds against slot_cap; returns region_off or -1.
     (def cap_aosslot1_frame_check ((hdr (slice u8)) (slot_cap i64)) -> i64
-      (if (or (< (len hdr) 20) (< slot_cap 512) (> slot_cap 4503599627370495)) (return -1))
+      (if (or (< (len hdr) 20) (< slot_cap 4096) (> slot_cap 4503599627370495) (!= (bit-and slot_cap 4095) 0))
+        (return -1))
       (if (!= (load-u64 hdr 0) 3554553195136241473) (return -1))
       (let ((n1 i64 (load-u32 hdr 8))
             (n2 i64 (load-u32 hdr 12))
             (n3 i64 (load-u32 hdr 16)))
-        (if (or (> n1 65536) (> n2 54481) (> n3 118489)) (return -1))
+        (if (or (> n1 65536) (> n2 54481) (!= n3 0)) (return -1))
         (let* ((off i64 (+ 20 (+ n1 (+ n2 n3))))
                (rnd i64 (bit-and (+ off 511) -512)))
           (if (or (> off slot_cap) (> rnd slot_cap)) (return -1))
