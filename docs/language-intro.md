@@ -613,7 +613,10 @@ make bootstrap    # Stage-0 C VM -> Stage-1 -> Stage-2 == Stage-3 fixed point, t
 make test
 ```
 
-*What "Stage-2 == Stage-3 fixed point" means: Stage 1 is compiled from Alien source by the one-time C Stage-0 VM, Stage 2 is compiled by Stage 1, and Stage 3 is compiled by Stage 2. Stage 2 and Stage 3 are byte-identical, proving deterministic, self-consistent self-hosting.*
+*What "Stage-2 == Stage-3 fixed point" means:*
+- *Stage 1 is compiled from Alien source by the one-time C Stage-0 VM.*
+- *Stage 2 is compiled by Stage 1, and Stage 3 is compiled by Stage 2.*
+- *Stage 2 and Stage 3 are byte-identical, proving deterministic, self-consistent self-hosting.*
 
 ### Everyday Commands
 
