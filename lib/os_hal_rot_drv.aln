@@ -17,13 +17,14 @@
   (export
     ;; Domain and device-class constants
     DOM-KERNEL DOM-TPM-DRV DEV-CLASS-TPM DEV-CLASS-OTP
-    ;; Runtime tpm_drv configuration, opaque bound session, and adapter
+    ;; Runtime tpm_drv configuration, opaque bound session/operation, and adapter
     TpmDrvCfg make-tpmdrvcfg tpmdrvcfg-p tpmdrvcfg-dev-id tpmdrvcfg-slot-id tpmdrvcfg-slot-epoch
     tpmdrvcfg-caller-dom tpmdrvcfg-caller-gen tpmdrvcfg-if-kind tpmdrvcfg-win
-    tpmdrvcfg-crb-extents tpmdrvcfg-crb-bounds tpmdrvcfg-tis-repl-qualified
+    tpmdrvcfg-crb-extents tpmdrvcfg-crb-bounds
     tpmdrvcfg-tis-repl-cmd tpmdrvcfg-tis-repl-min-rsp tpmdrvcfg-tis-max-secret-rsp
     TpmSession tpmsession-p tpmsession-dev-id tpmsession-slot-id tpmsession-slot-epoch
     tpmsession-win tpmsession-map-base tpmsession-map-len tpmsession-if-kind
+    TpmOp tpmop-p tpmop-slot-id tpmop-dev-id tpmop-if-kind tpmop-win
     rot-tpm-qual-ok-p rot-tpm-install rot-tpm-refuse-dma rot-tpm-open-session
     rot-tpm-begin rot-tpm-drive
     ;; Runtime kernel-only OTP adapter (Root 26 + read-only anchor slots)
@@ -51,40 +52,37 @@
 
   ;; Runtime configuration for tpm_drv (dom = 37) over either CRB or TIS.
   (struct TpmDrvCfg
-    (dev-id i64)
-    (slot-id i64)
-    (slot-epoch i64)
-    (caller-dom i64)
-    (caller-gen i64)
-    (if-kind i64)
-    (win i64)
-    (crb-extents (res/Option tpm/CrbExtents))
-    (crb-bounds (res/Option tpm/CrbBoardBounds))
-    (tis-repl-qualified bool)
-    (tis-repl-cmd str)
-    (tis-repl-min-rsp i64)
-    (tis-max-secret-rsp i64))
+    (dev-id i64) (slot-id i64) (slot-epoch i64) (caller-dom i64) (caller-gen i64)
+    (if-kind i64) (win i64)
+    (crb-extents (res/Option tpm/CrbExtents)) (crb-bounds (res/Option tpm/CrbBoardBounds))
+    (tis-repl-cmd str) (tis-repl-min-rsp i64) (tis-max-secret-rsp i64))
 
   ;; Opaque runtime session bound to an installed DevInstalled MMIO mapping (constructor not exported).
   (struct TpmSession
-    (dev-id i64)
-    (slot-id i64)
-    (slot-epoch i64)
-    (caller-dom i64)
-    (caller-gen i64)
-    (if-kind i64)
-    (win i64)
-    (map-base i64)
-    (map-len i64)
-    (crb-extents (res/Option tpm/CrbExtents))
-    (crb-bounds (res/Option tpm/CrbBoardBounds))
-    (tis-repl-cmd str)
-    (tis-repl-min-rsp i64)
-    (tis-max-secret-rsp i64))
+    (dev-id i64) (slot-id i64) (slot-epoch i64) (caller-dom i64) (caller-gen i64)
+    (if-kind i64) (win i64) (map-base i64) (map-len i64)
+    (crb-extents (res/Option tpm/CrbExtents)) (crb-bounds (res/Option tpm/CrbBoardBounds))
+    (tis-repl-cmd str) (tis-repl-min-rsp i64) (tis-max-secret-rsp i64))
+
+  ;; Opaque in-flight TPM operation bound to its exact TpmSession, window, and CRB extents (private constructor).
+  (struct TpmOp
+    (slot-id i64) (slot-epoch i64) (dev-id i64) (if-kind i64) (win i64)
+    (map-base i64) (map-len i64) (cmd-off i64) (cmd-size i64) (rsp-off i64) (rsp-size i64)
+    (st ht/DrvState))
 
   ;; Construct a refused HalRes leaving reg unchanged.
   (def- rot-no ((reg hc/HalReg) (code str)) -> hc/HalRes
     (hc/make-halres reg nil (hc/hal-token code) nil))
+
+  ;; True iff reg has zero non-MMIO (especially DMA, kind == 3) grants installed for dom = 37 or a TPM slot.
+  (def- no-tpm-dma-inst-p ((reg hc/HalReg) (ins (list hc/DevInstalled))) -> bool
+    (cond
+      ((null ins) t)
+      (t (let* ((e (car ins)) (k (hc/devinstalled-kind e))
+                (is-tpm (or (fx= (hc/devinstalled-target-dom e) (DOM-TPM-DRV))
+                            (fx= (hc/devcaprecord-dev-class (hc/hal-slot reg (hc/devinstalled-slot-id e)))
+                                 (DEV-CLASS-TPM)))))
+           (if (and is-tpm (not (fx= k 0))) nil (no-tpm-dma-inst-p reg (cdr ins)))))))
 
   ;; Find a live kind-0 MMIO DevInstalled record matching (sid, sep, dom, gen).
   (def- find-installed-mmio ((ins (list hc/DevInstalled)) (sid i64) (sep i64)
@@ -101,8 +99,8 @@
       (t (find-installed-mmio (cdr ins) sid sep dom gen))))
 
   ;; Verify CRB or TIS transport qualification against [map-base, map-base + map-len) and board bounds.
-  ;; CRB requires pinned extents inside both the granted window and board bounds; TIS requires an
-  ;; approved benign replacement command with qualified response length >= max-secret-rsp.
+  ;; CRB requires pinned extents inside both the granted window and board bounds; TIS verifies concrete
+  ;; benign replacement command bytes directly via tpm-tis-benign-cmd-p and response length bounds.
   (def rot-tpm-qual-ok-p ((cfg TpmDrvCfg) (map-base i64) (map-len i64)) -> (res/Result bool str)
     (let ((k (tpmdrvcfg-if-kind cfg)))
       (cond
@@ -117,8 +115,7 @@
                  (res/Ok t)
                  (res/Err "ERR_ARG")))))))
         ((fx= k (tpm/TPM-IF-TIS))
-         (if (and (tpmdrvcfg-tis-repl-qualified cfg)
-                  (tpm/tpm-tis-benign-cmd-p (tpmdrvcfg-tis-repl-cmd cfg))
+         (if (and (tpm/tpm-tis-benign-cmd-p (tpmdrvcfg-tis-repl-cmd cfg))
                   (fx>= (tpmdrvcfg-tis-max-secret-rsp cfg) (tpm/TPM-HDR-BYTES))
                   (fx>= (tpmdrvcfg-tis-repl-min-rsp cfg) (tpmdrvcfg-tis-max-secret-rsp cfg))
                   (fx<= (tpmdrvcfg-tis-repl-min-rsp cfg) (tpm/TPM-MAX-BUF-BYTES)))
@@ -132,17 +129,20 @@
       (and (fx>= map-base woff) (fx>= map-len 1) (fx<= map-len wlen)
            (fx<= (fx- map-base woff) (fx- wlen map-len)))))
 
-  ;; Install tpm_drv MMIO authority into reg: enforces dom = 37, MMIO-only (no DMA), TPM device class,
-  ;; exact slot/epoch/window match, CRB/TIS qualification, and os_hal_core/hal-install (Roots 1-3).
+  ;; Install tpm_drv MMIO authority into reg: enforces dom = 37, MMIO-only (refuses any non-MMIO cap kind
+  ;; and verifies zero DMA grants installed for dom = 37/TPM), R+W perm, TPM class, and qualification.
   (def rot-tpm-install ((reg hc/HalReg) (cfg TpmDrvCfg) (map-base i64) (map-len i64) (perm i64)) -> hc/HalRes
     (let* ((cdom (tpmdrvcfg-caller-dom cfg))
            (sid (tpmdrvcfg-slot-id cfg))
            (c (hc/hal-slot reg sid)))
       (cond
         ((not (fx= cdom (DOM-TPM-DRV))) (rot-no reg "ERR_PRINCIPAL"))
+        ((not (no-tpm-dma-inst-p reg (hc/halreg-installed reg))) (rot-no reg "ERR_KIND"))
         ((not (fx= (hc/devcaprecord-slot-id c) sid)) (rot-no reg "ERR_ARG"))
         ((not (fx= (hc/devcaprecord-cap-kind c) 0)) (rot-no reg "ERR_KIND"))
         ((not (fx= (hc/devcaprecord-dev-class c) (DEV-CLASS-TPM))) (rot-no reg "ERR_KIND"))
+        ((or (not (fx= (fxand perm 3) 3)) (not (fx= (fxand (hc/devcaprecord-op-mask c) 3) 3)))
+         (rot-no reg "ERR_PERM"))
         ((or (not (fx= (hc/devcaprecord-dev-id c) (tpmdrvcfg-dev-id cfg)))
              (not (fx= (hc/devcaprecord-slot-epoch c) (tpmdrvcfg-slot-epoch cfg)))
              (not (fx= (hc/devcaprecord-win-index c) (tpmdrvcfg-win cfg)))
@@ -170,17 +170,16 @@
 
   ;; Open an opaque TpmSession bound to the live installed DevInstalled MMIO authority in reg.
   (def rot-tpm-open-session ((reg hc/HalReg) (cfg TpmDrvCfg)) -> (res/Result TpmSession str)
-    (let* ((cdom (tpmdrvcfg-caller-dom cfg))
-           (cgen (tpmdrvcfg-caller-gen cfg))
-           (sid (tpmdrvcfg-slot-id cfg))
-           (sep (tpmdrvcfg-slot-epoch cfg))
-           (c (hc/hal-slot reg sid)))
+    (let* ((cdom (tpmdrvcfg-caller-dom cfg)) (cgen (tpmdrvcfg-caller-gen cfg))
+           (sid (tpmdrvcfg-slot-id cfg)) (sep (tpmdrvcfg-slot-epoch cfg)) (c (hc/hal-slot reg sid)))
       (cond
         ((not (fx= cdom (DOM-TPM-DRV))) (res/Err "ERR_PRINCIPAL"))
+        ((not (no-tpm-dma-inst-p reg (hc/halreg-installed reg))) (res/Err "ERR_KIND"))
         ((not (fx= (hc/devcaprecord-slot-id c) sid)) (res/Err "ERR_ARG"))
         ((not (hc/devcaprecord-active c)) (res/Err "ERR_REVOKED"))
         ((not (fx= (hc/devcaprecord-cap-kind c) 0)) (res/Err "ERR_KIND"))
         ((not (fx= (hc/devcaprecord-dev-class c) (DEV-CLASS-TPM))) (res/Err "ERR_KIND"))
+        ((not (fx= (fxand (hc/devcaprecord-op-mask c) 3) 3)) (res/Err "ERR_PERM"))
         ((or (not (fx= (hc/devcaprecord-owner-dom c) (DOM-TPM-DRV)))
              (not (fx= (hc/devcaprecord-owner-gen c) cgen)))
          (res/Err "ERR_PRINCIPAL"))
@@ -210,11 +209,13 @@
            (c (hc/hal-slot reg sid)))
       (cond
         ((not (fx= cdom (DOM-TPM-DRV))) (res/Err "ERR_PRINCIPAL"))
+        ((not (no-tpm-dma-inst-p reg (hc/halreg-installed reg))) (res/Err "ERR_KIND"))
         ((not (fx= (hc/devcaprecord-slot-id c) sid)) (res/Err "ERR_ARG"))
         ((not (hc/devcaprecord-active c)) (res/Err "ERR_REVOKED"))
         ((or (not (fx= (hc/devcaprecord-cap-kind c) 0))
              (not (fx= (hc/devcaprecord-dev-class c) (DEV-CLASS-TPM))))
          (res/Err "ERR_KIND"))
+        ((not (fx= (fxand (hc/devcaprecord-op-mask c) 3) 3)) (res/Err "ERR_PERM"))
         ((or (not (fx= (hc/devcaprecord-owner-dom c) (DOM-TPM-DRV)))
              (not (fx= (hc/devcaprecord-owner-gen c) cgen))
              (not (fx= (hc/devcaprecord-dev-id c) (tpmsession-dev-id sess)))
@@ -230,10 +231,63 @@
                 (res/Ok inst)
                 (res/Err "ERR_REVOKED"))))))))
 
-  ;; Begin a runtime TPM command/response transducer bound to the live installed MMIO session sess.
-  ;; Re-checks installed grant window bounds and CRB board-map pins (never comparing extents with themselves).
+  ;; True iff MMIO access (w, off, width) is authorized for sess's window, interface, and pinned CRB extents.
+  (def- mmio-op-ok-p ((sess TpmSession) (op TpmOp) (w i64) (off i64) (width i64)) -> bool
+    (let ((ml (tpmsession-map-len sess)) (k (tpmsession-if-kind sess)))
+      (and (fx= w (tpmsession-win sess)) (fx>= off 0) (fx>= width 1) (fx<= width 8) (fx<= (fx+ off width) ml)
+           (cond
+             ((fx= k (tpm/TPM-IF-TIS))
+              (or (and (fx= off (tpm/TIS-ACCESS-0)) (fx= width 1))
+                  (and (fx= off (tpm/TIS-STS-0)) (fx= width 4))
+                  (and (fx= off (tpm/TIS-DATA-FIFO-0)) (fx= width 1))
+                  (and (fx= off (tpm/TIS-DID-VID-0)) (fx= width 4))))
+             ((fx= k (tpm/TPM-IF-CRB))
+              (let ((coff (tpmop-cmd-off op)) (csz (tpmop-cmd-size op))
+                    (roff (tpmop-rsp-off op)) (rsz (tpmop-rsp-size op)))
+                (or (and (fx= width 4)
+                         (or (fx= off (tpm/CRB-LOC-STATE)) (fx= off (tpm/CRB-LOC-CTRL))
+                             (fx= off (tpm/CRB-LOC-STS)) (fx= off (tpm/CRB-CTRL-REQ))
+                             (fx= off (tpm/CRB-CTRL-STS)) (fx= off (tpm/CRB-CTRL-CANCEL))
+                             (fx= off (tpm/CRB-CTRL-START)) (fx= off (tpm/CRB-CTRL-CMD-SIZE))
+                             (fx= off (tpm/CRB-CTRL-CMD-LADDR)) (fx= off (tpm/CRB-CTRL-CMD-HADDR))
+                             (fx= off (tpm/CRB-CTRL-RSP-SIZE))))
+                    (and (fx= width 8) (fx= off (tpm/CRB-CTRL-RSP-ADDR)))
+                    (and (fx>= off coff) (fx<= (fx+ off width) (fx+ coff csz)))
+                    (and (fx>= off roff) (fx<= (fx+ off width) (fx+ roff rsz))))))
+             (t nil)))))
+
+  ;; True iff every emitted BusOp in ops is authorized by sess and op (strictly MMIO/Fence/Delay/Wait).
+  (def- ops-allowed-p ((sess TpmSession) (op TpmOp) (ops (list ht/BusOp))) -> bool
+    (if (null ops) t
+      (let ((ok (match (car ops)
+                  ((ht/MmioRd w off width _) (mmio-op-ok-p sess op w off width))
+                  ((ht/MmioWr w off width _ _) (mmio-op-ok-p sess op w off width))
+                  ((ht/Fence _) t) ((ht/DelayUs _) t) ((ht/WaitEvent _ _) t)
+                  (_ nil))))
+        (and ok (ops-allowed-p sess op (cdr ops))))))
+
+  ;; True iff op belongs to the exact session sess (slot, epoch, dev, interface, window, mapping, extents).
+  (def- op-matches-sess-p ((sess TpmSession) (op TpmOp)) -> bool
+    (and (fx= (tpmop-slot-id op) (tpmsession-slot-id sess))
+         (fx= (tpmop-slot-epoch op) (tpmsession-slot-epoch sess))
+         (fx= (tpmop-dev-id op) (tpmsession-dev-id sess))
+         (fx= (tpmop-if-kind op) (tpmsession-if-kind sess))
+         (fx= (tpmop-win op) (tpmsession-win sess))
+         (fx= (tpmop-map-base op) (tpmsession-map-base sess))
+         (fx= (tpmop-map-len op) (tpmsession-map-len sess))
+         (if (fx= (tpmsession-if-kind sess) (tpm/TPM-IF-CRB))
+           (match (tpmsession-crb-extents sess)
+             ((res/Some ex)
+              (and (fx= (tpmop-cmd-off op) (tpm/crbextents-cmd-off ex))
+                   (fx= (tpmop-cmd-size op) (tpm/crbextents-cmd-size ex))
+                   (fx= (tpmop-rsp-off op) (tpm/crbextents-rsp-off ex))
+                   (fx= (tpmop-rsp-size op) (tpm/crbextents-rsp-size ex))))
+             (_ nil))
+           t)))
+
+  ;; Begin a runtime TPM command/response returning an opaque TpmOp bound to the live MMIO session sess.
   (def rot-tpm-begin ((reg hc/HalReg) (sess TpmSession) (cmd str) (max-rsp i64) (dur-ms i64))
-      -> (res/Result ht/DrvState str)
+      -> (res/Result TpmOp str)
     (match (session-live-p reg sess)
       ((res/Err code) (res/Err code))
       ((res/Ok inst)
@@ -249,29 +303,41 @@
                  ((res/Some b)
                   (if (not (tpm/tpm-crb-extents-match-bounds-p ex b mb ml))
                     (res/Err "ERR_ARG")
-                    (res/Ok (tpm/tpm-crb-begin w ex cmd max-rsp dur-ms))))))))
+                    (res/Ok (make-tpmop (tpmsession-slot-id sess) (tpmsession-slot-epoch sess)
+                                        (tpmsession-dev-id sess) k w mb ml
+                                        (tpm/crbextents-cmd-off ex) (tpm/crbextents-cmd-size ex)
+                                        (tpm/crbextents-rsp-off ex) (tpm/crbextents-rsp-size ex)
+                                        (tpm/tpm-crb-begin w ex cmd max-rsp dur-ms)))))))))
            ((fx= k (tpm/TPM-IF-TIS))
             (if (not (and (tpm/tpm-tis-benign-cmd-p (tpmsession-tis-repl-cmd sess))
                           (fx>= (tpmsession-tis-max-secret-rsp sess) (tpm/TPM-HDR-BYTES))
                           (fx>= (tpmsession-tis-repl-min-rsp sess) (tpmsession-tis-max-secret-rsp sess))))
               (res/Err "ERR_NOSYS")
-              (res/Ok (tpm/tpm-tis-begin w cmd max-rsp dur-ms))))
+              (res/Ok (make-tpmop (tpmsession-slot-id sess) (tpmsession-slot-epoch sess)
+                                  (tpmsession-dev-id sess) k w mb ml 0 0 0 0
+                                  (tpm/tpm-tis-begin w cmd max-rsp dur-ms)))))
            (t (res/Err "ERR_ARG")))))))
 
-  ;; Drive one step of the runtime TPM transducer bound to sess through os_hal_core/hal-drive.
-  ;; Re-verifies the live installed MMIO mapping on every step and uses sess's bound device ID.
-  (def rot-tpm-drive ((reg hc/HalReg) (tk i64) (sess TpmSession) (st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
-    (match (session-live-p reg sess)
-      ((res/Err code)
-       (match ev
-         ((ht/EvStart) (ht/drv-finish st (ht/DevErrClean code 0)))
-         (_ (ht/drv-finish st (ht/DevErrIndeterminate code 0)))))
-      ((res/Ok _)
-       (let ((dev (tpmsession-dev-id sess)) (k (tpmsession-if-kind sess)))
-         (cond
-           ((fx= k (tpm/TPM-IF-CRB)) (hc/hal-drive reg dev tk tpm/tpm-crb-step st ev))
-           ((fx= k (tpm/TPM-IF-TIS)) (hc/hal-drive reg dev tk tpm/tpm-tis-step st ev))
-           (t (ht/drv-finish st (ht/DevErrClean "ERR_ARG" 0))))))))
+  ;; Drive one step of an opaque TpmOp bound to sess through os_hal_core/hal-drive.
+  ;; Verifies session liveness, op-to-session binding, and EVERY emitted BusOp against sess's window/extents.
+  (def rot-tpm-drive ((reg hc/HalReg) (tk i64) (sess TpmSession) (op TpmOp) (ev ht/DevEvent))
+      -> (pair TpmOp ht/DrvStep)
+    (let ((st (tpmop-st op)))
+      (match (session-live-p reg sess)
+        ((res/Err code)
+         (cons op (ht/drv-finish st (match ev ((ht/EvStart) (ht/DevErrClean code 0))
+                                      (_ (ht/DevErrIndeterminate code 0))))))
+        ((res/Ok _)
+         (if (not (op-matches-sess-p sess op))
+           (cons op (ht/drv-finish st (match ev ((ht/EvStart) (ht/DevErrClean "ERR_PRINCIPAL" 0))
+                                        (_ (ht/DevErrIndeterminate "ERR_PRINCIPAL" 0)))))
+           (let* ((dev (tpmsession-dev-id sess)) (k (tpmsession-if-kind sess))
+                  (step (cond ((fx= k (tpm/TPM-IF-CRB)) (hc/hal-drive reg dev tk tpm/tpm-crb-step st ev))
+                              ((fx= k (tpm/TPM-IF-TIS)) (hc/hal-drive reg dev tk tpm/tpm-tis-step st ev))
+                              (t (ht/drv-finish st (ht/DevErrClean "ERR_ARG" 0))))))
+             (if (not (ops-allowed-p sess op (ht/drvstep-ops step)))
+               (cons op (ht/drv-finish st (ht/DevErrIndeterminate "ERR_ARG" 0)))
+               (cons (tpmop-with-st op (ht/drvstep-state step)) step))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Runtime Kernel-Only OTP Adapter (Root 26 + Read-Only Anchor Slots)
