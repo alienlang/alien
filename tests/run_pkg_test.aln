@@ -2504,7 +2504,8 @@
             "voice_alloc_test.aln" "manifest_test.aln" "wasm_test.aln" "wasm_audit_test.aln" "w2_nodes_test.aln"
             "xfade_feedback_test.aln"
             "a64_enc_test.aln"
-            "a64_test.aln")
+            "a64_test.aln"
+            "a64_audit_test.aln")
       tally)))
 
 ;; Section dw: the AlienDW M1a-W12 suite (its file and lock tests need the default capabilities), the round-54,

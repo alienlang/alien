@@ -914,15 +914,43 @@
                                            qm1 (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb))))
              (res/Ok (make-uipowerlostnotice mb1 prior-pe pe1 cause term))))))))
 
-  ;; Out-of-band power-state resync reply (Appendix C, Codex #9): requires outstanding resync
-  ;; (lane_gap or unconfirmed boot-off), exact producer_incarnation & resync_gen, non-regressing coverage,
-  ;; and cmd_frontier >= outstanding_cmd_id.
+  ;; Disable delivery-enabled, mirror unresolved sensor state/cmd_id, and scrub queued samples for sensor.
+  (def- disable-sensor-sessions ((ks (list i64)) (sm (map i64 MediaSession)) (qm (map i64 (list UiMediaSample)))
+                                 (sensor i64) (new-st i64) (new-pe i64) (new-cid i64))
+      -> (pair (map i64 MediaSession) (map i64 (list UiMediaSample)))
+    (if (null ks) (cons sm qm)
+      (let* ((sid (car ks)) (s (get sm sid)))
+        (if (not (fx= (mediasession-kind s) sensor))
+          (disable-sensor-sessions (cdr ks) sm qm sensor new-st new-pe new-cid)
+          (let ((s1 (make-mediasession
+                      (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s)
+                      (mediasession-display-epoch s) (mediasession-owner-boot s)
+                      (mediasession-owner-dom s) (mediasession-owner-gen s) (mediasession-cap-slot s)
+                      (mediasession-req-surface-id s) (mediasession-req-surf-epoch s)
+                      (mediasession-egress-epoch s) (mediasession-sink-mask s)
+                      (mediasession-lease-exp s) (mediasession-state s) new-st
+                      new-pe new-cid
+                      (mediasession-ind-seq s) (mediasession-last-capture-ms s)
+                      (mediasession-off-ack-ms s) (mediasession-stills-reservable s)
+                      (mediasession-still-reservations s) (mediasession-blocks-left s)
+                      (mediasession-preview-surface-id s) nil
+                      (mediasession-last-renewal-fseq s) (mediasession-last-heartbeat-ms s)
+                      (mediasession-expiry-rail-off s))))
+            (disable-sensor-sessions (cdr ks) (put sm sid s1) (put qm sid nil) sensor new-st new-pe new-cid))))))
+
+  ;; Out-of-band power-state resync reply (Appendix C, P6, Sections 8.1-8.3): validates reported-state in 0..3,
+  ;; requires outstanding resync (lane_gap or unconfirmed boot-off), exact producer_incarnation & resync_gen,
+  ;; non-regressing coverage, and cmd_frontier >= outstanding_cmd_id. NEVER sets boot-off-observed or
+  ;; off-ack-ms; on SENSOR-OFF or lane gap keeps state unresolved (SENSOR-OFF-REQUESTED), allocates a fresh
+  ;; tracked OFF cmd_id, revokes live permit, disables delivery, and scrubs queues until real OFF power-ack.
   (def os-media-on-power-state-resync ((mb UiMediaBroker) (sensor i64) (producer-inc i64) (resync-gen i64)
                                        (covers-lane-seq i64) (cmd-frontier i64) (reported-pe i64)
                                        (reported-state i64) (now-ms i64))
       -> (res/Result UiMediaBroker str)
     (cond
       ((not (has (uimediabroker-sensors mb) sensor)) (res/Err "ERR_ARG: unknown sensor"))
+      ((or (fx< reported-state (SENSOR-OFF)) (fx> reported-state (SENSOR-OFF-REQUESTED)))
+       (res/Err "ERR_ARG: invalid reported sensor state"))
       (t
        (let ((hw (get (uimediabroker-sensors mb) sensor)))
          (cond
@@ -938,21 +966,34 @@
             (res/Err "ERR_STATE: cmd_frontier below outstanding command; sensor power unknown"))
            (t
             (let* ((is-off (fx= reported-state (SENSOR-OFF)))
+                   (need-fresh-off (or is-off (sensorhwstate-lane-gap hw)))
+                   (new-st (if need-fresh-off (SENSOR-OFF-REQUESTED) reported-state))
+                   (new-pe (max2 (sensorhwstate-power-epoch hw) reported-pe))
+                   (cid (if need-fresh-off (uimediabroker-next-cmd-id mb) (sensorhwstate-outstanding-cmd-id hw)))
+                   (ncid (if need-fresh-off (fx+ cid 1) (uimediabroker-next-cmd-id mb)))
                    (hw1 (make-sensorhwstate
-                          sensor reported-state (max2 (sensorhwstate-power-epoch hw) reported-pe)
-                          (if is-off 0 (sensorhwstate-outstanding-cmd-id hw))
+                          sensor new-st new-pe cid
                           (sensorhwstate-last-capture-ms hw)
-                          (if is-off now-ms (sensorhwstate-off-ack-ms hw))
-                          (sensorhwstate-quarantined hw) (or (sensorhwstate-boot-off-observed hw) is-off)
+                          (sensorhwstate-off-ack-ms hw)
+                          (sensorhwstate-quarantined hw) nil
                           covers-lane-seq nil (fx+ resync-gen 1)
                           (sensorhwstate-led-class hw) (sensorhwstate-led-on hw)
                           (sensorhwstate-producer-incarnation hw) (sensorhwstate-capture-cut-qualified hw)
-                          (sensorhwstate-pending-acqs hw))))
+                          (sensorhwstate-pending-acqs hw)))
+                   (pm1 (if need-fresh-off
+                          (put (uimediabroker-permits mb) sensor
+                               (revoke-permit (get (uimediabroker-permits mb) sensor)))
+                          (uimediabroker-permits mb)))
+                   (sq (if need-fresh-off
+                         (disable-sensor-sessions (map-keys (uimediabroker-sessions mb))
+                                                  (uimediabroker-sessions mb) (uimediabroker-queues mb)
+                                                  sensor new-st new-pe cid)
+                         (cons (uimediabroker-sessions mb) (uimediabroker-queues mb)))))
               (res/Ok (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                                          (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
+                                          (uimediabroker-next-sess-id mb) ncid
                                           (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                                          (uimediabroker-sessions mb) (put (uimediabroker-sensors mb) sensor hw1)
-                                          (uimediabroker-permits mb) (uimediabroker-queues mb)
+                                          (car sq) (put (uimediabroker-sensors mb) sensor hw1)
+                                          pm1 (cdr sq)
                                           (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb))))))))))
 
   ;; Quarantine a started sensor that failed to acknowledge OFF within SENSOR-OFF-ACK-MS (Section 8.2).
@@ -1482,6 +1523,8 @@
       (cond
         ((or locked framed-ro quarantined (uispeakerstate-quarantined spk))
          (res/Err "ERR_STATE: speaker playback blocked by lock, framed_ro or quarantine"))
+        ((fx> (uispeakerstate-flush-cmd-id spk) 0)
+         (res/Err "ERR_STATE: speaker flush in progress"))
         ((and require-confined (not (uispeakerstate-confined-qualified spk)))
          (res/Err "ERR_STATE: speaker backend lacks output_confined_qualified"))
         ((or (not (ui/os-ui-valid-id-p dom))

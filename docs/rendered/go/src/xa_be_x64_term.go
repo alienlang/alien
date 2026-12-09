@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 115 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -395,6 +395,29 @@ func xaBeX64LoadImmTypedArgs(items any, locMap any, vmap any, fr any, dataMap an
 }
 
 // Split `ret` operands into GPR return items and FP/SIMD return items while preserving vector types.
+// Count GPR return lanes of `rets` (FP/SIMD reps return in XMM regs), matching `xa-be-x64-partition-ret-args`.
+func xaBeX64RetGprCount(rets any, n any) any {
+	if (rets == nil) {
+		return n
+	} else {
+		r0 := alHead(rets)
+		rty := func() any {
+			if (r0 == nil) {
+				return "val"
+			} else if pairp(r0) {
+				return r0
+			} else {
+				return alStr(r0)
+			}
+		}()
+		rk := xaAirRaRepKind(xaAirRaNormRep(rty))
+		return xaBeX64RetGprCount(
+			alTail(rets),
+			func() any { if (alEq(rk, alSym("fp")) || alEq(rk, alSym("simd"))) { return n }; return alWrap((n + 1)) }(),
+		)
+	}
+}
+
 func xaBeX64PartitionRetArgs(args any, rets any, valtbl any, gacc any, facc any) any {
 	if (args == nil) {
 		return alCons(reverse(gacc), reverse(facc))
@@ -602,10 +625,8 @@ func xaBeX64EmitRet(args any, airFn any, ctx any, st any) any {
 		st3 := xaBeX64LoadImmTypedArgs(immItems, locMap, vmap, fr, dataMap, st2)
 		framelessP := xaBeX64FrFramelessP(fr)
 		st4 := func() any {
-			if alTruthy(noTcP) {
+			if (alTruthy(noTcP) || alTruthy(rawMvP)) {
 				return st3
-			} else if alTruthy(rawMvP) {
-				return xaBeX64Emit([]any{70, 11, 224}, st3)
 			} else {
 				__th_1 := st3
 				__th_2 := xaBeX64Emit([]any{4, 11, ng}, __th_1)

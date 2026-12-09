@@ -542,6 +542,13 @@
               (let* ((c1 (run-acr-matrix-cell (car r) name "O2" bin-o2 1 nil verbose (cdr r)))
                      (g4 (run-acr-matrix-cell (car c1) name "O2 GC64K" bin-o2 4 nil verbose (cdr c1))))
                 (car (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4)))))
+             ;; t72: Split Chase-Lev 1-element pop-vs-steal races, 100k overflow spills, rapid park/wake, concurrent kills.
+             ((equal name "t72_acr_chaselev_steal_stress")
+              (let* ((c1 (run-acr-matrix-cell (car r) name "O2" bin-o2 1 nil verbose (cdr r)))
+                     (c2 (run-acr-matrix-cell (car c1) name "O2" bin-o2 2 nil verbose (cdr c1)))
+                     (g4 (run-acr-matrix-cell (car c2) name "O2 GC64K" bin-o2 4 nil verbose (cdr c2)))
+                     (c8 (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4))))
+                (car (run-acr-matrix-cell (car c8) name "O2" bin-o2 16 nil verbose (cdr c8)))))
              (t (car r))))
          (record-fail t1 (cat "compile " name " [" tier2 "]")
            (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
@@ -964,6 +971,7 @@
                                  "t69_acr_medium_strbuf_nursery"
                                  "t70_acr_tcp_pin_close_stress"
                                  "t71_acr_fanout_glane_stress"
+                                 "t72_acr_chaselev_steal_stress"
                                  "t_w11c_uring_p3_udp_sendzc"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"
