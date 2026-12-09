@@ -561,6 +561,33 @@
                       ((res/Err _) nil)))))
     (all-ok (list c1 c2 c3 c4 c5 c6 c7 c8))))
 
+;; SOL-10: FileMetaData.num_rows != sum(RowGroup.num_rows) must be rejected with DwErrCorrupt on BOTH
+;; dw-parquet-open-footer-io and dw-parquet-query-file-stats (including footer-only COUNT(*) aggregation).
+(def- test-footer-num-rows-mismatch ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc32 (schema-of (list (s/make-dwcoldef "f" (s/DwF32) nil))))
+         (rows-f32 (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValF32 2.5)))
+                                              (s/dw-pvec-from-list (list (s/DwValF32 -1.25)))
+                                              (s/dw-pvec-from-list (list (s/DwValF32 4.0))))))
+         (tbl-f32 (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc32 rows-f32 0))
+         (pq-f32 (match (cpq/dw-table->parquet tbl-f32 (cpq/PQ-CODEC-NONE) 10) ((res/Ok b) b) ((res/Err _) (error "enc f32"))))
+         (n-f32 (len pq-f32))
+         (foff (fx- (fx- n-f32 8) (bytes-u32-at pq-f32 (fx- n-f32 8))))
+         (fbytes (sub pq-f32 foff (fx- n-f32 8)))
+         (fmd-bad (match (tc/decode fbytes)
+                    ((res/Ok (tc/Fields m))
+                     (match (tc/encode (tc/Fields (put m 3 (tc/Number 6 999)))) ((res/Ok b) b) ((res/Err e) (error e))))
+                    (_ (error "decode fmd"))))
+         (bad-pq (bytes-concat (list (sub pq-f32 0 foff) fmd-bad (bytes-u32 (len fmd-bad)) "PAR1")))
+         (fp (sh/path-join dir "bad_num_rows.parquet"))
+         (_w (write-file fp bad-pq))
+         (r-open (pqs/dw-parquet-open-footer-io fp))
+         (r-agg (pqs/dw-parquet-query-file-stats 1 (s/dw-default-config) fp "t" "(query :from t :select ((count *)))"))
+         (c1 (check "SOL-10: open-footer-io rejects FileMetaData.num_rows mismatch with DwErrCorrupt"
+                    (match r-open ((res/Err (s/DwErrCorrupt _)) t) (_ nil))))
+         (c2 (check "SOL-10: footer-only COUNT(*) rejects FileMetaData.num_rows mismatch with DwErrCorrupt"
+                    (match r-agg ((res/Err (s/DwErrCorrupt _)) t) (_ nil)))))
+    (all-ok (list c1 c2))))
+
 ;; Run every footer-trust regression in a private temporary directory.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (sh/with-temp-dir "alien_dw_w8b_footer"
@@ -568,6 +595,7 @@
       (if (all-ok (list (test-dict-cardinality dir) (test-null-count-strdict dir) (test-null-count-i32 dir)
                         (test-null-count-d2q1 dir) (test-narrow-minmax dir) (test-absent-and-honest-stats dir)
                         (test-count-distinct-rgs dir) (test-narrow-i64 dir) (test-narrow-fallback dir)
-                        (test-meta-infinity) (test-star-extreme-keys) (test-neon-codec-guards)))
+                        (test-meta-infinity) (test-star-extreme-keys) (test-neon-codec-guards)
+                        (test-footer-num-rows-mismatch dir)))
         (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
         (progn (print "DW_W8B_FOOTER FAILED") 1)))))

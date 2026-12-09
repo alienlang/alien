@@ -319,13 +319,16 @@ static void check_sources(void) {
     CHECK(rt_dw_stream_destroy(st) == RT_DW_OK); /* Writer still open. */
     CHECK(close(sockets[1]) == 0);
 
-    /* Non-blocking pipe stop_fd wake: partial header with writer kept open must not deadlock destroy. */
+    /* Pipe stop_fd wake: caller's O_NONBLOCK flag is NOT mutated, and partial header with writer
+     * kept open must still wake cleanly on destroy without deadlock. */
     int p2[2];
     CHECK(pipe(p2) == 0);
+    int pflags_before = fcntl(p2[0], F_GETFL, 0);
+    CHECK(pflags_before >= 0 && (pflags_before & O_NONBLOCK) == 0);
     src = rt_dw_source_fd_open(p2[0]);
     CHECK(src.read_batch != NULL);
-    int pflags = fcntl(p2[0], F_GETFL, 0);
-    CHECK(pflags >= 0 && (pflags & O_NONBLOCK) != 0);
+    int pflags_after = fcntl(p2[0], F_GETFL, 0);
+    CHECK(pflags_after >= 0 && (pflags_after & O_NONBLOCK) == 0);
     CHECK(close(p2[0]) == 0);
     st = open_stream(src, c);
     CHECK(rt_dw_stream_acquire_gpu_batch(st, 0, &v) == RT_DW_AGAIN);
@@ -594,9 +597,16 @@ static bool check_gpu(void) {
 }
 
 #ifndef RT_DW_TEST_LINKED
-static unsigned mock_memfree_calls = 0;
+static unsigned mock_memfree_slabs_calls = 0;
+static unsigned mock_memfree_stage_calls = 0;
+static unsigned mock_memfree_host_calls = 0;
+static unsigned mock_stream_destroy_calls = 0;
+static unsigned mock_module_unload_calls = 0;
+static unsigned mock_event_destroy_calls = 0;
 static bool mock_ctx_dead = false;
 static CUcontext mock_ctx_val = (CUcontext)(uintptr_t)0x1234;
+static const CUdeviceptr mock_slabs_ptr = (CUdeviceptr)0x100000;
+static const CUdeviceptr mock_stage_ptr = (CUdeviceptr)0x200000;
 
 static CUresult mock_cuCtxGetCurrent(CUcontext *out) {
     if (mock_ctx_dead) return 1;
@@ -605,7 +615,19 @@ static CUresult mock_cuCtxGetCurrent(CUcontext *out) {
 }
 static CUresult mock_cuEventRecord_fail(CUevent ev, CUstream s) { (void)ev; (void)s; return 1; }
 static CUresult mock_cuStreamSynchronize_ok(CUstream s) { (void)s; return CUDA_SUCCESS; }
-static CUresult mock_cuMemFree_track(CUdeviceptr p) { (void)p; ++mock_memfree_calls; return CUDA_SUCCESS; }
+static CUresult mock_cuMemFree_track(CUdeviceptr p) {
+    if (p == mock_slabs_ptr) ++mock_memfree_slabs_calls;
+    else if (p == mock_stage_ptr) ++mock_memfree_stage_calls;
+    return CUDA_SUCCESS;
+}
+static CUresult mock_cuMemFreeHost_track(void *p) {
+    ++mock_memfree_host_calls;
+    free(p);
+    return CUDA_SUCCESS;
+}
+static CUresult mock_cuStreamDestroy_track(CUstream s) { (void)s; ++mock_stream_destroy_calls; return CUDA_SUCCESS; }
+static CUresult mock_cuModuleUnload_track(CUmodule m) { (void)m; ++mock_module_unload_calls; return CUDA_SUCCESS; }
+static CUresult mock_cuEventDestroy_track(CUevent e) { (void)e; ++mock_event_destroy_calls; return CUDA_SUCCESS; }
 
 static void check_faulted_cuda_release_destroy(void) {
     for (unsigned dead_ctx = 0; dead_ctx < 2; ++dead_ctx) {
@@ -616,7 +638,12 @@ static void check_faulted_cuda_release_destroy(void) {
         rt_dw_gpu_slab_t v;
         CHECK(next(st, 0, &v) == RT_DW_OK);
         /* Inject a failing CUDA event record while a batch is leased. */
-        mock_memfree_calls = 0;
+        mock_memfree_slabs_calls = 0;
+        mock_memfree_stage_calls = 0;
+        mock_memfree_host_calls = 0;
+        mock_stream_destroy_calls = 0;
+        mock_module_unload_calls = 0;
+        mock_event_destroy_calls = 0;
         mock_ctx_dead = dead_ctx != 0;
         void *saved_host_ring = NULL;
         pthread_mutex_lock(&st->mutex);
@@ -624,19 +651,49 @@ static void check_faulted_cuda_release_destroy(void) {
         st->cu.lib = dlopen(NULL, RTLD_NOW | RTLD_LOCAL);
         CHECK(st->cu.lib != NULL);
         st->cu.ctx = mock_ctx_val;
+        st->cu.slabs = mock_slabs_ptr;
+        st->cu.stage = mock_stage_ptr;
+        st->cu.copy = (CUstream)(uintptr_t)0x3000;
+        st->cu.module = (CUmodule)(uintptr_t)0x4000;
+        st->cu.input_done = (CUevent)(uintptr_t)0x5000;
+        st->output[0].ready = (CUevent)(uintptr_t)0x5001;
+        st->output[1].ready = (CUevent)(uintptr_t)0x5002;
         st->cu.cuCtxGetCurrent = mock_cuCtxGetCurrent;
         st->cu.cuEventRecord = mock_cuEventRecord_fail;
         st->cu.cuStreamSynchronize = mock_cuStreamSynchronize_ok;
         st->cu.cuMemFree = mock_cuMemFree_track;
+        st->cu.cuMemFreeHost = mock_cuMemFreeHost_track;
+        st->cu.cuStreamDestroy = mock_cuStreamDestroy_track;
+        st->cu.cuModuleUnload = mock_cuModuleUnload_track;
+        st->cu.cuEventDestroy = mock_cuEventDestroy_track;
         pthread_mutex_unlock(&st->mutex);
         CHECK(rt_dw_stream_release_gpu_batch(st, &v) == RT_DW_CUDA_ERROR);
+        /* Wait for uploader to finish and verify final_status was NOT overwritten with RT_DW_STOPPED. */
+        pthread_mutex_lock(&st->mutex);
+        while (!st->finished) pthread_cond_wait(&st->change, &st->mutex);
+        int observed_final = st->final_status;
+        pthread_mutex_unlock(&st->mutex);
+        CHECK(observed_final == RT_DW_CUDA_ERROR);
         CHECK(rt_dw_stream_acquire_gpu_batch(st, 0, &v) == RT_DW_CUDA_ERROR);
-        /* Destroy must NOT deadlock in RT_DW_BUSY and must skip cuMemFree on faulted stream. */
+        /* Destroy must NOT deadlock in RT_DW_BUSY and must quarantine OUT_FAULTED slabs. */
         CHECK(rt_dw_stream_destroy(st) == RT_DW_CUDA_ERROR);
-        CHECK(mock_memfree_calls == 0);
-        free(saved_host_ring);
+        CHECK(mock_memfree_slabs_calls == 0);
+        if (!dead_ctx) {
+            CHECK(mock_memfree_host_calls == 1);
+            CHECK(mock_memfree_stage_calls == 1);
+            CHECK(mock_stream_destroy_calls == 1);
+            CHECK(mock_module_unload_calls == 1);
+            CHECK(mock_event_destroy_calls == 2); /* input_done + non-faulted output[1].ready */
+        } else {
+            CHECK(mock_memfree_host_calls == 0);
+            CHECK(mock_memfree_stage_calls == 0);
+            CHECK(mock_stream_destroy_calls == 0);
+            CHECK(mock_module_unload_calls == 0);
+            CHECK(mock_event_destroy_calls == 0);
+            free(saved_host_ring);
+        }
     }
-    puts("[PASS] faulted CUDA release/destroy: no RT_DW_BUSY deadlock, skips cuMemFree");
+    puts("[PASS] faulted CUDA release/destroy: preserves final_status, drains safe resources, quarantines OUT_FAULTED slabs");
 }
 #endif
 
