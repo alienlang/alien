@@ -561,7 +561,11 @@
       (ok! "moe route" (mx-moe-route! sess (gptossengine-rlog e) (gptossengine-tke e) (gptossengine-tkw e)
                                       (gptossengine-tids e) (gptossengine-sids e) (gptossengine-wts e)
                                       (gptossengine-texp e) (gptossengine-tst e) (gptossengine-tcnt e)
-                                      (gptossengine-nt e) m ne tk (if (and (fx>= max-t 256) (fx= (fxand d 63) 0) (fx= (fxand ffn 63) 0)) 16 4)))
+                                      (gptossengine-nt e) m ne tk
+                                      (cond
+                                        ((fx>= max-t 512) 32)
+                                        ((fx>= max-t 16) 16)
+                                        (t 4))))
       ;; 8. Native MXFP4 Gate+Up + Bias + Clamped SwiGLU
       (ok! "moe gu" (mx-moe-gate-up! sess (gptossengine-xn e) (gptosslayer-gu-blocks ly)
                                      (gptosslayer-gu-scales ly) (gptosslayer-gu-bias ly)

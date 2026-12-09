@@ -35,8 +35,9 @@
     "script_sha256": {
       "bench/ml/bench_msl_gemma4_31b_nvfp4_oss.aln": "57268c8b45d9f1d60652067eae5ca49df97e602e47e9556ab6bb35fd696095a6",
       "bench/ml/bench_msl_gemma4_31b_nvfp4_oss.py": "c1a82aa82dfdb5dd4011d69b86259a51e8ba42e97e09b80440f1012960462db4",
-      "tests/ml/m15_msl_gemma4_31b_nvfp4_oss_parity_test.aln": "4cfae3c2e0a34f93c65e9d50061d898e77fe563df3e87571362e2d5fc006311a"
-    }
+      "tests/ml/m15_msl_gemma4_31b_nvfp4_oss_parity_test.aln": "4f41f96a3776c0f04d3e3c7c2b2bb68f00c46780369de77851f4d24a9e2d8051"
+    },
+    "accumulation_precision_note": "At B=1, QKV/O/lm_head (g4_bf16_gemv_m1) and NVFP4 GU/Down GEMVs (nvfp4_gemv_m1_gu_geglu_bf16, nvfp4_gemv_m1_bf16) use BF16x2 partial accumulation with FP32 final reduction; M=2..4 GU GEMV (nvfp4_gemv_m4_gu_geglu_bf16) accumulates in BF16x2; M>=5 Tensor-Core GU and Split-K Down accumulate in FP32 via mma.sync. PyTorch baseline accumulates in FP32."
   },
   "parity": {
     "prompt": "What is the capital of Australia",
@@ -44,9 +45,9 @@
     "alien_greedy_token": 818,
     "pt_greedy_token": 818,
     "greedy_token_match": true,
-    "logit_head256_cosine": 0.999944,
-    "logit_stride1024_cosine": 0.999954,
-    "alien_logits_l2": 5603.1263,
+    "logit_head256_cosine": 0.99994,
+    "logit_stride1024_cosine": 0.999941,
+    "alien_logits_l2": 5650.1984,
     "pt_logits_l2": 5636.2476,
     "alien_generated_text": "The capital of Australia is **Canberra**.<turn|>",
     "pt_generated_text": "The capital of Australia is **Canberra**.<turn|>",
@@ -57,102 +58,102 @@
   "results": {
     "g4_31b_decode_b1_ctx1024": {
       "alien_ml": {
-        "ms_per_step": 32.0701,
+        "ms_per_step": 27.0985,
         "reps_ms": [
-          32.0763,
-          32.0701,
-          32.0697
+          27.0962,
+          27.0985,
+          27.1003
         ],
-        "tok_per_s": 31.18,
-        "vram_peak_gib": 30.1907
+        "tok_per_s": 36.9,
+        "vram_peak_gib": 30.1906
       },
       "pytorch": {
-        "ms_per_step": 54.0704,
-        "tok_per_s": 18.49,
+        "ms_per_step": 54.118,
+        "tok_per_s": 18.48,
         "reps_ms": [
-          54.0704,
-          54.0562,
-          54.0808
+          54.0987,
+          54.1185,
+          54.118
         ],
         "vram_peak_gib": 58.3345
       },
-      "speedup_vs_pt": 1.686
+      "speedup_vs_pt": 1.9971
     },
     "g4_31b_decode_b8_ctx1024": {
       "alien_ml": {
-        "ms_per_step": 62.5727,
+        "ms_per_step": 41.4645,
         "reps_ms": [
-          62.5727,
-          62.5728,
-          62.5681
+          41.4645,
+          41.4614,
+          41.4655
         ],
-        "tok_per_s": 127.85,
-        "vram_peak_gib": 36.254
+        "tok_per_s": 192.94,
+        "vram_peak_gib": 36.2553
       },
       "pytorch": {
-        "ms_per_step": 81.2069,
-        "tok_per_s": 98.51,
+        "ms_per_step": 81.1981,
+        "tok_per_s": 98.52,
         "reps_ms": [
-          81.2069,
-          81.206,
-          81.213
+          81.1911,
+          81.199,
+          81.1981
         ],
         "vram_peak_gib": 65.8173
       },
-      "speedup_vs_pt": 1.2978
+      "speedup_vs_pt": 1.9583
     },
     "g4_31b_decode_b32_ctx256": {
       "alien_ml": {
-        "ms_per_step": 72.3885,
+        "ms_per_step": 48.4632,
         "reps_ms": [
-          72.4024,
-          72.3789,
-          72.3885
+          48.4491,
+          48.4905,
+          48.4632
         ],
-        "tok_per_s": 442.06,
-        "vram_peak_gib": 37.973
+        "tok_per_s": 660.29,
+        "vram_peak_gib": 37.9781
       },
       "pytorch": {
-        "ms_per_step": 88.352,
-        "tok_per_s": 362.19,
+        "ms_per_step": 88.3469,
+        "tok_per_s": 362.21,
         "reps_ms": [
-          88.3539,
-          88.352,
-          88.3478
+          88.3523,
+          88.3393,
+          88.3469
         ],
         "vram_peak_gib": 67.5306
       },
-      "speedup_vs_pt": 1.2205
+      "speedup_vs_pt": 1.823
     },
     "g4_31b_prefill_s512": {
       "alien_ml": {
-        "ms_per_step": 201.4271,
+        "ms_per_step": 187.4518,
         "reps_ms": [
-          201.2953,
-          201.5898,
-          201.4271
+          187.4518,
+          187.358,
+          187.7674
         ],
-        "tok_per_s": 2541.86,
-        "vram_peak_gib": 30.5318
+        "tok_per_s": 2731.37,
+        "vram_peak_gib": 30.747
       },
       "pytorch": {
-        "ms_per_step": 209.8933,
-        "tok_per_s": 2439.33,
+        "ms_per_step": 210.1763,
+        "tok_per_s": 2436.05,
         "reps_ms": [
-          209.3715,
-          210.0738,
-          209.8933
+          209.9488,
+          210.4176,
+          210.1763
         ],
         "vram_peak_gib": 58.4058
       },
-      "speedup_vs_pt": 1.042
+      "speedup_vs_pt": 1.1212
     }
   },
   "summary": {
     "cells_total": 4,
     "alien_wins": 4,
-    "geomean_speedup": 1.2916,
-    "min_speedup": 1.042,
-    "max_speedup": 1.686
+    "geomean_speedup": 1.6815,
+    "min_speedup": 1.1212,
+    "max_speedup": 1.9971
   }
 }
