@@ -9,9 +9,13 @@
 (import result :as res)
 (import sh :as sh)
 (import thrift_compact :as tc)
+(import parquet :as pq)
+(import parquet_meta :as pqm)
 (import dw.schema :as s)
 (import dw.column :as c)
+(import dw.plan :as p)
 (import dw.codec_parquet :as cpq)
+(import dw.parquet_footer_fast :as pff)
 (import dw.parquet_scan :as pqs)
 (import dw.aql :as aql)
 (import dw.aql_exec_par :as apar)
@@ -446,12 +450,152 @@
                                         (kv-row 5 (s/DwValF64 4.0)))
                                   2)))))
 
+;; Encode a minimal Thrift Compact V1 PLAIN DataPage PageHeader with given raw/comp sizes and num_values.
+(def- mk-v1-plain-ph ((raw i64) (csz i64) (nv i64)) -> str
+  (let* ((dph (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 nv)) 2 (tc/Number 5 0)) 3 (tc/Number 5 3)) 4 (tc/Number 5 3))))
+         (ph (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 0)) 2 (tc/Number 5 raw)) 3 (tc/Number 5 csz)) 5 dph))))
+    (match (tc/encode ph) ((res/Ok b) b) ((res/Err e) (error e)))))
+
+;; Build a minimal valid Apache Parquet file with 1 nullable string column of 3 all-NULL rows encoded with an
+;; empty DICTIONARY_PAGE (0 entries) + 1 RLE_DICTIONARY data page.
+(def- mk-empty-dict-parquet () -> str
+  (let* ((dict-ph (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 2)) 2 (tc/Number 5 0)) 3 (tc/Number 5 0))
+                                  7 (tc/Fields (put (put (map) 1 (tc/Number 5 0)) 2 (tc/Number 5 0))))))
+         (dict-bytes (match (tc/encode dict-ph) ((res/Ok b) b) ((res/Err e) (error e))))
+         (data-body (bytes-from-tvec
+                      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 7 0) 0 2) 4 6) 5 0) 6 0) 1 0)
+                      0 7))
+         (dph (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 3)) 2 (tc/Number 5 8)) 3 (tc/Number 5 3)) 4 (tc/Number 5 3))))
+         (data-ph (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 0)) 2 (tc/Number 5 7)) 3 (tc/Number 5 7)) 5 dph)))
+         (data-bytes (cat (match (tc/encode data-ph) ((res/Ok b) b) ((res/Err e) (error e))) data-body))
+         (dict-off 4)
+         (data-off (fx+ 4 (len dict-bytes)))
+         (tot-sz (fx+ (len dict-bytes) (len data-bytes)))
+         (root (tc/Fields (put (put (map) 4 (tc/Binary "t")) 5 (tc/Number 5 1))))
+         (leaf (tc/Fields (put (put (put (map) 1 (tc/Number 5 6)) 3 (tc/Number 5 1)) 4 (tc/Binary "s"))))
+         (pes (tc/Fields (put (put (put (map) 1 (tc/Number 5 0)) 2 (tc/Number 5 8)) 3 (tc/Number 5 1))))
+         (cmd (tc/Fields (put (put (put (put (put (put (put (put (put (put (map)
+                1 (tc/Number 5 6))
+                2 (tc/Seq 9 5 (list (tc/Number 5 0) (tc/Number 5 8) (tc/Number 5 3))))
+                3 (tc/Seq 9 8 (list (tc/Binary "s"))))
+                4 (tc/Number 5 0))
+                5 (tc/Number 6 3))
+                6 (tc/Number 6 tot-sz))
+                7 (tc/Number 6 tot-sz))
+                9 (tc/Number 6 data-off))
+                11 (tc/Number 6 dict-off))
+                13 (tc/Seq 9 12 (list pes)))))
+         (cc (tc/Fields (put (put (map) 2 (tc/Number 6 0)) 3 cmd)))
+         (rg (tc/Fields (put (put (put (map) 1 (tc/Seq 9 12 (list cc))) 2 (tc/Number 6 tot-sz)) 3 (tc/Number 6 3))))
+         (fmd (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 1)) 2 (tc/Seq 9 12 (list root leaf)))
+                              3 (tc/Number 6 3)) 4 (tc/Seq 9 12 (list rg)))))
+         (fbytes (match (tc/encode fmd) ((res/Ok b) b) ((res/Err e) (error e)))))
+    (bytes-concat (list "PAR1" dict-bytes data-bytes fbytes (bytes-u32 (len fbytes)) "PAR1"))))
+
+;; Phase 1 adversarial codec regressions: NEON-C1 (page-size bomb & INT64 61-bit fixnum), NEON-M3 (num_rows mismatch),
+;; NEON-M2 (empty-dict Parquet & F32 footer min).
+(def- test-neon-codec-guards () -> bool (!io)
+  ;; 1. NEON-C1a: oversized uncompressed_page_size rejected before Snappy inflate
+  (let* ((lf32 (pqm/make-leaf (list "x") 0 1 0 0 0 (pqm/NoLogical) -1 -1))
+         (ch-sn (pqm/make-chunk lf32 1 4 4 64 4 -1 16 (pqm/no-stats) nil -1))
+         (bomb-16m (cat (mk-v1-plain-ph 20000000 4 4) "abcd"))
+         (bomb-rel (cat (mk-v1-plain-ph 5000 4 4) "abcd"))
+         (c1 (check "NEON-C1a: >16MiB uncompressed_page_size rejected"
+                    (null (pff/dw-pq-fast-decode-plain-chunk (s/DwI32) bomb-16m ch-sn 4))))
+         (c2 (check "NEON-C1a: >rows*elem+20+rows uncompressed_page_size rejected"
+                    (null (pff/dw-pq-fast-decode-plain-chunk (s/DwI32) bomb-rel ch-sn 4))))
+         ;; 2. NEON-C1b: INT64 outside 61-bit fixnum returns nil so caller falls back to checked path
+         (lf64 (pqm/make-leaf (list "y") 0 2 0 0 0 (pqm/NoLogical) -1 -1))
+         (ch-i64 (pqm/make-chunk lf64 0 2 4 64 4 -1 16 (pqm/no-stats) nil -1))
+         (bad-i64-bytes (bytes-from-tvec (u8-vec-set (u8-vec-make 8 0) 7 64) 0 8))
+         (bad-page (cat (mk-v1-plain-ph 16 16 2) (le8 42) bad-i64-bytes))
+         (ok-page (cat (mk-v1-plain-ph 16 16 2) (le8 42) (le8 99)))
+         (c3 (check "NEON-C1b: INT64 2^62 rejected by fast decoder"
+                    (null (pff/dw-pq-fast-decode-plain-chunk (s/DwI64) bad-page ch-i64 2))))
+         (c4 (check "NEON-C1b: valid INT64 accepted by fast decoder"
+                    (match (pff/dw-pq-fast-decode-plain-chunk (s/DwI64) ok-page ch-i64 2)
+                      ((c/ChunkI64 v _) (and (fx= (i64-vec-ref v 0) 42) (fx= (i64-vec-ref v 1) 99)))
+                      (_ nil))))
+         ;; 3. NEON-M3: FileMetaData.num_rows != sum(RowGroup.num_rows) rejected by fast footer parser
+         (sc32 (schema-of (list (s/make-dwcoldef "f" (s/DwF32) nil))))
+         (rows-f32 (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValF32 2.5)))
+                                              (s/dw-pvec-from-list (list (s/DwValF32 -1.25)))
+                                              (s/dw-pvec-from-list (list (s/DwValF32 4.0))))))
+         (tbl-f32 (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc32 rows-f32 0))
+         (pq-f32 (match (cpq/dw-table->parquet tbl-f32 (cpq/PQ-CODEC-NONE) 10) ((res/Ok b) b) ((res/Err _) (error "enc f32"))))
+         (n-f32 (len pq-f32))
+         (foff (fx- (fx- n-f32 8) (bytes-u32-at pq-f32 (fx- n-f32 8))))
+         (fbytes (sub pq-f32 foff (fx- n-f32 8)))
+         (fmd-bad (match (tc/decode fbytes)
+                    ((res/Ok (tc/Fields m))
+                     (match (tc/encode (tc/Fields (put m 3 (tc/Number 6 999)))) ((res/Ok b) b) ((res/Err e) (error e))))
+                    (_ (error "decode fmd"))))
+         (c5 (check "NEON-M3: honest footer accepted by fast parser" (not (null (pff/dw-pq-open-footer-fast fbytes foff)))))
+         (c6 (check "NEON-M3: mismatched FileMetaData.num_rows rejected by fast parser"
+                    (null (pff/dw-pq-open-footer-fast fmd-bad foff))))
+         ;; 4. NEON-M2a: empty-dictionary Parquet page falls through to non-empty ChunkStrDict
+         (c7 (check "NEON-M2a: empty-dict Parquet page preserves non-empty dict invariant"
+                    (match (pq/open (mk-empty-dict-parquet))
+                      ((res/Ok pf-ed)
+                       (match (pq/read pf-ed)
+                         ((res/Ok bs-ed)
+                          (let ((col0 (at (pq/batch-columns (car bs-ed)) 0)))
+                            (match (cpq/dw-parquet-col-slice->chunk (s/DwStrDict) col0 0 3)
+                              ((res/Ok (c/ChunkStrDict _ d _)) (fx> (pvec-len d) 0))
+                              (_ nil))))
+                         ((res/Err _) nil)))
+                      ((res/Err _) nil))))
+         ;; 5. NEON-M2b: F32 footer MIN returns DwValF32 (not DwValF64)
+         (c8 (check "NEON-M2b: F32 footer MIN emits DwValF32"
+                    (match (pq/open pq-f32)
+                      ((res/Ok pf)
+                       (match (cpq/dw-parquet-schema "t" pf)
+                         ((res/Ok psc)
+                          (let ((res-aggs (cpq/dw-parquet-try-footer-agg psc pf
+                                            (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggMin) 0 nil "")))))
+                            (if (null res-aggs) nil
+                              (match (pvec-ref (car res-aggs) 0)
+                                ((s/DwValF32 v) (f64= v -1.25))
+                                (_ nil)))))
+                         ((res/Err _) nil)))
+                      ((res/Err _) nil)))))
+    (all-ok (list c1 c2 c3 c4 c5 c6 c7 c8))))
+
+;; SOL-10: FileMetaData.num_rows != sum(RowGroup.num_rows) must be rejected with DwErrCorrupt on BOTH
+;; dw-parquet-open-footer-io and dw-parquet-query-file-stats (including footer-only COUNT(*) aggregation).
+(def- test-footer-num-rows-mismatch ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc32 (schema-of (list (s/make-dwcoldef "f" (s/DwF32) nil))))
+         (rows-f32 (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValF32 2.5)))
+                                              (s/dw-pvec-from-list (list (s/DwValF32 -1.25)))
+                                              (s/dw-pvec-from-list (list (s/DwValF32 4.0))))))
+         (tbl-f32 (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc32 rows-f32 0))
+         (pq-f32 (match (cpq/dw-table->parquet tbl-f32 (cpq/PQ-CODEC-NONE) 10) ((res/Ok b) b) ((res/Err _) (error "enc f32"))))
+         (n-f32 (len pq-f32))
+         (foff (fx- (fx- n-f32 8) (bytes-u32-at pq-f32 (fx- n-f32 8))))
+         (fbytes (sub pq-f32 foff (fx- n-f32 8)))
+         (fmd-bad (match (tc/decode fbytes)
+                    ((res/Ok (tc/Fields m))
+                     (match (tc/encode (tc/Fields (put m 3 (tc/Number 6 999)))) ((res/Ok b) b) ((res/Err e) (error e))))
+                    (_ (error "decode fmd"))))
+         (bad-pq (bytes-concat (list (sub pq-f32 0 foff) fmd-bad (bytes-u32 (len fmd-bad)) "PAR1")))
+         (fp (sh/path-join dir "bad_num_rows.parquet"))
+         (_w (write-file fp bad-pq))
+         (r-open (pqs/dw-parquet-open-footer-io fp))
+         (r-agg (pqs/dw-parquet-query-file-stats 1 (s/dw-default-config) fp "t" "(query :from t :select ((count *)))"))
+         (c1 (check "SOL-10: open-footer-io rejects FileMetaData.num_rows mismatch with DwErrCorrupt"
+                    (match r-open ((res/Err (s/DwErrCorrupt _)) t) (_ nil))))
+         (c2 (check "SOL-10: footer-only COUNT(*) rejects FileMetaData.num_rows mismatch with DwErrCorrupt"
+                    (match r-agg ((res/Err (s/DwErrCorrupt _)) t) (_ nil)))))
+    (all-ok (list c1 c2))))
+
 ;; Run every footer-trust regression in a private temporary directory.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (sh/with-temp-dir "alien_dw_w8b_footer"
     (lambda ((dir str)) -> i64
       (if (all-ok (list (test-dict-cardinality dir) (test-null-count-strdict dir) (test-null-count-i32 dir)
                         (test-null-count-d2q1 dir) (test-narrow-minmax dir) (test-absent-and-honest-stats dir)
-                        (test-count-distinct-rgs dir) (test-narrow-i64 dir) (test-narrow-fallback dir) (test-meta-infinity) (test-star-extreme-keys)))
+                        (test-count-distinct-rgs dir) (test-narrow-i64 dir) (test-narrow-fallback dir)
+                        (test-meta-infinity) (test-star-extreme-keys) (test-neon-codec-guards)
+                        (test-footer-num-rows-mismatch dir)))
         (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
         (progn (print "DW_W8B_FOOTER FAILED") 1)))))
