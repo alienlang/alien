@@ -4211,6 +4211,7 @@ func xaAirOptSroaInlRtP(_ rtName: Any?, _ dataKinds: Any?) -> Any? {
     return (xaAirOptHInlineLeafRtP(rtName) != nil ||
         (dataKinds["rt-ok"] != nil &&
             (xaWordRtBitopP(rtName) != nil ||
+                xaWordRtFixP(rtName) != nil ||
                 rtName == "rt_val_to_raw_i64" ||
                 rtName == "rt_i64_to_val" ||
                 rtName == "rt_b_vec_ref" ||

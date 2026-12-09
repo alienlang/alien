@@ -5007,6 +5007,29 @@ func xaAirH2lLowerRtAccess(ins any, dsts any, origArgs any, args any, facts any,
 		ki := xaAirH2lArgFixP(2, ak2, origArgs, args, kmap, valtbl, blocks)
 		kx := func() any { if alTruthy(xaAirH2lTvecFloatP(ek)) { return xaAirH2lArgKindP(3, nil, origArgs, args, kmap, "f64") }; return xaAirH2lArgFixP(3, nil, origArgs, args, kmap, valtbl, blocks) }()
 		return xaAirH2lEmitPackedSet(ek, args, kv, ki, kx, dst, st0)
+	} else if ((!(dst == nil)) &&
+		(xaWordU8setWidth(cname) > 0) &&
+		(xaListLen(args) == 4) &&
+		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
+		alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+		alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
+		alEqual(xaAirVOpType(nth(3, args), valtbl), "val")) {
+		w := xaWordU8setWidth(cname)
+		kv := xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "u8-vec")
+		ck := xaAirH2lConstNonnegIdx(
+			nth(2, args),
+			nil,
+			xaAirH2lConstFixnum(nth(2, args), valtbl, blocks),
+			268435450,
+		)
+		ki := alOr(
+			(!(ck == nil)),
+			func() any {
+				return xaAirH2lArgFixP(2, ak2, origArgs, args, kmap, valtbl, blocks)
+			},
+		)
+		kx := xaAirH2lArgFixP(3, nil, origArgs, args, kmap, valtbl, blocks)
+		return xaAirH2lWordEmitU8set(w, args, kv, ki, kx, ck, dst, st0)
 	} else if (alEqual(cname, "rt_fbip_strbuf_push_byte") &&
 		(!(dst == nil)) &&
 		(xaListLen(args) == 3) &&

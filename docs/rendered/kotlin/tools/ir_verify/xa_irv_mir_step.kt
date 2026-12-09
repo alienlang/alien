@@ -980,13 +980,7 @@ private fun xavAmirStepRegs(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevAu
                     val mnhr = xavRtTbl(rtTbls, 5L, null)
                     (mnhr != null && mnhr.containsKey(fnName))
                 } ||
-                !((op == 11L && xavI1(ins) == 12L && xavI2(ins) > 0L && (xavI2(ins) and 7L) == 0L) ||
-                    (op == 14L &&
-                        xavI1(ins) == 12L &&
-                        !((amask and xavBitm(xavI2(ins))) == 0L) &&
-                        xavI3(ins) > 0L &&
-                        (xavI3(ins) and 7L) == 0L) ||
-                    (op == 1L && xavI1(ins) == 12L && !((r12b and xavBitm(xavI2(ins))) == 0L))))) -> {
+                !(xavAmirHpR12OkP(ins, fpm, r12b) != null))) -> {
             return Triple(null, st, fnName + "@" + idx.toString() + ": unauthorized write to nursery pointer r12")
         }
         !(nhrRerr == "") -> {
@@ -1349,6 +1343,7 @@ private fun xavAmirStepCs(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevAux:
             xavAmirFnT2InB(rtTbls, fnName)
         )
         val fpm1u = xavAmirUsStep(ins, op, mkind, base, disp, width, rsp, framed, fpm, fpm1)
+        val fpm1h = xavAmirHpStep(ins, op, wmask, r12BorrowedP, fpm, fpm1u)
         val nhrSeed = if (nhrCs0 == nhrCs3) 0L else (if ((nhrCs0 and 1L) == 0L && !((nhrCs3 and 1L) == 0L)) 4096L else 0L) or (if ((nhrCs0 and 2L) == 0L && !((nhrCs3 and 2L) == 0L)) 8192L else 0L)
         val cdIn = st[13]
         val cd0 = if ((cdIn and 2097151L) == 0L && !(op == 71L || op == 150L)) cdIn else xavAmirClobDeadStep(ins, prevIns, rsp, framed, rslots, fpm, cdIn, st[11], st[12], rmask, wmask)
@@ -1361,7 +1356,7 @@ private fun xavAmirStepCs(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevAux:
             (op == 18L || op == 20L || op == 19L) -> {
                 return xavAmirStepPushPop(
                     ins, prevIns, st, fnName, idx, metaNgc, l2b, codeLbls, sw, f4, soffs1, am1,
-                    b1, aux1, fpm1u, cd1, inMirNhr
+                    b1, aux1, fpm1h, cd1, inMirNhr
                 )
             }
             ((op == 1L && xavI1(ins) == 5L && xavI2(ins) == 4L) ||
@@ -1370,7 +1365,7 @@ private fun xavAmirStepCs(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevAux:
                 (op == 11L && xavI1(ins) == 4L)) -> {
                 return xavAmirStepRsp(
                     ins, prevIns, st, fnName, idx, l2b, codeLbls, sw, f4, soffs1, am1, b1, aux1,
-                    fpm1u, cd1
+                    fpm1h, cd1
                 )
             }
             (op == 9L || op == 59L) -> {
@@ -1398,7 +1393,7 @@ private fun xavAmirStepCs(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevAux:
                     am1,
                     b1,
                     aux1,
-                    fpm1u,
+                    fpm1h,
                     cd1,
                     sw
                 )
@@ -1978,7 +1973,7 @@ private fun xavAmirCallPostSt(ins: List<Any?>, prevIns: Any?, st: XaiAmirSt, fnN
     val naux = xavAmirPackAux(0L, nauxFx, 0L)
     val nnfx0 = nfx and keep
     val nnfx = if (writesRax != null) xavNfxPut(nnfx0, 0L, xavRtNonfxRetP(tgt)) else nnfx0
-    val nfpm = run {
+    val nfpm0 = run {
         if (xavFpmBareP(fpm) != null) {
             fpm
         } else {
@@ -1988,6 +1983,7 @@ private fun xavAmirCallPostSt(ins: List<Any?>, prevIns: Any?, st: XaiAmirSt, fnN
             )
         }
     }
+    val nfpm = xavAmirHpStepCall(tgt, fpm, nfpm0)
     val ncd = xavAmirCallDeadCd(st[13], tgt, gset, gclr)
     val nflCall = run {
         val fc = xavFlagClr(f4, 31232L)
@@ -4001,7 +3997,15 @@ fun xavAmirWlLoop(wl: XaiIntList, nb: Long, bmap: XaiBlkVec, imap: XaiInstVec, l
                     val ubBlk = desc[12]
                     val ubEdges1 = if (ubBlk < 0L) fxEdges else xavUbndMarkEdges(fxEdges, ubBlk, desc[13], desc[14], null)
                     val ubEdges0 = if (ubBlk < 0L || desc[18] < 0L) ubEdges1 else xavUbndMarkEdges(ubEdges1, ubBlk, desc[18], desc[14], null)
-                    val ubEdges = if (desc[17] == null) ubEdges0 else xavAmirMarkCloEdges(ubEdges0, desc[17], null)
+                    val ubEdges2 = if (desc[17] == null) ubEdges0 else xavAmirMarkCloEdges(ubEdges0, desc[17], null)
+                    val ubEdges = run {
+                        val (hpBlk, hpReg, hpD) = xavAmirHpProveEdge(imap, s, e, l2b, nb1, outSt[10])
+                        if (hpBlk < 0L) {
+                            ubEdges2
+                        } else {
+                            xavAmirMarkHpEdges(ubEdges2, hpBlk, hpReg, hpD, null)
+                        }
+                    }
                     val allEdges = run {
                         if (xavFpmBareP(outSt[10]) != null) {
                             if (cedges == null) {
@@ -4628,60 +4632,65 @@ fun xavVerifyAirFormRt(form: Any?, rtTbls: List<Any?>): Any? {
                             val fnEntries = xavAmirCollectEntries(mirFns, emptyMap())
                             val strictP = xavRtStrictUnprivP(rtTbls)
                             val allowFpx = xavRtImageFpxP(rtTbls)
-                            val (bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt) = if (mirFns == null || dupErr != null) listOf(null, emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap()) else xavAmirComputeInterproc(mirFns, llmaps, listOf(fnEntries, codeLbls, strictP, allowFpx))
-                            val fnMvmin1 = if (mirFns != null && dupErr == null && bErr == null) xavT2SeedRawMvMvmin(nth(4L, form), lmod, fnMvmin, icache) else fnMvmin
-                            val mirNhr = if (mirFns != null && dupErr == null && bErr == null) xavAmirComputeNhrSet(mirFns, nth(0L, rtTbls), icache) else emptyMap()
-                            val mirIpra = if (mirFns != null && dupErr == null && bErr == null) xavAmirComputeIpra(mirFns, mirNhr, icache) else emptyMap()
-                            val dumpNoTc = if (mirFns != null && dupErr == null && bErr == null) xavAmirDumpNoTcP(mirFns) else null
-                            val tbls = listOf(
-                                nth(0L, rtTbls),
-                                nth(1L, rtTbls),
-                                nth(2L, rtTbls),
-                                nth(3L, rtTbls),
-                                nth(4L, rtTbls),
-                                mirNhr,
-                                strictP,
-                                fnAmasks,
-                                fnMvmin1,
-                                icache,
-                                envCallers,
-                                envRoots,
-                                envExt,
-                                mirIpra,
-                                dumpNoTc,
-                                xavT2InBytesMap(nth(4L, form), lmod, emptyMap())
-                            )
-                            val (okM, msgM, mFns, mInsts) = run {
-                                when {
-                                    mirFns == null -> {
-                                        listOf(true, "OK", 0L, 0L)
-                                    }
-                                    dupErr != null -> {
-                                        listOf(null, dupErr, 0L, 0L)
-                                    }
-                                    bErr != null -> {
-                                        listOf(null, bErr, 0L, 0L)
-                                    }
-                                    else -> {
-                                        xavAmirVerifyFnsLoop(mirFns, fnEntries, tbls, codeLbls, 0L, 0L)
+                            val d4aErr = if (!(strictP != null) && (hmod != null || lmod != null)) xavAmirCheckUnprivD4aFns(mirFns) else null
+                            if (d4aErr != null) {
+                                return listOf(null, "[" + mode.toString() + " MIR] " + d4aErr, nfH + nfL, 0L, 0L)
+                            } else {
+                                val (bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt) = if (mirFns == null || dupErr != null) listOf(null, emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap()) else xavAmirComputeInterproc(mirFns, llmaps, listOf(fnEntries, codeLbls, strictP, allowFpx))
+                                val fnMvmin1 = if (mirFns != null && dupErr == null && bErr == null) xavT2SeedRawMvMvmin(nth(4L, form), lmod, fnMvmin, icache) else fnMvmin
+                                val mirNhr = if (mirFns != null && dupErr == null && bErr == null) xavAmirComputeNhrSet(mirFns, nth(0L, rtTbls), icache) else emptyMap()
+                                val mirIpra = if (mirFns != null && dupErr == null && bErr == null) xavAmirComputeIpra(mirFns, mirNhr, icache) else emptyMap()
+                                val dumpNoTc = if (mirFns != null && dupErr == null && bErr == null) xavAmirDumpNoTcP(mirFns) else null
+                                val tbls = listOf(
+                                    nth(0L, rtTbls),
+                                    nth(1L, rtTbls),
+                                    nth(2L, rtTbls),
+                                    nth(3L, rtTbls),
+                                    nth(4L, rtTbls),
+                                    mirNhr,
+                                    strictP,
+                                    fnAmasks,
+                                    fnMvmin1,
+                                    icache,
+                                    envCallers,
+                                    envRoots,
+                                    envExt,
+                                    mirIpra,
+                                    dumpNoTc,
+                                    xavT2InBytesMap(nth(4L, form), lmod, emptyMap())
+                                )
+                                val (okM, msgM, mFns, mInsts) = run {
+                                    when {
+                                        mirFns == null -> {
+                                            listOf(true, "OK", 0L, 0L)
+                                        }
+                                        dupErr != null -> {
+                                            listOf(null, dupErr, 0L, 0L)
+                                        }
+                                        bErr != null -> {
+                                            listOf(null, bErr, 0L, 0L)
+                                        }
+                                        else -> {
+                                            xavAmirVerifyFnsLoop(mirFns, fnEntries, tbls, codeLbls, 0L, 0L)
+                                        }
                                     }
                                 }
-                            }
-                            if (okM == null) {
-                                return listOf(
-                                    null,
-                                    if (dupErr != null || bErr != null) "[" + mode.toString() + " MIR] " + msgM else xavAmirMirFailMsg(mirFns, fnEntries, tbls, codeLbls, form, lmod, mode.toString(), msgM),
-                                    nfH + nfL,
-                                    mFns,
-                                    mInsts
-                                )
-                            } else {
-                                val v2P = nth(1L, xavMirDumpRootOf(form, "x64")) == 2L
-                                val (okT2, msgT2) = xavX64Tier2VerifyMod(nth(4L, form), lmod, v2P)
-                                if (okT2 == null) {
-                                    return listOf(null, "[" + mode.toString() + " MIR-T2] " + msgT2, nfH + nfL, mFns, mInsts)
+                                if (okM == null) {
+                                    return listOf(
+                                        null,
+                                        if (dupErr != null || bErr != null) "[" + mode.toString() + " MIR] " + msgM else xavAmirMirFailMsg(mirFns, fnEntries, tbls, codeLbls, form, lmod, mode.toString(), msgM),
+                                        nfH + nfL,
+                                        mFns,
+                                        mInsts
+                                    )
                                 } else {
-                                    return listOf(true, "OK", nfH + nfL, mFns, mInsts)
+                                    val v2P = nth(1L, xavMirDumpRootOf(form, "x64")) == 2L
+                                    val (okT2, msgT2) = xavX64Tier2VerifyMod(nth(4L, form), lmod, v2P)
+                                    if (okT2 == null) {
+                                        return listOf(null, "[" + mode.toString() + " MIR-T2] " + msgT2, nfH + nfL, mFns, mInsts)
+                                    } else {
+                                        return listOf(true, "OK", nfH + nfL, mFns, mInsts)
+                                    }
                                 }
                             }
                         }

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 43 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 45 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -390,10 +390,78 @@ def xav_a64_neg_csp_cases_c() -> list[Any]:
         ]
     ]
 
-# All machine-only csp-v1 negative fixtures.
+# Build an unprivileged AIR-bound AArch64 MIR dump with one function `fname` and instruction list `insts`.
+# local
+def xav_a64_l2_air_dump(fname: str, insts: list[Any]) -> list[Any]:
+    return [
+        sym("xa-air-a64-mir-dump-v2"),
+        "l2-neg",
+        None,
+        [
+            sym("air-module"),
+            sym("m"),
+            [
+                sym("func"),
+                string_to_symbol(fname),
+                [[sym("a"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs"), sym("noguard")],
+                [sym("block"), sym("b0"), [[sym("a"), sym("val")]], [sym("ret"), sym("a")]]
+            ]
+        ],
+        [[fname, 0, 16, True, insts, None, [sym("ev"), 1]]]
+    ]
+
+# L2-Opus (privileged D4a/system opcodes in unprivileged AArch64 AIR-bound MIR) and L1-Opus (large rt_alloc > 32768 B).
+# local
+def xav_a64_neg_l2_cases() -> list[Any]:
+    return [
+        [
+            "l2-neg-a64-unpriv-air-msr",
+            None,
+            xav_a64_l2_air_dump("xfn_a64l2_1", [[sym("lbl"), "xfn_a64l2_1"], [sym("msr-sysreg"), 0, 24345], [sym("movz"), 0, 7, 0], [sym("ret")]]),
+            "xfn_a64l2_1@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: msr-sysreg"
+        ],
+        [
+            "l2-neg-a64-unpriv-air-dc-ivac",
+            None,
+            xav_a64_l2_air_dump("xfn_a64l2_2", [[sym("lbl"), "xfn_a64l2_2"], [sym("dc-ivac"), 0], [sym("movz"), 0, 7, 0], [sym("ret")]]),
+            "xfn_a64l2_2@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: dc-ivac"
+        ],
+        [
+            "l2-neg-a64-unpriv-air-wfi-dead",
+            None,
+            xav_a64_l2_air_dump("xfn_a64l2_3", [[sym("lbl"), "xfn_a64l2_3"], [sym("movz"), 0, 7, 0], [sym("ret")], [sym("wfi")]]),
+            "xfn_a64l2_3@3: forbidden privileged/system instruction in unprivileged AIR-bound MIR: wfi"
+        ],
+        [
+            "l1-neg-a64-x27-large-rt-alloc",
+            None,
+            xav_a64_csp_t_dump("xfn_a64l1_1", 0, [
+                [sym("lbl"), "xfn_a64l1_1"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 16],
+                [sym("movz"), 0, 16, 1],
+                [sym("bl"), "rt_alloc"],
+                [sym("add-i"), 27, 0, 8],
+                [sym("movz"), 0, 7, 0],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "xfn_a64l1_1@6: unaligned or unchecked batch bump on x27 after rt_alloc"
+        ]
+    ]
+
+# All machine-only csp-v1 and L2-Opus AIR-bound negative fixtures.
 # local
 def xav_a64_neg_csp_cases() -> list[Any]:
-    return append(xav_a64_neg_csp_cases_a(), append(xav_a64_neg_csp_cases_b(), xav_a64_neg_csp_cases_c()))
+    return append(
+        xav_a64_neg_csp_cases_a(),
+        append(xav_a64_neg_csp_cases_b(), append(xav_a64_neg_csp_cases_c(), xav_a64_neg_l2_cases()))
+    )
 
 # `xs` without its first `k` elements.
 # local

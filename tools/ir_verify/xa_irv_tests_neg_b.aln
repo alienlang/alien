@@ -2479,8 +2479,9 @@
       (list 4 7 1) (list 14 6 5 -16) (list 9 "rt_b_funcall") (list 1 4 5) (list 19 5) (list 21))
     ;; 702. a closure object built inline around a forged code word
     (xav-amir-neg "air-mir-neg-w7-inline-fake-closure" "xfn_w7c_9" 0 t
-      (list 0 "xfn_w7c_9") (list 15 11 "xfn_w7c_9") (list 14 0 12 4) (list 11 12 16) (list 3 0 4 11) (list 14 1 0 -4)
-      (list 13 1 7) (list 5 "ne" ".Lw7x") (list 2 11 0 4) (list 1 10 0) (list 60 11) (list 0 ".Lw7x") (list 21))
+      (list 0 "xfn_w7c_9") (list 15 11 "xfn_w7c_9") (list 14 0 12 4) (list 14 2 12 16) (list 22 2 13) (list 5 "a" ".Lw7x")
+      (list 11 12 16) (list 3 0 4 11) (list 14 1 0 -4) (list 13 1 7) (list 5 "ne" ".Lw7x") (list 2 11 0 4) (list 1 10 0)
+      (list 60 11) (list 0 ".Lw7x") (list 21))
     ;; 703. a parameter plus an offset passes the tag guard
     (xav-amir-neg "air-mir-neg-w7-param-offset-closure" "xfn_w7c_10" 0 t
       (list 0 "xfn_w7c_10") (list 23 7 6) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 1 10 7)

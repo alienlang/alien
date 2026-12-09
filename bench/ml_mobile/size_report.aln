@@ -27,6 +27,7 @@
           (list (list "ext/ml_mobile/ampk_tier_scalar.c" "-O2" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_tier_dotprod.c" "-O2" "-march=armv8.2-a+dotprod")
+                (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
                 (list "ext/ml_mobile/ampk_tiers.c" "-O2" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_cpu.c" "-O2" "-march=armv8-a")))
     (cons "attn-norms-ops"
@@ -65,9 +66,14 @@
 
 ;; Exported entry points for wasm32 combined module link.
 (def- wasm-exports () -> (list str)
-  (list "--export=ampk_quant_a8_32_scalar" "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
+  (list "--export=ampk_quant_a8_32_scalar" "--export=ampk_quant_a8_256_scalar"
+        "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
         "--export=ampk_dot_q8_0_l1_a8_32_scalar" "--export=ampk_dot_q4_0_l1_a8_32_scalar"
-        "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_find_tier" "--export=ampk_exec_step"
+        "--export=ampk_dot_q8_0_l2_a8_32_scalar" "--export=ampk_dot_q4_0_l2_a8_32_scalar"
+        "--export=ampk_dot_q4_k_a8_256_scalar" "--export=ampk_dot_q4_k_l3_a8_256_scalar"
+        "--export=ampk_dot_q6_k_a8_256_scalar" "--export=ampk_dot_q6_k_l3_a8_256_scalar"
+        "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_tier_supported"
+        "--export=ampk_find_tier" "--export=ampk_exec_step"
         "--export=ampk_validate_prefix" "--export=ampk_validate_tensors" "--export=ampk_validate_plan"
         "--export=ampk_validate_plan_full" "--export=ampk_plan_work_bytes" "--export=ampk_per_thread_scratch"
         "--export=ampk_compute_layout" "--export=ampk_init_roles" "--export=ampk_validate_tokenizer"
@@ -208,15 +214,15 @@
              (if (not (and (fx= (at l 0) 0) (sh/file-p out)))
                (progn (print-err (cat "[FAIL] size_report wasm32 link: " (at l 2))) (cons 1 0))
                (let* ((landed (len (read-file out)))
-                      ;; Wasm32 reserves: BPE 8,000 + W2 Q4_K/Q6_K 16,000 + browser/WASI glue 12,000 = 36,000 text;
-                      ;; + speech 14,000 + vision 8,000 = 58,000 full.
-                      (text-tot (fx+ landed 36000))
-                      (full-tot (fx+ landed 58000)))
+                      ;; Wasm32 reserves: BPE 8,000 + browser/WASI glue 12,000 = 20,000 text (Q4_K/Q6_K/L2/L3 landed);
+                      ;; + speech 14,000 + vision 8,000 = 42,000 full.
+                      (text-tot (fx+ landed 20000))
+                      (full-tot (fx+ landed 42000)))
                  (if (and (fx< text-tot 200000) (fx< full-tot 200000))
                    (progn (print (cat "[PASS] size_report wasm32 prototype: landed=" (cat (str landed)
                                       (cat " B; projected text=" (cat (str text-tot)
                                            (cat " B (< 200000); projected full=" (cat (str full-tot)
-                                                " B (< 200000, incl. BPE/Q4K/Q6K/glue/speech/vision reserves)")))))))
+                                                " B (< 200000, incl. BPE/glue/speech/vision reserves)")))))))
                           (cons 0 0))
                    (progn (print-err (cat "[FAIL] size_report wasm32: landed=" (cat (str landed)
                                           (cat " text=" (cat (str text-tot) (cat " full=" (str full-tot)))))))
@@ -237,16 +243,17 @@
               (hosted-res (if (fx> hosted-cal 22000) hosted-cal 22000))
               (all-objs (compile-a64-units cl (flatten-a64 (a64-components)) dir 100 nil))
               (landed (if (null all-objs) -1 (link-a64-so lld all-objs (cat dir "/all_landed.so"))))
-              ;; Honest reserves fed by measured hosted open+pool+ffi + BPE (8K) + W2 text kernels/glue (20K)
+              ;; Honest reserves: measured hosted open+pool+ffi + BPE (8K) + Apple/Android glue (4K)
+              ;; (W2 text kernels Q4_K/Q6_K/A8_256/L2/L3/I8MM are landed and measured)
               ;; + speech (14K) + vision (8K) + Metal host/MSL (34K).
-              (text-tot (fx+ landed (fx+ hosted-res 28000)))
+              (text-tot (fx+ landed (fx+ hosted-res 12000)))
               (full-tot (fx+ text-tot 56000)))
          (if (and (fx= f1 0) (fx= f2 0) (fx> landed 0) (fx< text-tot 200000) (fx< full-tot 200000))
            (progn (print (cat "[PASS] size_report linux-aarch64 prototype: landed_freestanding=" (cat (str landed)
                               (cat " B + hosted_open_pool_ffi_cal=" (cat (str hosted-res)
                                    (cat " B; projected text=" (cat (str text-tot)
                                         (cat " B (< 200000); projected full=" (cat (str full-tot)
-                                             " B (< 200000, incl. BPE/W2-kernels/speech/vision/Metal reserves)")))))))))
+                                             " B (< 200000, incl. BPE/glue/speech/vision/Metal reserves)")))))))))
                   (cons 0 sk-sz))
            (progn (print-err (cat "[FAIL] size_report linux-aarch64: landed=" (cat (str landed)
                                   (cat " text=" (cat (str text-tot) (cat " full=" (str full-tot)))))))

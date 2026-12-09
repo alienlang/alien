@@ -385,6 +385,35 @@ static int cmd_e2e(const char *pkg_path, int threads, int wmode, const char *ope
 
 /* ---- Subcommand 4: State machine, poisoning, verify_hash tamper, stream framing negatives ---- */
 
+/* Verify public ampk_open_path force_tier accepts supported tiers and rejects unsupported ones. */
+static int check_force_tier_open(const char *good_path, const ampk_open_opts *base_opts) {
+    ampk_cpu_features feats = ampk_cpu_detect();
+    ampk_err err = {0, NULL};
+    static const char *const k_tiers[5] = {"scalar", "neon", "dotprod", "i8mm", "bogus_tier"};
+    for (int ti = 0; ti < 5; ti++) {
+        ampk_open_opts to = *base_opts;
+        to.force_tier = k_tiers[ti];
+        const ampk_tier *found = ampk_find_tier(k_tiers[ti]);
+        int want_ok = (found != NULL) && ampk_tier_supported(found, feats);
+        ampk_model *tm = NULL;
+        int rc = ampk_open_path(good_path, &to, &tm, &err);
+        if (want_ok) {
+            if (rc != AMPK_OK || !tm) {
+                fprintf(stderr, "[FAIL] force_tier=%s unexpectedly failed rc=%d\n", k_tiers[ti], rc);
+                return 0;
+            }
+            ampk_close(tm);
+        } else {
+            if (rc != AMPK_ERR_UNSUPPORTED || tm != NULL) {
+                fprintf(stderr, "[FAIL] unsupported force_tier=%s returned rc=%d (want UNSUPPORTED)\n", k_tiers[ti], rc);
+                if (tm) ampk_close(tm);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 static int cmd_state(const char *good_path, const char *nan_path) {
     size_t fsz = 0u;
     uint8_t *raw = slurp_file(good_path, &fsz);
@@ -395,6 +424,8 @@ static int cmd_state(const char *good_path, const char *nan_path) {
     opts.disable_avail_check = 1u;
     opts.memory_ceiling = 256ull * 1024ull * 1024ull;
     ampk_err err = {0, NULL};
+
+    if (!check_force_tier_open(good_path, &opts)) { free(raw); return 1; }
 
     /* 1-bit flip fails ampk_verify_hash. */
     raw[fsz - 1u] ^= 1u;
@@ -949,6 +980,106 @@ static int cmd_ffi_long(const char *path) {
     return 0;
 }
 
+static int cmd_w2_checks(const char *q4k_emb_path, const char *q6k_emb_path,
+                         const char *pad_l0_path, const char *pad_l2_path) {
+    /* 1. Layout-2 non-multiple-of-8 padding-row parity (rows = 1..17, poisoned pad lanes, m=1,3). */
+    uint32_t rng = 0xCAFEBABEu;
+    const uint32_t rcs[6] = {1, 3, 7, 9, 13, 17};
+    float x[3][3u * 32u];
+    uint8_t a8[3][3u * AMPK_A8_32_BYTES];
+    const uint8_t *ap[3] = {a8[0], a8[1], a8[2]};
+    for (int t = 0; t < 3; t++) {
+        for (uint32_t j = 0; j < 96u; j++) {
+            rng = rng * 1664525u + 1013904223u;
+            x[t][j] = ((float)((int32_t)(rng >> 16) - 32768)) * 0.001f;
+        }
+        if (ampk_quant_a8_32_scalar(x[t], 96u, a8[t]) != AMPK_OK) return 1;
+    }
+    for (size_t ri = 0; ri < 6u; ri++) {
+        uint32_t rows = rcs[ri], nb = 3u, nrg = (rows + 7u) / 8u;
+        uint8_t w0[24u * 3u * AMPK_Q4_0_BYTES], wq[3u * 3u * 128u], ws[3u * 3u * 16u];
+        memset(wq, 0xA5, sizeof(wq)); memset(ws, 0x3C, sizeof(ws));
+        for (uint32_t r = 0; r < rows; r++) {
+            for (uint32_t b = 0; b < nb; b++) {
+                uint8_t *blk = w0 + (r * nb + b) * AMPK_Q4_0_BYTES;
+                rng = rng * 1664525u + 1013904223u;
+                uint16_t h = ampk_f32_to_f16(((float)(rng & 255u) - 128.0f) * 0.02f);
+                ampk_store_u16(blk, h);
+                uint32_t rg = r / 8u, ln = r % 8u;
+                ampk_store_u16(ws + ((rg * nb + b) * 8u + ln) * 2u, h);
+                for (uint32_t i = 0; i < 16u; i++) {
+                    rng = rng * 1664525u + 1013904223u;
+                    uint8_t v = (uint8_t)(rng >> 24);
+                    blk[2u + i] = v;
+                    wq[(rg * nb + b) * 128u + ((i / 8u) * 8u + ln) * 8u + (i % 8u)] = (uint8_t)(v ^ 0x88u);
+                }
+            }
+        }
+        for (uint32_t rg = 0; rg < nrg; rg++) {
+            float y[24];
+            ampk_dot_q4_0_l2_a8_32_scalar(wq + rg * nb * 128u, ws + rg * nb * 16u, ap, 3u, nb, y);
+            for (uint32_t t = 0; t < 3u; t++) {
+                for (uint32_t l = 0; l < 8u && rg * 8u + l < rows; l++) {
+                    float ref = ampk_dot_q4_0_a8_32_scalar(w0 + (rg * 8u + l) * nb * AMPK_Q4_0_BYTES, a8[t], nb);
+                    if (ampk_f32_bits(y[t * 8u + l]) != ampk_f32_bits(ref)) {
+                        fprintf(stderr, "[FAIL] layout2 pad mismatch rows=%u r=%u t=%u\n", rows, rg * 8u + l, t);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    /* 2. Golden GGML Q4_K & Q6_K EMBED dequantization oracle via 2-op EMBED -> F32 identity LOGITS packages. */
+    ampk_open_opts opts; memset(&opts, 0, sizeof(opts));
+    opts.threads = 2u; opts.disable_avail_check = 1u; opts.memory_ceiling = 256ull * 1024ull * 1024ull;
+    ampk_err err = {0, NULL};
+    ampk_model *m4 = NULL, *m6 = NULL, *mp0 = NULL, *mp2 = NULL;
+    int32_t tok0 = 0;
+    if (ampk_open_path(q4k_emb_path, &opts, &m4, &err) != AMPK_OK || ampk_prefill(m4, &tok0, 1, &err) != AMPK_OK) return 1;
+    int32_t v4 = 0; const float *lg4 = ampk_logits(m4, &v4);
+    static const float q4_sc[8] = {1, 2, 3, 4, 21, 38, 55, 24};
+    static const float q4_mn[8] = {5, 6, 7, 8, 33, 50, 19, 36};
+    for (int i = 0; i < 8; i++) {
+        for (int j = 0; j < 32; j++) {
+            float want = (j == 0) ? (q4_sc[i] * (float)(i + 1) - 0.5f * q4_mn[i]) : (-0.5f * q4_mn[i]);
+            if (ampk_f32_bits(lg4[32 * i + j]) != ampk_f32_bits(want)) {
+                fprintf(stderr, "[FAIL] Q4_K EMBED oracle idx=%d got=%g want=%g\n", 32 * i + j, lg4[32 * i + j], want);
+                ampk_close(m4); return 1;
+            }
+        }
+    }
+    ampk_close(m4);
+    if (ampk_open_path(q6k_emb_path, &opts, &m6, &err) != AMPK_OK || ampk_prefill(m6, &tok0, 1, &err) != AMPK_OK) return 1;
+    int32_t v6 = 0; const float *lg6 = ampk_logits(m6, &v6);
+    float want6[256]; memset(want6, 0, sizeof(want6));
+    static const int q6_pos[16] = {0, 16, 32, 48, 64, 80, 96, 112, 129, 145, 161, 177, 193, 209, 225, 241};
+    static const float q6_val[16] = {-31, -42, -42, -24, 15, 54, 140, 192, -63, -130, -242, -360, 351, 238, 180, 256};
+    for (int k = 0; k < 16; k++) want6[q6_pos[k]] = q6_val[k];
+    for (int i = 0; i < 256; i++) {
+        if (ampk_f32_bits(lg6[i]) != ampk_f32_bits(want6[i])) {
+            fprintf(stderr, "[FAIL] Q6_K EMBED oracle idx=%d got=%g want=%g\n", i, lg6[i], want6[i]);
+            ampk_close(m6); return 1;
+        }
+    }
+    ampk_close(m6);
+    /* 3. Non-multiple-of-8 vocab=261 (261%8=5 -> 3 padding rows) Layout-2 LOGITS vs Layout-0 E2E bit-exact parity. */
+    int32_t ptoks[5] = {1, 7, 13, 255, 260};
+    if (ampk_open_path(pad_l0_path, &opts, &mp0, &err) != AMPK_OK || ampk_prefill(mp0, ptoks, 5, &err) != AMPK_OK) return 1;
+    if (ampk_open_path(pad_l2_path, &opts, &mp2, &err) != AMPK_OK || ampk_prefill(mp2, ptoks, 5, &err) != AMPK_OK) return 1;
+    int32_t vp0 = 0, vp2 = 0;
+    const float *lp0 = ampk_logits(mp0, &vp0), *lp2 = ampk_logits(mp2, &vp2);
+    if (vp0 != 261 || vp2 != 261) { fprintf(stderr, "[FAIL] pad vocab mismatch\n"); return 1; }
+    for (int i = 0; i < 261; i++) {
+        if (ampk_f32_bits(lp0[i]) != ampk_f32_bits(lp2[i])) {
+            fprintf(stderr, "[FAIL] vocab=261 L2!=L0 at %d\n", i);
+            ampk_close(mp0); ampk_close(mp2); return 1;
+        }
+    }
+    ampk_close(mp0); ampk_close(mp2);
+    printf("[PASS] w2-checks: Layout-2 padding rows (1..17 & vocab=261 E2E) + golden GGML Q4_K/Q6_K L3 EMBED dequant exact\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     if (strcmp(argv[1], "sample") == 0 && argc == 3) return cmd_sample(argv[2]);
@@ -961,5 +1092,6 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "negatives") == 0 && argc == 6) return cmd_negatives(argv[2], argv[3], argv[4], argv[5]);
     if (strcmp(argv[1], "ffi") == 0 && argc == 3) return cmd_ffi(argv[2]);
     if (strcmp(argv[1], "ffi-long") == 0 && argc == 3) return cmd_ffi_long(argv[2]);
+    if (strcmp(argv[1], "w2-checks") == 0 && argc == 6) return cmd_w2_checks(argv[2], argv[3], argv[4], argv[5]);
     return 2;
 }

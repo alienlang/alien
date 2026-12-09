@@ -20,18 +20,19 @@ struct fs_obj {
     u64 size;
     u32 conf_cls;
     u32 allowed_sinks;
+    u32 obj_meta_epoch;
     u8 cid[32];
     u16 label_len;
     char label[64];
     u16 data_len;
-    u8 data[1024];
+    u8 data[1536];
 };
 
 struct replay_blob {
     int used;
     u8 cid[32];
     u16 data_len;
-    u8 data[1024];
+    u8 data[1536];
 };
 
 static struct fs_obj g_objs[MAX_OBJS];
@@ -40,8 +41,11 @@ static u64 g_sb_seq, g_durable_seq, g_ckpt_seq, g_log_start, g_ring_cap, g_ring_
 static u32 g_sb_flags, g_erase_blk, g_key_epoch, g_max_rec_payload, g_prog_unit;
 static u8 g_store_uuid[16];
 static u32 g_sb_slot0, g_sb_slot1;
-static u64 g_sp3_gen, g_sp3_next_oid = 1, g_sp3_obj_count = 0;
-static u8 g_sp3_root[32];
+static u64 g_sp_gen[4], g_sp_next_oid[4] = {1, 1, 1, 1}, g_sp3_obj_count = 0;
+static u8 g_sp_root[4][32];
+#define g_sp3_gen (g_sp_gen[3])
+#define g_sp3_next_oid (g_sp_next_oid[3])
+#define g_sp3_root (g_sp_root[3])
 static int g_store_halted = 0;
 static u8 g_blk_buf[4096], g_blk_rb[4096], g_log_stage[8192];
 static u32 g_cache_blk = 0xffffffffu;
@@ -135,7 +139,7 @@ static void fs_sha256(const u8 *msg, size_t len, u8 out[32]) {
 }
 
 static void aosb1_leaf_cid(const u8 *data, size_t len, u8 out[32]) {
-    static u8 tmp[14 + 1024];
+    static u8 tmp[14 + 1536];
     tmp[0] = 'A';
     tmp[1] = 'O';
     tmp[2] = 'S';
@@ -300,14 +304,14 @@ static int store_rblob(const u8 cid[32], const u8 *data, u16 dlen) {
     return 1;
 }
 
-static int replay_sp3_commit(const u8 *pl, u32 plen) {
-    if (plen < 102u) return 0;
+static int replay_space_commit(u64 sid, const u8 *pl, u32 plen) {
+    if (sid < 1 || sid > 3 || plen < 102u) return 0;
     u64 sgen = u_g64(pl, 0);
     const u8 *prev_root = pl + 8;
     const u8 *new_root = pl + 40;
     u64 next_oid = u_g64(pl, 72);
     u32 ops_cnt = u_g32(pl, 98);
-    if (sgen != g_sp3_gen + 1ull || !u_memeq(prev_root, g_sp3_root, 32)) return 0;
+    if (sgen != g_sp_gen[sid] + 1ull || !u_memeq(prev_root, g_sp_root[sid], 32)) return 0;
 
     size_t p = 102u;
     for (u32 oi = 0; oi < ops_cnt; ++oi) {
@@ -357,7 +361,7 @@ static int replay_sp3_commit(const u8 *pl, u32 plen) {
                 if (p + 2u > plen) return 0;
                 bdlen = u_g16(pl, p);
                 p += 2u;
-                if (bdlen > 1024u || p + bdlen > plen || (u64)bdlen != sz) return 0;
+                if (bdlen > 1536u || p + bdlen > plen || (u64)bdlen != sz) return 0;
                 bdata = pl + p;
                 p += bdlen;
                 u8 got_cid[32];
@@ -374,7 +378,7 @@ static int replay_sp3_commit(const u8 *pl, u32 plen) {
 
             struct fs_obj *dst = 0;
             for (u32 i = 0; i < MAX_OBJS; ++i)
-                if (g_objs[i].used && g_objs[i].space_id == 3ull && g_objs[i].obj_id == oid) {
+                if (g_objs[i].used && g_objs[i].space_id == sid && g_objs[i].obj_id == oid) {
                     dst = &g_objs[i];
                     break;
                 }
@@ -388,12 +392,13 @@ static int replay_sp3_commit(const u8 *pl, u32 plen) {
             if (!dst) return 0;
             u_memset(dst, 0, sizeof *dst);
             dst->used = 1;
-            dst->space_id = 3ull;
+            dst->space_id = sid;
             dst->obj_id = oid;
             dst->obj_ver = ver;
             dst->size = sz;
             dst->conf_cls = cls;
             dst->allowed_sinks = sinks;
+            dst->obj_meta_epoch = 1u;
             u_memcpy(dst->cid, cid, 32);
             dst->label_len = llen;
             u_memcpy(dst->label, lbl, llen);
@@ -404,14 +409,14 @@ static int replay_sp3_commit(const u8 *pl, u32 plen) {
             u64 del_oid = u_g64(pl, p);
             p += 8u;
             for (u32 i = 0; i < MAX_OBJS; ++i)
-                if (g_objs[i].used && g_objs[i].space_id == 3ull && g_objs[i].obj_id == del_oid) g_objs[i].used = 0;
+                if (g_objs[i].used && g_objs[i].space_id == sid && g_objs[i].obj_id == del_oid) g_objs[i].used = 0;
         } else {
             return 0;
         }
     }
-    g_sp3_gen = sgen;
-    u_memcpy(g_sp3_root, new_root, 32);
-    g_sp3_next_oid = next_oid;
+    g_sp_gen[sid] = sgen;
+    u_memcpy(g_sp_root[sid], new_root, 32);
+    g_sp_next_oid[sid] = next_oid;
     return 1;
 }
 
@@ -440,15 +445,17 @@ static int mount_region3(void) {
         g_ring_tail > g_log_start + g_ring_cap)
         return 0;
 
-    /* Reset Space 3 state to genesis before replaying AOSLOG1 from disk. */
+    /* Reset Spaces 1..3 state to genesis before replaying AOSLOG1 from disk. */
     u_memset(g_objs, 0, sizeof g_objs);
     u_memset(g_rblobs, 0, sizeof g_rblobs);
     u8 ec[32], z32[32];
     empty_trie_cid(ec);
     u_memset(z32, 0, 32);
-    space_root_cid(3ull, 0ull, z32, ec, ec, g_sp3_root);
-    g_sp3_gen = 0;
-    g_sp3_next_oid = 1;
+    for (u64 sid = 1; sid <= 3; ++sid) {
+        space_root_cid(sid, 0ull, z32, ec, ec, g_sp_root[sid]);
+        g_sp_gen[sid] = 0;
+        g_sp_next_oid[sid] = 1;
+    }
     g_sp3_obj_count = 0;
     g_cache_blk = 0xffffffffu;
 
@@ -467,10 +474,10 @@ static int mount_region3(void) {
         if (rtype > 6u || rflags > 3u || plen > g_max_rec_payload || cur + 32ull + (u64)plen > g_ring_tail) return 0;
         if (rtype == 0u && (rflags != 0u || rseq != 0ull || rsid != 0ull)) return 0;
 
-        /* Stream-verify Castagnoli CRC32C across header + full payload (handles large Space-2 blobs). */
+        /* Stream-verify Castagnoli CRC32C across header + full payload (handles Space 1..3 blobs & commits). */
         u32 crc = fs_crc32c_step(0xffffffffu, hdr, 28u);
         u32 done = 0;
-        int want_stage = (rsid == 3ull && (rtype == 1u || rtype == 2u));
+        int want_stage = (rsid >= 1ull && rsid <= 3ull && (rtype == 1u || rtype == 2u));
         if (want_stage && plen > sizeof g_log_stage) return 0;
         while (done < plen) {
             u8 chunk[512];
@@ -490,17 +497,17 @@ static int mount_region3(void) {
         if (!log_read_bytes(cur + 28ull + plen, crc_raw, 4u)) return 0;
         if (crc != u_g32(crc_raw, 0)) return 0;
 
-        if (rsid == 3ull && rtype == 1u) {
-            if (plen < 37u || plen > 37u + 1024u) return 0;
+        if (rsid >= 1ull && rsid <= 3ull && rtype == 1u) {
+            if (plen < 37u || plen > 37u + 1536u) return 0;
             if (g_log_stage[32] != 0u) return 0;
             u32 dlen = u_g32(g_log_stage, 33);
-            if (dlen > 1024u || 37u + dlen != plen) return 0;
+            if (dlen > 1536u || 37u + dlen != plen) return 0;
             u8 got_cid[32];
             aosb1_leaf_cid(g_log_stage + 37, dlen, got_cid);
             if (!u_memeq(got_cid, g_log_stage, 32)) return 0;
             if (!store_rblob(g_log_stage, g_log_stage + 37, (u16)dlen)) return 0;
-        } else if (rsid == 3ull && rtype == 2u) {
-            if (!replay_sp3_commit(g_log_stage, plen)) return 0;
+        } else if (rsid >= 1ull && rsid <= 3ull && rtype == 2u) {
+            if (!replay_space_commit(rsid, g_log_stage, plen)) return 0;
         }
         cur += 32ull + (u64)plen;
     }
@@ -813,6 +820,7 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             cand.space_id = sid;
             cand.obj_id = g_sp3_next_oid;
             cand.obj_ver = 1;
+            cand.obj_meta_epoch = 1;
             cand.size = data_len;
             cand.conf_cls = cls ? cls : 1u;
             cand.allowed_sinks = sinks ? sinks : 31u;
@@ -837,9 +845,21 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             continue;
         }
 
+        u32 src_dom = (u32)(rdx >> 32);
+
         if (op == OP_FS_STAT) {
+            if (plen < 12u) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
             u64 sid = u_g64(pl, 0);
             u16 path_len = u_g16(pl, 8);
+            if (sid == 2ull) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_RIGHTS, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
             struct fs_obj *o = (12u + path_len == plen) ? find_obj(sid, pl + 12, path_len) : 0;
             (void)sys2(SYS_MEM_UNMAP, pva, 1);
             if (!o) {
@@ -856,19 +876,160 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
         }
 
         if (op == OP_FS_READ) {
+            if (plen < 12u) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
             u64 sid = u_g64(pl, 0);
             u16 path_len = u_g16(pl, 8);
+            if (sid == 2ull) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_RIGHTS, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
             struct fs_obj *o = (12u + path_len == plen) ? find_obj(sid, pl + 12, path_len) : 0;
             (void)sys2(SYS_MEM_UNMAP, pva, 1);
             if (!o) {
                 send_env_reply(rtok, op, CAP_ERR_ENOENT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;
             }
-            static u8 rep[4 + 1024];
+            static u8 rep[4 + 1536];
             u_p16(rep, 0, o->data_len);
             u_p16(rep, 2, 0u);
             u_memcpy(rep + 4, o->data, o->data_len);
             send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_CLEAN_NONE, op_id, (u16)(4u + o->data_len), rep);
+            continue;
+        }
+
+        if (op == OP_FS_LIST) {
+            if (plen != 8u) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            u64 sid = u_g64(pl, 0);
+            (void)sys2(SYS_MEM_UNMAP, pva, 1);
+            if (sid == 2ull) {
+                send_env_reply(rtok, op, CAP_ERR_RIGHTS, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            static u8 lrep[2048];
+            u32 cnt = 0;
+            size_t lp = 8u;
+            for (u32 i = 0; i < MAX_OBJS; ++i) {
+                if (!g_objs[i].used || g_objs[i].space_id != sid) continue;
+                size_t esz = 68u + g_objs[i].label_len;
+                if (lp + esz > sizeof lrep) break;
+                u_p64(lrep, lp + 0, g_objs[i].obj_id);
+                u_p64(lrep, lp + 8, g_objs[i].obj_ver);
+                u_p64(lrep, lp + 16, g_objs[i].size);
+                u_p32(lrep, lp + 24, g_objs[i].conf_cls);
+                u_p32(lrep, lp + 28, g_objs[i].obj_meta_epoch);
+                u_p16(lrep, lp + 32, g_objs[i].label_len);
+                u_p16(lrep, lp + 34, 0u);
+                u_memcpy(lrep + lp + 36, g_objs[i].cid, 32);
+                u_memcpy(lrep + lp + 68, g_objs[i].label, g_objs[i].label_len);
+                lp += esz;
+                cnt++;
+            }
+            u_p32(lrep, 0, cnt);
+            u_p32(lrep, 4, 0u);
+            send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_CLEAN_NONE, op_id, (u16)lp, lrep);
+            continue;
+        }
+
+        if (op == OP_FS_PICKER_LIST) {
+            if (plen != 8u) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            u64 sid = u_g64(pl, 0);
+            (void)sys2(SYS_MEM_UNMAP, pva, 1);
+            if (src_dom != DOM_DISPLAY || sid != 2ull) {
+                send_env_reply(rtok, op, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            i64 sep = sys3(SYS_CAP32_OP, CAP32_OP_SNAPSHOT_SPACE_EPOCH, 2ull, 0ull);
+            if (sep < 0) {
+                send_env_reply(rtok, op, CAP_ERR_STATE, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            static u8 prep[2048];
+            u32 cnt = 0;
+            size_t lp = 16u;
+            for (u32 i = 0; i < MAX_OBJS; ++i) {
+                if (!g_objs[i].used || g_objs[i].space_id != 2ull) continue;
+                size_t esz = 68u + g_objs[i].label_len;
+                if (lp + esz > sizeof prep) break;
+                u_p64(prep, lp + 0, g_objs[i].obj_id);
+                u_p64(prep, lp + 8, g_objs[i].obj_ver);
+                u_p64(prep, lp + 16, g_objs[i].size);
+                u_p32(prep, lp + 24, g_objs[i].conf_cls);
+                u_p32(prep, lp + 28, g_objs[i].obj_meta_epoch);
+                u_p16(prep, lp + 32, g_objs[i].label_len);
+                u_p16(prep, lp + 34, 0u);
+                u_memcpy(prep + lp + 36, g_objs[i].cid, 32);
+                u_memcpy(prep + lp + 68, g_objs[i].label, g_objs[i].label_len);
+                lp += esz;
+                cnt++;
+            }
+            u_p64(prep, 0, (u64)sep);
+            u_p32(prep, 8, cnt);
+            u_p32(prep, 12, 0u);
+            send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_CLEAN_NONE, op_id, (u16)lp, prep);
+            continue;
+        }
+
+        if (op == OP_UI_CONSENT_TICKET_NOTIFY) {
+            if (src_dom != DOM_DISPLAY) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            if (plen != sizeof(struct cap32_mint_req)) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            struct cap32_mint_req *mreq = (struct cap32_mint_req *)(uintptr_t)(U_HEAP + 2048);
+            u_memcpy(mreq, pl, sizeof *mreq);
+            (void)sys2(SYS_MEM_UNMAP, pva, 1);
+
+            if (mreq->space_id != 2ull) {
+                send_env_reply(rtok, op, CAP_ERR_RIGHTS, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            struct fs_obj *found = 0;
+            for (u32 i = 0; i < MAX_OBJS; ++i) {
+                if (g_objs[i].used && g_objs[i].space_id == 2ull && g_objs[i].obj_id == mreq->obj_id) {
+                    found = &g_objs[i];
+                    break;
+                }
+            }
+            if (!found) {
+                send_env_reply(rtok, op, CAP_ERR_ENOENT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            if (found->obj_ver != mreq->obj_ver || found->obj_meta_epoch != mreq->obj_meta_epoch ||
+                !u_memeq(found->cid, mreq->photo_cid, 32)) {
+                send_env_reply(rtok, op, CAP_ERR_STALE, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            i64 h = sys3(SYS_CAP32_OP, CAP32_OP_MINT, U_HEAP + 2048, 0ull);
+            if (h < 0) {
+                u16 cerr = CAP_ERR_PERM;
+                if (h == AOS_EAGAIN) cerr = CAP_ERR_STATE;
+                else if (h == AOS_EREVOKED) cerr = CAP_ERR_REVOKED;
+                else if (h == AOS_ESTALE) cerr = CAP_ERR_STALE;
+                else if (h == AOS_ENOMEM) cerr = CAP_ERR_LIMIT;
+                send_env_reply(rtok, op, cerr, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            u8 hrep[8];
+            u_p64(hrep, 0, (u64)h);
+            send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_COMMITTED, op_id, 8u, hrep);
             continue;
         }
 

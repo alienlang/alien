@@ -296,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract test-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal test-os-unified test-os-capstone verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-media verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract test-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal test-os-unified test-os-capstone verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -994,13 +994,16 @@ MLM_DIR := ext/ml_mobile
 MLM_BUILD := build/ml_mobile
 MLM_ISA :=
 MLM_ISA_DOTPROD :=
+MLM_ISA_I8MM :=
 ifeq ($(HOST_ARCH),aarch64)
 MLM_ISA := -march=armv8-a
 MLM_ISA_DOTPROD := -march=armv8.2-a+dotprod
+MLM_ISA_I8MM := -march=armv8.2-a+dotprod+i8mm
 endif
 ifeq ($(HOST_ARCH),arm64)
 MLM_ISA := -mcpu=generic -march=armv8-a
 MLM_ISA_DOTPROD := -mcpu=generic -march=armv8.2-a+dotprod
+MLM_ISA_I8MM := -mcpu=generic -march=armv8.2-a+dotprod+i8mm
 endif
 MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wextra -Werror
 MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tiers ampk_cpu ampk_ops_text
@@ -1012,14 +1015,15 @@ MLM_TEST_ARGS ?= --full
 .PHONY: ml-mobile-runtime test-ml-mobile verify-ml-mobile
 ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 
-$(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) $(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_fenv.c $(wildcard $(MLM_DIR)/*.h) Makefile
+$(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) $(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c $(wildcard $(MLM_DIR)/*.h) Makefile
 	mkdir -p $(MLM_BUILD)
 	for u in $(MLM_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
 	for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_dotprod.c -o $(MLM_BUILD)/ampk_tier_dotprod.o
+	$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_i8mm.c -o $(MLM_BUILD)/ampk_tier_i8mm.o
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA) -frounding-math -I$(MLM_DIR) -c $(MLM_DIR)/ampk_fenv.c -o $(MLM_BUILD)/ampk_fenv.o
 	rm -f $@
-	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_fenv.o
+	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv.o
 
 # Run the Alien-ML mobile (ml_mobile) domain gate: every suite of tests/ml_mobile/manifest.txt in parallel
 # (manifest, strict pure builds, alien-fmt, size caps, bit-exact kernels, build audits, container). MLM_TEST_ARGS=--fast
@@ -1031,7 +1035,7 @@ test-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
 # Run the Lean 4 formal-verification gate for ml_mobile (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.1 & Appendix B):
 # checks pinned Lean 4.36.0 version + commit, byte-exact alien-lean extraction freshness on single-read snapshots,
 # run_verify.aln --verify-acr-file (0 sorry, standard axioms only, public theorem count equality), kernel-elaborated
-# SHA-256 obligation closures for all 23 obligations, and 16 self-tests. Fails closed (exit 1) if lean is missing.
+# SHA-256 obligation closures for all 32 obligations, and 16 self-tests. Fails closed (exit 1) if lean is missing.
 verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
@@ -1157,6 +1161,13 @@ verify-db: build/alien-compiler build/alien build/alien-lean build/alien-run
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbSafety.lean; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbExtractedProof.lean
 
+# Verify AlienDB Mobile formal safety & convergence proofs (bench/verify/db_mobile/DbMobileProofs.lean, P1-P6).
+verify-db-mobile: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	[ -f bench/verify/db_mobile/DbMobileProofs.lean ] || { echo "ERROR: missing bench/verify/db_mobile/DbMobileProofs.lean" >&2; exit 1; }; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db_mobile/DbMobileProofs.lean
+
 # Mobile media Lean 4 files (generated extraction + proofs; referenced by verify-domains and check-test-hygiene).
 MEDIA_LEAN_FILES := bench/verify/media/MediaExtracted.lean bench/verify/media/MediaProofs.lean
 
@@ -1209,11 +1220,12 @@ verify-contracts: build/alien-compiler build/alien build/alien-lean build/alien-
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/contracts_demo.lean
 
 # Single-file domain proof gates that verify-domains runs in parallel (each also has its own standalone target:
-# verify-web-core, verify-wave6, verify-wave7, verify-wave75, verify-wave8, verify-db, verify-media, verify-dw, verify-browser, verify-touch, verify-contracts).
+# verify-web-core, verify-wave6, verify-wave7, verify-wave75, verify-wave8, verify-db, verify-db-mobile, verify-media, verify-dw, verify-browser, verify-touch, verify-contracts).
 VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/AlienWebWave6Safety.lean \
 	bench/verify/web/AlienWebWave7Safety.lean bench/verify/web/AlienWebWave75Safety.lean \
 	bench/verify/web/AlienWebWave8Safety.lean \
-	bench/verify/db/AlienDbSafety.lean bench/verify/db/AlienDbExtractedProof.lean bench/verify/media/MediaProofs.lean \
+	bench/verify/db/AlienDbSafety.lean bench/verify/db/AlienDbExtractedProof.lean \
+	bench/verify/db_mobile/DbMobileProofs.lean bench/verify/media/MediaProofs.lean \
 	bench/verify/dw/DwOptProofs.lean \
 	lib/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean bench/verify/contracts_demo.lean
 
@@ -1302,6 +1314,7 @@ verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln
 
 # Verify the AlienOS desktop decision kernel (Track osh-1): runtime witnesses, the AOSD1 golden vector and the
@@ -1380,7 +1393,10 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien --caps none --lib-dir lib --file lib/os_hal_stage1.aln --bin "$$tmp/os_hal_stage1.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_rot_drv.aln --bin "$$tmp/os_hal_rot_drv.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_time.aln --bin "$$tmp/os_time.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_time_auth.aln --bin "$$tmp/os_time_auth.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_rng.aln --bin "$$tmp/os_rng.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_power.aln --bin "$$tmp/os_power.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_power_xn.aln --bin "$$tmp/os_power_xn.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_flash_ro.aln --bin "$$tmp/os_hal_flash_ro.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_flash.aln --bin "$$tmp/os_hal_flash.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_flash.aln --bin "$$tmp/os_hal_sim_flash.bin"; \
@@ -1398,6 +1414,7 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln
 
 # Run the AlienOS unified SMP + Ring-3 KVM suite (D4a MMIO/ISA MIR gate, pre-KVM ELF64/CLI/file guards,

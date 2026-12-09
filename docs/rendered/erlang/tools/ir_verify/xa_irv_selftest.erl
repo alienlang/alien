@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 91 fns, 0 structs | 26 effectful]
+% [Alien pure view (erlang) | 92 fns, 0 structs | 26 effectful]
 % effects: sys-exec=1, spawn=1
 -module(alien_mod).
 -export([xav_air_trailing_form_case/0, xav_air_mir_positive_tests/0, xav_run_air_pos_rt_loop/4, xav_air_neg_expected/0, xav_alist_str_get/2, xav_air_neg_judge/3, xav_run_air_neg_rt_loop/5, xav_air_extra_neg_results/1, xav_run_air_extra_negs/4, xav_run_air_neg_loop/3, xav_air_funcall_mv_path/0, xav_air_mulfx_path/0, xav_air_wordfx_path/0, xav_air_tri_path/0, xav_air_bits_path/0, xav_air_cr_loop_path/0, xav_air_arena_hnd_path/0, xav_air_tcclo_path/0, xav_air_slowfx_path/0, xav_air_c64_path/0, xav_air_hof_path/0, xav_air_jtcopy_path/0, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_verify_lisp_air_m4b_o2_rt/5, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/4, xav_collect_air_reg/6, xav_collect_air_reg_2mode/6, xav_air_reg3_tags/0, xav_collect_air_regs/5, xav_collect_air_regs_loop/6, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_sh_pro2/0, xav_sh_unit_cases/0, xav_sh_dump/2, xav_sh_unit_err/3, xav_run_sh_units_rt_loop/6, xav_run_self_test/4]).
@@ -595,6 +595,44 @@ xav_air_mir_pos_group_02() ->
         )
     ].
 
+%% Builtin closure-name fixture covering strbuf, bytes scanners, fd reads/writes, FFI, and u8-vec word/copy/fill.
+% local
+% -spec xav_air_pos_builtin_clo_fixture() -> {any(), any()}.
+xav_air_pos_builtin_clo_fixture() ->
+    al_cons("air-pos-r28-builtin-clo-strbuf-fd", [
+    'air-module',
+    m,
+    [
+        func,
+        f,
+        nil,
+        '->',
+        [val],
+        [
+            block,
+            entry,
+            nil,
+            ['=', [a, val], ['h.clo.new', [sym, 'strbuf-new']]],
+            ['=', [b, val], ['h.clo.new', [sym, 'bytes-find-non-ascii']]],
+            ['=', [c, val], ['h.clo.new', [sym, 'sys-fd-read-ptr']]],
+            ['=', [d, val], ['h.clo.new', [sym, 'u8-vec-copy-str']]],
+            ['=', [e, val], ['h.clo.new', [sym, 'ffi-memcpy']]],
+            ['=', [f, val], ['h.clo.new', [sym, 'u8-vec-copy-str-2d']]],
+            ['=', [g, val], ['h.clo.new', [sym, 'u8-vec-blit-2d']]],
+            ['=', [h, val], ['h.clo.new', [sym, 'bytes-find-html-special']]],
+            ['=', [i, val], ['h.clo.new', [sym, 'u8-vec-u16-at']]],
+            ['=', [j, val], ['h.clo.new', [sym, 'u8-vec-u32-at']]],
+            ['=', [k, val], ['h.clo.new', [sym, 'u8-vec-u56-at']]],
+            ['=', [l, val], ['h.clo.new', [sym, 'u8-vec-set-u16']]],
+            ['=', [m, val], ['h.clo.new', [sym, 'u8-vec-set-u32']]],
+            ['=', [n, val], ['h.clo.new', [sym, 'u8-vec-set-u56']]],
+            ['=', [o, val], ['h.clo.new', [sym, 'u8-vec-copy']]],
+            ['=', [p, val], ['h.clo.new', [sym, 'u8-vec-fill']]],
+            [ret, a]
+        ]
+    ]
+]).
+
 %% Positive MIR fixtures 03, entries 32-51 of xav-air-mir-positive-tests, in original suite order.
 % local
 % -spec xav_air_mir_pos_group_03() -> list().
@@ -814,31 +852,7 @@ xav_air_mir_pos_group_03() ->
             true,
             [[0, "xfn_o2r37_pos_5"], [18, 5], [1, 5, 4], [20, 0], [7, 30], [0, ".Ldat_o2r37_pos_5"], [47, "xstr_0"], [47, "xfn_o2r37_pos_5"], [47, "std_xclo:foo_xfn_1"], [0, 30], [1, 4, 5], [19, 5], [21]]
         ),
-        al_cons("air-pos-r28-builtin-clo-strbuf-fd", [
-            'air-module',
-            m,
-            [
-                func,
-                f,
-                nil,
-                '->',
-                [val],
-                [
-                    block,
-                    entry,
-                    nil,
-                    ['=', [a, val], ['h.clo.new', [sym, 'strbuf-new']]],
-                    ['=', [b, val], ['h.clo.new', [sym, 'bytes-find-non-ascii']]],
-                    ['=', [c, val], ['h.clo.new', [sym, 'sys-fd-read-ptr']]],
-                    ['=', [d, val], ['h.clo.new', [sym, 'u8-vec-copy-str']]],
-                    ['=', [e, val], ['h.clo.new', [sym, 'ffi-memcpy']]],
-                    ['=', [f, val], ['h.clo.new', [sym, 'u8-vec-copy-str-2d']]],
-                    ['=', [g, val], ['h.clo.new', [sym, 'u8-vec-blit-2d']]],
-                    ['=', [h, val], ['h.clo.new', [sym, 'bytes-find-html-special']]],
-                    [ret, a]
-                ]
-            ]
-        ]),
+        xav_air_pos_builtin_clo_fixture(),
         xav_amir_pos(
             "air-mir-pos-r61-leasib-scale3-fx",
             "xfn_n3r61_pos_1",
@@ -2589,7 +2603,7 @@ xav_air_neg_expected_group_07() ->
         al_cons("air-mir-neg-w7-allocclo-const", "xfn_w7c_6@9: rt_alloc_clo code pointer rdi is not the address of a user function entry"),
         al_cons("air-mir-neg-w7-entry-heap-launder", "xfn_w7c_7@5: unverified jmp-r target r11"),
         al_cons("air-mir-neg-w7-funcall-argv0-alu", "xfn_w7c_8@9: closure dispatcher rt_b_funcall called with a forged closure in argv[0]"),
-        al_cons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@10: unverified jmp-r target r11"),
+        al_cons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@13: unverified jmp-r target r11"),
         al_cons("air-mir-neg-w7-param-offset-closure", "xfn_w7c_10@7: unverified jmp-r target r11"),
         al_cons("air-mir-neg-w7-env-not-guarded", "xfn_w7c_11@6: jmp-r through r11 with a closure environment r10 that is not a guarded closure"),
         al_cons("air-mir-neg-w7-arity-word-target", "xfn_w7c_12@6: unverified jmp-r target r11"),

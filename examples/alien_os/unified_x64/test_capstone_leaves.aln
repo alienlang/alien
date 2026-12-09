@@ -10,6 +10,7 @@
 (import os_boot_blob :as blob)
 (import os_boot_access :as ba)
 (import os_access :as acc)
+(import os_ui_access :as uia)
 (import result :as res)
 
 ;; Runs a command with timeout and returns true on exit 0, printing diagnostics on failure.
@@ -112,6 +113,171 @@
                     (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs) (nth 18 xs))
                 1 0)))
     (cat "  { int64_t a[19] = {" (join-i64 xs "") "}; check_eg(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Formats one Root 6 UI commit differential case against os-ui-commit-allowed-core.
+(def- emit-ui-commit-case ((idx i64) (xs (list i64))) -> str
+  (let ((want (if (uia/os-ui-commit-allowed-core
+                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs)
+                    (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) (nth 12 xs) (nth 13 xs)
+                    (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs) (nth 18 xs) (nth 19 xs) (nth 20 xs)
+                    (nth 21 xs) (nth 22 xs) (nth 23 xs) (nth 24 xs) (nth 25 xs) (nth 26 xs) (nth 27 xs)
+                    (nth 28 xs))
+                1 0)))
+    (cat "  { int64_t a[29] = {" (join-i64 xs "") "}; check_ui_commit(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Formats one Root 12 consent-admit differential case against os-ui-consent-admit-core.
+(def- emit-ui-admit-case ((idx i64) (xs (list i64))) -> str
+  (let ((want (if (uia/os-ui-consent-admit-core
+                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs)
+                    (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) (nth 12 xs) (nth 13 xs)
+                    (nth 14 xs) (nth 15 xs) (nth 16 xs))
+                1 0)))
+    (cat "  { int64_t a[17] = {" (join-i64 xs "") "}; check_ui_admit(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Formats one Root 11 activation differential case against os-ui-activation-ok-core.
+(def- emit-ui-act-case ((idx i64) (xs (list i64))) -> str
+  (let ((want (if (uia/os-ui-activation-ok-core
+                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs)
+                    (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) (nth 12 xs) (nth 13 xs)
+                    (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs) (nth 18 xs) (nth 19 xs) (nth 20 xs)
+                    (nth 21 xs))
+                1 0)))
+    (cat "  { int64_t a[22] = {" (join-i64 xs "") "}; check_ui_act(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Computes reference C6a consent-mint admission using unmodified os-ui-consent-complete-ok-core plus ticket/epoch checks.
+(def- consent-mint-ref ((xs (list i64))) -> i64
+  (let* ((r13 (uia/os-ui-consent-complete-ok-core
+                (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs)
+                (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) (nth 12 xs) (nth 13 xs)
+                (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs) (nth 18 xs) (nth 19 xs) (nth 20 xs)
+                (nth 21 xs) (nth 22 xs) (nth 23 xs)))
+         (armed (nth 24 xs)) (cancelled (nth 25 xs))
+         (dgen (nth 26 xs)) (ldgen (nth 27 xs))
+         (evgen (nth 28 xs)) (levgen (nth 29 xs))
+         (peg (nth 30 xs)) (leg (nth 31 xs))
+         (psp (nth 32 xs)) (lsp (nth 33 xs))
+         (tme (nth 34 xs)) (rme (nth 35 xs)))
+    (if (and (fx= r13 1) (fx= (nth 0 xs) 3) (fx= armed 1) (fx= cancelled 0)
+             (uia/os-ui-valid-id-p dgen) (fx= dgen ldgen)
+             (uia/os-ui-valid-id-p evgen) (fx= evgen levgen)
+             (uia/os-ui-valid-id-p peg) (fx= peg leg)
+             (uia/os-ui-valid-ts-p psp) (fx= (fxand psp 1) 0) (fx= psp lsp)
+             (uia/os-ui-valid-id-p tme) (fx= tme rme))
+      1 0)))
+
+;; Formats one C6a consent-mint differential case against os-ui-consent-complete-ok-core + ticket/epoch reference.
+(def- emit-consent-mint-case ((idx i64) (xs (list i64))) -> str
+  (let ((want (consent-mint-ref xs)))
+    (cat "  { int64_t a[36] = {" (join-i64 xs "") "}; check_consent_mint(" (str idx) ", a, " (str want) "); }\n")))
+
+;; Replaces element at index pos in an i64 list.
+(def- set-nth-i64 ((xs (list i64)) (pos i64) (val i64)) -> (list i64)
+  (cond
+    ((null xs) nil)
+    ((fx= pos 0) (cons val (cdr xs)))
+    (t (cons (car xs) (set-nth-i64 (cdr xs) (fx- pos 1) val)))))
+
+;; Generates differential test cases for cap_ui_commit_allowed, cap_ui_consent_admit, cap_ui_activation_ok.
+(def- gen-ui-cases () -> str
+  (let ((c0 (list 1 0 1 1 1 6 6 2 2 10 10 20 20 1 1 0 1 3 5 4 4096 215040 63 0 0 63 0 100 500))
+        (a0 (list 0 1 3 0 1 1 1 1 1 0 0 10 100 200 0 1 0))
+        (k0 (list 1 1000000 10 400000 1 1 2 2 1 1 6 1450000 11 5000 0 0 0 0 0 1 1 1))
+        (p0 (list 1 1000000 10 400000 1 1 2 2 1 1 3 1600000 13 5000 1500000 12 1450000 11 1 1 0 1)))
+    (cat
+      (emit-ui-commit-case 1 c0)
+      (emit-ui-commit-case 2 (set-nth-i64 c0 0 0))
+      (emit-ui-commit-case 3 (set-nth-i64 c0 1 1))
+      (emit-ui-commit-case 4 (set-nth-i64 c0 13 2))
+      (emit-ui-commit-case 5 (set-nth-i64 c0 14 2))
+      (emit-ui-commit-case 6 (set-nth-i64 c0 16 3))
+      (emit-ui-commit-case 7 (set-nth-i64 c0 18 4))
+      (emit-ui-commit-case 8 (set-nth-i64 c0 20 0))
+      (emit-ui-commit-case 9 (set-nth-i64 c0 22 1))
+      (emit-ui-commit-case 10 (set-nth-i64 c0 26 1))
+      (emit-ui-commit-case 11 (set-nth-i64 c0 27 501))
+      ;; Domain boundary sweeps: lease_exp != 0 with now_ms = 0, negative and 2^52 boundaries.
+      (emit-ui-commit-case 12 (set-nth-i64 (set-nth-i64 c0 27 0) 28 500))
+      (emit-ui-commit-case 13 (set-nth-i64 (set-nth-i64 c0 27 0) 28 0))
+      (emit-ui-commit-case 14 (set-nth-i64 c0 27 -1))
+      (emit-ui-commit-case 15 (set-nth-i64 (set-nth-i64 c0 27 4503599627370495) 28 4503599627370495))
+      (emit-ui-commit-case 16 (set-nth-i64 (set-nth-i64 c0 27 4503599627370496) 28 4503599627370496))
+      (emit-ui-admit-case 1 a0)
+      (emit-ui-admit-case 2 (set-nth-i64 a0 3 1))
+      (emit-ui-admit-case 3 (set-nth-i64 a0 4 0))
+      (emit-ui-admit-case 4 (set-nth-i64 a0 5 0))
+      (emit-ui-admit-case 5 (set-nth-i64 a0 7 0))
+      (emit-ui-admit-case 6 (set-nth-i64 a0 9 1))
+      (emit-ui-admit-case 7 (set-nth-i64 a0 13 99))
+      (emit-ui-admit-case 8 (set-nth-i64 a0 16 1))
+      (emit-ui-admit-case 9 (set-nth-i64 (set-nth-i64 a0 0 1) 6 8))
+      (emit-ui-admit-case 10 (set-nth-i64 (set-nth-i64 a0 0 1) 6 1))
+      (emit-ui-admit-case 11 (set-nth-i64 a0 11 0))
+      (emit-ui-admit-case 12 (set-nth-i64 a0 11 60))
+      (emit-ui-admit-case 13 (set-nth-i64 a0 11 61))
+      (emit-ui-admit-case 14 (set-nth-i64 a0 13 4503599627370495))
+      (emit-ui-admit-case 15 (set-nth-i64 a0 13 4503599627370496))
+      (emit-ui-act-case 1 k0)
+      (emit-ui-act-case 2 (set-nth-i64 k0 11 1399999))
+      (emit-ui-act-case 3 (set-nth-i64 k0 6 3))
+      (emit-ui-act-case 4 (set-nth-i64 k0 12 10))
+      (emit-ui-act-case 5 (set-nth-i64 k0 13 100001))
+      (emit-ui-act-case 6 (set-nth-i64 k0 19 0))
+      (emit-ui-act-case 7 (set-nth-i64 k0 21 0))
+      (emit-ui-act-case 8 (set-nth-i64 k0 14 1))
+      (emit-ui-act-case 9 p0)
+      (emit-ui-act-case 10 (set-nth-i64 p0 18 0))
+      (emit-ui-act-case 11 (set-nth-i64 p0 11 3500001))
+      ;; ev_kind = 6 with nonzero press_seq/entered_us/entered_seq/same_target, and presented_us 4503599623370495 vs +1.
+      (emit-ui-act-case 12 (set-nth-i64 k0 15 1))
+      (emit-ui-act-case 13 (set-nth-i64 k0 16 1))
+      (emit-ui-act-case 14 (set-nth-i64 k0 17 1))
+      (emit-ui-act-case 15 (set-nth-i64 k0 18 1))
+      (emit-ui-act-case 16 (set-nth-i64 (set-nth-i64 k0 1 4503599623370495) 11 4503599623770495))
+      (emit-ui-act-case 17 (set-nth-i64 (set-nth-i64 k0 1 4503599623370496) 11 4503599623770496))
+      (emit-ui-act-case 18 (set-nth-i64 k0 1 -1)))))
+
+;; Generates differential test cases for capstone_consent_mint_admit (positive + negative + boundary sweeps).
+(def- gen-consent-mint-cases () -> str
+  (let ((m0 (list 3 3 6 1 3 1 1 7 7 1 1 5 5 1 42 1 1 2000 5000 1500 3000 1 0 0
+                  1 0 9 9 4 4 11 11 2 2 17 17)))
+    (cat
+      (emit-consent-mint-case 1 m0)
+      (emit-consent-mint-case 2 (set-nth-i64 m0 0 14))
+      ;; caller == owner == 14 != 3 MUST be denied (files-only mint).
+      (emit-consent-mint-case 3 (set-nth-i64 (set-nth-i64 m0 0 14) 1 14))
+      (emit-consent-mint-case 4 (set-nth-i64 m0 2 3))
+      (emit-consent-mint-case 5 (set-nth-i64 m0 4 2))
+      (emit-consent-mint-case 6 (set-nth-i64 m0 5 2))
+      (emit-consent-mint-case 7 (set-nth-i64 m0 7 8))
+      (emit-consent-mint-case 8 (set-nth-i64 m0 15 0))
+      (emit-consent-mint-case 9 (set-nth-i64 m0 17 5001))
+      (emit-consent-mint-case 10 (set-nth-i64 m0 23 1))
+      (emit-consent-mint-case 11 (set-nth-i64 m0 24 0))
+      (emit-consent-mint-case 12 (set-nth-i64 m0 25 1))
+      (emit-consent-mint-case 13 (set-nth-i64 m0 26 8))
+      (emit-consent-mint-case 14 (set-nth-i64 m0 28 3))
+      (emit-consent-mint-case 15 (set-nth-i64 m0 30 10))
+      (emit-consent-mint-case 16 (set-nth-i64 m0 32 4))
+      ;; Odd picker_space_ep matching live_space_ep MUST be denied.
+      (emit-consent-mint-case 17 (set-nth-i64 (set-nth-i64 m0 32 3) 33 3))
+      (emit-consent-mint-case 18 (set-nth-i64 m0 34 16))
+      ;; kind != 1 with obj_id != 0 (denied) vs obj_id == 0 (admitted).
+      (emit-consent-mint-case 19 (set-nth-i64 m0 3 2))
+      (emit-consent-mint-case 20 (set-nth-i64 (set-nth-i64 m0 3 2) 14 0))
+      ;; bound_match = 2 / -1, owner_limit_ms = 0 / 1 / 60000 / 60001, confirm_ms > now_ms.
+      (emit-consent-mint-case 21 (set-nth-i64 m0 15 2))
+      (emit-consent-mint-case 22 (set-nth-i64 m0 15 -1))
+      (emit-consent-mint-case 23 (set-nth-i64 m0 20 0))
+      (emit-consent-mint-case 24 (set-nth-i64 (set-nth-i64 m0 19 2000) 20 1))
+      (emit-consent-mint-case 25 (set-nth-i64 m0 20 60000))
+      (emit-consent-mint-case 26 (set-nth-i64 m0 20 60001))
+      (emit-consent-mint-case 27 (set-nth-i64 m0 19 2001))
+      ;; 2^52 - 1 vs 2^52 upper domain boundary sweep on ids and timestamps.
+      (emit-consent-mint-case 28 (set-nth-i64 (set-nth-i64 m0 7 4503599627370495) 8 4503599627370495))
+      (emit-consent-mint-case 29 (set-nth-i64 (set-nth-i64 m0 7 4503599627370496) 8 4503599627370496))
+      (emit-consent-mint-case 30 (set-nth-i64 (set-nth-i64 m0 32 4503599627370494) 33 4503599627370494))
+      (emit-consent-mint-case 31 (set-nth-i64 (set-nth-i64 m0 32 4503599627370496) 33 4503599627370496))
+      (emit-consent-mint-case 32 (set-nth-i64 m0 17 -1)))))
 
 ;; Joins i64 list as comma-separated C `LL` literals.
 (def- join-i64 ((xs (list i64)) (acc str)) -> str
@@ -270,6 +436,10 @@
        "extern int64_t cap_aosb1_node(const uint8_t*, int64_t, uint8_t*, int64_t, uint8_t*, int64_t);\n"
        "extern int64_t cap_ba_release_admit(const uint8_t*, int64_t);\n"
        "extern int64_t cap_egress_allowed(const uint8_t*, int64_t);\n"
+       "extern int64_t cap_ui_commit_allowed(const uint8_t*, int64_t);\n"
+       "extern int64_t cap_ui_consent_admit(const uint8_t*, int64_t);\n"
+       "extern int64_t cap_ui_activation_ok(const uint8_t*, int64_t);\n"
+       "extern int64_t capstone_consent_mint_admit(const uint8_t*, int64_t);\n"
        "extern int64_t ipc_ring_push32(uint8_t*, int64_t, const uint8_t*, int64_t);\n"
        "extern int64_t ipc_take32(uint8_t*, int64_t, uint8_t*, int64_t);\n"
        "extern int64_t ipc_retire32(uint8_t*, int64_t, int64_t, int64_t);\n\n"
@@ -309,6 +479,22 @@
        "static void check_eg(int id, const int64_t a[19], int64_t want) {\n"
        "  int64_t got = cap_egress_allowed((const uint8_t*)a, 152);\n"
        "  if (got != want) { printf(\"FAIL egress #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_ui_commit(int id, const int64_t a[29], int64_t want) {\n"
+       "  int64_t got = cap_ui_commit_allowed((const uint8_t*)a, 232);\n"
+       "  if (got != want) { printf(\"FAIL ui_commit #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_ui_admit(int id, const int64_t a[17], int64_t want) {\n"
+       "  int64_t got = cap_ui_consent_admit((const uint8_t*)a, 136);\n"
+       "  if (got != want) { printf(\"FAIL ui_admit #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_ui_act(int id, const int64_t a[22], int64_t want) {\n"
+       "  int64_t got = cap_ui_activation_ok((const uint8_t*)a, 176);\n"
+       "  if (got != want) { printf(\"FAIL ui_act #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
+       "}\n"
+       "static void check_consent_mint(int id, const int64_t a[36], int64_t want) {\n"
+       "  int64_t got = capstone_consent_mint_admit((const uint8_t*)a, 288);\n"
+       "  if (got != want) { printf(\"FAIL consent_mint #%d got=%ld want=%ld\\n\", id, (long)got, (long)want); fails++; } else passed++;\n"
        "}\n"))
 
 ;; C tests for AOSSLOT1 framing, negative length guards, and IpcDesc32 ring push/take/retire/wraparound.
@@ -337,6 +523,10 @@
        "  if (cap_aosb1_node(g_scratch, 65*32, out, 32, g_scratch, 512) == -1) passed++; else fails++;\n"
        "  if (cap_ed25519_verify(g_scratch, 95, NULL, 0, g_scratch, 8192) == 0) passed++; else fails++;\n"
        "  if (cap_ed25519_verify(g_scratch, 96, NULL, 0, g_scratch, 8191) == 0) passed++; else fails++;\n"
+       "  if (cap_ui_commit_allowed(g_scratch, 231) == 0) passed++; else fails++;\n"
+       "  if (cap_ui_consent_admit(g_scratch, 135) == 0) passed++; else fails++;\n"
+       "  if (cap_ui_activation_ok(g_scratch, 175) == 0) passed++; else fails++;\n"
+       "  if (capstone_consent_mint_admit(g_scratch, 287) == 0) passed++; else fails++;\n"
        "  uint8_t ring[528]; memset(ring, 0, sizeof(ring));\n"
        "  uint32_t mask = 15; memcpy(ring+8, &mask, 4);\n"
        "  uint8_t desc[32], got[32];\n"
@@ -395,6 +585,8 @@
        (gen-ed-cases)
        (gen-aosc-cases)
        (gen-access-cases)
+       (gen-ui-cases)
+       (gen-consent-mint-cases)
        "  test_slot1_and_ipc32();\n"
        "  printf(\"CAPSTONE-LEAVES-DIFF: passed=%d failed=%d\\n\", passed, fails);\n"
        "  return fails ? 1 : 0;\n"

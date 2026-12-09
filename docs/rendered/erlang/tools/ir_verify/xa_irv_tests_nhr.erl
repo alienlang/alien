@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 20 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 22 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([]).
 
@@ -2717,8 +2717,227 @@ xav_pol_neg_s1_nhr_cmp_cases() ->
                 ("xfn_s1n141@1:" ++ R13)
             ]
         ],
-        nil
+        xav_pol_neg_l1_l2_cases()
     ).
+
+%% Build an unprivileged AIR-bound x86-64 MIR dump with one function `fname` and instruction list `insts`.
+% local
+% -spec xav_pol_air_bound_dump(string(), list()) -> list().
+xav_pol_air_bound_dump(Fname, Insts) ->
+    [
+        'xa-air-mir-dump-v2',
+        "l2-neg",
+        nil,
+        [
+            'air-module',
+            m,
+            [func, al_sym(Fname), [[a, val]], '->', [val], [attrs, noguard], [block, b0, [[a, val]], [ret, a]]]
+        ],
+        [[Fname, 0, 16, true, Insts, nil, [ev, 1]]]
+    ].
+
+%% L1-Opus (x86-64 r12 nursery headroom) and L2-Opus (D4a privileged ops in unprivileged AIR-bound MIR in default mode).
+% local
+% -spec xav_pol_neg_l1_l2_cases() -> list().
+xav_pol_neg_l1_l2_cases() ->
+    (xav_pol_both_tiers(
+    [
+        [
+            "l1-neg-x64-r12-del-limit-check",
+            nil,
+            xav_pol_dump(
+                "xfn_l1n1",
+                0,
+                [
+                    [0, "xfn_l1n1"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [1, 0, 12],
+                    [11, 12, 16],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "xfn_l1n1@6: unauthorized write to nursery pointer r12"
+        ],
+        [
+            "l1-neg-x64-r12-over-bump",
+            nil,
+            xav_pol_dump(
+                "xfn_l1n2",
+                0,
+                [
+                    [0, "xfn_l1n2"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [14, 11, 12, 16],
+                    [22, 11, 13],
+                    [5, "a", 9510],
+                    [1, 0, 12],
+                    [11, 12, 24],
+                    [0, 9510],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "xfn_l1n2@9: unauthorized write to nursery pointer r12"
+        ],
+        [
+            "l1-neg-x64-r12-under-rt-alloc",
+            nil,
+            xav_pol_dump(
+                "xfn_l1n3",
+                0,
+                [
+                    [0, "xfn_l1n3"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [14, 11, 12, 48],
+                    [22, 11, 13],
+                    [5, "a", 9520],
+                    [1, 0, 12],
+                    [11, 12, 16],
+                    [0, 9521],
+                    [1, 0, 12],
+                    [11, 12, 32],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, 9520],
+                    [4, 7, 24],
+                    [9, "rt_alloc"],
+                    [14, 12, 0, 16],
+                    [7, 9521]
+                ]
+            ),
+            "xfn_l1n3@12: unauthorized write to nursery pointer r12"
+        ],
+        [
+            "l1-neg-x64-r12-under-rt-alloc-rewind",
+            nil,
+            xav_pol_dump(
+                "xfn_l1n4",
+                0,
+                [
+                    [0, "xfn_l1n4"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [4, 7, 16],
+                    [9, "rt_alloc"],
+                    [14, 12, 0, 24],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "xfn_l1n4@7: unauthorized write to nursery pointer r12"
+        ],
+        [
+            "l1-neg-x64-r12-mov-unchecked",
+            nil,
+            xav_pol_dump(
+                "xfn_l1n5",
+                0,
+                [
+                    [0, "xfn_l1n5"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [14, 11, 12, 16],
+                    [1, 0, 12],
+                    [1, 12, 11],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "xfn_l1n5@7: unauthorized write to nursery pointer r12"
+        ],
+        [
+            "l1-neg-x64-r12-large-rt-alloc-g2",
+            nil,
+            xav_pol_dump(
+                "xfn_l1n6",
+                0,
+                [
+                    [0, "xfn_l1n6"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [4, 7, 1048576],
+                    [9, "rt_alloc"],
+                    [14, 12, 0, 8],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "xfn_l1n6@7: unauthorized write to nursery pointer r12"
+        ],
+        [
+            "l1-neg-x64-r12-large-rt-alloc-g3",
+            nil,
+            xav_pol_dump(
+                "xfn_l1n7",
+                0,
+                [
+                    [0, "xfn_l1n7"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [4, 7, 1048576],
+                    [9, "rt_alloc"],
+                    [14, 12, 0, 8],
+                    [11, 12, 1048568],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "xfn_l1n7@7: unauthorized write to nursery pointer r12"
+        ]
+    ],
+    nil
+) ++ [
+    [
+        "l2-neg-x64-unpriv-air-in",
+        nil,
+        xav_pol_air_bound_dump("xfn_l2n1", [[0, "xfn_l2n1"], [227], [4, 0, 7], [21]]),
+        "xfn_l2n1@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 227"
+    ],
+    [
+        "l2-neg-x64-unpriv-air-wrmsr",
+        nil,
+        xav_pol_air_bound_dump("xfn_l2n2", [[0, "xfn_l2n2"], [234], [4, 0, 7], [21]]),
+        "xfn_l2n2@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 234"
+    ],
+    [
+        "l2-neg-x64-unpriv-air-hlt-dead",
+        nil,
+        xav_pol_air_bound_dump("xfn_l2n3", [[0, "xfn_l2n3"], [4, 0, 7], [21], [237]]),
+        "xfn_l2n3@3: forbidden privileged ISA op in unprivileged AIR-bound MIR: 237"
+    ]
+]).
 
 %% Positive twins: a mir-nhr function compares its saved, fully written r12 in every cmp/test form, a GC function's
 %% nursery compares keep the fast path, a trap while rbp still names the caller's frame (after `push rbp`) or after the
@@ -2871,6 +3090,38 @@ xav_pol_pos_s1_nhr_fphdr_cases() ->
                     [21]
                 ]
             )
+        ],
+        [
+            "l1-pos-x64-r12-batch-headroom",
+            true,
+            xav_pol_dump(
+                "xfn_l1p1",
+                0,
+                [
+                    [0, "xfn_l1p1"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [14, 11, 12, 48],
+                    [22, 11, 13],
+                    [5, "a", 9530],
+                    [1, 0, 12],
+                    [11, 12, 16],
+                    [0, 9531],
+                    [1, 0, 12],
+                    [11, 12, 32],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, 9530],
+                    [4, 7, 48],
+                    [9, "rt_alloc"],
+                    [14, 12, 0, 16],
+                    [7, 9531]
+                ]
+            )
         ]
     ].
 
@@ -2891,4 +3142,7 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
 

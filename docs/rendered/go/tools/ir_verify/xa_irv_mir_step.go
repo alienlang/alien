@@ -1150,13 +1150,7 @@ func xavAmirStepRegs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 				mnhr := xavRtTbl(rtTbls, 5, nil)
 				return ((!(mnhr == nil)) && alHas(mnhr, fnName))
 			}()) ||
-			(!(((op == 11) && (xavI1(ins) == 12) && (xavI2(ins) > 0) && ((xavI2(ins) & 7) == 0)) ||
-				((op == 14) &&
-					(xavI1(ins) == 12) &&
-					(!((amask & xavBitm(xavI2(ins))) == 0)) &&
-					(xavI3(ins) > 0) &&
-					((xavI3(ins) & 7) == 0)) ||
-				((op == 1) && (xavI1(ins) == 12) && (!((r12b & xavBitm(xavI2(ins))) == 0))))))) {
+			(!(alTruthy(xavAmirHpR12OkP(ins, fpm, r12b)))))) {
 		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": unauthorized write to nursery pointer r12"))
 	} else if (!(alEqual(nhrRerr, ""))) {
 		return alValues(nil, st, nhrRerr)
@@ -1563,6 +1557,7 @@ func xavAmirStepCs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx 
 			xavAmirFnT2InB(rtTbls, fnName),
 		)
 		fpm1u := xavAmirUsStep(ins, op, mkind, base, disp, width, rsp, framed, fpm, fpm1)
+		fpm1h := xavAmirHpStep(ins, op, wmask, r12BorrowedP, fpm, fpm1u)
 		nhrSeed := func() any { if (nhrCs0 == nhrCs3) { return 0 }; return (func() any { if (((nhrCs0 & 1) == 0) && (!((nhrCs3 & 1) == 0))) { return 4096 }; return 0 }() | func() any { if (((nhrCs0 & 2) == 0) && (!((nhrCs3 & 2) == 0))) { return 8192 }; return 0 }()) }()
 		cdIn := alAt(st, 13)
 		cd0 := func() any {
@@ -1616,7 +1611,7 @@ func xavAmirStepCs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx 
 				am1,
 				b1,
 				aux1,
-				fpm1u,
+				fpm1h,
 				cd1,
 				inMirNhr,
 			)
@@ -1638,7 +1633,7 @@ func xavAmirStepCs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx 
 				am1,
 				b1,
 				aux1,
-				fpm1u,
+				fpm1h,
 				cd1,
 			)
 		} else if ((op == 9) || (op == 59)) {
@@ -1678,7 +1673,7 @@ func xavAmirStepCs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx 
 				am1,
 				b1,
 				aux1,
-				fpm1u,
+				fpm1h,
 				cd1,
 				sw,
 			)
@@ -2297,7 +2292,7 @@ func xavAmirCallPostSt(ins []any, prevIns any, st XaiAmirSt, fnName string, tgt 
 	naux := xavAmirPackAux(0, nauxFx, 0)
 	nnfx0 := (nfx & keep)
 	nnfx := func() any { if alTruthy(writesRax) { return xavNfxPut(nnfx0, 0, xavRtNonfxRetP(tgt)) }; return nnfx0 }()
-	nfpm := func() any {
+	nfpm0 := func() any {
 		if alTruthy(xavFpmBareP(fpm)) {
 			return fpm
 		} else {
@@ -2307,6 +2302,7 @@ func xavAmirCallPostSt(ins []any, prevIns any, st XaiAmirSt, fnName string, tgt 
 			)
 		}
 	}()
+	nfpm := xavAmirHpStepCall(tgt, fpm, nfpm0)
 	ncd := xavAmirCallDeadCd(alAt(st, 13), tgt, gset, gclr)
 	nflCall := func() any {
 		fc := xavFlagClr(f4, 31232)
@@ -4264,7 +4260,15 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiBlkVec, imap XaiInstVec, lli
 				ubBlk := alAt(desc, 12)
 				ubEdges1 := func() any { if (ubBlk < 0) { return fxEdges }; return xavUbndMarkEdges(fxEdges, ubBlk, alAt(desc, 13), alAt(desc, 14), nil) }()
 				ubEdges0 := func() any { if ((ubBlk < 0) || (alAt(desc, 18) < 0)) { return ubEdges1 }; return xavUbndMarkEdges(ubEdges1, ubBlk, alAt(desc, 18), alAt(desc, 14), nil) }()
-				ubEdges := func() any { if (alAt(desc, 17) == nil) { return ubEdges0 }; return xavAmirMarkCloEdges(ubEdges0, alAt(desc, 17), nil) }()
+				ubEdges2 := func() any { if (alAt(desc, 17) == nil) { return ubEdges0 }; return xavAmirMarkCloEdges(ubEdges0, alAt(desc, 17), nil) }()
+				ubEdges := func() any {
+					hpBlk, hpReg, hpD := xavAmirHpProveEdge(imap, s, e, l2b, nb1, alAt(outSt, 10))
+					if (hpBlk < 0) {
+						return ubEdges2
+					} else {
+						return xavAmirMarkHpEdges(ubEdges2, hpBlk, hpReg, hpD, nil)
+					}
+				}()
 				allEdges := func() any {
 					if alTruthy(xavFpmBareP(alAt(outSt, 10))) {
 						if (cedges == nil) {
@@ -4873,30 +4877,34 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 					fnEntries := xavAmirCollectEntries(mirFns, map[any]any{})
 					strictP := xavRtStrictUnprivP(rtTbls)
 					allowFpx := xavRtImageFpxP(rtTbls)
-					bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt := func() any { if ((mirFns == nil) || (!(dupErr == nil))) { return alValues(nil, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}) }; return xavAmirComputeInterproc(mirFns, llmaps, []any{fnEntries, codeLbls, strictP, allowFpx}) }()
-					fnMvmin1 := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavT2SeedRawMvMvmin(nth(4, form), lmod, fnMvmin, icache) }; return fnMvmin }()
-					mirNhr := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirComputeNhrSet(mirFns, nth(0, rtTbls), icache) }; return map[any]any{} }()
-					mirIpra := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirComputeIpra(mirFns, mirNhr, icache) }; return map[any]any{} }()
-					dumpNoTc := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirDumpNoTcP(mirFns) }; return nil }()
-					tbls := []any{
-						nth(0, rtTbls),
-						nth(1, rtTbls),
-						nth(2, rtTbls),
-						nth(3, rtTbls),
-						nth(4, rtTbls),
-						mirNhr,
-						strictP,
-						fnAmasks,
-						fnMvmin1,
-						icache,
-						envCallers,
-						envRoots,
-						envExt,
-						mirIpra,
-						dumpNoTc,
-						xavT2InBytesMap(nth(4, form), lmod, map[any]any{}),
-					}
-					okM, msgM, mFns, mInsts := func() any {
+					d4aErr := func() any { if ((!alTruthy(strictP)) && ((!(hmod == nil)) || (!(lmod == nil)))) { return xavAmirCheckUnprivD4aFns(mirFns) }; return nil }()
+					if (!(d4aErr == nil)) {
+						return alValues(nil, alCat("[", alStr(mode), " MIR] ", d4aErr), alWrap((nfH + nfL)), 0, 0)
+					} else {
+						bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt := func() any { if ((mirFns == nil) || (!(dupErr == nil))) { return alValues(nil, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}) }; return xavAmirComputeInterproc(mirFns, llmaps, []any{fnEntries, codeLbls, strictP, allowFpx}) }()
+						fnMvmin1 := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavT2SeedRawMvMvmin(nth(4, form), lmod, fnMvmin, icache) }; return fnMvmin }()
+						mirNhr := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirComputeNhrSet(mirFns, nth(0, rtTbls), icache) }; return map[any]any{} }()
+						mirIpra := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirComputeIpra(mirFns, mirNhr, icache) }; return map[any]any{} }()
+						dumpNoTc := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirDumpNoTcP(mirFns) }; return nil }()
+						tbls := []any{
+							nth(0, rtTbls),
+							nth(1, rtTbls),
+							nth(2, rtTbls),
+							nth(3, rtTbls),
+							nth(4, rtTbls),
+							mirNhr,
+							strictP,
+							fnAmasks,
+							fnMvmin1,
+							icache,
+							envCallers,
+							envRoots,
+							envExt,
+							mirIpra,
+							dumpNoTc,
+							xavT2InBytesMap(nth(4, form), lmod, map[any]any{}),
+						}
+						okM, msgM, mFns, mInsts := func() any {
 	if (mirFns == nil) {
 		return alValues(true, "OK", 0, 0)
 	} else if (!(dupErr == nil)) {
@@ -4907,15 +4915,16 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 		return xavAmirVerifyFnsLoop(mirFns, fnEntries, tbls, codeLbls, 0, 0)
 	}
 }()
-					if (okM == nil) {
-						return alValues(nil, func() any { if ((!(dupErr == nil)) || (!(bErr == nil))) { return alCat("[", alStr(mode), " MIR] ", msgM) }; return xavAmirMirFailMsg(mirFns, fnEntries, tbls, codeLbls, form, lmod, alStr(mode), msgM) }(), alWrap((nfH + nfL)), mFns, mInsts)
-					} else {
-						v2P := alEqual(nth(1, xavMirDumpRootOf(form, "x64")), 2)
-						okT2, msgT2 := xavX64Tier2VerifyMod(nth(4, form), lmod, v2P)
-						if (okT2 == nil) {
-							return alValues(nil, alCat("[", alStr(mode), " MIR-T2] ", msgT2), alWrap((nfH + nfL)), mFns, mInsts)
+						if (okM == nil) {
+							return alValues(nil, func() any { if ((!(dupErr == nil)) || (!(bErr == nil))) { return alCat("[", alStr(mode), " MIR] ", msgM) }; return xavAmirMirFailMsg(mirFns, fnEntries, tbls, codeLbls, form, lmod, alStr(mode), msgM) }(), alWrap((nfH + nfL)), mFns, mInsts)
 						} else {
-							return alValues(true, "OK", alWrap((nfH + nfL)), mFns, mInsts)
+							v2P := alEqual(nth(1, xavMirDumpRootOf(form, "x64")), 2)
+							okT2, msgT2 := xavX64Tier2VerifyMod(nth(4, form), lmod, v2P)
+							if (okT2 == nil) {
+								return alValues(nil, alCat("[", alStr(mode), " MIR-T2] ", msgT2), alWrap((nfH + nfL)), mFns, mInsts)
+							} else {
+								return alValues(true, "OK", alWrap((nfH + nfL)), mFns, mInsts)
+							}
 						}
 					}
 				}

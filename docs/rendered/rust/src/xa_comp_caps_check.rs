@@ -813,6 +813,9 @@ pub fn xa_uq_ro_2arg_p(hn: Val) -> Val {
         "f32-vec-ref",
         "i32-vec-ref",
         "u8-vec-ref",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
         "at",
         "get",
         "has",
@@ -896,6 +899,8 @@ pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
         7
     } else if ((argc == 8) && (hn == "u8-vec-blit-2d")) {
         0
+    } else if ((argc == 5) && (hn == "u8-vec-copy")) {
+        0
     } else if ((argc == 7) && (hn == "f32-vec-dot-rows")) {
         6
     } else if ((argc == 6) && al_truthy(&(xa_str_in(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows")))) {
@@ -936,12 +941,14 @@ pub fn xa_uq_drop_borrow_nm(bs: Val, nm: Val, acc: Val) -> Val {
     }
 }
 
-/// Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` may also read
-/// its own bare-symbol destination as the source (an in-place scroll): the runtime reads every source byte before the
-/// call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+/// Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` and
+/// `u8-vec-copy` may also read their own bare-symbol destination as the source (an in-place move/scroll): the runtime
+/// reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 pub fn xa_uq_ro_upd_borrows(hn: Val, ro: Val, targ: Val, env: Val) -> Val {
     let bs = xa_uq_collect_ro_borrows(ro, env, None);
-    if ((hn == "u8-vec-blit-2d") && symbolp(targ) && (!targ.is_none())) {
+    if (al_truthy(&(xa_str_in(hn, "u8-vec-blit-2d", "u8-vec-copy"))) &&
+        symbolp(targ) &&
+        (!targ.is_none())) {
         xa_uq_drop_borrow_nm(bs, targ.to_string(), None)
     } else {
         bs
@@ -970,7 +977,16 @@ pub fn xa_uq_upd_result_base(hn: Val, vbase: Val) -> Val {
         "f32-vec"
     } else if (hn == "i32-vec-set") {
         "i32-vec"
-    } else if al_truthy(&(xa_str_in(hn, "u8-vec-set", "u8-vec-copy-str", "u8-vec-copy-str-2d"))) {
+    } else if al_truthy(&(xa_str_in(
+        hn,
+        "u8-vec-set",
+        "u8-vec-set-u16",
+        "u8-vec-set-u32",
+        "u8-vec-set-u56",
+        "u8-vec-copy-str",
+        "u8-vec-copy-str-2d",
+        "u8-vec-fill"
+    ))) {
         "u8-vec"
     } else if (hn == "vec-set") {
         "vec"
@@ -996,9 +1012,13 @@ pub fn xa_uq_upd_target_idx(hn: Val, argc: Val) -> Val {
                 (hn == "f32-vec-set") ||
                 (hn == "i32-vec-set") ||
                 (hn == "u8-vec-set") ||
+                (hn == "u8-vec-set-u16") ||
+                (hn == "u8-vec-set-u32") ||
+                (hn == "u8-vec-set-u56") ||
                 (hn == "u8-vec-copy-str") ||
                 (hn == "map-put") ||
                 (hn == "ffi-read-f64-vec-into!"))) ||
+        ((argc == 4) && (hn == "u8-vec-fill")) ||
         ((argc == 5) && (hn == "u8-vec-copy-str-2d")) ||
         ((argc == 2) && ((hn == "map-del") || (hn == "del")))) {
         0

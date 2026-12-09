@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -804,11 +804,351 @@ func xavFpmUsPut(fpm XaiFpMap, u any) XaiFpMap {
 	}
 }
 
-// True when `fpm` holds at most the unwritten stack byte set (key 40), which no provenance, label, catch or
-// no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact for it.
+// True when `fpm` holds at most the unwritten stack byte set (key 40) and nursery headroom state (key 41), which no
+// provenance, label, catch or no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact.
 func xavFpmBareP(fpm XaiFpMap) bool {
 	n := alLen(fpm)
-	return ((n == 0) || ((n == 1) && alHas(fpm, 40)))
+	return ((n == 0) ||
+		(n == alWrap((func() any { if alHas(fpm, 40) { return 1 }; return 0 }() + func() any { if alHas(fpm, 41) { return 1 }; return 0 }()))))
+}
+
+// Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty.
+func xavFpmHp(fpm XaiFpMap) any {
+	if (alLen(fpm) == 0) {
+		return nil
+	} else {
+		return alMapGetOr(fpm, 41, nil)
+	}
+}
+
+// `fpm` with its nursery headroom state (key 41) replaced by `hp`; key 41 is omitted when empty.
+func xavFpmHpPut(fpm XaiFpMap, hp any) XaiFpMap {
+	if ((hp == nil) ||
+		((nth(0, hp) == 0) &&
+			(nth(1, hp) == 0) &&
+			(nth(2, hp) == 0) &&
+			(nth(3, hp) == 0) &&
+			(nth(4, hp) == nil))) {
+		if alHas(fpm, 41) {
+			return alNarrow[XaiFpMap](alDel(fpm, 41))
+		} else {
+			return fpm
+		}
+	} else {
+		return alNarrow[XaiFpMap](alPut(fpm, 41, hp))
+	}
+}
+
+// Look up register `r` in ascending `hp-pre` alist `pre`, returning its non-negative byte delta above `r12` or -1.
+// local
+func xavHpPreGet(pre any, r int64) int64 {
+	if (pre == nil) {
+		return -1
+	} else if (alHead(alHead(pre)) == r) {
+		return alTail(alHead(pre))
+	} else if (alHead(alHead(pre)) > r) {
+		return -1
+	} else {
+		return xavHpPreGet(alTail(pre), r)
+	}
+}
+
+// Insert or replace `(r . d)` in ascending `hp-pre` alist `pre`.
+// local
+func xavHpPrePut(pre any, r int64, d int64, acc any) any {
+	if (pre == nil) {
+		return xavUsRevapp(acc, []any{alCons(r, d)})
+	} else if (alHead(alHead(pre)) == r) {
+		return xavUsRevapp(acc, alCons(alCons(r, d), alTail(pre)))
+	} else if (alHead(alHead(pre)) > r) {
+		return xavUsRevapp(acc, alCons(alCons(r, d), pre))
+	} else {
+		return xavHpPrePut(alTail(pre), r, d, alCons(alHead(pre), acc))
+	}
+}
+
+// Remove every register in `wmask` from ascending `hp-pre` alist `pre`.
+// local
+func xavHpPreDelMask(pre any, wmask int64, acc any) any {
+	if (pre == nil) {
+		return xavUsRevapp(acc, nil)
+	} else if (!((wmask & xavBit(alHead(alHead(pre)))) == 0)) {
+		return xavHpPreDelMask(alTail(pre), wmask, acc)
+	} else {
+		return xavHpPreDelMask(alTail(pre), wmask, alCons(alHead(pre), acc))
+	}
+}
+
+// Intersect two ascending `hp-pre` alists keeping only entries with identical `(reg . delta)`.
+// local
+func xavHpPreInter(a any, b any, acc any) any {
+	if ((a == nil) || (b == nil)) {
+		return xavUsRevapp(acc, nil)
+	} else if (alHead(alHead(a)) < alHead(alHead(b))) {
+		return xavHpPreInter(alTail(a), b, acc)
+	} else if (alHead(alHead(a)) > alHead(alHead(b))) {
+		return xavHpPreInter(a, alTail(b), acc)
+	} else if (alTail(alHead(a)) == alTail(alHead(b))) {
+		return xavHpPreInter(alTail(a), alTail(b), alCons(alHead(a), acc))
+	} else {
+		return xavHpPreInter(alTail(a), alTail(b), acc)
+	}
+}
+
+// Monotone CFG join of two nursery headroom states `(hp-rem alloc-grant rdi-k hp-cand hp-pre)`.
+func xavHpJoin(a any, b any) any {
+	if ((a == nil) || (b == nil)) {
+		return nil
+	} else if alEqual(a, b) {
+		return a
+	} else {
+		r1 := nth(0, a)
+		r2 := nth(0, b)
+		g1 := nth(1, a)
+		g2 := nth(1, b)
+		k1 := nth(2, a)
+		k2 := nth(2, b)
+		rem := func() any { if (r1 < r2) { return r1 }; return r2 }()
+		g := func() any { if (g1 < g2) { return g1 }; return g2 }()
+		rk := func() any { if (k1 == k2) { return k1 }; return 0 }()
+		hc := (nth(3, a) & nth(3, b))
+		pre := xavHpPreInter(nth(4, a), nth(4, b), nil)
+		if ((rem == 0) && (g == 0) && (rk == 0) && (hc == 0) && (pre == nil)) {
+			return nil
+		} else {
+			return []any{rem, g, rk, hc, pre}
+		}
+	}
+}
+
+// True when an unsaved write to nursery pointer `r12` is aligned, positive, and backed by proven `r13` headroom
+// (`hp-rem` for `add r12, 8k`, `alloc-grant` for `lea r12, [rax + 8k]` after `rt_alloc`, or `hp-cand` for `mov r12, r`).
+func xavAmirHpR12OkP(ins []any, fpm XaiFpMap, r12b int64) bool {
+	op := alHead(ins)
+	hp := xavFpmHp(fpm)
+	rem := func() any { if (hp == nil) { return 0 }; return nth(0, hp) }()
+	grant := func() any { if (hp == nil) { return 0 }; return nth(1, hp) }()
+	hc := func() any { if (hp == nil) { return 0 }; return nth(3, hp) }()
+	if ((op == 11) && (xavI1(ins) == 12)) {
+		step := xavI2(ins)
+		return (alTruthy(fixnump(step)) && (step > 0) && ((step & 7) == 0) && (step <= rem))
+	} else if ((op == 14) && (xavI1(ins) == 12)) {
+		base := xavI2(ins)
+		step := xavI3(ins)
+		return (alTruthy(fixnump(step)) &&
+			(step > 0) &&
+			((step & 7) == 0) &&
+			(((base == 0) && (grant > 0) && (step <= grant)) || ((base == 12) && (step <= rem))))
+	} else if ((op == 1) && (xavI1(ins) == 12)) {
+		src := xavI2(ins)
+		return (alTruthy(fixnump(src)) &&
+			(src >= 0) &&
+			(src < 16) &&
+			(!((r12b & xavBit(src)) == 0)) &&
+			(!((hc & xavBit(src)) == 0)))
+	} else {
+		return nil
+	}
+}
+
+// Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`.
+func xavAmirHpStep(ins []any, op int64, wmask int64, r12BorrowedP bool, fpm XaiFpMap, fpmOut XaiFpMap) XaiFpMap {
+	if alTruthy(r12BorrowedP) {
+		return xavFpmHpPut(fpmOut, nil)
+	} else {
+		hp := xavFpmHp(fpm)
+		rem := func() any { if (hp == nil) { return 0 }; return nth(0, hp) }()
+		grant := func() any { if (hp == nil) { return 0 }; return nth(1, hp) }()
+		rk := func() any { if (hp == nil) { return 0 }; return nth(2, hp) }()
+		hc := func() any { if (hp == nil) { return 0 }; return nth(3, hp) }()
+		pre := func() any { if (hp == nil) { return nil }; return nth(4, hp) }()
+		rk1 := func() any {
+			if ((op == 4) && (xavI1(ins) == 7)) {
+				k := xavI2(ins)
+				if (alTruthy(fixnump(k)) && (k > 0) && ((k & 7) == 0)) {
+					return k
+				} else {
+					return 0
+				}
+			} else if (!((wmask & 128) == 0)) {
+				return 0
+			} else {
+				return rk
+			}
+		}()
+		if (!((wmask & 8192) == 0)) {
+			return xavFpmHpPut(fpmOut, []any{0, 0, rk1, 0, nil})
+		} else if (!((wmask & 4096) == 0)) {
+			rem1 := func() any {
+				if ((op == 11) && (xavI1(ins) == 12) && alTruthy(fixnump(xavI2(ins))) && (rem >= xavI2(ins))) {
+					return alWrap((rem - xavI2(ins)))
+				} else if ((op == 14) &&
+					(xavI1(ins) == 12) &&
+					(xavI2(ins) == 0) &&
+					alTruthy(fixnump(xavI3(ins))) &&
+					(grant >= xavI3(ins))) {
+					return alWrap((grant - xavI3(ins)))
+				} else if ((op == 14) &&
+					(xavI1(ins) == 12) &&
+					(xavI2(ins) == 12) &&
+					alTruthy(fixnump(xavI3(ins))) &&
+					(rem >= xavI3(ins))) {
+					return alWrap((rem - xavI3(ins)))
+				} else {
+					return 0
+				}
+			}()
+			return xavFpmHpPut(fpmOut, []any{rem1, 0, rk1, 0, nil})
+		} else {
+			grant1 := func() any { if ((wmask & 1) == 0) { return grant }; return 0 }()
+			hc1 := (hc & ((wmask ^ 65535) & 65535))
+			pre0 := func() any { if (pre == nil) { return nil }; return xavHpPreDelMask(pre, wmask, nil) }()
+			pre1 := func() any {
+				if ((op == 14) &&
+					(!(xavI1(ins) == 12)) &&
+					alTruthy(fixnump(xavI3(ins))) &&
+					(xavI3(ins) > 0) &&
+					((xavI3(ins) & 7) == 0)) {
+					b := xavI2(ins)
+					if (b == 12) {
+						return xavHpPrePut(pre0, xavI1(ins), xavI3(ins), nil)
+					} else if (xavHpPreGet(pre, b) >= 0) {
+						return xavHpPrePut(pre0, xavI1(ins), alWrap((xavHpPreGet(pre, b) + xavI3(ins))), nil)
+					} else {
+						return pre0
+					}
+				} else if ((op == 11) &&
+					(!(xavI1(ins) == 12)) &&
+					alTruthy(fixnump(xavI2(ins))) &&
+					(xavI2(ins) > 0) &&
+					((xavI2(ins) & 7) == 0) &&
+					(xavHpPreGet(pre, xavI1(ins)) >= 0)) {
+					return xavHpPrePut(pre0, xavI1(ins), alWrap((xavHpPreGet(pre, xavI1(ins)) + xavI2(ins))), nil)
+				} else if ((op == 1) && (!(xavI1(ins) == 12))) {
+					s := xavI2(ins)
+					if (s == 12) {
+						return xavHpPrePut(pre0, xavI1(ins), 0, nil)
+					} else if (xavHpPreGet(pre, s) >= 0) {
+						return xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, s), nil)
+					} else {
+						return pre0
+					}
+				} else {
+					return pre0
+				}
+			}()
+			return xavFpmHpPut(fpmOut, []any{rem, grant1, rk1, hc1, pre1})
+		}
+	}
+}
+
+// Step nursery headroom `fpm[41]` across a call to `tgt`: `rt_alloc` grants `alloc-grant = rdi-k` when `0 < rdi-k <= 32768`
+// (requests > 32768 B route to old-gen via `rt_w2s_large_old_p` and leave `r12` unchanged); any other call clears.
+func xavAmirHpStepCall(tgt any, fpmIn XaiFpMap, fpmOut XaiFpMap) XaiFpMap {
+	if alEqual(tgt, "rt_alloc") {
+		hp := xavFpmHp(fpmIn)
+		rk := func() any { if (hp == nil) { return 0 }; return nth(2, hp) }()
+		return xavFpmHpPut(
+			fpmOut,
+			func() any { if ((rk > 0) && (rk <= 32768)) { return []any{0, rk, 0, 0, nil} }; return nil }(),
+		)
+	} else {
+		return xavFpmHpPut(fpmOut, nil)
+	}
+}
+
+// Target block, checked register, and headroom byte count `(values blk reg delta)` proven `reg <= r13` by a `cmp` + `jcc`
+// ending block `[s, e)` when `hp-pre` maps `reg -> delta > 0`, else `(values -1 -1 0)`.
+func xavAmirHpProveEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64, fpm XaiFpMap) (int64, int64, int64) {
+	hp := xavFpmHp(fpm)
+	if ((hp == nil) || (nth(4, hp) == nil) || (alWrap((e - s)) < 2)) {
+		return -1, -1, 0
+	} else {
+		ins1 := alAt(imap, alWrap((e - 2)))
+		ins0 := alAt(imap, alWrap((e - 1)))
+		op1 := alHead(ins1)
+		op0 := alHead(ins0)
+		if (!((op1 == 22) && ((op0 == 5) || (op0 == 6)))) {
+			return -1, -1, 0
+		} else {
+			r1 := xavI1(ins1)
+			r2 := xavI2(ins1)
+			cc := xavI1(ins0)
+			tgt := xavI2(ins0)
+			tk := xavLblKey(tgt)
+			tb := func() any { if alHas(l2b, tk) { return alGet(l2b, tk) }; return -1 }()
+			pre := nth(4, hp)
+			if (r2 == 13) {
+				d := xavHpPreGet(pre, r1)
+				if (d <= 0) {
+					return -1, -1, 0
+				} else if (alEqual(cc, "a") && (alTruthy(xavTrapLabelP(tgt)) || ((tb >= 0) && (!(tb == fallBlk))))) {
+					return fallBlk, r1, d
+				} else if (alEqual(cc, "be") && (tb >= 0) && (!(tb == fallBlk))) {
+					return tb, r1, d
+				} else {
+					return -1, -1, 0
+				}
+			} else if (r1 == 13) {
+				d := xavHpPreGet(pre, r2)
+				if (d <= 0) {
+					return -1, -1, 0
+				} else if (alEqual(cc, "b") && (alTruthy(xavTrapLabelP(tgt)) || ((tb >= 0) && (!(tb == fallBlk))))) {
+					return fallBlk, r2, d
+				} else if (alEqual(cc, "ae") && (tb >= 0) && (!(tb == fallBlk))) {
+					return tb, r2, d
+				} else {
+					return -1, -1, 0
+				}
+			} else {
+				return -1, -1, 0
+			}
+		}
+	}
+}
+
+// Lift `hp-rem` and set `hp-cand` bit for `reg` inside `fpm[41]` on edges entering `hp-blk`.
+func xavAmirMarkHpEdges(edges XaiEdgeList, hpBlk int64, hpReg int64, hpD int64, acc XaiEdgeList) XaiEdgeList {
+	if (edges == nil) {
+		return reverse(acc)
+	} else {
+		ed := alHead(edges)
+		st := alTail(ed)
+		if (!(alHead(ed) == hpBlk)) {
+			return xavAmirMarkHpEdges(alTail(edges), hpBlk, hpReg, hpD, alCons(ed, acc))
+		} else {
+			fpm := alAt(st, 10)
+			hp := xavFpmHp(fpm)
+			rem := func() any { if (hp == nil) { return 0 }; return nth(0, hp) }()
+			grant := func() any { if (hp == nil) { return 0 }; return nth(1, hp) }()
+			rk := func() any { if (hp == nil) { return 0 }; return nth(2, hp) }()
+			hc := func() any { if (hp == nil) { return 0 }; return nth(3, hp) }()
+			pre := func() any { if (hp == nil) { return nil }; return nth(4, hp) }()
+			rem1 := func() any { if (hpD > rem) { return hpD }; return rem }()
+			hc1 := (hc | xavBit(hpReg))
+			nfpm := xavFpmHpPut(fpm, []any{rem1, grant, rk, hc1, pre})
+			nst := xavAmirStCfiOf(
+				xavAmirMkSt(
+					alAt(st, 0),
+					alAt(st, 1),
+					alAt(st, 2),
+					alAt(st, 3),
+					alAt(st, 4),
+					alAt(st, 5),
+					alAt(st, 6),
+					alAt(st, 7),
+					alAt(st, 8),
+					alAt(st, 9),
+					nfpm,
+					alAt(st, 11),
+					alAt(st, 12),
+					alAt(st, 13),
+				),
+				st,
+			)
+			return xavAmirMarkHpEdges(alTail(edges), hpBlk, hpReg, hpD, alCons(alCons(alHead(ed), nst), acc))
+		}
+	}
 }
 
 // The reversed range list `acc` prepended onto `tail`.
@@ -946,6 +1286,15 @@ func xavFpmMergeLeft(ks XaiIntList, a XaiFpMap, b XaiFpMap) XaiFpMap {
 			} else if (k == 40) {
 				m := xavUsUnion(va, alMapGetOr(b, k, nil))
 				if alEqual(m, va) {
+					return a
+				} else {
+					return alPut(a, k, m)
+				}
+			} else if (k == 41) {
+				m := xavHpJoin(va, alMapGetOr(b, k, nil))
+				if (m == nil) {
+					return alDel(a, k)
+				} else if alEqual(m, va) {
 					return a
 				} else {
 					return alPut(a, k, m)

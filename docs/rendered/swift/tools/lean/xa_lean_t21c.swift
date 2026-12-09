@@ -1166,7 +1166,14 @@ private func xalT21cAuditVecKind(_ e: Any, _ vt: Any) -> Any {
             return "i64vec"
         } else if (h == "i32-vec-make" || h == "i32-vec-from-list" || h == "i32-vec-set" || h == "i32-vec-add") {
             return "i32vec"
-        } else if (h == "u8-vec-make" || h == "u8-vec-from-list" || h == "u8-vec-set") {
+        } else if (h == "u8-vec-make" ||
+            h == "u8-vec-from-list" ||
+            h == "u8-vec-set" ||
+            h == "u8-vec-set-u16" ||
+            h == "u8-vec-set-u32" ||
+            h == "u8-vec-set-u56" ||
+            h == "u8-vec-copy" ||
+            h == "u8-vec-fill") {
             return "u8vec"
         } else if (h == "f32-vec-make" ||
             h == "f32-vec-from-list" ||

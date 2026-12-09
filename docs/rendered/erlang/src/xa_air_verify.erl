@@ -6107,7 +6107,12 @@ xa_air_verify_mod_ext_opts(Mod, AllowPrivP, ExtSigs) ->
         Funcs,
         xa_air_v_verify_funcs_loop(Funcs, ModAttrs, FnMap, DataMap, AllowPrivP, E1b)
     ),
-    Errs = lists:reverse(E2),
+    AbiErr = xa_air_w13b_verify_abi_mod(Mod),
+    E3 = case (AbiErr =:= nil orelse AbiErr =:= []) of
+        true -> E2;
+        false -> al_cons(("[AIR verify] " ++ (al_str(xa_air_mod_name(Mod)) ++ (": " ++ AbiErr))), E2)
+    end,
+    Errs = lists:reverse(E3),
     [(Errs =:= nil orelse Errs =:= []), Errs].
 
 %% Public entry point verifying an unprivileged air-mod record.

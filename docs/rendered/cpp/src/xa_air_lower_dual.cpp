@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 184 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3934,7 +3934,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return nullptr;
   } else {
     const auto fn = al_head(fns);
-    const auto blks = xa_air_fn_blocks(fn);
+    const auto blks0 = xa_air_fn_blocks(fn);
+    const auto blks = [&]() -> AlVal {
+      if (al_is_vec(blks0)) {
+        return blks0;
+      } else if (al_is_pair(blks0)) {
+        return xa_air_list_to_vec(blks0);
+      } else {
+        return std::vector<AlVal>{};
+      }
+    }();
     const auto err = xa_air_w13b_verify_abi_blks(blks, int64_t{0}, al_len(blks), fm);
     if (!al_is_null(err)) {
       return err;
@@ -3950,13 +3959,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return nullptr;
   } else {
     const auto blk = al_vec_ref(blks, b);
-    const auto insts = xa_air_blk_insts(blk);
+    const auto insts0 = xa_air_blk_insts(blk);
+    const auto insts = [&]() -> AlVal {
+      if (al_is_vec(insts0)) {
+        return insts0;
+      } else if (al_is_pair(insts0)) {
+        return xa_air_list_to_vec(insts0);
+      } else {
+        return std::vector<AlVal>{};
+      }
+    }();
     const auto e1 = xa_air_w13b_verify_abi_insts(insts, int64_t{0}, al_len(insts), fm);
     if (!al_is_null(e1)) {
       return e1;
     } else {
       const auto tm = xa_air_blk_term(blk);
-      const auto top = al_str(xa_air_term_op(tm));
+      const auto top = al_if(al_is_pair(tm), [&]() { return al_str(xa_air_term_op(tm)); }, [&]() { return ""; });
       const auto e2 = al_if((al_equal(top, "tailcall") || al_equal(top, "tailcall.u")), [&]() { return xa_air_w13b_verify_abi_site(tm, xa_air_term_args(tm), nullptr, fm); }, [&]() { return nullptr; });
       if (!al_is_null(e2)) {
         return e2;
@@ -3983,6 +4001,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when string/symbol rep lists `a` and `b` have identical lengths and element names.
+[[nodiscard]] AlVal xa_air_w13b_reps_eq_p(auto a, auto b) {
+  if (al_is_null(a) && al_is_null(b)) {
+    return true;
+  } else if (al_is_null(a) || al_is_null(b)) {
+    return nullptr;
+  } else if (al_equal(al_str(al_head(a)), al_str(al_head(b)))) {
+    return xa_air_w13b_reps_eq_p(al_tail(a), al_tail(b));
+  } else {
+    return nullptr;
+  }
+}
+
 /// Verify one call or tailcall site `site` against its in-module callee's header in `fm`.
 [[nodiscard]] AlVal xa_air_w13b_verify_abi_site(auto site, auto args, auto dsts, auto fm) {
   if (!(al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")))) {
@@ -4002,16 +4033,31 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return al_cat("unexpected (abi ...) clause on call to legacy callee ", cname);
       } else if (al_is_null(abi)) {
         return nullptr;
+      } else if (!(al_is_pair(abi) &&
+        al_is_pair(al_tail(abi)) &&
+        al_is_pair(al_tail(al_tail(abi))) &&
+        al_is_null(al_tail(al_tail(al_tail(abi)))) &&
+        al_is_pair(al_nth(int64_t{1}, abi)) &&
+        al_eq(al_head(al_nth(int64_t{1}, abi)), al_sym("params")) &&
+        al_is_pair(al_nth(int64_t{2}, abi)) &&
+        al_eq(al_head(al_nth(int64_t{2}, abi)), al_sym("rets")))) {
+        return al_cat("malformed (abi ...) clause on call to ", cname);
       } else {
         const auto c_v2 = xa_air_int_conv_has_p(al_nth(int64_t{0}, abi), "raw-f64-v2");
         const auto c_rmv = xa_air_int_conv_has_p(al_nth(int64_t{0}, abi), "raw-mv");
         const auto f_v2 = xa_air_int_conv_has_p(fconv, "raw-f64-v2");
         const auto f_rmv = xa_air_int_conv_has_p(fconv, "raw-mv");
+        const auto cpreps = al_reverse(xa_air_int_param_types(xa_air_fn_params(callee), nullptr));
+        const auto crreps = xa_air_fn_rets(callee);
         if ((!(al_eq(c_v2, f_v2))) || (!(al_eq(c_rmv, f_rmv)))) {
           return al_cat("CONVS mismatch on call to ", cname);
+        } else if (!(al_truthy(xa_air_w13b_reps_eq_p(al_tail(al_nth(int64_t{1}, abi)), cpreps)))) {
+          return al_cat("(abi ...) param reps mismatch on call to ", cname);
+        } else if (!(al_truthy(xa_air_w13b_reps_eq_p(al_tail(al_nth(int64_t{2}, abi)), crreps)))) {
+          return al_cat("(abi ...) ret reps mismatch on call to ", cname);
         } else if (al_truthy(f_rmv) &&
           (!al_is_null(dsts)) &&
-          (!(al_truthy(xa_air_w13b_dsts_match_p(dsts, xa_air_fn_rets(callee)))))) {
+          (!(al_truthy(xa_air_w13b_dsts_match_p(dsts, crreps))))) {
           return al_cat("raw-mv destination reps mismatch on call to ", cname);
         } else {
           return nullptr;

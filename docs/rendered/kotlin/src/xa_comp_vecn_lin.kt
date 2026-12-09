@@ -1257,7 +1257,18 @@ fun xaVlinSvSetSubtag(rtn: Any?): Any? {
         (rtn == "rt_b_i32_vec_set" || rtn == "rt_fbip_i32_vec_set") -> {
             return 184L
         }
-        (rtn == "rt_b_u8_vec_set" || rtn == "rt_fbip_u8_vec_set") -> {
+        (rtn == "rt_b_u8_vec_set" ||
+            rtn == "rt_fbip_u8_vec_set" ||
+            rtn == "rt_b_u8_vec_set_u16" ||
+            rtn == "rt_fbip_u8_vec_set_u16" ||
+            rtn == "rt_b_u8_vec_set_u32" ||
+            rtn == "rt_fbip_u8_vec_set_u32" ||
+            rtn == "rt_b_u8_vec_set_u56" ||
+            rtn == "rt_fbip_u8_vec_set_u56" ||
+            rtn == "rt_b_u8_vec_copy" ||
+            rtn == "rt_fbip_u8_vec_copy" ||
+            rtn == "rt_b_u8_vec_fill" ||
+            rtn == "rt_fbip_u8_vec_fill") -> {
             return 248L
         }
         (rtn == "rt_b_vec_set" || rtn == "rt_fbip_vec_set") -> {

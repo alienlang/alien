@@ -1702,7 +1702,8 @@
   (if (null fns)
     nil
     (let* ((fn (car fns))
-           (blks (xa-air-fn-blocks fn))
+           (blks0 (xa-air-fn-blocks fn))
+           (blks (cond ((vecp blks0) blks0) ((pairp blks0) (xa-air-list-to-vec blks0)) (t (vec))))
            (err (xa-air-w13b-verify-abi-blks blks 0 (vec-len blks) fm)))
       (if (not (null err)) err (xa-air-w13b-verify-abi-fns (cdr fns) fm)))))
 
@@ -1711,11 +1712,12 @@
   (if (fx>= b nb)
     nil
     (let* ((blk (vec-ref blks b))
-           (insts (xa-air-blk-insts blk))
+           (insts0 (xa-air-blk-insts blk))
+           (insts (cond ((vecp insts0) insts0) ((pairp insts0) (xa-air-list-to-vec insts0)) (t (vec))))
            (e1 (xa-air-w13b-verify-abi-insts insts 0 (vec-len insts) fm)))
       (if (not (null e1)) e1
         (let* ((tm (xa-air-blk-term blk))
-               (top (str (xa-air-term-op tm)))
+               (top (if (pairp tm) (str (xa-air-term-op tm)) ""))
                (e2 (if (or (equal top "tailcall") (equal top "tailcall.u"))
                      (xa-air-w13b-verify-abi-site tm (xa-air-term-args tm) nil fm)
                      nil)))
@@ -1731,6 +1733,14 @@
                 (xa-air-w13b-verify-abi-site ins (xa-air-inst-args ins) (xa-air-inst-dsts ins) fm)
                 nil)))
       (if (not (null e)) e (xa-air-w13b-verify-abi-insts insts (fx+ i 1) n fm)))))
+
+;; True when string/symbol rep lists `a` and `b` have identical lengths and element names.
+(def xa-air-w13b-reps-eq-p (a b)
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((equal (str (car a)) (str (car b))) (xa-air-w13b-reps-eq-p (cdr a) (cdr b)))
+    (t nil)))
 
 ;; Verify one call or tailcall site `site` against its in-module callee's header in `fm`.
 (def xa-air-w13b-verify-abi-site (site args dsts fm)
@@ -1749,15 +1759,26 @@
             ((and (not need-p) (not (null abi)))
              (cat "unexpected (abi ...) clause on call to legacy callee " cname))
             ((null abi) nil)
+            ((not (and (pairp abi) (pairp (cdr abi)) (pairp (cdr (cdr abi)))
+                       (null (cdr (cdr (cdr abi))))
+                       (pairp (nth 1 abi)) (eq (car (nth 1 abi)) 'params)
+                       (pairp (nth 2 abi)) (eq (car (nth 2 abi)) 'rets)))
+             (cat "malformed (abi ...) clause on call to " cname))
             (t
              (let* ((c-v2 (xa-air-int-conv-has-p (nth 0 abi) "raw-f64-v2"))
                     (c-rmv (xa-air-int-conv-has-p (nth 0 abi) "raw-mv"))
                     (f-v2 (xa-air-int-conv-has-p fconv "raw-f64-v2"))
-                    (f-rmv (xa-air-int-conv-has-p fconv "raw-mv")))
+                    (f-rmv (xa-air-int-conv-has-p fconv "raw-mv"))
+                    (cpreps (reverse (xa-air-int-param-types (xa-air-fn-params callee) nil)))
+                    (crreps (xa-air-fn-rets callee)))
                (cond
                  ((or (not (eq c-v2 f-v2)) (not (eq c-rmv f-rmv)))
                   (cat "CONVS mismatch on call to " cname))
-                 ((and f-rmv (not (null dsts)) (not (xa-air-w13b-dsts-match-p dsts (xa-air-fn-rets callee))))
+                 ((not (xa-air-w13b-reps-eq-p (cdr (nth 1 abi)) cpreps))
+                  (cat "(abi ...) param reps mismatch on call to " cname))
+                 ((not (xa-air-w13b-reps-eq-p (cdr (nth 2 abi)) crreps))
+                  (cat "(abi ...) ret reps mismatch on call to " cname))
+                 ((and f-rmv (not (null dsts)) (not (xa-air-w13b-dsts-match-p dsts crreps)))
                   (cat "raw-mv destination reps mismatch on call to " cname))
                  (t nil))))))))))
 

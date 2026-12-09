@@ -1679,8 +1679,11 @@ function xaTypBuiltinVec3Arg(hn, argc, idx) {
     return 1n;
   } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "u8-vec-len", "u8-vec-sum")))) {
     return "u8-vec";
-  } else if (((al_equal(argc, 2n) && al_equal(hn, "u8-vec-ref")) ||
-    (al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "u8-vec-set", "u8-vec-find"))))) {
+  } else if (((al_equal(argc, 2n) &&
+      al_truthy(xaStrIn(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at"))) ||
+    (al_equal(argc, 3n) &&
+      al_truthy(xaStrIn(hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find"))) ||
+    (al_equal(argc, 4n) && al_equal(hn, "u8-vec-fill")))) {
     if (al_equal(idx, 0n)) {
       return "u8-vec";
     } else {
@@ -1701,6 +1704,12 @@ function xaTypBuiltinVec3Arg(hn, argc, idx) {
       return "u8-vec";
     } else if (al_equal(idx, 4n)) {
       return "str";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 5n) && al_equal(hn, "u8-vec-copy"))) {
+    if ((al_equal(idx, 0n) || al_equal(idx, 2n))) {
+      return "u8-vec";
     } else {
       return 1n;
     }

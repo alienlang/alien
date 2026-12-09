@@ -1235,6 +1235,61 @@ def aAdler32Combine : AVal -> AVal -> AVal -> AVal
       let sum2 := ((rem * a1) % 65521 + s1.toNat / 65536 + s2.toNat / 65536 + 65521 - rem) % 65521
       AVal.int (Int.ofNat (sum2 * 65536 + sum1))
   | _, _, _ => AVal.err "not-num"
+-- Little-endian unsigned word loads on u8-vec (width 2, 4, or 7): checks 0 <= off and off + w <= len.
+@[simp] def aU8VecLoad (w : Nat) : AVal -> AVal -> AVal
+  | AVal.u8vec xs, AVal.int o =>
+    if !aIsFix o then AVal.err "oob"
+    else if o < 0 ∨ xs.length < o.toNat + w then AVal.err "oob"
+    else
+      let ws := ((xs.drop o.toNat).take w).map (fun x => UInt8.ofNat (Int.toNat (aU8Wrap x)))
+      AVal.int (Int.ofNat (aLeNat ws))
+  | AVal.u8vec _, _ => AVal.err "oob"
+  | _, _ => AVal.err "type"
+@[simp] def aU8VecU16At (v o : AVal) : AVal := aU8VecLoad 2 v o
+@[simp] def aU8VecU32At (v o : AVal) : AVal := aU8VecLoad 4 v o
+@[simp] def aU8VecU56At (v o : AVal) : AVal := aU8VecLoad 7 v o
+-- Little-endian word stores on u8-vec (width 2, 4, or 7): validates receiver, bounds, and fixnum val.
+@[simp] def aU8VecSetWord (w : Nat) : AVal -> AVal -> AVal -> AVal
+  | AVal.u8vec xs, AVal.int o, AVal.int x =>
+    if !aIsFix o then AVal.err "oob"
+    else if o < 0 ∨ xs.length < o.toNat + w then AVal.err "oob"
+    else if !aIsFix x then AVal.err "not-num"
+    else
+      let bs := (aLowBytes w x).map (fun b => Int.ofNat b.toNat)
+      AVal.u8vec (xs.take o.toNat ++ bs ++ xs.drop (o.toNat + w))
+  | AVal.u8vec xs, AVal.int o, _ =>
+    if !aIsFix o ∨ o < 0 ∨ xs.length < o.toNat + w then AVal.err "oob"
+    else AVal.err "not-num"
+  | AVal.u8vec _, _, _ => AVal.err "oob"
+  | _, _, _ => AVal.err "type"
+@[simp] def aU8VecSetU16 (v o x : AVal) : AVal := aU8VecSetWord 2 v o x
+@[simp] def aU8VecSetU32 (v o x : AVal) : AVal := aU8VecSetWord 4 v o x
+@[simp] def aU8VecSetU56 (v o x : AVal) : AVal := aU8VecSetWord 7 v o x
+-- Memmove-safe bulk copy between u8-vecs: reads src before updating dst, checking both spans first.
+@[simp] def aU8VecCopy : AVal -> AVal -> AVal -> AVal -> AVal -> AVal
+  | AVal.u8vec ds, AVal.int doff, AVal.u8vec ss, AVal.int soff, AVal.int cnt =>
+    if !(aIsFix doff && aIsFix soff && aIsFix cnt) then AVal.err "oob"
+    else if doff < 0 ∨ soff < 0 ∨ cnt < 0 ∨ ds.length < doff.toNat + cnt.toNat ∨ ss.length < soff.toNat + cnt.toNat then
+      AVal.err "oob"
+    else if cnt == 0 then AVal.u8vec ds
+    else
+      let mid := ((ss.drop soff.toNat).take cnt.toNat).map aU8Wrap
+      AVal.u8vec (ds.take doff.toNat ++ mid ++ ds.drop (doff.toNat + cnt.toNat))
+  | AVal.u8vec _, _, AVal.u8vec _, _, _ => AVal.err "oob"
+  | _, _, _, _, _ => AVal.err "type"
+-- Bulk byte fill on u8-vec: validates receiver, bounds, and fixnum byte before empty-span return.
+@[simp] def aU8VecFill : AVal -> AVal -> AVal -> AVal -> AVal
+  | AVal.u8vec ds, AVal.int o, AVal.int cnt, AVal.int b =>
+    if !(aIsFix o && aIsFix cnt) then AVal.err "oob"
+    else if o < 0 ∨ cnt < 0 ∨ ds.length < o.toNat + cnt.toNat then AVal.err "oob"
+    else if !aIsFix b then AVal.err "not-num"
+    else if cnt == 0 then AVal.u8vec ds
+    else AVal.u8vec (ds.take o.toNat ++ List.replicate cnt.toNat (aU8Wrap b) ++ ds.drop (o.toNat + cnt.toNat))
+  | AVal.u8vec ds, AVal.int o, AVal.int cnt, _ =>
+    if !(aIsFix o && aIsFix cnt) ∨ o < 0 ∨ cnt < 0 ∨ ds.length < o.toNat + cnt.toNat then AVal.err "oob"
+    else AVal.err "not-num"
+  | AVal.u8vec _, _, _, _ => AVal.err "oob"
+  | _, _, _, _ => AVal.err "type"
 @[simp] def aLen : AVal -> AVal
   | AVal.str s => AVal.int (Int.ofNat s.length)
   | AVal.vec xs => AVal.int xs.length

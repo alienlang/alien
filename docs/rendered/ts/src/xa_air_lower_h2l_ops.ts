@@ -3567,6 +3567,19 @@ function xaAirH2lLowerRtAccess(ins: unknown, dsts: unknown, origArgs: unknown, a
         : xaAirH2lArgFixP(3n, null, origArgs, args, kmap, valtbl, blocks)
     );
     return xaAirH2lEmitPackedSet(ek, args, kv, ki, kx, dst, st0);
+  } else if (((!(dst === null)) &&
+    (xaWordU8setWidth(cname) > 0n) &&
+    (xaListLen(args) === 4n) &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+    al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
+    al_equal(xaAirVOpType(nth(2n, args), valtbl), "val") &&
+    al_equal(xaAirVOpType(nth(3n, args), valtbl), "val"))) {
+    const w = xaWordU8setWidth(cname);
+    const kv = xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "u8-vec");
+    const ck = xaAirH2lConstNonnegIdx(nth(2n, args), null, xaAirH2lConstFixnum(nth(2n, args), valtbl, blocks), 268435450n);
+    const ki = ((!(ck === null)) ? true : xaAirH2lArgFixP(2n, ak2, origArgs, args, kmap, valtbl, blocks));
+    const kx = xaAirH2lArgFixP(3n, null, origArgs, args, kmap, valtbl, blocks);
+    return xaAirH2lWordEmitU8set(w, args, kv, ki, kx, ck, dst, st0);
   } else if ((al_equal(cname, "rt_fbip_strbuf_push_byte") &&
     (!(dst === null)) &&
     (xaListLen(args) === 3n) &&
