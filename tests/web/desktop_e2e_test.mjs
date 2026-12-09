@@ -159,6 +159,32 @@ async function testBootUnlockAndSecurityGates() {
   const bf2 = kf.boot(8, { w: 390, h: 300, now_ms: 2000, framed_ro: false });
   assert.equal(bf2.framed_ro, true, 'framed_ro MUST stay true across os_k_boot reboot');
 
+  // Unlock while camera indicator is live MUST preserve camera indicator in unlock frame & pass PresentationGate!
+  const kCam = await loadKernel();
+  const sCam = new DesktopHostShim(kCam, { framedRo: false });
+  sCam.bootDesktop(512, 300, 1000);
+  const camOn = sCam.recomposeViewport(512, 300, { camInd: true });
+  assert.deepEqual(camOn.required_indicators, ['camera']);
+  const writtenBeforeUnlock = sCam.gate.writtenFrames;
+  const uCam = sCam.unlockWithFixture('alien-demo-unlock', 1100);
+  assert.equal(uCam.ok, true);
+  assert.deepEqual(uCam.indicators, ['camera'], 'unlock frame must preserve live camera indicator');
+  assert.deepEqual(uCam.required_indicators, ['camera']);
+  assert.equal(sCam.gate.writtenFrames, writtenBeforeUnlock + 1, 'unlock frame with live camera indicator must write');
+
+  // Corrupt boot manifest JSON MUST fail closed (-2) instead of silently defaulting framed_ro=false!
+  const kBad = await loadKernel();
+  const badMan = new TextEncoder().encode('{"framed_ro": true, BAD_JSON');
+  const bmp = kBad._allocBytes(badMan);
+  const bop = kBad._allocBytes(new Uint8Array(8192));
+  try {
+    assert.equal(Number(kBad.e.os_k_boot(7n, 0n, bmp, BigInt(badMan.length), bop, 8192n)), -2);
+  } finally {
+    kBad.e.alien_wasm_free(bmp);
+    kBad.e.alien_wasm_free(bop);
+  }
+  await assert.rejects(() => WasmDesktopKernel.fromBytes(1024), /Uint8Array or ArrayBuffer/);
+
   console.log(`[PASS] Group 1: Pinned EV-M goldens, C-1 host_token/framed_ro auth, C-2 sticky reboot & lock-screen resize`);
 }
 
@@ -238,6 +264,33 @@ async function testServiceCallsAndNegatives() {
     assert.equal(row.cid, undefined);
     assert.equal(row.passphrase, undefined);
   }
+  // Deeply nested JSON inside body string (depth 50 & depth 3000) MUST return committed ERR_ARG (never Wasm stack overflow / rid=0)!
+  for (const depth of [50, 3000]) {
+    const deepRes = k.execJson({
+      ep: 'alien-files', inc: 1, dom: 'alien-files', gen: 1, req_id: 10 + depth, now_ms: 1200 + depth, wall_ms: 1200 + depth,
+      body: '['.repeat(depth) + ']'.repeat(depth),
+    });
+    assert.equal(deepRes.status, 'ERR_ARG', `deep nested body depth=${depth} must return committed ERR_ARG`);
+    assert.equal(deepRes.committed, true);
+  }
+  // Nested OBJECT bodies overflow the compact Wasm32 stack far earlier than arrays (about depth 21), so every
+  // object depth MUST also return a committed ERR_ARG (never rid=0), and so must a wide-object chain!
+  for (const depth of [16, 17, 21, 22, 30, 36, 37]) {
+    const objRes = k.execJson({
+      ep: 'alien-files', inc: 1, dom: 'alien-files', gen: 1, req_id: 4000 + depth, now_ms: 5000 + 1001 * depth, wall_ms: 5000 + 1001 * depth,
+      body: '{"a":'.repeat(depth) + '1' + '}'.repeat(depth),
+    });
+    assert.equal(objRes.status, 'ERR_ARG', `nested object body depth=${depth} must return committed ERR_ARG (got ${objRes.code || objRes.status})`);
+    assert.equal(objRes.committed, true);
+  }
+  // The outer envelope pre-scan MUST reject a deep extra object member before json/parse can overflow (-2, never 0)!
+  const deepEnv = new TextEncoder().encode(`{"ep":"alien-files","inc":1,"dom":"alien-files","gen":1,"req_id":4100,"now_ms":90000,"wall_ms":90000,"body":"{}","x":${'{"a":'.repeat(23)}1${'}'.repeat(23)}}`);
+  const dep = k._allocBytes(deepEnv);
+  try {
+    assert.equal(Number(k.e.os_k_exec(dep, BigInt(deepEnv.length))), -2, 'deep envelope object member must fail closed with -2');
+  } finally {
+    k.e.alien_wasm_free(dep);
+  }
   console.log('[PASS] Group 2: Live Wasm service calls, monotonic clock rewind refusal (M-4), ONESHOT burn & dom=11 confinement');
 }
 
@@ -273,7 +326,48 @@ async function testWorkerSchemaCertificates() {
   assert.equal(validateWorkerWasmSchema(makeHostileWasm({ imports: [...basePorts, { mod: 'env', name: 'fetch', kind: 'fn' }, { mod: 'env', name: 'memory', kind: 'mem', flags: 1, min: 16, max: 64 }] })).ok, false);
   assert.equal(validateWorkerWasmSchema(makeHostileWasm({ imports: [...basePorts, { mod: 'env', name: 'memory', kind: 'mem', flags: 1, min: 16, max: 1024 }] }), { maxPages: 512 }).ok, false);
   assert.equal(validateWorkerWasmSchema(makeHostileWasm({ imports: [...basePorts, { mod: 'env', name: 'memory', kind: 'mem', flags: 1, min: 16, max: 64 }], version: [2, 0, 0, 0] })).ok, false);
-  console.log('[PASS] Group 3: All 4 production TC1 Worker modules certified, fail-closed CID & 9 hostile Wasm schemas rejected');
+  // Fail-closed Worker certificate checks: non-buffer input, duplicate section 2, empty section 5, bad UTF-8, out-of-range maxPages!
+  assert.equal(validateWorkerWasmSchema(1024).ok, false);
+  const dupSec2 = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x02, 0x31, 0x03,
+    0x03, 0x65, 0x6e, 0x76, 0x09, 0x70, 0x6f, 0x72, 0x74, 0x5f, 0x65, 0x78, 0x65, 0x63, 0x00, 0x00,
+    0x03, 0x65, 0x6e, 0x76, 0x09, 0x70, 0x6f, 0x72, 0x74, 0x5f, 0x72, 0x65, 0x61, 0x64, 0x00, 0x00,
+    0x03, 0x65, 0x6e, 0x76, 0x09, 0x70, 0x6f, 0x72, 0x74, 0x5f, 0x77, 0x61, 0x69, 0x74, 0x00, 0x00,
+    0x02, 0x10, 0x01,
+    0x03, 0x65, 0x6e, 0x76, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x01, 0x10, 0x40,
+  ]);
+  const rDup = validateWorkerWasmSchema(dupSec2);
+  assert.equal(rDup.ok, false);
+  assert.match(rDup.detail, /duplicate wasm section id 2/);
+  const emptySec5 = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x02, 0x40, 0x04,
+    0x03, 0x65, 0x6e, 0x76, 0x09, 0x70, 0x6f, 0x72, 0x74, 0x5f, 0x65, 0x78, 0x65, 0x63, 0x00, 0x00,
+    0x03, 0x65, 0x6e, 0x76, 0x09, 0x70, 0x6f, 0x72, 0x74, 0x5f, 0x72, 0x65, 0x61, 0x64, 0x00, 0x00,
+    0x03, 0x65, 0x6e, 0x76, 0x09, 0x70, 0x6f, 0x72, 0x74, 0x5f, 0x77, 0x61, 0x69, 0x74, 0x00, 0x00,
+    0x03, 0x65, 0x6e, 0x76, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x01, 0x10, 0x40,
+    0x05, 0x01, 0x00,
+  ]);
+  const rSec5 = validateWorkerWasmSchema(emptySec5);
+  assert.equal(rSec5.ok, false);
+  assert.match(rSec5.detail, /Section 5 forbidden/);
+  const sec14 = new Uint8Array([...emptySec5.subarray(0, emptySec5.length - 3), 0x0e, 0x00]);
+  assert.match(validateWorkerWasmSchema(sec14).detail, /invalid wasm section id 14/);
+  const badUtf8 = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x02, 0x07, 0x01, 0x01, 0xff, 0x01, 0x61, 0x00, 0x00,
+  ]);
+  assert.equal(validateWorkerWasmSchema(badUtf8).code, 'ERR_CORRUPT', 'invalid UTF-8 names must fail as corrupt before the module-name check');
+  const validUiDecode = fs.readFileSync(path.join(DIST_DIR, 'ui_decode.wasm'));
+  assert.equal(validateWorkerWasmSchema(validUiDecode, { maxPages: 65536 }).ok, false);
+  assert.equal(validateWorkerWasmSchema(validUiDecode, { maxPages: 0 }).ok, false);
+  // A plain Array holding a certified module (or a bare length) must be refused before any Uint8Array conversion!
+  assert.equal(validateWorkerWasmSchema([...validUiDecode]).ok, false);
+  assert.equal(validateWorkerWasmSchema(validUiDecode).ok, true);
+  console.log('[PASS] Group 3: All 4 production TC1 Worker modules certified, fail-closed CID & 15 hostile Wasm schemas rejected');
 }
 
 // Group 4 (Deferred Finding W1 + Opus C-3 + H-1 + H-3): Single-settlement across concurrent rejected draws,
@@ -357,6 +451,40 @@ async function testW1SingleSettlement() {
   assert.equal(stTd1.qualified, false);
   assert.equal(pgT.settleDraw(td1.drawId, 'cancelled', { w: 390, qualified: true }).settledNow, false);
   assert.equal(pgT.settleDraw(td2.drawId, 'report', { w: 390, qualified: true }).settledNow, true);
+
+  // Fail-closed viewSnap qualification, indicator escalation supersession, strict submissionId/indicators & bounded unsettled tracking:
+  const pgStrict = new PresentationGate();
+  assert.equal(pgStrict.installAuthority(1, 'invalid_class', []), false);
+  assert.equal(pgStrict.installAuthority(1, 'ordinary', []), true);
+  const dEmptySnap = pgStrict.tryWriteCut({ authorityGen: 1, frameClass: 'ordinary', submissionId: 1, stripVerified: true, indicators: [] }, {}, () => {});
+  assert.equal(pgStrict.settleDraw(dEmptySnap.drawId, 'report', {}).qualified, false, 'empty viewSnap must fail closed');
+  const dNoCam = pgStrict.tryWriteCut({ authorityGen: 1, frameClass: 'ordinary', submissionId: 2, stripVerified: true, indicators: [] }, { w: 512, qualified: true }, () => {});
+  assert.equal(dNoCam.written, true);
+  // Escalating requiredIndicators under same authorityGen=1 must supersede dNoCam and allow camera frame immediately!
+  assert.equal(pgStrict.installAuthority(1, 'ordinary', ['camera']), true);
+  const dWithCam = pgStrict.tryWriteCut({ authorityGen: 1, frameClass: 'ordinary', submissionId: 3, stripVerified: true, indicators: ['camera'] }, { w: 512, qualified: true }, () => {});
+  assert.equal(dWithCam.written, true);
+  // Reject non-array string indicators & Infinity submissionId with the slot FREE (so SLOT_BUSY cannot mask them)!
+  pgStrict.settleDraw(dWithCam.drawId, 'report', { w: 512, qualified: true });
+  const dStr = pgStrict.tryWriteCut({ authorityGen: 1, frameClass: 'ordinary', submissionId: 4, stripVerified: true, indicators: 'xcameray' }, { w: 512, qualified: true }, () => { throw new Error('must not write'); });
+  assert.equal(dStr.written, false);
+  assert.equal(dStr.reason, 'MISSING_INDICATOR', 'string indicators must never substring-match a required indicator');
+  pgStrict.settleDraw(dStr.drawId, 'cancelled', { w: 512, qualified: true });
+  const dInf = pgStrict.tryWriteCut({ authorityGen: 1, frameClass: 'ordinary', submissionId: Infinity, stripVerified: true, indicators: ['camera'] }, { w: 512, qualified: true }, () => { throw new Error('must not write'); });
+  assert.equal(dInf.written, false);
+  pgStrict.settleDraw(dInf.drawId, 'cancelled', { w: 512, qualified: true });
+  const dAfterInf = pgStrict.tryWriteCut({ authorityGen: 1, frameClass: 'ordinary', submissionId: 5, stripVerified: true, indicators: ['camera'] }, { w: 512, qualified: true }, () => {});
+  assert.equal(dAfterInf.written, true, 'a refused Infinity submission must not poison the per-authority HWM');
+  pgStrict.settleDraw(dAfterInf.drawId, 'report', { w: 512, qualified: true });
+  // Settle 80 newer draws while dNoCam stays unsettled: settledCount stays bounded <= 64 and dNoCam is NEVER evicted before settling!
+  for (let i = 10; i < 90; i++) {
+    const di = pgStrict.tryWriteCut({ authorityGen: 1, frameClass: 'ordinary', submissionId: i, stripVerified: true, indicators: ['camera'] }, { w: 512, qualified: true }, () => {});
+    pgStrict.settleDraw(di.drawId, 'report', { w: 512, qualified: true });
+  }
+  assert.ok(pgStrict.settledCount.size <= 64);
+  const sNoCam = pgStrict.settleDraw(dNoCam.drawId, 'report', { w: 512, qualified: true });
+  assert.equal(sNoCam.settledNow, true);
+  assert.equal(sNoCam.qualified, false);
   console.log('[PASS] Group 4 (W1/C-3/H-1/H-3/HIGH-1): Single-settlement, takeover-over-unsettled, qstate!=RUNNING & view/strip gates');
 }
 
@@ -412,9 +540,66 @@ async function testFramedWorkletInputTrap() {
   assert.equal(lt.framed_ro, true);
   assert.equal(lt.cam_ind, true);
   assert.equal(lt.fb_w, 600, 'late framed_ro must use live resized dims, not stale boot dims');
+  assert.equal(sl.deferredRender, null);
+  assert.equal(sl.renderCurrentFramebuffer(NaN, 300, 'teardown', 99, lt.authority_gen, true, ['camera']).reason, 'BAD_DIMS');
   assert.equal(sl.unlockWithFixture('alien-demo-unlock', 1200).ok, false);
 
-  // Opus M-8 REGRESSION: Worklet posted blocks keep their credits until main-thread ingestion settles!
+  // Host wire checks against a fake kernel: an aborted call (rid 0), truncated slices and bad dims all fail closed.
+  const fk = Object.create(WasmDesktopKernel.prototype);
+  let fkRid = 0n;
+  fk.hostToken = '';
+  fk.e = { memory: new WebAssembly.Memory({ initial: 2 }), alien_wasm_alloc: () => 64, alien_wasm_free: () => {}, os_k_exec: () => fkRid, os_k_read: () => 4n };
+  assert.equal(fk.execJson({ ep: 'x' }).code, 'ERR_WIRE_0');
+  assert.throws(() => fk.readFramebufferRgba(512, 200), /host_fb_slice failed \(0\)/);
+  fkRid = 1000n;
+  assert.throws(() => fk.readFramebufferRgba(512, 200), /truncated framebuffer slice/);
+  assert.throws(() => fk.readFramebufferRgba(NaN, 200), /invalid framebuffer dimensions/);
+
+  // Deferred rAF frames never survive boot, unlock, late framing or a trap, and a throwing replay halts the shim.
+  const rafQ = [];
+  globalThis.requestAnimationFrame = (cb) => { rafQ.push(cb); return rafQ.length; };
+  try {
+    const kd = await loadKernel();
+    const sd = new DesktopHostShim(kd, { framedRo: false });
+    const deferOne = () => {
+      sd.recomposeViewport(600, 300);
+      sd.recomposeViewport(620, 300);
+      assert.notEqual(sd.deferredRender, null, 'second frame must be deferred behind the busy slot');
+    };
+    sd.bootDesktop(512, 300, 1000);
+    deferOne();
+    sd.bootDesktop(512, 300, 1001);
+    assert.equal(sd.deferredRender, null, 'boot must drop deferred frames');
+    deferOne();
+    assert.equal(sd.unlockWithFixture('alien-demo-unlock', 1100).ok, true);
+    assert.equal(sd.deferredRender, null, 'unlock must drop deferred frames');
+    deferOne();
+    const realRead = kd.readFramebufferRgba.bind(kd);
+    while (rafQ.length && sd.gate.activeDrawId !== 0) rafQ.shift()();
+    deferOne();
+    kd.readFramebufferRgba = () => { throw new Error('synthetic slice failure'); };
+    while (rafQ.length) rafQ.shift()();
+    assert.equal(sd.halted, true, 'a throwing deferred replay must take the trap path');
+    kd.readFramebufferRgba = realRead;
+    const sd2 = new DesktopHostShim(await loadKernel(), { framedRo: false });
+    sd2.bootDesktop(512, 300, 1000);
+    sd2.recomposeViewport(600, 300);
+    sd2.recomposeViewport(620, 300);
+    sd2.latchLateFramedRo(false, false);
+    assert.equal(sd2.deferredRender, null, 'late framed_ro must drop deferred frames');
+    const sd3 = new DesktopHostShim(await loadKernel(), { framedRo: false });
+    sd3.bootDesktop(512, 300, 1000);
+    sd3.recomposeViewport(600, 300);
+    sd3.recomposeViewport(620, 300);
+    sd3.haltTrap('synthetic');
+    assert.equal(sd3.deferredRender, null, 'trap halt must drop deferred frames');
+    rafQ.length = 0;
+  } finally {
+    delete globalThis.requestAnimationFrame;
+  }
+
+  // Opus M-8 REGRESSION: Worklet posted blocks keep their credits until main-thread ingestion settles,
+  // and completeWorkletRetire / onContextClose are idempotent & sticky fail-closed!
   const wc = new WorkletCreditController(1, UI_PCM_WORKLET_CREDITS);
   for (let i = 0; i < 8; i++) assert.equal(wc.tryConsumeCredit(), true);
   assert.equal(wc.tryConsumeCredit(), false);
@@ -422,6 +607,7 @@ async function testFramedWorkletInputTrap() {
   assert.equal(wc.completeWorkletRetire().ok, false, 'must refuse retire_ack while posted blocks are unsettled');
   for (let i = 0; i < 8; i++) assert.equal(wc.releaseCredit(1), true);
   assert.equal(wc.completeWorkletRetire().type, 'retire_ack');
+  assert.equal(wc.completeWorkletRetire().ok, false, 'must not emit duplicate retire_ack');
   assert.equal(wc.canStartReplacement(), false);
   wc.onContextClose(true);
   assert.equal(wc.canStartReplacement(), true);
@@ -429,16 +615,23 @@ async function testFramedWorkletInputTrap() {
   wcBad.beginRetire();
   wcBad.completeWorkletRetire();
   wcBad.onContextClose(false);
+  assert.equal(wcBad.onContextClose(true), false, 'permanentlyHeld must reject later onContextClose(true)');
   assert.equal(wcBad.permanentlyHeld, true);
   assert.equal(wcBad.canStartReplacement(), false);
 
   // Opus M-5 / Neon #8 / Codex H6 & M5 REGRESSIONS:
   // 1) mouse buttons bit 1 maps to DOM button 2 (secondary), NOT 1;
   // 2) mouse pointercancel & lostpointercapture emit PTR-RETIRE;
-  // 3) event ring stays strictly bounded <= 256!
+  // 3) pointerId===0 preserved; SAK only fires on non-repeat keydown;
+  // 4) event ring stays strictly bounded <= 256!
   const inp = new InputNormalizer();
   const v = { visible: true, w: 390, h: 844, dpr: 2, ox: 0, oy: 0, top: true, opener: false, inViewport: true, identityTransform: true };
   assert.deepEqual(inp.onPointerEvent({ isTrusted: false, type: 'pointerdown', pointerType: 'mouse', buttons: 1 }, v), []);
+  const pid0 = inp.onPointerEvent({ isTrusted: true, type: 'pointerdown', pointerType: 'touch', pointerId: 0, clientX: 10, clientY: 10, timeStamp: 5 }, v);
+  assert.equal(pid0[0].pointerId, 0, 'pointerId 0 must not be clobbered to 1');
+  assert.equal(inp.onKeyEvent({ isTrusted: true, type: 'keyup', ctrlKey: true, altKey: true, code: 'KeyL', key: 'l', timeStamp: 6 }, v).kind, 'KEY-UP');
+  assert.equal(inp.onKeyEvent({ isTrusted: true, type: 'keydown', repeat: true, ctrlKey: true, altKey: true, code: 'KeyL', key: 'l', timeStamp: 7 }, v).kind, 'KEY-DOWN');
+  assert.equal(inp.onKeyEvent({ isTrusted: true, type: 'keydown', repeat: false, ctrlKey: true, altKey: true, code: 'KeyL', key: 'l', timeStamp: 8 }, v).kind, 'SAK');
   const d1 = inp.onPointerEvent({ isTrusted: true, type: 'pointerdown', pointerType: 'mouse', buttons: 1, clientX: 50, clientY: 80, timeStamp: 10 }, v);
   assert.equal(d1[0].button, 0);
   const d2 = inp.onPointerEvent({ isTrusted: true, type: 'pointermove', pointerType: 'mouse', buttons: 3, clientX: 52, clientY: 80, timeStamp: 12 }, v);
@@ -449,6 +642,18 @@ async function testFramedWorkletInputTrap() {
     inp.onPointerEvent({ isTrusted: true, type: 'pointermove', pointerType: 'mouse', buttons: 0, clientX: i, clientY: 10, timeStamp: 20 + i }, v);
   }
   assert.ok(inp.events.length <= 256, `input event ring must stay bounded <= 256, got ${inp.events.length}`);
+
+  let trackStopped = 0;
+  let workerKilled = 0;
+  sl.activeTracks.push({ stop() { trackStopped++; } });
+  sl.workers.set('w1', { terminate() { workerKilled++; } });
+  let audioStopped = 0;
+  sl.activeAudioSources.push({ stop() { audioStopped++; }, disconnect() {} });
+  sl.teardownMediaAndWorkers();
+  assert.equal(trackStopped, 1);
+  assert.equal(workerKilled, 1);
+  assert.equal(audioStopped, 1);
+  assert.equal(sl.worklet.retiring, true);
 
   sl.mediaRecentlyActive = true;
   const h = sl.haltTrap('synthetic panic');
