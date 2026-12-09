@@ -32,29 +32,124 @@
                             (else (paeth a# b# (if (and ,has-prev left?#)
                                                  (u8-vec-ref ,prev (fx+ ,poff (fx- i# ,bpp))) 0))))) 255)))))
 
-  ;; Scores filter type ft across row bytes i..n, stopping early once acc >= best.
-  (def- score-filter ((ft i64) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
-                      (i i64) (n i64) (bpp i64) (acc i64) (best i64)) -> i64
+  ;; Scores filter 0 (None) with 4-byte u8-vec-u32-at loads and early stop at best.
+  (def- score-none ((cur u8-vec) (coff i64) (i i64) (n i64) (acc i64) (best i64)) -> i64
+    (cond
+      ((fx>= acc best) acc)
+      ((fx<= (fx+ i 4) n)
+       (let* ((w (u8-vec-u32-at cur (fx+ coff i)))
+              (c0 (byte-cost (fxand w 255)))
+              (c1 (byte-cost (fxand (fxshr w 8) 255)))
+              (c2 (byte-cost (fxand (fxshr w 16) 255)))
+              (c3 (byte-cost (fxshr w 24))))
+         (score-none cur coff (fx+ i 4) n (fx+ acc (fx+ (fx+ c0 c1) (fx+ c2 c3))) best)))
+      ((fx< i n) (score-none cur coff (fx+ i 1) n (fx+ acc (byte-cost (u8-vec-ref cur (fx+ coff i)))) best))
+      (t acc)))
+
+  ;; Scores filter 1 (Sub) across i..n after prefix i < bpp, with early stop at best.
+  (def- score-sub ((cur u8-vec) (coff i64) (i i64) (n i64) (bpp i64) (acc i64) (best i64)) -> i64
     (cond
       ((fx>= acc best) acc)
       ((fx>= i n) acc)
-      (t (score-filter ft cur coff prev poff has-prev (fx+ i 1) n bpp
-                       (fx+ acc (byte-cost (filt-byte ft cur coff prev poff has-prev i bpp))) best))))
+      (t (let* ((x (u8-vec-ref cur (fx+ coff i)))
+                (a (if (fx>= i bpp) (u8-vec-ref cur (fx+ coff (fx- i bpp))) 0)))
+           (score-sub cur coff (fx+ i 1) n bpp (fx+ acc (byte-cost (fxand (fx- x a) 255))) best)))))
+
+  ;; Scores filter 2 (Up) with 4-byte u8-vec-u32-at loads when has-prev, else identical to None.
+  (def- score-up ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (i i64) (n i64) (acc i64) (best i64)) -> i64
+    (cond
+      ((fx>= acc best) acc)
+      ((fx<= (fx+ i 4) n)
+       (let* ((cw (u8-vec-u32-at cur (fx+ coff i)))
+              (pw (u8-vec-u32-at prev (fx+ poff i)))
+              (c0 (byte-cost (fxand (fx- (fxand cw 255) (fxand pw 255)) 255)))
+              (c1 (byte-cost (fxand (fx- (fxand (fxshr cw 8) 255) (fxand (fxshr pw 8) 255)) 255)))
+              (c2 (byte-cost (fxand (fx- (fxand (fxshr cw 16) 255) (fxand (fxshr pw 16) 255)) 255)))
+              (c3 (byte-cost (fxand (fx- (fxshr cw 24) (fxshr pw 24)) 255))))
+         (score-up cur coff prev poff (fx+ i 4) n (fx+ acc (fx+ (fx+ c0 c1) (fx+ c2 c3))) best)))
+      ((fx< i n)
+       (let ((d (fxand (fx- (u8-vec-ref cur (fx+ coff i)) (u8-vec-ref prev (fx+ poff i))) 255)))
+         (score-up cur coff prev poff (fx+ i 1) n (fx+ acc (byte-cost d)) best)))
+      (t acc)))
+
+  ;; Scores filter 3 (Average) across i..n with early stop at best.
+  (def- score-avg ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
+                   (i i64) (n i64) (bpp i64) (acc i64) (best i64)) -> i64
+    (cond
+      ((fx>= acc best) acc)
+      ((fx>= i n) acc)
+      (t (let* ((x (u8-vec-ref cur (fx+ coff i)))
+                (a (if (fx>= i bpp) (u8-vec-ref cur (fx+ coff (fx- i bpp))) 0))
+                (b (if has-prev (u8-vec-ref prev (fx+ poff i)) 0)))
+           (score-avg cur coff prev poff has-prev (fx+ i 1) n bpp
+                      (fx+ acc (byte-cost (fxand (fx- x (fxshr (fx+ a b) 1)) 255))) best)))))
+
+  ;; Scores filter 4 (Paeth) across i..n with early stop at best.
+  (def- score-paeth ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
+                     (i i64) (n i64) (bpp i64) (acc i64) (best i64)) -> i64
+    (cond
+      ((fx>= acc best) acc)
+      ((fx>= i n) acc)
+      (t (let* ((x (u8-vec-ref cur (fx+ coff i)))
+                (left? (fx>= i bpp))
+                (a (if left? (u8-vec-ref cur (fx+ coff (fx- i bpp))) 0))
+                (b (if has-prev (u8-vec-ref prev (fx+ poff i)) 0))
+                (c (if (and has-prev left?) (u8-vec-ref prev (fx+ poff (fx- i bpp))) 0)))
+           (score-paeth cur coff prev poff has-prev (fx+ i 1) n bpp
+                        (fx+ acc (byte-cost (fxand (fx- x (paeth a b c)) 255))) best)))))
+
+  ;; Dispatches filter scoring with ft hoisted out of the inner pixel loop.
+  (def- score-filter ((ft i64) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
+                      (n i64) (bpp i64) (best i64)) -> i64
+    (cond
+      ((fx= ft 0) (score-none cur coff 0 n 0 best))
+      ((fx= ft 1) (score-sub cur coff 0 n bpp 0 best))
+      ((fx= ft 2) (if has-prev (score-up cur coff prev poff 0 n 0 best) (score-none cur coff 0 n 0 best)))
+      ((fx= ft 3) (score-avg cur coff prev poff has-prev 0 n bpp 0 best))
+      (t (score-paeth cur coff prev poff has-prev 0 n bpp 0 best))))
 
   ;; Picks the filter type 0..4 minimizing sum of absolute signed bytes for one row.
   (def- pick-best-filter ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
                           (rb i64) (bpp i64) (ft i64) (best-ft i64) (best-cost i64)) -> i64
     (if (fx>= ft 5)
       best-ft
-      (let ((c (score-filter ft cur coff prev poff has-prev 0 rb bpp 0 best-cost)))
+      (let ((c (score-filter ft cur coff prev poff has-prev rb bpp best-cost)))
         (if (fx< c best-cost)
           (pick-best-filter cur coff prev poff has-prev rb bpp (fx+ ft 1) ft c)
           (pick-best-filter cur coff prev poff has-prev rb bpp (fx+ ft 1) best-ft best-cost)))))
+
+  ;; Writes filter 0 (None) row using 4-byte u8-vec-u32-at + strbuf-push-u32!.
+  (def- push-none-row ((sb !strbuf) (cur u8-vec) (coff i64) (i i64) (n i64)) -> !strbuf
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (push-none-row (strbuf-push-u32! sb (u8-vec-u32-at cur (fx+ coff i))) cur coff (fx+ i 4) n))
+      ((fx< i n) (push-none-row (strbuf-push-byte! sb (u8-vec-ref cur (fx+ coff i))) cur coff (fx+ i 1) n))
+      (t sb)))
+
+  ;; Writes filter 2 (Up) row when has-prev using 4-byte u8-vec-u32-at + strbuf-push-u32!.
+  (def- push-up-row ((sb !strbuf) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (i i64) (n i64)) -> !strbuf
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((cw (u8-vec-u32-at cur (fx+ coff i)))
+              (pw (u8-vec-u32-at prev (fx+ poff i)))
+              (a (fxand (fx- (fxand cw 255) (fxand pw 255)) 255))
+              (b (fxand (fx- (fxand (fxshr cw 8) 255) (fxand (fxshr pw 8) 255)) 255))
+              (c (fxand (fx- (fxand (fxshr cw 16) 255) (fxand (fxshr pw 16) 255)) 255))
+              (d (fxand (fx- (fxshr cw 24) (fxshr pw 24)) 255))
+              (word (fxor (fxor a (fxshl b 8)) (fxor (fxshl c 16) (fxshl d 24)))))
+         (push-up-row (strbuf-push-u32! sb word) cur coff prev poff (fx+ i 4) n)))
+      ((fx< i n)
+       (let ((d (fxand (fx- (u8-vec-ref cur (fx+ coff i)) (u8-vec-ref prev (fx+ poff i))) 255)))
+         (push-up-row (strbuf-push-byte! sb d) cur coff prev poff (fx+ i 1) n)))
+      (t sb)))
 
   ;; Writes four filtered bytes per store and preserves the exact scalar predictor for the tail.
   (def- push-filt-row ((sb !strbuf) (ft i64) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64)
                        (has-prev bool) (i i64) (n i64) (bpp i64)) -> !strbuf
     (cond
+      ((fx= ft 0) (push-none-row sb cur coff i n))
+      ((and (fx= ft 2) (not has-prev)) (push-none-row sb cur coff i n))
+      ((fx= ft 2) (push-up-row sb cur coff prev poff i n))
       ((fx<= (fx+ i 4) n)
        (let* ((a (filt-byte ft cur coff prev poff has-prev i bpp))
               (b (filt-byte ft cur coff prev poff has-prev (fx+ i 1) bpp))
@@ -88,9 +183,9 @@
            ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
       (strbuf-push-byte! s3 (fxand v 255))))
 
-  ;; Appends one complete PNG chunk (length + 4-byte type + payload + CRC-32) to affine strbuf sb.
+  ;; Appends one complete PNG chunk (length + 4-byte type + payload + hardware-accelerated CRC-32) to affine strbuf sb.
   (def- push-chunk ((sb !strbuf) (ctype str) (payload str)) -> !strbuf
-    (let* ((crc (z/crc32-update (z/crc32 ctype) payload))
+    (let* ((crc (crc32-ieee-str (crc32-ieee-str 0 ctype 0 (len ctype)) payload 0 (len payload)))
            ((s1 !strbuf) (push-be32 sb (len payload)))
            ((s2 !strbuf) (strbuf-push-str! s1 ctype))
            ((s3 !strbuf) (strbuf-push-str! s2 payload)))
@@ -139,13 +234,42 @@
       ((eq cs 'rgba) 6)
       (t -1)))
 
+  ;; Validates backing chunk vectors for chunked storage: each chunk holds its full row span.
+  (def- valid-chunks? ((chunks (vec u8-vec)) (crows i64) (rb i64) (h i64) (ci i64) (nch i64)) -> bool
+    (if (fx>= ci nch)
+      t
+      (let* ((rem (fx- h (fx* ci crows)))
+             (rows-in (if (fx< rem crows) rem crows)))
+        (if (fx< (u8-vec-len (vec-ref chunks ci)) (fx* rows-in rb))
+          nil
+          (valid-chunks? chunks crows rb h (fx+ ci 1) nch)))))
+
+  ;; Validates backing pixel storage (flat bytes when crows == 0, else chunked vectors) before filtering.
+  (def- valid-backing? ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64) (h i64)) -> bool
+    (cond
+      ((fx= crows 0) (fx>= (u8-vec-len bytes) (fx* h rb)))
+      ((fx< crows 0) nil)
+      (t (let ((need (fx+ 1 (fx/ (fx- h 1) crows))))
+           (and (fx>= (vec-len chunks) need) (valid-chunks? chunks crows rb h 0 need))))))
+
+  ;; Expected channel count for a valid PNG encoder colorspace.
+  (def- cs-channels ((cs sym)) -> i64
+    (cond
+      ((eq cs 'gray) 1)
+      ((eq cs 'gray-alpha) 2)
+      ((eq cs 'rgb) 3)
+      ((eq cs 'rgba) 4)
+      (t -1)))
+
   ;; Encodes an image buffer to PNG bytes (<= 64 MiB), using filter-mode and deflate level (0..9).
   (def png-encode-raw ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
                        (crows i64) (level i64) (filter-mode sym)) -> (res/Result str str)
     (let ((ct (cs-to-png-ct cs))
+          (want-ch (cs-channels cs))
           (fmode (parse-filter-mode filter-mode)))
       (cond
         ((fx< ct 0) (res/Err "png: encoder supports gray, gray-alpha, rgb, and rgba only"))
+        ((not (fx= ch want-ch)) (res/Err "png: channel count does not match colorspace"))
         ((not (or (fx= depth 8) (fx= depth 16))) (res/Err "png: encoder supports depth 8 or 16 only"))
         ((fx< fmode -1) (res/Err "png: invalid filter mode (expected 'adaptive, 'none, 'sub, 'up, 'avg, or 'paeth)"))
         ((or (fx<= w 0) (fx<= h 0) (fx> w 2147483647) (fx> h 2147483647))
@@ -153,16 +277,20 @@
         (t (let* ((bpp (fx* ch (fxshr depth 3)))
                   (rb (fx* w bpp))
                   (raw-row (fx+ 1 rb)))
-             (if (fx> h (fx/ 67084288 raw-row))
-               (res/Err "png: filtered image exceeds 64 MiB encoder buffer limit")
-               (let* ((filtered (filter-all-rows (strbuf-new (fx* h raw-row)) bytes chunks crows rb bpp fmode 0 h))
-                      (zdata (z/zlib-compress-level filtered level))
-                      (out-len (fx+ 57 (len zdata))))
-                 (if (fx> out-len 67108864)
-                   (res/Err "png: encoded PNG exceeds 64 MiB string limit")
-                   (let* (((sb0 !strbuf) (strbuf-new out-len))
-                          ((sb1 !strbuf) (strbuf-push-str! sb0 (png-sig)))
-                          ((sb2 !strbuf) (push-chunk sb1 "IHDR" (make-ihdr w h depth ct)))
-                          ((sb3 !strbuf) (push-chunk sb2 "IDAT" zdata))
-                          ((sb4 !strbuf) (push-chunk sb3 "IEND" "")))
-                     (res/Ok (strbuf-to-str sb4))))))))))))
+             (cond
+               ((fx> h (fx/ 67084288 raw-row))
+                (res/Err "png: filtered image exceeds 64 MiB encoder buffer limit"))
+               ((not (valid-backing? bytes chunks crows rb h))
+                (res/Err "png: pixel buffer shorter than image dimensions"))
+               (t
+                (let* ((filtered (filter-all-rows (strbuf-new (fx* h raw-row)) bytes chunks crows rb bpp fmode 0 h))
+                       (zdata (z/zlib-compress-level filtered level))
+                       (out-len (fx+ 57 (len zdata))))
+                  (if (fx> out-len 67108864)
+                    (res/Err "png: encoded PNG exceeds 64 MiB string limit")
+                    (let* (((sb0 !strbuf) (strbuf-new out-len))
+                           ((sb1 !strbuf) (strbuf-push-str! sb0 (png-sig)))
+                           ((sb2 !strbuf) (push-chunk sb1 "IHDR" (make-ihdr w h depth ct)))
+                           ((sb3 !strbuf) (push-chunk sb2 "IDAT" zdata))
+                           ((sb4 !strbuf) (push-chunk sb3 "IEND" "")))
+                      (res/Ok (strbuf-to-str sb4)))))))))))))
