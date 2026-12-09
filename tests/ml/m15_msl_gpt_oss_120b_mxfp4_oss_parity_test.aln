@@ -415,11 +415,140 @@
                   " max_abs_err=" (str mx-err) " rel_max_err=" (str rel)))
       t)))
 
-;; Runs TC (K=64, K=128) and SIMT (tile_m=16, mk=128) full-vector MXFP4 MoE parity checks.
+;; Computes scaled dot product for sink-FA2 at query base qbase and key base kbase.
+(def- sink-fa2-dot ((qv f32-vec) (kv f32-vec) (qbase i64) (kbase i64) (c i64) (d i64) (acc f64)) -> f64
+  (if (fx>= c d)
+    (f64* 0.125 acc)
+    (sink-fa2-dot qv kv qbase kbase (fx+ c 1) d
+                  (f64+ acc (f64* (f64 (f32-vec-ref qv (fx+ qbase c)))
+                                  (f64 (f32-vec-ref kv (fx+ kbase c))))))))
+
+;; Computes attention scores for sink-FA2 over positions [j..qt] for KV head offset kh-off.
+(def- sink-fa2-scores ((qv f32-vec) (kv f32-vec) (qbase i64) (kstride i64) (kh-off i64)
+                       (j i64) (qt i64) (d i64) (scv !f64-vec) (mx f64)) -> (tuple f64-vec f64)
+  (if (fx> j qt)
+    (vec scv mx)
+    (let ((dp (sink-fa2-dot qv kv qbase (fx+ (fx* j kstride) kh-off) 0 d 0.0)))
+      (sink-fa2-scores qv kv qbase kstride kh-off (fx+ j 1) qt d (f64-vec-set scv j dp) (if (f64> dp mx) dp mx)))))
+
+;; Sums exp(scv[j] - mx) over j in [lo..qt].
+(def- sink-fa2-sum-exp ((scv f64-vec) (j i64) (qt i64) (mx f64) (acc f64)) -> f64
+  (if (fx> j qt) acc (sink-fa2-sum-exp scv (fx+ j 1) qt mx (f64+ acc (f64-exp (f64- (f64-vec-ref scv j) mx))))))
+
+;; Computes weighted value sum for one head feature c under sink-normalized softmax.
+(def- sink-fa2-val-c ((scv f64-vec) (vv f32-vec) (kstride i64) (kh-off i64) (j i64) (qt i64) (c i64)
+                      (mx f64) (z f64) (acc f64)) -> f64
+  (if (fx> j qt)
+    acc
+    (let ((w (f64/ (f64-exp (f64- (f64-vec-ref scv j) mx)) z)))
+      (sink-fa2-val-c scv vv kstride kh-off (fx+ j 1) qt c mx z
+                      (f64+ acc (f64* w (f64 (f32-vec-ref vv (fx+ (fx+ (fx* j kstride) kh-off) c)))))))))
+
+;; Fills exact FP64 sink-attention reference vector for one (qt, hq) slice.
+(def- sink-fa2-ref-vec ((scv f64-vec) (vv f32-vec) (kstride i64) (kh-off i64) (lo i64) (qt i64) (d i64)
+                        (mx f64) (z f64) (c i64) (rv !f64-vec)) -> f64-vec
+  (if (fx>= c d)
+    rv
+    (sink-fa2-ref-vec scv vv kstride kh-off lo qt d mx z (fx+ c 1)
+                      (f64-vec-set rv c (sink-fa2-val-c scv vv kstride kh-off lo qt c mx z 0.0)))))
+
+;; Copies d elements from ov starting at base into gv.
+(def- sink-slice-f32 ((ov f32-vec) (base i64) (c i64) (d i64) (gv !f32-vec)) -> f32-vec
+  (if (fx>= c d) gv (sink-slice-f32 ov base (fx+ c 1) d (f32-vec-set gv c (f32-vec-ref ov (fx+ base c))))))
+
+;; Verifies every (row qt, head hq) of sink-FA2 output against exact host FP64, returning min cosine.
+(def- verify-sink-fa2-all! ((qv f32-vec) (kv f32-vec) (vv f32-vec) (sv f32-vec) (ov f32-vec)
+                            (qt i64) (hq i64) (sl i64) (nh i64) (nkv i64) (d i64) (win i64)
+                            (min-cos f64)) -> f64
+  (cond
+    ((fx>= qt sl) min-cos)
+    ((fx>= hq nh) (verify-sink-fa2-all! qv kv vv sv ov (fx+ qt 1) 0 sl nh nkv d win min-cos))
+    (t
+     (let* ((gqa (fx/ nh nkv))
+            (hkv (fx/ hq gqa))
+            (kstride (fx* nkv d))
+            (kh-off (fx* hkv d))
+            (qbase (fx* (fx+ (fx* qt nh) hq) d))
+            (lo (if (and (fx> win 0) (fx> (fx+ qt 1) win)) (fx- (fx+ qt 1) win) 0))
+            (sink-h (f64 (f32-vec-ref sv hq)))
+            ((sc0 !f64-vec) (f64-vec-make sl -1e30))
+            (sc-m (sink-fa2-scores qv kv qbase kstride kh-off lo qt d sc0 sink-h))
+            (scv (at sc-m 0))
+            (mx (at sc-m 1))
+            (z (f64+ (f64-exp (f64- sink-h mx)) (sink-fa2-sum-exp scv lo qt mx 0.0)))
+            ((ref0 !f64-vec) (f64-vec-make d 0.0))
+            (refv (sink-fa2-ref-vec scv vv kstride kh-off lo qt d mx z 0 ref0))
+            ((got0 !f32-vec) (f32-vec-make d 0.0))
+            (gotv (sink-slice-f32 ov qbase 0 d got0))
+            (st (vec-parity-stats gotv refv 0 d 0.0 0.0 0.0 0.0 0.0))
+            (cos (at st 0))
+            (nmin (if (f64< cos min-cos) cos min-cos)))
+       (assert! (not (f64< cos 0.9995))
+                (cat "sink FA2 mismatch qt=" (str qt) " hq=" (str hq) " cos=" (str cos)))
+       (verify-sink-fa2-all! qv kv vv sv ov qt (fx+ hq 1) sl nh nkv d win nmin)))))
+
+;; Verifies Tensor-Core Zero-P-SMEM D=64 sink-attention prefill on EVERY row and EVERY head vs FP64.
+(def- test-gpu-sink-fa2-case! ((sess rt/RtSession) (label str) (sl i64) (win i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hq 8) (hkv 2) (d 64) (kstride (fx* hkv d))
+         ((qv-m !f32-vec) (fill-dyadic-f32 (f32-vec-make (fx* sl (fx* hq d)) 0.0) 0 (fx* sl (fx* hq d)) 13 5 0.0625))
+         (qv qv-m)
+         ((kv-m !f32-vec) (fill-dyadic-f32 (f32-vec-make (fx* sl kstride) 0.0) 0 (fx* sl kstride) 29 7 0.0625))
+         (kv kv-m)
+         ((vv-m !f32-vec) (fill-dyadic-f32 (f32-vec-make (fx* sl kstride) 0.0) 0 (fx* sl kstride) 41 11 0.0625))
+         (vv vv-m)
+         ((sv-m !f32-vec) (fill-dyadic-f32 (f32-vec-make hq 0.0) 0 hq 7 3 0.25))
+         (sv sv-m)
+         (qh (must "fa2 q" (rt/rt-upload-bf16 sess qv)))
+         (kh (must "fa2 k" (rt/rt-upload-bf16 sess kv)))
+         (vh (must "fa2 v" (rt/rt-upload-bf16 sess vv)))
+         (sh (must "fa2 s" (rt/rt-upload-bf16 sess sv)))
+         (oh (go/mx-zalloc! sess "bf16" (fx* sl (fx* hq d)))))
+    (must "fa2 sink" (go/mx-sink-attn-prefill! sess qh kh vh sh oh 1 sl 0 sl hq hkv d win))
+    (let* ((ov (must "dl fa2" (rt/rt-download-bf16 sess oh)))
+           (min-cos (verify-sink-fa2-all! qv kv vv sv ov 0 0 sl hq hkv d win 1.0)))
+      (go/mx-free-all! sess (list qh kh vh sh oh))
+      (print (cat "  [PASS] " label " (all " (str sl) "x" (str hq) " slices): min_cosine=" (str min-cos)))
+      t)))
+
+;; Verifies L2 (-inf logits produce K_top distinct experts) and L3 (unrouted task_cnt fails closed).
+(def- test-gpu-moe-edge-guards! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 2) (e 8) (kt 4) (mk (fx* m kt)) (d 64)
+         (neg-inf (f64/ -1.0 0.0))
+         (rlog (must "inf rlog" (rt/rt-upload-f32 sess (f32-vec-make (fx* m e) neg-inf))))
+         (tke (go/mx-zalloc! sess "i32" mk)) (tkw (go/mx-zalloc! sess "f32" mk))
+         (tids (go/mx-zalloc! sess "i32" mk)) (sids (go/mx-zalloc! sess "i32" mk))
+         (wts (go/mx-zalloc! sess "f32" mk)) (texp (go/mx-zalloc! sess "i32" mk))
+         (tst (go/mx-zalloc! sess "i32" mk)) (tcnt (go/mx-zalloc! sess "i32" mk))
+         (tcnt-bad (go/mx-zalloc! sess "i32" mk))
+         (nt (go/mx-zalloc! sess "i32" 1))
+         (x (go/mx-zalloc! sess "bf16" (fx* m d)))
+         (blks (go/mx-alloc! sess "u8" (fx* e (fx* (fx* 2 d) (fx/ d 2)))))
+         (sc (go/mx-alloc! sess "u8" (fx* e (fx* (fx* 2 d) (fx/ d 32)))))
+         (bias (go/mx-zalloc! sess "bf16" (fx* e (fx* 2 d))))
+         (act (go/mx-zalloc! sess "bf16" (fx* mk d))))
+    (must "route -inf" (go/mx-moe-route! sess rlog tke tkw tids sids wts texp tst tcnt nt m e kt 4))
+    (let* ((ev (must "dl tke" (rt/rt-download-i32 sess tke)))
+           (e0 (i32-vec-ref ev 0)) (e1 (i32-vec-ref ev 1))
+           (e2 (i32-vec-ref ev 2)) (e3 (i32-vec-ref ev 3))
+           (bad-gu (go/mx-moe-gate-up! sess x blks sc bias tids sids texp tst tcnt-bad nt act mk e d d 1.702 7.0)))
+      (go/mx-free-all! sess (list rlog tke tkw tids sids wts texp tst tcnt tcnt-bad nt x blks sc bias act))
+      (assert! (and (fx= e0 0) (fx= e1 1) (fx= e2 2) (fx= e3 3))
+               (cat "-inf route double-picked expert: " (str e0) "," (str e1) "," (str e2) "," (str e3)))
+      (assert! (and (pairp bad-gu) (eq (car bad-gu) 'err))
+               "unrouted task_cnt must fail closed in MXFP4_MOE_GATE_UP_SWIGLU")
+      (print "  [PASS] MoE router -inf distinct-expert bitmask + unrouted task_cnt fail-closed OK")
+      t)))
+
+;; Runs TC (K=64, K=128, tile_m=16 & 32), cold SIMT (cnt<=2), edge guards, and all-row D=64 TC sink-FA2 checks.
 (def- test-gpu-moe-all! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (run-gpu-moe-case! sess "TC MoE non-constant K=64" 128 4 2 64 64 16)
   (run-gpu-moe-case! sess "SIMT MoE tile_m=16 (mk=128)" 64 4 2 64 64 16)
-  (run-gpu-moe-case! sess "TC MoE multi-K K=128" 128 4 2 128 128 16)
+  (run-gpu-moe-case! sess "TC MoE multi-K K=128 (tile_m=16)" 128 4 2 128 128 16)
+  (run-gpu-moe-case! sess "Hybrid MoE tile_m=32 multi-K K=128" 128 4 2 128 128 32)
+  (run-gpu-moe-case! sess "Hybrid MoE cold cnt<=2 SIMT K=128" 2 4 2 128 128 4)
+  (test-gpu-moe-edge-guards! sess)
+  (test-gpu-sink-fa2-case! sess "TC Sink-FA2 D=64 causal odd T=73" 73 0)
+  (test-gpu-sink-fa2-case! sess "TC Sink-FA2 D=64 sliding T=80 win=32" 80 32)
   t)
 
 ;; Resolves the CUDA runtime daemon binary from env or builds it.
