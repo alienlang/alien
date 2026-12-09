@@ -632,15 +632,15 @@
            ((not (at st 0)) (progn (print-err (cat "[FAIL] static-audit: " (at st 3))) 1))
            ((not (fx= (len (at st 1)) 51))
             (progn (print-err (cat "[FAIL] expected 51 public theorems, got " (str (len (at st 1))))) 1))
-           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 61))
-            (progn (print-err (cat "[FAIL] expected 61 total theorems, got "
+           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 63))
+            (progn (print-err (cat "[FAIL] expected 63 total theorems, got "
                                    (str (fx+ (len (at st 1)) (at st 2))))) 1))
            ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
             (progn (print-err (cat "[FAIL] missing required theorem: "
                                    (missing-required-theorem (required-headline-theorems) (at st 1)))) 1))
            (t
             (let ((lean (sh/which "lean")))
-              (print (cat "[PASS] static-audit OsCapstoneBridge.lean (51 public, 10 private, 61 total, 0 forbidden)"))
+              (print (cat "[PASS] static-audit OsCapstoneBridge.lean (51 public, 12 private, 63 total, 0 forbidden)"))
               (if (null lean)
                 (if require-lean
                   (progn (print-err "[FAIL] lean not found (--require-lean)") 1)

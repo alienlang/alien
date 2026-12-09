@@ -1,11 +1,14 @@
 #!/usr/bin/env alien-run
-;;; tests/run_os_capstone_v21_test.aln -- AlienOS Capstone V2.1 Wave W1 adversarial & positive KVM test driver.
+;;; tests/run_os_capstone_v21_test.aln -- AlienOS Capstone V2.1 (W1/W2/W3) adversarial & positive KVM test driver.
 ;;; Usage: build/alien-run --lib-dir lib tests/run_os_capstone_v21_test.aln [--require-kvm] [WORKDIR]
-;;; Covers CAPSTONE-VTPM-V1 CRB MMIO, CLI validation, 26-command wire parity against os_keystore_tpm_wire,
-;;; S0->S6 provisioning & cold reboot, W1 CRB Transport Spike, NEG-10a faults, and CAPSTONE_V21_REQUIRE_TPM=1.
+;;; Covers CAPSTONE-VTPM-V1 CRB MMIO, CLI validation, 12-command wire builder & HMAC checks,
+;;; S0->S6 provisioning & cold reboot, W1 CRB Transport Spike, NEG-10a..NEG-13 faults,
+;;; CAPSTONE_V21_REQUIRE_TPM=1, CAP-B4 timings, and os_capstone_pack --verify-fs-region --aosk-key.
 
 (import sh :as sh)
 (import str :as s)
+(import result :as res)
+(import crypto_safe :as cs)
 (import os_keystore_tpm_wire :as tpmw)
 
 ;; Print one check outcome and return its status symbol.
@@ -69,26 +72,101 @@
       (report (fx= (at r8 0) 2) "cli_stall_no_capstone" (why r8))
       (report (fx= (at r9 0) 2) "cli_dup_tpm_file" (why r9)))))
 
-;; Verify 26-command wire constants & HMAC transcript parity against lib/os_keystore_tpm_wire.aln.
+;; Verify 12 distinct TPM 2.0 command wire builders & HMAC round-trip in lib/os_keystore_tpm_wire.aln.
 (def- check-wire-parity () -> (list sym) !io
-  (let* ((f-gr (tpmw/tpm-cmd-get-random 32))
+  (let* ((z32 (cat "0123456789abcdef" "0123456789abcdef"))
+         (f-gr (tpmw/tpm-cmd-get-random 32))
          (f-rp (tpmw/tpm-cmd-read-public (tpmw/TPM-H-SRK)))
          (f-nrp (tpmw/tpm-cmd-nv-read-public (tpmw/TPM-H-MARKER)))
+         (f-fc (tpmw/tpm-cmd-flush-context 2147483648))
+         (f-gc (tpmw/tpm-cmd-get-capability 6 0 1))
+         (f-pr (tpmw/tpm-cmd-pcr-read ""))
+         (f-pe (tpmw/tpm-cmd-pcr-extend 12 z32))
+         (f-nu (tpmw/tpm-cmd-nv-undefine-space (tpmw/TPM-H-MARKER)))
+         (f-pa (tpmw/tpm-cmd-policy-auth-value 33554432))
+         (f-pc (tpmw/tpm-cmd-policy-command-code 33554432 (tpmw/TPM-CC-UNSEAL)))
+         (f-ec (tpmw/tpm-cmd-evict-control 2147483648 (tpmw/TPM-H-SRK)))
+         (f-da (tpmw/tpm-cmd-da-params 32 1000 1000))
          (cph (tpmw/tpm-cp-hash (tpmw/TPM-CC-GET-RANDOM) "" (tpmw/tpm-u16 32)))
          (rph (tpmw/tpm-rp-hash 0 (tpmw/TPM-CC-GET-RANDOM) ""))
-         (nt (cat "0123456789abcdef" "0123456789abcdef"))
+         (nt z32)
          (nc (cat "fedcba9876543210" "fedcba9876543210"))
          (hm (tpmw/tpm-rsp-hmac "" "" rph nt nc 1))
-         (ok-hm (tpmw/tpm-verify-rsp-hmac "" "" rph nt nc 1 hm)))
+         (ok-hm (tpmw/tpm-verify-rsp-hmac "" "" rph nt nc 1 hm))
+         (ok-12 (and (fx= (tpmw/tpm-rd-u32 f-gr 6) (tpmw/TPM-CC-GET-RANDOM))
+                     (fx= (tpmw/tpm-rd-u32 f-rp 6) (tpmw/TPM-CC-READ-PUBLIC))
+                     (fx= (tpmw/tpm-rd-u32 f-nrp 6) (tpmw/TPM-CC-NV-READPUBLIC))
+                     (fx= (tpmw/tpm-rd-u32 f-fc 6) (tpmw/TPM-CC-FLUSH-CONTEXT))
+                     (fx= (tpmw/tpm-rd-u32 f-gc 6) (tpmw/TPM-CC-GET-CAPABILITY))
+                     (fx= (tpmw/tpm-rd-u32 f-pr 6) (tpmw/TPM-CC-PCR-READ))
+                     (fx= (tpmw/tpm-rd-u32 f-pe 6) (tpmw/TPM-CC-PCR-EXTEND))
+                     (fx= (tpmw/tpm-rd-u32 f-nu 6) (tpmw/TPM-CC-NV-UNDEFINE-SPACE))
+                     (fx= (tpmw/tpm-rd-u32 f-pa 6) (tpmw/TPM-CC-POLICY-AUTHVALUE))
+                     (fx= (tpmw/tpm-rd-u32 f-pc 6) (tpmw/TPM-CC-POLICY-COMMANDCODE))
+                     (fx= (tpmw/tpm-rd-u32 f-ec 6) (tpmw/TPM-CC-EVICT-CONTROL))
+                     (fx= (tpmw/tpm-rd-u32 f-da 6) (tpmw/TPM-CC-DA-PARAMS)))))
     (list
-      (report (and (fx= (len f-gr) 12) (fx= (tpmw/tpm-rd-u32 f-gr 6) (tpmw/TPM-CC-GET-RANDOM)))
-              "wire_parity_get_random" "")
-      (report (and (fx= (len f-rp) 14) (fx= (tpmw/tpm-rd-u32 f-rp 6) (tpmw/TPM-CC-READ-PUBLIC)))
-              "wire_parity_read_public" "")
-      (report (and (fx= (len f-nrp) 14) (fx= (tpmw/tpm-rd-u32 f-nrp 6) (tpmw/TPM-CC-NV-READPUBLIC)))
-              "wire_parity_nv_readpublic" "")
+      (report ok-12 "wire_lib_12_cmd_builders" "")
       (report (and (fx= (len cph) 32) (fx= (len rph) 32) ok-hm)
-              "wire_parity_hmac_session" ""))))
+              "wire_lib_hmac_roundtrip" ""))))
+
+;; Encode a 32-bit little-endian unsigned integer as 4 raw bytes.
+(def- le32-bytes ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255))
+       (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 24) 255))))
+
+;; Encode a 64-bit little-endian unsigned integer as 8 raw bytes.
+(def- le64-bytes ((v i64)) -> str
+  (cat (le32-bytes v) (le32-bytes (fxshr v 32))))
+
+;; Build one 4096-byte AOSKBLK1 sector matching kkeystore.c nonce/AAD layout.
+(def- make-aosk-sector ((k cs/GcmSiv256Key) (fgen i64) (bseq i64) (wctr i64) (msg str)) -> str
+  (let* ((flags (cat (bytes-byte 0) (bytes-byte 0)))
+         (plen (le32-bytes (len msg)))
+         (fg (le64-bytes fgen))
+         (bg (le64-bytes fgen))
+         (bs (le32-bytes bseq))
+         (wc (le32-bytes wctr))
+         (store-id (cat "AOSKREGION3" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
+         (nonce (cat (sub fg 0 6) (sub bs 0 3) (sub wc 0 3)))
+         (aad (cat "AOSKBLK1" store-id fg bg bs wc plen flags "AAD1"))
+         (pt (cat msg (s/repeat (bytes-byte 0) (fx- 4032 (len msg)))))
+         (ct-tag (res/ok-val (cs/aes256-gcm-siv-seal k nonce aad pt)))
+         (ct (sub ct-tag 0 4032))
+         (tag (sub ct-tag 4032 4048))
+         (hdr (cat "AOSKBLK1" (bytes-byte 1) (bytes-byte 0) flags plen fg bg bs wc (s/repeat (bytes-byte 0) 8) tag)))
+    (cat hdr ct)))
+
+;; Test os_capstone_pack --verify-fs-region --aosk-key across multiple AOSKBLK1 sectors + tamper reject.
+(def- check-pack-aosk-verify ((work str)) -> (list sym) (!fs !io !exec)
+  (let* ((key-raw (s/repeat (bytes-byte 65) 32))
+         (key-hex "4141414141414141414141414141414141414141414141414141414141414141")
+         (gk (res/ok-val (cs/gcm-siv256-key key-raw)))
+         (s0 (make-aosk-sector gk 1 0 0 "AOSKGEN1"))
+         (s1 (make-aosk-sector gk 2 1 3 "export.log:1"))
+         (img (read-file (cat work "/cap.img")))
+         (prefix (sub img 0 4202496))
+         (pad (s/repeat (bytes-byte 0) (fx- (fx- (len img) 4202496) 8192)))
+         (good-path (cat work "/cap_aosk_good.img"))
+         (bad-path (cat work "/cap_aosk_bad.img"))
+         (_ (write-file good-path (cat prefix s0 s1 pad)))
+         (s1-bad (cat (sub s1 0 80) (bytes-byte (fxxor (byte s1 80) 1)) (sub s1 81 4096)))
+         (_ (write-file bad-path (cat prefix s0 s1-bad pad)))
+         (r-ok (sh/exec-timeout 30 nil
+                 (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                       "--verify-fs-region" good-path "--aosk-key" key-hex)
+                 ""))
+         (r-bad (sh/exec-timeout 30 nil
+                  (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                        "--verify-fs-region" bad-path "--aosk-key" key-hex)
+                  "")))
+    (list
+      (report (and (fx= (at r-ok 0) 0) (has-sub (at r-ok 1) "(2 sectors)"))
+              "pack_verify_fs_region_aosk_2sectors" (why r-ok))
+      (report (not (fx= (at r-bad 0) 0))
+              "pack_verify_fs_region_aosk_tamper_reject" (why r-bad)))))
 
 ;; Run live KVM positive, spike, and NEG-10a tests.
 (def- check-kvm-v21 ((work str)) -> (list sym) (!fs !io !exec)
@@ -180,48 +258,56 @@
                    (not (has-sub o-ds "CAPSTONE_STAGE1_OK")))
               "v21_neg10a_inject_dirsync_fail" o-ds))))
 
+;; True when a host tool is available on PATH.
+(def- tool-exists-p ((name str)) -> bool (!fs-ro !exec)
+  (fx= (at (sh/exec-timeout 10 nil (list "sh" "-c" (cat "command -v " name " >/dev/null 2>&1")) "") 0) 0))
+
 ;; Verify CAPSTONE_V21_REQUIRE_TPM=1 fails closed when booted without --tpm-file.
 (def- check-require-tpm-downgrade ((work str)) -> sym (!fs !io !exec)
-  (let* ((cc-r (sh/exec-timeout 60 nil
-                 (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-ffreestanding"
-                       "-fno-stack-protector" "-fno-pie" "-fno-pic" "-m64" "-mno-red-zone"
-                       "-mgeneral-regs-only" "-fno-asynchronous-unwind-tables"
-                       "-mno-sse" "-mno-sse2" "-mno-mmx" "-mno-80387"
-                       "-DCAPSTONE_V21_REQUIRE_TPM=1" "-I" work
-                       "-c" "examples/alien_os/unified_x64/kcapstone.c"
-                       "-o" (cat work "/k_kcapstone_reqtpm.o"))
-                 ""))
-         (ld-r (if (fx= (at cc-r 0) 0)
-                 (sh/exec-timeout 60 nil
-                   (list "ld" "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
-                         "-T" "examples/alien_os/unified_x64/kernel.ld"
-                         "-o" (cat work "/unified_reqtpm.elf")
-                         (cat work "/entry.o")
-                         (cat work "/k_kernel.o") (cat work "/k_kdomain.o") (cat work "/k_kdev.o")
-                         (cat work "/k_kshell.o") (cat work "/k_kcapstone_reqtpm.o")
-                         (cat work "/k_knetbroker.o") (cat work "/k_ktpm.o")
-                         (cat work "/k_kkeystore.o")
-                         (cat work "/user_images.o") (cat work "/unified-leaves.o")
-                         (cat work "/unified-isa.o") (cat work "/capstone-leaves.o"))
-                   "")
-                 cc-r))
-         (r-boot (if (fx= (at ld-r 0) 0)
-                   (run-vmm work (list "--kernel" (cat work "/unified_reqtpm.elf")
-                                       "--disk" (cat work "/cap.img") "--capstone"
-                                       "--cpus" "1" "--timeout" "10" "--script-text" ""))
-                   ld-r))
-         (out (at r-boot 1)))
-    (report (and (fx= (at ld-r 0) 0)
-                 (has-sub out "ERR_TPM_FAULT")
-                 (has-sub out "tpm_required")
-                 (not (has-sub out "CAPSTONE_STAGE1_OK")))
-            "v21_neg10a_require_tpm_downgrade" out)))
+  (if (or (not (tool-exists-p "cc")) (not (tool-exists-p "ld")))
+    (progn
+      (print "[SKIP] v21_neg10a_require_tpm_downgrade: cc or ld not found")
+      'skip)
+    (let* ((cc-r (sh/exec-timeout 60 nil
+                   (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-ffreestanding"
+                         "-fno-stack-protector" "-fno-pie" "-fno-pic" "-m64" "-mno-red-zone"
+                         "-mgeneral-regs-only" "-fno-asynchronous-unwind-tables"
+                         "-mno-sse" "-mno-sse2" "-mno-mmx" "-mno-80387"
+                         "-DCAPSTONE_V21_REQUIRE_TPM=1" "-I" work
+                         "-c" "examples/alien_os/unified_x64/kcapstone.c"
+                         "-o" (cat work "/k_kcapstone_reqtpm.o"))
+                   ""))
+           (ld-r (if (fx= (at cc-r 0) 0)
+                   (sh/exec-timeout 60 nil
+                     (list "ld" "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
+                           "-T" "examples/alien_os/unified_x64/kernel.ld"
+                           "-o" (cat work "/unified_reqtpm.elf")
+                           (cat work "/entry.o")
+                           (cat work "/k_kernel.o") (cat work "/k_kdomain.o") (cat work "/k_kdev.o")
+                           (cat work "/k_kshell.o") (cat work "/k_kcapstone_reqtpm.o")
+                           (cat work "/k_knetbroker.o") (cat work "/k_ktpm.o")
+                           (cat work "/k_kkeystore.o")
+                           (cat work "/user_images.o") (cat work "/unified-leaves.o")
+                           (cat work "/unified-isa.o") (cat work "/capstone-leaves.o"))
+                     "")
+                   cc-r))
+           (r-boot (if (fx= (at ld-r 0) 0)
+                     (run-vmm work (list "--kernel" (cat work "/unified_reqtpm.elf")
+                                         "--disk" (cat work "/cap.img") "--capstone"
+                                         "--cpus" "1" "--timeout" "10" "--script-text" ""))
+                     ld-r))
+           (out (at r-boot 1)))
+      (report (and (fx= (at ld-r 0) 0)
+                   (has-sub out "ERR_TPM_FAULT")
+                   (has-sub out "tpm_required")
+                   (not (has-sub out "CAPSTONE_STAGE1_OK")))
+              "v21_neg10a_require_tpm_downgrade" out))))
 
 ;; Run one Wave V2.1-W2/W3 in-guest KVM test mode with a fresh TPM file and expect CAPSTONE_V21_TEST PASS.
 (def- run-v21-w2-mode ((work str) (mode str) (tag str) (tpm-name str)) -> sym (!fs !io !exec)
   (let* ((tpm (cat work "/" tpm-name))
          (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-         (_ (sh/exec-timeout 10 nil (list "rm" "-f" tpm) ""))
+         (_ (rm-tpm tpm))
          (r (run-vmm work (list "--capstone" "--kernel" (cat work "/unified_test.elf")
                                 "--disk" (cat work "/cap.img")
                                 "--tpm-file" tpm "--tpm-seed" seed
@@ -231,14 +317,14 @@
 
 ;; Run Wave V2.1-W2 & W3 live KVM tests (AEAD KATs, CoW, NEG-10b..NEG-13, --inject-pq-reject, CAP-B4).
 (def- check-kvm-v21-w2-w3 ((work str)) -> (list sym) (!fs !io !exec)
-  (let* ((seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-         (s1 (run-v21-w2-mode work "v21_w2_100" "w2_aead_and_cow_lifecycle" "tpm_w2_100.bin"))
+  (let* ((s1 (run-v21-w2-mode work "v21_w2_100" "w2_aead_and_cow_lifecycle" "tpm_w2_100.bin"))
          (s2 (run-v21-w2-mode work "v21_w2_101" "neg10b_all" "tpm_w2_101.bin"))
          (s3 (run-v21-w2-mode work "v21_w2_102" "neg11_neg11b_all" "tpm_w2_102.bin"))
          (s4 (run-v21-w2-mode work "v21_w2_103" "neg12_all" "tpm_w2_103.bin"))
          (s5 (run-v21-w2-mode work "v21_w2_104" "neg13_all" "tpm_w2_104.bin"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
          (tpm-pq (cat work "/tpm_w3_pq.bin"))
-         (_ (sh/exec-timeout 10 nil (list "rm" "-f" tpm-pq) ""))
+         (_ (rm-tpm tpm-pq))
          (r-pq (run-vmm work (list "--capstone" "--kernel" (cat work "/unified_test.elf")
                                    "--disk" (cat work "/cap.img")
                                    "--tpm-file" tpm-pq "--tpm-seed" seed
@@ -248,7 +334,7 @@
                           (not (has-sub out-pq "CAPSTONE_STAGE1_OK")))
                      "v21_neg13_inject_pq_reject" out-pq))
          (tpm-b4 (cat work "/tpm_w3_b4.bin"))
-         (_ (sh/exec-timeout 10 nil (list "rm" "-f" tpm-b4) ""))
+         (_ (rm-tpm tpm-b4))
          (r-b4 (run-vmm work (list "--capstone" "--kernel" (cat work "/unified_test.elf")
                                    "--disk" (cat work "/cap.img")
                                    "--tpm-file" tpm-b4 "--tpm-seed" seed
@@ -296,10 +382,17 @@
              (st2 (report (fx= (at pk-r 0) 0) "pack_capstone_disk" (why pk-r)))
              (sts-cli (check-cli work))
              (sts-wire (check-wire-parity))
-             (sts-kvm (if has-kvm (check-kvm-v21 work) nil))
-             (sts-w23 (if has-kvm (check-kvm-v21-w2-w3 work) nil))
-             (st-req (if has-kvm (check-require-tpm-downgrade work) 'skip))
-             (all (append (list st0 st1 st2) sts-cli sts-wire sts-kvm sts-w23 (list st-req)))
+             (sts-pack-aosk (check-pack-aosk-verify work))
+             (sts-kvm (if has-kvm
+                        (check-kvm-v21 work)
+                        (progn (print "[SKIP] v21_kvm_w1_suite: /dev/kvm not found") (list 'skip))))
+             (sts-w23 (if has-kvm
+                        (check-kvm-v21-w2-w3 work)
+                        (progn (print "[SKIP] v21_kvm_w2_w3_suite: /dev/kvm not found") (list 'skip))))
+             (st-req (if has-kvm
+                       (check-require-tpm-downgrade work)
+                       (progn (print "[SKIP] v21_neg10a_require_tpm_downgrade: /dev/kvm not found") 'skip)))
+             (all (append (list st0 st1 st2) sts-cli sts-wire sts-pack-aosk sts-kvm sts-w23 (list st-req)))
              (npass (tally all 'pass))
              (nfail (tally all 'fail))
              (nskip (tally all 'skip)))

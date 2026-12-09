@@ -1435,6 +1435,20 @@
            (ct-tag (cat (sub sec 64 4096) (sub sec 48 64))))
       (cs/aes256-gcm-siv-open k nonce aad ct-tag))))
 
+;; Iteratively decrypt and authenticate every AOSKBLK1 4096-byte sector in Region 3.
+(def- verify-aosk-region3-loop ((k cs/GcmSiv256Key) (r3 str) (off i64) (total i64) (verified i64)) -> (res/Result i64 str)
+  (if (fx> (fx+ off 4096) total)
+    (if (fx= verified 0)
+      (res/Err "no AOSKBLK1 encrypted sectors found in Region 3")
+      (res/Ok verified))
+    (let ((sec (sub r3 off (fx+ off 4096))))
+      (if (equal (sub sec 0 8) "AOSKBLK1")
+        (let ((vr (verify-aosk-sector k sec)))
+          (if (res/err-p vr)
+            (res/Err (cat "sector " (str (fx/ off 4096)) ": " (res/err-err vr)))
+            (verify-aosk-region3-loop k r3 (fx+ off 4096) total (fx+ verified 1))))
+        (verify-aosk-region3-loop k r3 (fx+ off 4096) total verified)))))
+
 ;; Handle --verify-fs-region DISK.img [--aosk-key HEX32].
 (def- cmd-verify-fs ((disk-path str) (aosk-hex str)) -> i64 (!io !fs-ro)
   (if (or (equal disk-path "") (null (sys-stat disk-path)))
@@ -1450,10 +1464,10 @@
                 (let ((gk (cs/gcm-siv256-key (res/ok-val kr))))
                   (if (res/err-p gk)
                     (progn (print-err (cat "[FAIL] " (res/err-err gk))) 1)
-                    (let ((vr (verify-aosk-sector (res/ok-val gk) (sub r3 0 4096))))
+                    (let ((vr (verify-aosk-region3-loop (res/ok-val gk) r3 0 (len r3) 0)))
                       (if (res/err-p vr)
                         (progn (print-err (cat "[FAIL] AOSKBLK1 verify: " (res/err-err vr))) 1)
-                        (progn (print "[PASS] Region 3 AOSKBLK1 encrypted sector verified") 0)))))))
+                        (progn (print (cat "[PASS] Region 3 AOSKBLK1 verified (" (str (res/ok-val vr)) " sectors)")) 0)))))))
             (let ((r (verify-region3-bytes r3)))
               (if (res/err-p r)
                 (progn (print-err (cat "[FAIL] " (res/err-err r))) 1)

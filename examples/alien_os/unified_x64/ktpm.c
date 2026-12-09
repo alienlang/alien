@@ -1281,7 +1281,7 @@ i64 ktpm_try_unseal_post_stage1(void) {
         ktpm_flush_context(ps.handle);
         return AOS_EKEY_SEALED;
     }
-    /* Issue TPM2_Unseal(TPM_H_SEED) with the policy session — must fail because PCR 12 is closed. */
+    /* Issue TPM2_Unseal(TPM_H_SEED) with the policy session; must fail because PCR 12 is closed. */
     u32 hlist[1] = { TPM_H_SEED };
     rc = ktpm_cmd_hmac(&ps, KTPM_CC_UNSEAL, hlist, 1, NULL, 0, NULL, 0, 0, NULL, NULL);
     ktpm_flush_context(ps.handle);
