@@ -1,9 +1,10 @@
 ;;; tools/scripts/sync_doc_hygiene.aln -- Pure-Alien doc discovery and hygiene guards for sync-doc-links
 ;;;
 ;;; Discovers all non-rendered Markdown docs and benchmark result JSONs across the
-;;; repository, enforces docs/README.md index coverage, rejects prose em dashes
-;;; outside empty table cells, enforces README.md table rules (allowing only
-;;; delimited 2-column README-ICON-TABLE HTML blocks), verifies paired
+;;; repository, enforces docs/README.md index coverage, rejects prose em dashes,
+;;; enforces the repo-wide No-Table Policy ([README-TABLE]
+;;; on README.md allowing only delimited 2-column README-ICON-TABLE HTML blocks, and
+;;; [NO-TABLE] across all other non-rendered docs), verifies paired
 ;;; <!-- BENCH:<NAME>:START/END --> markers, catches unmatched ](target) garbled
 ;;; Markdown link tails, guards against OSS IP leaks, flags stale pre-migration
 ;;; CLI paths, and enforces Makefile verify:/test-* target, layout-dir, and rendered-lang doc sync.
@@ -14,11 +15,13 @@
           sdh-check-bench-jsons sdh-check-bench-jsons-with sdh-check-asset-svgs-with
           sdh-parse-extra-tokens sdh-ci-contains sdh-has-local-home-leak-p
           sdh-has-local-users-leak-p sdh-step-bench-line sdh-check-verify-targets
-          sdh-check-test-targets sdh-check-layout-dirs sdh-check-rendered-langs)
+          sdh-check-test-targets sdh-check-layout-dirs sdh-check-rendered-langs
+          sdh-check-compiler-mod-counts)
   (import str :as s)
   (import sh :as sh)
   (import fs_safe :as fs)
   (import path :as path)
+  (import sync_doc_tables :as sdt)
 
   ;; ===========================================================================
   ;; Pure Core: Case-Insensitive & Byte-Level Scanning Helpers
@@ -95,15 +98,6 @@
           (sdh-skip-htab txt (fx+ i 1) n)
           i))))
 
-  ;; Scans backward over ASCII spaces and tabs in txt[0..i], returning index of first non-ws byte or -1.
-  (def- sdh-rskip-htab ((txt str) (i i64)) -> i64
-    (if (fx< i 0)
-      -1
-      (let ((b (byte txt i)))
-        (if (or (fx= b 32) (fx= b 9))
-          (sdh-rskip-htab txt (fx- i 1))
-          i))))
-
   ;; Extracts the first whitespace-delimited info-string language token in lowercase.
   (def- sdh-fence-lang-loop ((info str) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n)
@@ -175,32 +169,6 @@
               end
               (sdh-find-closing-backticks line end n run-len)))))))
 
-  ;; Counts ASCII pipe bytes ('|') across line[i..n), stopping early once at least two pipes are seen.
-  (def- sdh-has-two-pipes-p ((line str) (i i64) (n i64) (cnt i64)) -> bool
-    (cond
-      ((fx>= cnt 2) t)
-      ((fx>= i n) nil)
-      (t
-       (let ((hit (bytes-find-byte line i 124)))
-         (if (fx< hit 0)
-           nil
-           (sdh-has-two-pipes-p line (fx+ hit 1) n (fx+ cnt 1)))))))
-
-  ;; Checks whether a U+2014 em dash at pos occupies an empty Markdown table cell bounded by table pipes.
-  (def- sdh-empty-table-mdash-p ((line str) (pos i64) (n i64)) -> bool
-    (let* ((li (sdh-rskip-htab line (fx- pos 1)))
-           (ri (sdh-skip-htab line (fx+ pos 3) n))
-           (left-pipe (and (fx>= li 0) (fx= (byte line li) 124)))
-           (left-start (fx< li 0))
-           (right-pipe (and (fx< ri n) (fx= (byte line ri) 124)))
-           (right-end (or (fx>= ri n)
-                          (and (fx= (byte line ri) 13) (fx= (fx+ ri 1) n)))))
-      (cond
-        ((and left-pipe right-pipe) t)
-        ((and left-pipe right-end) (sdh-has-two-pipes-p line 0 n 0))
-        ((and left-start right-pipe) (sdh-has-two-pipes-p line 0 n 0))
-        (t nil))))
-
   ;; Matches case-insensitive &mdash;, &#0*8212;, or &#x0*2014; starting at '&' offset i, returning end offset or -1.
   (def- sdh-mdash-entity-end ((line str) (i i64) (n i64)) -> i64
     (let ((semi (bytes-find-byte line (fx+ i 1) 59)))
@@ -224,7 +192,7 @@
                      -1)))))
             (t -1))))))
 
-  ;; Scans line[i..n) for any prose U+2014 em dash or HTML em-dash entity outside inline code spans and empty table cells.
+  ;; Scans line[i..n) for any U+2014 em dash or HTML em-dash entity outside inline code spans.
   (def- sdh-line-prose-mdash-loop ((line str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       nil
@@ -241,9 +209,7 @@
                 (fx<= (fx+ i 3) n)
                 (fx= (byte line (fx+ i 1)) 128)
                 (fx= (byte line (fx+ i 2)) 148))
-           (if (sdh-empty-table-mdash-p line i n)
-             (sdh-line-prose-mdash-loop line (fx+ i 3) n)
-             t))
+           t)
           ((and (fx= b 38) (fx>= (sdh-mdash-entity-end line i n) 0))
            t)
           (t (sdh-line-prose-mdash-loop line (fx+ i 1) n))))))
@@ -317,17 +283,25 @@
              (sdh-skip-html-tag-loop line (fx+ i 1) n 0)
              (sdh-skip-html-tag-loop line (fx+ i 1) n q)))
           ((or (fx= b 34) (fx= b 39)) (sdh-skip-html-tag-loop line (fx+ i 1) n b))
+          ((or (fx= b 60) (fx= b 96)) -1)
           ((fx= b 62) (fx+ i 1))
           (t (sdh-skip-html-tag-loop line (fx+ i 1) n 0))))))
 
-  ;; Attempts to skip an HTML tag at line[i], returning index after '>' or -1 when not an HTML tag.
+  ;; Attempts to skip an HTML tag at line[i] (honoring quoted attributes), returning index after '>' or -1 when not an HTML tag.
   (def- sdh-skip-html-tag ((line str) (i i64) (n i64)) -> i64
-    (if (and (fx< (fx+ i 1) n)
-             (let ((c1 (byte line (fx+ i 1))))
-               (or (fx= c1 47)
-                   (and (fx>= c1 65) (fx<= c1 90))
-                   (and (fx>= c1 97) (fx<= c1 122)))))
-      (sdh-skip-html-tag-loop line (fx+ i 2) n 0)
+    (if (fx< (fx+ i 1) n)
+      (let ((c1 (byte line (fx+ i 1))))
+        (cond
+          ((or (and (fx>= c1 65) (fx<= c1 90))
+               (and (fx>= c1 97) (fx<= c1 122)))
+           (sdh-skip-html-tag-loop line (fx+ i 2) n 0))
+          ((and (fx= c1 47)
+                (fx< (fx+ i 2) n)
+                (let ((c2 (byte line (fx+ i 2))))
+                  (or (and (fx>= c2 65) (fx<= c2 90))
+                      (and (fx>= c2 97) (fx<= c2 122)))))
+           (sdh-skip-html-tag-loop line (fx+ i 3) n 0))
+          (t -1)))
       -1))
 
   ;; Finds the next unescaped byte target in line[i..n), or -1 if absent.
@@ -453,7 +427,7 @@
          (vec 0 0 errs-rev))
         (t (sdh-garbled-links-loop doc-rel ln vis-line 0 n gl-bt gl-br errs-rev)))))
 
-  ;; Returns t when line contains a prose em dash (U+2014 or HTML entity) outside inline code spans and empty table cells.
+  ;; Returns t when line contains a prose em dash (U+2014 or HTML entity) outside inline code spans.
   (def- sdh-line-has-prose-mdash-p ((line str)) -> bool
     (if (and (fx< (bytes-find-byte line 0 226) 0)
              (fx< (bytes-find-byte line 0 38) 0))
@@ -624,21 +598,15 @@
         (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '/Users/'") e2)
         e2)))
 
-  ;; Identifies the intentional Repository Layout Migration table rows in AGENTS.md (allowing padded cells).
+  ;; Identifies the 4 canonical Repository Layout Migration bullet rows in AGENTS.md by exact trimmed match.
   (def- sdh-agents-migration-row-p ((doc-rel str) (line str)) -> bool
     (if (not (equal doc-rel "AGENTS.md"))
       nil
-      (let ((tr (s/trim-left line)))
-        (if (or (fx= (len tr) 0) (not (fx= (byte tr 0) 124)))
-          nil
-          (let ((p2 (bytes-find-byte tr 1 124)))
-            (if (fx< p2 0)
-              nil
-              (let ((cell1 (s/trim (sub tr 1 p2))))
-                (or (equal cell1 "`scripts/`")
-                    (equal cell1 "`bootstrap/`")
-                    (equal cell1 "`src_rendered/`")
-                    (equal cell1 "`verify/acr/`")))))))))
+      (let ((tr (s/trim line)))
+        (or (equal tr "- `scripts/` -> `tools/scripts/`")
+            (equal tr "- `bootstrap/` -> `tools/bootstrap/`")
+            (equal tr "- `src_rendered/` -> `docs/rendered/`")
+            (equal tr "- `verify/acr/` -> `bench/verify/acr/`")))))
 
   ;; Scans line[pos..) for a bare "verify/acr/" occurrence not directly preceded by "bench/".
   (def- sdh-has-bare-verify-acr-loop ((line str) (pos i64)) -> bool
@@ -742,321 +710,6 @@
         (if (sdh-ci-contains line "verify-ptx-repro.py")
           (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": retired script 'verify-ptx-repro.py' (use 'tools/scripts/verify-ptx-repro.aln')") e13)
           e13))))
-
-  ;; Scans line[i..n) to check whether every byte is a Markdown table separator char (| - : space tab CR) with at least one | and -.
-  (def- sdh-md-table-sep-loop ((line str) (i i64) (n i64) (has-pipe bool) (has-dash bool)) -> bool
-    (if (fx>= i n)
-      (and has-pipe has-dash)
-      (let ((b (byte line i)))
-        (cond
-          ((fx= b 124) (sdh-md-table-sep-loop line (fx+ i 1) n t has-dash))
-          ((fx= b 45) (sdh-md-table-sep-loop line (fx+ i 1) n has-pipe t))
-          ((or (fx= b 58) (fx= b 32) (fx= b 9) (fx= b 13))
-           (sdh-md-table-sep-loop line (fx+ i 1) n has-pipe has-dash))
-          (t nil)))))
-
-  ;; Advances past leading spaces, tabs, and Markdown blockquote markers ('>') in line[i..n).
-  (def- sdh-skip-quote-prefix ((line str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (byte line i)))
-        (if (or (fx= b 32) (fx= b 9) (fx= b 62))
-          (sdh-skip-quote-prefix line (fx+ i 1) n)
-          i))))
-
-  ;; Returns t when byte b is HTML tag ASCII whitespace (space, tab, LF, FF, or CR).
-  (def- sdh-html-ws-p ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
-
-  ;; Returns t when offset after ends an HTML tag name (EOL, '>', '/', or HTML ASCII whitespace incl. FF).
-  (def- sdh-html-tag-bound-p ((line str) (after i64) (n i64)) -> bool
-    (or (fx>= after n)
-        (let ((b (byte line after)))
-          (or (fx= b 62) (fx= b 47) (sdh-html-ws-p b)))))
-
-  ;; Tests whether line[pos..n) matches lowercase HTML tag prefix tag (case-insensitive) at a tag boundary.
-  (def- sdh-html-tag-at-p ((line str) (pos i64) (n i64) (tag str)) -> bool
-    (let ((tlen (len tag)))
-      (and (fx<= (fx+ pos tlen) n)
-           (sdh-ci-match-at line pos tag 0 tlen)
-           (sdh-html-tag-bound-p line (fx+ pos tlen) n))))
-
-  ;; Scans line[pos..n) for an opening HTML <table> tag (case-insensitive, bounded by HTML whitespace/>/'/').
-  (def- sdh-has-html-table-loop ((line str) (pos i64) (n i64)) -> bool
-    (let ((hit (sdh-ci-find-from line pos "<table")))
-      (cond
-        ((fx< hit 0) nil)
-        ((sdh-html-tag-bound-p line (fx+ hit 6) n) t)
-        (t (sdh-has-html-table-loop line (fx+ hit 1) n)))))
-
-  ;; Returns t when line is a Markdown pipe-table delimiter row (including inside blockquotes).
-  (def- sdh-line-is-pipe-table-sep-p ((line str)) -> bool
-    (let ((n (len line)))
-      (and (fx>= (bytes-find-byte line 0 124) 0)
-           (sdh-md-table-sep-loop line (sdh-skip-quote-prefix line 0 n) n nil nil))))
-
-  ;; Returns t when line is a Markdown pipe-table delimiter row (incl. inside blockquotes) or an HTML <table> tag.
-  (def- sdh-line-is-md-table-sep-p ((line str)) -> bool
-    (or (sdh-line-is-pipe-table-sep-p line)
-        (and (fx>= (bytes-find-byte line 0 60) 0)
-             (sdh-has-html-table-loop line 0 (len line)))))
-
-  ;; Returns t when line starts a Markdown backtick or tilde code fence (excluding single-line backtick spans).
-  (def- sdh-is-fence-line-p ((line str)) -> bool
-    (let ((fm (sdh-fence-marker line)))
-      (and (not (null fm))
-           (not (and (fx= (at fm 0) 96)
-                     (fx>= (bytes-find-byte (at fm 2) 0 96) 0))))))
-
-  ;; Returns t when icon-tbl represents an open README-ICON-TABLE block.
-  (def- sdh-itbl-open-p ((icon-tbl (? (vec any)))) -> bool
-    (and (not (null icon-tbl)) (at icon-tbl 0)))
-
-  ;; Returns t when line matches standalone marker with 0..3 leading ASCII spaces and optional trailing whitespace.
-  (def- sdh-itbl-marker-match-p ((line str) (marker str)) -> bool
-    (let* ((n (len line))
-           (mlen (len marker))
-           (i (sdh-skip-byte-run line 0 n 32)))
-      (and (fx<= i 3)
-           (fx<= (fx+ i mlen) n)
-           (string-eq-at line i marker)
-           (sdh-blank-line-p line (fx+ i mlen) n))))
-
-  ;; Returns t when byte b is an ASCII letter ('A'-'Z' or 'a'-'z').
-  (def- sdh-ascii-alpha-p ((b i64)) -> bool
-    (or (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 97) (fx<= b 122))))
-
-  ;; Advances past an HTML tag name in line[i..n) until a tag-name boundary (HTML whitespace, '/', '>', or EOL).
-  (def- sdh-itbl-skip-tag-name ((line str) (i i64) (n i64)) -> i64
-    (if (sdh-html-tag-bound-p line i n)
-      i
-      (sdh-itbl-skip-tag-name line (fx+ i 1) n)))
-
-  ;; Advances past an HTML attribute name token in line[i..n) until HTML whitespace, '=', '>', '/', quotes, or EOL.
-  (def- sdh-itbl-attr-end ((line str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (byte line i)))
-        (if (or (sdh-html-ws-p b) (fx= b 61) (fx= b 62) (fx= b 47) (fx= b 34) (fx= b 39))
-          i
-          (sdh-itbl-attr-end line (fx+ i 1) n)))))
-
-  ;; Advances past an unquoted HTML attribute value in line[i..n) until HTML whitespace, '>', or EOL.
-  (def- sdh-itbl-unquoted-val-end ((line str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (byte line i)))
-        (if (or (sdh-html-ws-p b) (fx= b 62))
-          i
-          (sdh-itbl-unquoted-val-end line (fx+ i 1) n)))))
-
-  ;; Classifies an HTML tag starting at '<' offset lt inside README-ICON-TABLE, returning #(next-pos tbl-depth in-tr td-cnt tbl-count tag-state errs-rev).
-  (def- sdh-itbl-step-open-tag ((doc-rel str) (ln i64) (vis-line str) (lt i64) (n i64)
-                                (tbl-depth i64) (in-tr bool) (td-cnt i64) (tbl-count i64)
-                                (errs-rev (list str))) -> (vec any)
-    (cond
-      ((sdh-html-tag-at-p vis-line lt n "<table")
-       (let* ((nd (fx+ tbl-depth 1))
-              (ntc (fx+ tbl-count 1))
-              (e2 (cond
-                    ((fx> tbl-depth 0)
-                     (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                                ": nested <table> inside README-ICON-TABLE")
-                           errs-rev))
-                    ((fx>= tbl-count 1)
-                     (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                                ": multiple <table> elements inside README-ICON-TABLE")
-                           errs-rev))
-                    (t errs-rev))))
-         (vec (fx+ lt 6) nd in-tr td-cnt ntc 1 e2)))
-      ((sdh-html-tag-at-p vis-line lt n "</table")
-       (if (fx<= tbl-depth 0)
-         (vec (fx+ lt 7) 0 nil 0 tbl-count 1
-              (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                         ": unmatched </table> inside README-ICON-TABLE")
-                    errs-rev))
-         (let ((nd (fx- tbl-depth 1)))
-           (vec (fx+ lt 7) nd (if (fx= nd 0) nil in-tr) (if (fx= nd 0) 0 td-cnt) tbl-count 1 errs-rev))))
-      ((sdh-html-tag-at-p vis-line lt n "<tr")
-       (if (fx<= tbl-depth 0)
-         (vec (fx+ lt 3) tbl-depth nil 0 tbl-count 1
-              (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                         ": <tr> outside <table> inside README-ICON-TABLE")
-                    errs-rev))
-         (vec (fx+ lt 3) tbl-depth t 0 tbl-count 1 errs-rev)))
-      ((sdh-html-tag-at-p vis-line lt n "</tr")
-       (if (or (not in-tr) (fx<= tbl-depth 0))
-         (vec (fx+ lt 4) tbl-depth nil 0 tbl-count 1
-              (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                         ": unmatched </tr> inside README-ICON-TABLE")
-                    errs-rev))
-         (vec (fx+ lt 4) tbl-depth nil 0 tbl-count 1 errs-rev)))
-      ((sdh-html-tag-at-p vis-line lt n "<td")
-       (if (or (not in-tr) (fx<= tbl-depth 0))
-         (vec (fx+ lt 3) tbl-depth in-tr td-cnt tbl-count 1
-              (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                         ": <td> outside open <tr> inside README-ICON-TABLE")
-                    errs-rev))
-         (let* ((nc (fx+ td-cnt 1))
-                (e2 (if (fx> nc 2)
-                      (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                                 ": row exceeds 2 <td> cells inside README-ICON-TABLE")
-                            errs-rev)
-                      errs-rev)))
-           (vec (fx+ lt 3) tbl-depth t nc tbl-count 1 e2))))
-      ((sdh-html-tag-at-p vis-line lt n "<th")
-       (vec (fx+ lt 3) tbl-depth in-tr td-cnt tbl-count 1
-            (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                       ": forbidden <th> tag inside README-ICON-TABLE")
-                  errs-rev)))
-      ((sdh-html-tag-at-p vis-line lt n "</th")
-       (vec (fx+ lt 4) tbl-depth in-tr td-cnt tbl-count 1
-            (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                       ": forbidden <th> tag inside README-ICON-TABLE")
-                  errs-rev)))
-      ((sdh-html-tag-at-p vis-line lt n "<thead")
-       (vec (fx+ lt 6) tbl-depth in-tr td-cnt tbl-count 1
-            (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                       ": forbidden <thead> tag inside README-ICON-TABLE")
-                  errs-rev)))
-      ((sdh-html-tag-at-p vis-line lt n "</thead")
-       (vec (fx+ lt 7) tbl-depth in-tr td-cnt tbl-count 1
-            (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                       ": forbidden <thead> tag inside README-ICON-TABLE")
-                  errs-rev)))
-      ((and (fx< (fx+ lt 1) n) (sdh-ascii-alpha-p (byte vis-line (fx+ lt 1))))
-       (vec (sdh-itbl-skip-tag-name vis-line (fx+ lt 1) n) tbl-depth in-tr td-cnt tbl-count 1 errs-rev))
-      ((and (fx< (fx+ lt 2) n) (fx= (byte vis-line (fx+ lt 1)) 47) (sdh-ascii-alpha-p (byte vis-line (fx+ lt 2))))
-       (vec (sdh-itbl-skip-tag-name vis-line (fx+ lt 2) n) tbl-depth in-tr td-cnt tbl-count 1 errs-rev))
-      (t
-       (vec (fx+ lt 1) tbl-depth in-tr td-cnt tbl-count 0 errs-rev))))
-
-  ;; Tokenizes HTML tags and attributes across vis-line inside README-ICON-TABLE, tracking open tags and quotes across lines.
-  (def- sdh-scan-itbl-tags-loop ((doc-rel str) (ln i64) (vis-line str) (pos i64) (n i64)
-                                 (start-ln i64) (tbl-depth i64) (in-tr bool) (td-cnt i64)
-                                 (tbl-count i64) (tag-state i64) (errs-rev (list str))) -> (vec any)
-    (cond
-      ((fx>= pos n)
-       (vec (vec t start-ln tbl-depth in-tr td-cnt tbl-count tag-state) errs-rev))
-      ((or (fx= tag-state 34) (fx= tag-state 39))
-       (let ((cl (bytes-find-byte vis-line pos tag-state)))
-         (if (fx< cl 0)
-           (vec (vec t start-ln tbl-depth in-tr td-cnt tbl-count tag-state) errs-rev)
-           (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ cl 1) n start-ln tbl-depth in-tr td-cnt tbl-count 1 errs-rev))))
-      ((fx= tag-state 2)
-       (let ((b (byte vis-line pos)))
-         (cond
-           ((sdh-html-ws-p b)
-            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count 2 errs-rev))
-           ((or (fx= b 34) (fx= b 39))
-            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count b errs-rev))
-           ((fx= b 62)
-            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count 0 errs-rev))
-           (t
-            (let ((ve (sdh-itbl-unquoted-val-end vis-line pos n)))
-              (sdh-scan-itbl-tags-loop doc-rel ln vis-line ve n start-ln tbl-depth in-tr td-cnt tbl-count 1 errs-rev))))))
-      ((fx= tag-state 1)
-       (let ((b (byte vis-line pos)))
-         (cond
-           ((fx= b 62)
-            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count 0 errs-rev))
-           ((or (fx= b 34) (fx= b 39))
-            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count b errs-rev))
-           ((fx= b 61)
-            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count 2 errs-rev))
-           ((or (sdh-html-ws-p b) (fx= b 47))
-            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count 1 errs-rev))
-           (t
-            (let* ((ae (sdh-itbl-attr-end vis-line pos n))
-                   (alen (fx- ae pos))
-                   (e2 (cond
-                         ((and (fx= alen 7) (sdh-ci-match-at vis-line pos "colspan" 0 7))
-                          (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                                     ": forbidden 'colspan' attribute inside README-ICON-TABLE")
-                                errs-rev))
-                         ((and (fx= alen 7) (sdh-ci-match-at vis-line pos "rowspan" 0 7))
-                          (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                                     ": forbidden 'rowspan' attribute inside README-ICON-TABLE")
-                                errs-rev))
-                         (t errs-rev))))
-              (sdh-scan-itbl-tags-loop doc-rel ln vis-line ae n start-ln tbl-depth in-tr td-cnt tbl-count 1 e2))))))
-      (t
-       (let ((lt (bytes-find-byte vis-line pos 60)))
-         (if (fx< lt 0)
-           (vec (vec t start-ln tbl-depth in-tr td-cnt tbl-count 0) errs-rev)
-           (let ((st (sdh-itbl-step-open-tag doc-rel ln vis-line lt n tbl-depth in-tr td-cnt tbl-count errs-rev)))
-             (sdh-scan-itbl-tags-loop doc-rel ln vis-line (at st 0) n start-ln
-               (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6))))))))
-
-  ;; Validates closing state at README-ICON-TABLE:END and transitions icon-tbl to closed-and-seen #(nil).
-  (def- sdh-check-itbl-end ((doc-rel str) (ln i64) (icon-tbl (vec any)) (errs-rev (list str))) -> (vec any)
-    (let* ((e1 (if (fx> (at icon-tbl 2) 0)
-                 (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                            ": unclosed <table> before README-ICON-TABLE:END")
-                       errs-rev)
-                 errs-rev))
-           (e2 (if (fx= (at icon-tbl 5) 0)
-                 (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                            ": empty README-ICON-TABLE block (missing <table>)")
-                       e1)
-                 e1))
-           (e3 (if (not (fx= (at icon-tbl 6) 0))
-                 (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                            ": unclosed HTML tag before README-ICON-TABLE:END")
-                       e2)
-                 e2)))
-      (vec (vec nil) e3)))
-
-  ;; Enforces README.md table rules and a single narrow 2-column README-ICON-TABLE block, returning #(next-icon-tbl errs-rev).
-  (def- sdh-check-readme-table-line ((doc-rel str) (ln i64) (line str) (vis-line str) (in-comm bool)
-                                     (icon-tbl (? (vec any))) (errs-rev (list str))) -> (vec any)
-    (let* ((is-start (and (not in-comm) (sdh-itbl-marker-match-p line "<!-- README-ICON-TABLE:START -->")))
-           (is-end (and (not in-comm) (sdh-itbl-marker-match-p line "<!-- README-ICON-TABLE:END -->"))))
-      (cond
-        (is-start
-         (cond
-           ((null icon-tbl)
-            (vec (vec t ln 0 nil 0 0 0) errs-rev))
-           ((at icon-tbl 0)
-            (vec icon-tbl
-                 (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                            ": nested/duplicate README-ICON-TABLE:START (previous START at line "
-                            (str (at icon-tbl 1)) ")")
-                       errs-rev)))
-           (t
-            (vec (vec t ln 0 nil 0 0 0)
-                 (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                            ": duplicate README-ICON-TABLE block (only one allowed in README.md)")
-                       errs-rev)))))
-        (is-end
-         (if (or (null icon-tbl) (not (at icon-tbl 0)))
-           (vec icon-tbl
-                (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                           ": stray README-ICON-TABLE:END without matching START")
-                      errs-rev))
-           (sdh-check-itbl-end doc-rel ln icon-tbl errs-rev)))
-        ((or (null icon-tbl) (not (at icon-tbl 0)))
-         (if (sdh-line-is-md-table-sep-p line)
-           (vec icon-tbl
-                (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                           ": Markdown table separator in README.md (use nested bullets per AGENTS.md)")
-                      errs-rev))
-           (vec icon-tbl errs-rev)))
-        (t
-         (let* ((e1 (if (sdh-line-is-pipe-table-sep-p vis-line)
-                      (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                                 ": Markdown pipe table inside README-ICON-TABLE")
-                            errs-rev)
-                      errs-rev))
-                (e2 (if (sdh-is-fence-line-p vis-line)
-                      (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
-                                 ": Markdown code fence not allowed inside README-ICON-TABLE")
-                            e1)
-                      e1)))
-           (sdh-scan-itbl-tags-loop doc-rel ln vis-line 0 (len vis-line)
-             (at icon-tbl 1) (at icon-tbl 2) (at icon-tbl 3) (at icon-tbl 4)
-             (at icon-tbl 5) (at icon-tbl 6) e2))))))
 
   ;; Checks whether name[i..n) consists solely of uppercase ASCII letters, digits, or underscores.
   (def- sdh-bench-name-loop ((name str) (i i64) (n i64)) -> bool
@@ -1229,7 +882,7 @@
           (t (sdh-skip-paren-target line (fx+ i 1) n depth))))))
 
   ;; Advances past an HTML comment ("<!-- ... -->") or tag ("<tag ...>") at i (when not preceded by an ident byte), or -1.
-  (def- sdh-skip-html-tag ((line str) (i i64) (n i64)) -> i64
+  (def- sdh-skip-sprint-html-tag ((line str) (i i64) (n i64)) -> i64
     (cond
       ((and (fx<= (fx+ i 4) n) (string-eq-at line i "<!--"))
        (let ((cl (string-find line "-->" (fx+ i 2))))
@@ -1343,7 +996,7 @@
                     (and (fx<= (fx+ i 8) n) (sdh-ci-match-at line i "https://" 0 8))))
            (sdh-line-sprint-label-loop line (sdh-skip-url-end line i n) n))
           ((fx= b 60)
-           (let ((cl (sdh-skip-html-tag line i n)))
+           (let ((cl (sdh-skip-sprint-html-tag line i n)))
              (sdh-line-sprint-label-loop line (if (fx>= cl 0) cl (fx+ i 1)) n)))
           (t
            (let ((lbl (sdh-timeless-label-at line i n)))
@@ -1380,7 +1033,7 @@
         ((fx>= c2 0) (fx+ c2 4))
         (t -1))))
 
-  ;; Scans line[i..n) outside inline code spans to strip HTML comments across line boundaries, returning #(visible-text next-in-comment).
+  ;; Scans line[i..n) outside inline code spans and quoted HTML tags to strip HTML comments across line boundaries, returning #(visible-text next-in-comment).
   (def- sdh-strip-html-comments-loop ((line str) (i i64) (n i64) (in-comm bool) (acc (list str))) -> (vec any)
     (cond
       ((fx>= i n) (vec (bytes-concat (reverse acc)) in-comm))
@@ -1409,6 +1062,11 @@
                  (vec (bytes-concat (reverse acc)) t))
                 (t
                  (sdh-strip-html-comments-loop line (fx+ i 4) n nil (cons "<!--" acc))))))
+           ((fx= b 60)
+            (let ((te (sdh-skip-html-tag line i n)))
+              (if (fx>= te 0)
+                (sdh-strip-html-comments-loop line te n nil (cons (sub line i te) acc))
+                (sdh-strip-html-comments-loop line (fx+ i 1) n nil (cons "<" acc)))))
            (t
             (let ((next-lt (bytes-find-byte line (fx+ i 1) 60))
                   (next-bt (bytes-find-byte line (fx+ i 1) 96))
@@ -1425,7 +1083,7 @@
       (sdh-strip-html-comments-loop line 0 (len line) in-comm nil)))
 
   ;; Runs prose em-dash, README table/timeless, BENCH marker pairing, OSS IP, and pre-migration path guards over one Markdown file's lines.
-  (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state (in-comm bool) bench-open
+  (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state (in-comm bool) (in-html-blk bool) bench-open
                                  (bench-seen (map str i64)) (gl-bt i64) (gl-br i64) (icon-tbl (? (vec any)))
                                  (ip-toks (list str)) (errs-rev (list str))) -> (list str)
     (if (null lines)
@@ -1441,7 +1099,7 @@
                           ef1))))
         (reverse ef2))
       (let* ((line (car lines))
-             (in-itbl (sdh-itbl-open-p icon-tbl))
+             (in-itbl (sdt/sdh-itbl-open-p icon-tbl))
              (fr (if (or in-comm in-itbl) (vec nil fence-state nil) (sdh-step-fence line fence-state)))
              (in-fence (at fr 0))
              (next-fence (at fr 1))
@@ -1449,13 +1107,25 @@
              (cr (if (not in-fence) (sdh-strip-html-comments line in-comm) (vec line in-comm)))
              (vis-line (at cr 0))
              (next-comm (at cr 1))
+             (line-html-blk (cond
+                              ((or in-fence in-itbl) nil)
+                              ((sdh-blank-line-p line 0 (len line)) nil)
+                              (in-html-blk t)
+                              ((and (not in-comm) (sdt/sdh-html-type6-open-p line)) t)
+                              (t nil)))
              (e1 (if (and (not in-fence) (sdh-line-has-prose-mdash-p line))
-                   (cons (cat "[EM-DASH] " doc-rel ":" (str ln) ": prose em-dash (U+2014) outside empty table cell")
+                   (cons (cat "[EM-DASH] " doc-rel ":" (str ln) ": prose em-dash (U+2014) disallowed")
                          errs-rev)
                    errs-rev))
-             (rt (if (and (not in-fence) (equal doc-rel "README.md"))
-                   (sdh-check-readme-table-line doc-rel ln line vis-line in-comm icon-tbl e1)
-                   (vec icon-tbl e1)))
+             (rt (cond
+                   ((and (not in-fence) (equal doc-rel "README.md"))
+                    (sdt/sdh-check-readme-table-line doc-rel ln line vis-line in-comm line-html-blk icon-tbl e1))
+                   ((and (not in-fence) (sdt/sdh-line-is-md-table-sep-p vis-line line-html-blk))
+                    (vec icon-tbl
+                         (cons (cat "[NO-TABLE] " doc-rel ":" (str ln)
+                                    ": table disallowed under No-Table Policy (use nested bullets or selectable HTML <blockquote>/<details> boxes per AGENTS.md)")
+                               e1)))
+                   (t (vec icon-tbl e1))))
              (next-icon-tbl (at rt 0))
              (e2 (at rt 1))
              (e2b (if (and (not in-fence) (equal doc-rel "README.md"))
@@ -1482,11 +1152,11 @@
              (e4 (if (or (not in-fence) in-shell)
                    (sdh-check-stale-paths doc-rel ln line e3)
                    e3)))
-        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-comm next-bench next-seen next-gl-bt next-gl-br next-icon-tbl ip-toks e4))))
+        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-comm line-html-blk next-bench next-seen next-gl-bt next-gl-br next-icon-tbl ip-toks e4))))
 
   ;; Pure entry point auditing one Markdown document with extra caller-supplied forbidden tokens.
   (def sdh-check-md-hygiene-with ((doc-rel str) (lines (list str)) (extra-toks (list str))) -> (list str)
-    (sdh-check-md-lines-loop doc-rel lines 1 nil nil nil (map) 0 0 nil (append (sdh-md-ip-tokens) extra-toks) nil))
+    (sdh-check-md-lines-loop doc-rel lines 1 nil nil nil nil (map) 0 0 nil (append (sdh-md-ip-tokens) extra-toks) nil))
 
   ;; Pure entry point auditing one Markdown document for prose em dashes, garbled links, generic internal tokens, and stale paths.
   (def sdh-check-md-hygiene ((doc-rel str) (lines (list str))) -> (list str)
@@ -2645,4 +2315,329 @@
         (append dir-errs
           (append (sdh-check-one-rendered-doc root "docs/rendered/README.md" langs)
                   (sdh-check-one-rendered-doc root "docs/README.md" langs))))))
-)
+
+  ;; ===========================================================================
+  ;; Compiler Module Count Documentation Guard ([COMPILER-MOD-COUNT])
+  ;; ===========================================================================
+
+  ;; Returns t when byte c is an ASCII decimal digit ('0'..'9').
+  (def- sdh-cmc-digit-p ((c i64)) -> bool
+    (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Returns t when byte c is ASCII horizontal whitespace (space or tab).
+  (def- sdh-cmc-hws-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9)))
+
+  ;; Returns t when byte c is allowed in a bare compiler module filename ([A-Za-z0-9_.-]).
+  (def- sdh-cmc-mod-ch-p ((c i64)) -> bool
+    (or (sdh-cmc-digit-p c) (fx= c 95) (fx= c 46) (fx= c 45)
+        (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; Scans tok[i..n) verifying every character is a safe bare module filename byte.
+  (def- sdh-cmc-valid-mod-chars-p ((tok str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (sdh-cmc-mod-ch-p (byte tok i))) nil)
+      (t (sdh-cmc-valid-mod-chars-p tok (fx+ i 1) n))))
+
+  ;; Verifies tok is a safe bare .aln module basename (no slashes, '..', or Make '$' expansions).
+  (def- sdh-cmc-valid-mod-tok-p ((tok str)) -> bool
+    (let ((n (len tok)))
+      (and (fx> n 4) (s/ends-with tok ".aln") (not (s/contains tok ".."))
+           (sdh-cmc-valid-mod-chars-p tok 0 (fx- n 4)))))
+
+  ;; Strips trailing Makefile '#' comments from line so comments never pollute COMPILER_MODULES.
+  (def- sdh-cmc-strip-hash ((line str)) -> str
+    (let ((h (string-find line "#" 0)))
+      (if (fx< h 0) line (sub line 0 h))))
+
+  ;; Advances i past ASCII horizontal whitespace in s[i..n).
+  (def- sdh-cmc-skip-hws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (sdh-cmc-hws-p (byte s i)))
+      (sdh-cmc-skip-hws s (fx+ i 1) n)
+      i))
+
+  ;; Classifies a non-recipe Make line for COMPILER_MODULES: 'none, (cons 'ok rhs), or 'bad (unsupported op/modifier).
+  (def- sdh-cmc-classify-line ((logical str)) -> any
+    (if (and (fx> (len logical) 0) (fx= (byte logical 0) 9))
+      'none
+      (let* ((clean (s/trim (sdh-cmc-strip-hash logical)))
+             (n (len clean)))
+        (cond
+          ((s/starts-with clean "COMPILER_MODULES")
+           (let ((i (sdh-cmc-skip-hws clean 16 n)))
+             (cond
+               ((and (fx< (fx+ i 1) n) (fx= (byte clean i) 58) (fx= (byte clean (fx+ i 1)) 61))
+                (cons 'ok (s/trim (sub clean (fx+ i 2) n))))
+               ((and (fx< i n) (fx= (byte clean i) 61))
+                (cons 'ok (s/trim (sub clean (fx+ i 1) n))))
+               ((and (fx< (fx+ i 1) n)
+                     (or (and (fx= (byte clean i) 58) (fx= (byte clean (fx+ i 1)) 58))
+                         (and (or (fx= (byte clean i) 63) (fx= (byte clean i) 43) (fx= (byte clean i) 33))
+                              (fx= (byte clean (fx+ i 1)) 61))))
+                'bad)
+               (t 'none))))
+          ((and (or (s/starts-with clean "override ") (s/starts-with clean "export "))
+                (fx>= (string-find clean "COMPILER_MODULES" 0) 0))
+           'bad)
+          (t 'none)))))
+
+  ;; Scans Makefile logical lines outside define/endef for a single canonical COMPILER_MODULES assignment.
+  (def- sdh-cmc-find-rhs-loop ((lines (list str)) (def-depth i64) (cond-depth i64) (state any)) -> any
+    (if (null lines)
+      state
+      (let* ((lr (sdh-read-make-logical-line (car lines) (cdr lines) nil))
+             (logical (car lr))
+             (rest (cdr lr))
+             (dd (sdh-make-define-delta logical))
+             (tr (s/trim (sdh-cmc-strip-hash logical)))
+             (cd (cond ((or (s/starts-with tr "ifeq ") (s/starts-with tr "ifneq ")
+                            (s/starts-with tr "ifdef ") (s/starts-with tr "ifndef ")) (fx+ cond-depth 1))
+                       ((equal tr "endif") (if (fx> cond-depth 0) (fx- cond-depth 1) 0))
+                       (t cond-depth))))
+        (cond
+          ((fx> dd 0) (sdh-cmc-find-rhs-loop rest (fx+ def-depth 1) cond-depth state))
+          ((and (fx< dd 0) (fx> def-depth 0)) (sdh-cmc-find-rhs-loop rest (fx- def-depth 1) cond-depth state))
+          ((fx> def-depth 0) (sdh-cmc-find-rhs-loop rest def-depth cond-depth state))
+          (t
+           (let ((cls (sdh-cmc-classify-line logical)))
+             (cond
+               ((eq cls 'none) (sdh-cmc-find-rhs-loop rest 0 cd state))
+               ((or (eq cls 'bad) (fx> cond-depth 0) (not (eq state 'none)))
+                (sdh-cmc-find-rhs-loop rest 0 cd 'bad))
+               (t (sdh-cmc-find-rhs-loop rest 0 cd cls)))))))))
+
+  ;; Validates and counts bare .aln tokens under prefix "src/xa_", deriving ACR membership from "src/xa_acr_".
+  (def- sdh-cmc-count-toks ((toks (list str)) (tot i64) (acr i64)) -> (vec i64)
+    (if (null toks)
+      (vec tot (fx- tot acr) acr)
+      (let ((tok (car toks)))
+        (if (not (sdh-cmc-valid-mod-tok-p tok))
+          (vec 0 0 0)
+          (let ((full (cat "src/xa_" tok)))
+            (sdh-cmc-count-toks (cdr toks) (fx+ tot 1)
+              (if (s/starts-with full "src/xa_acr_") (fx+ acr 1) acr)))))))
+
+  ;; Strictly parses a complete $(addprefix src/xa_,<bare.aln ...>) RHS with zero trailing tokens or nested expansions.
+  (def- sdh-cmc-parse-rhs ((rhs str)) -> (vec i64)
+    (let ((n (len rhs)))
+      (if (and (s/starts-with rhs "$(addprefix src/xa_,")
+               (fx> n 21)
+               (fx= (byte rhs (fx- n 1)) 41))
+        (let ((body (sub rhs 20 (fx- n 1))))
+          (if (or (s/contains body "$") (s/contains body "(") (s/contains body ")"))
+            (vec 0 0 0)
+            (sdh-cmc-count-toks (s/split-ws body) 0 0)))
+        (vec 0 0 0))))
+
+  ;; Strips '*' and '`' formatting bytes from line so bold/code markup does not mask compiler-module claims.
+  (def- sdh-cmc-norm-line-loop ((line str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((c (byte line i)))
+        (if (or (fx= c 42) (fx= c 96))
+          (sdh-cmc-norm-line-loop line (fx+ i 1) n acc)
+          (sdh-cmc-norm-line-loop line (fx+ i 1) n (cons (sub line i (fx+ i 1)) acc))))))
+
+  ;; Tail-recursively backs up over contiguous ASCII digits before pos in s.
+  (def- sdh-cmc-digits-before-loop ((s str) (pos i64)) -> i64
+    (if (and (fx> pos 0) (sdh-cmc-digit-p (byte s (fx- pos 1))))
+      (sdh-cmc-digits-before-loop s (fx- pos 1))
+      pos))
+
+  ;; Scans backward from end (exclusive) over ASCII digits, returning digit-run start or -1 if empty/identifier-attached.
+  (def- sdh-cmc-digits-before ((s str) (end i64)) -> i64
+    (let ((st (sdh-cmc-digits-before-loop s end)))
+      (if (or (fx>= st end)
+              (and (fx> st 0) (let ((p (byte s (fx- st 1))))
+                                (or (sdh-cmc-digit-p p) (fx= p 95)
+                                    (and (fx>= p 65) (fx<= p 90))
+                                    (and (fx>= p 97) (fx<= p 122))))))
+        -1
+        st)))
+
+  ;; Formats a [COMPILER-MOD-COUNT] mismatch diagnostic for doc-rel at 1-based line ln.
+  (def- sdh-cmc-err ((doc-rel str) (ln i64) (detail str) (tot i64) (core i64) (acr i64)) -> str
+    (cat "[COMPILER-MOD-COUNT] " doc-rel ":" (str ln) ": " detail
+         " (expected " (str tot) " total = " (str core) " core + " (str acr) " ACR from Makefile COMPILER_MODULES)"))
+
+  ;; Checks every occurrence of anchor in norm where an exact decimal integer immediately precedes anchor.
+  (def- sdh-cmc-check-before-loop ((doc-rel str) (ln i64) (norm str) (anchor str) (pos i64)
+                                   (want i64) (label str) (tot i64) (core i64) (acr i64)
+                                   (matched bool) (errs-rev (list str))) -> (pair bool (list str))
+    (let ((hit (string-find norm anchor pos)))
+      (if (fx< hit 0)
+        (cons matched errs-rev)
+        (let* ((st (sdh-cmc-digits-before norm hit))
+               (next (fx+ hit (len anchor))))
+          (if (fx< st 0)
+            (sdh-cmc-check-before-loop doc-rel ln norm anchor next want label tot core acr matched errs-rev)
+            (let* ((got-s (sub norm st hit))
+                   (got (s/parse-uint got-s))
+                   (e1 (if (and (not (null got)) (fx= got want))
+                         errs-rev
+                         (cons (sdh-cmc-err doc-rel ln (cat "stale " label " count '" got-s "'") tot core acr)
+                               errs-rev))))
+              (sdh-cmc-check-before-loop doc-rel ln norm anchor next want label tot core acr t e1)))))))
+
+  ;; Checks "<A> of <N> COMPILER_MODULES" checking A against acr independently of whether N equals tot.
+  (def- sdh-cmc-check-of-cm-loop ((doc-rel str) (ln i64) (norm str) (pos i64) (tot i64) (core i64) (acr i64)
+                                  (errs-rev (list str))) -> (list str)
+    (let ((hit (string-find norm " COMPILER_MODULES" pos)))
+      (if (fx< hit 0)
+        errs-rev
+        (let* ((nst (sdh-cmc-digits-before norm hit))
+               (next (fx+ hit 17)))
+          (if (and (fx>= nst 4) (equal (sub norm (fx- nst 4) nst) " of "))
+            (let ((ast (sdh-cmc-digits-before norm (fx- nst 4))))
+              (if (fx< ast 0)
+                (sdh-cmc-check-of-cm-loop doc-rel ln norm next tot core acr errs-rev)
+                (let* ((got-s (sub norm ast (fx- nst 4)))
+                       (got (s/parse-uint got-s))
+                       (e1 (if (and (not (null got)) (fx= got acr))
+                             errs-rev
+                             (cons (sdh-cmc-err doc-rel ln (cat "stale ACR compiler module count '" got-s "'") tot core acr)
+                                   errs-rev))))
+                  (sdh-cmc-check-of-cm-loop doc-rel ln norm next tot core acr e1))))
+            (sdh-cmc-check-of-cm-loop doc-rel ln norm next tot core acr errs-rev))))))
+
+  ;; Checks scoped core+ACR breakdown phrases on a line stating a compiler module count (ignoring unrelated ACR counts).
+  (def- sdh-cmc-check-breakdown ((doc-rel str) (ln i64) (norm str) (tot i64) (core i64) (acr i64)
+                                 (errs-rev (list str))) -> (list str)
+    (if (fx< (string-find norm "ACR" 0) 0)
+      errs-rev
+      (let* ((r1 (sdh-cmc-check-before-loop doc-rel ln norm " core +" 0 core "core compiler module" tot core acr nil errs-rev))
+             (r2 (sdh-cmc-check-before-loop doc-rel ln norm " core modules plus" 0 core "core compiler module" tot core acr nil (cdr r1)))
+             (r3 (sdh-cmc-check-before-loop doc-rel ln norm " core plus" 0 core "core compiler module" tot core acr nil (cdr r2)))
+             (r4 (sdh-cmc-check-before-loop doc-rel ln norm " ACR)" 0 acr "ACR compiler module" tot core acr nil (cdr r3)))
+             (r5 (sdh-cmc-check-before-loop doc-rel ln norm " opt-in ACR)" 0 acr "ACR compiler module" tot core acr nil (cdr r4)))
+             (r6 (sdh-cmc-check-before-loop doc-rel ln norm " ACR modules" 0 acr "ACR compiler module" tot core acr nil (cdr r5)))
+             (r7 (sdh-cmc-check-before-loop doc-rel ln norm " opt-in ACR modules" 0 acr "ACR compiler module" tot core acr nil (cdr r6)))
+             (r8 (sdh-cmc-check-before-loop doc-rel ln norm " ACR xa_acr_" 0 acr "ACR compiler module" tot core acr nil (cdr r7))))
+        (cdr r8))))
+
+  ;; Checks one visible prose line at line ln for stale compiler-module totals and scoped core+ACR splits.
+  (def- sdh-cmc-check-line ((doc-rel str) (ln i64) (vis str) (tot i64) (core i64) (acr i64)
+                            (errs-rev (list str))) -> (list str)
+    (let* ((norm (sdh-cmc-norm-line-loop vis 0 (len vis) nil))
+           (has-cm (fx>= (string-find norm "COMPILER_MODULES" 0) 0))
+           (r1 (sdh-cmc-check-before-loop doc-rel ln norm "-module compiler" 0 tot "compiler module" tot core acr nil errs-rev))
+           (r2 (sdh-cmc-check-before-loop doc-rel ln norm " Stage-0 compiler" 0 tot "compiler module" tot core acr (car r1) (cdr r1)))
+           (r3 (sdh-cmc-check-before-loop doc-rel ln norm " Stage-0 Alien modules" 0 tot "compiler module" tot core acr (car r2) (cdr r2)))
+           (r4 (sdh-cmc-check-before-loop doc-rel ln norm " modular .aln files" 0 tot "compiler module" tot core acr (car r3) (cdr r3)))
+           (r5 (if has-cm
+                 (sdh-cmc-check-before-loop doc-rel ln norm " modules in COMPILER_MODULES" 0 tot "compiler module" tot core acr (car r4) (cdr r4))
+                 r4))
+           (r6 (if has-cm
+                 (sdh-cmc-check-before-loop doc-rel ln norm " modules; COMPILER_MODULES" 0 tot "compiler module" tot core acr (car r5) (cdr r5))
+                 r5))
+           (r7 (if has-cm
+                 (sdh-cmc-check-before-loop doc-rel ln norm " COMPILER_MODULES" 0 tot "compiler module" tot core acr (car r6) (cdr r6))
+                 r6))
+           (e8 (if has-cm (sdh-cmc-check-of-cm-loop doc-rel ln norm 0 tot core acr (cdr r7)) (cdr r7))))
+      (if (or (car r7) has-cm)
+        (sdh-cmc-check-breakdown doc-rel ln norm tot core acr e8)
+        e8)))
+
+  ;; Strips leading blockquote '>' markers and optional single spaces so fences inside blockquotes are tracked.
+  (def- sdh-cmc-strip-bq ((line str) (i i64) (n i64)) -> str
+    (let ((j (sdh-cmc-skip-hws line i n)))
+      (cond
+        ((and (fx< j n) (fx= (byte line j) 62))
+         (let ((k (if (and (fx< (fx+ j 1) n) (fx= (byte line (fx+ j 1)) 32)) (fx+ j 2) (fx+ j 1))))
+           (sdh-cmc-strip-bq line k n)))
+        ((fx= i 0) line)
+        (t (sub line i n)))))
+
+  ;; Returns t when raw line starts an indented code block (>= 4 leading spaces or a leading tab).
+  (def- sdh-cmc-indented-code-p ((line str)) -> bool
+    (let ((n (len line)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx= (byte line 0) 9) t)
+        ((and (fx>= n 4) (s/starts-with line "    ")) t)
+        (t nil))))
+
+  ;; Walks lines of one doc skipping fenced/indented code blocks and stripping HTML comments before checking counts.
+  (def- sdh-cmc-doc-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state (in-comm bool)
+                                (prev-blank bool) (in-indent bool) (tot i64) (core i64) (acr i64)
+                                (errs-rev (list str))) -> (list str)
+    (if (null lines)
+      (reverse errs-rev)
+      (let* ((raw-line (car lines))
+             (is-blank (s/blank-p raw-line))
+             (ind-now (and (null fence-state) (not in-comm) (or prev-blank in-indent)
+                           (sdh-cmc-indented-code-p raw-line)))
+             (line (if ind-now "" (sdh-cmc-strip-bq raw-line 0 (len raw-line))))
+             (fr (if (or in-comm ind-now) (vec nil fence-state nil) (sdh-step-fence line fence-state)))
+             (in-fence (at fr 0))
+             (next-fence (at fr 1))
+             (cr (if (or in-fence ind-now) (vec "" in-comm) (sdh-strip-html-comments line in-comm)))
+             (vis (at cr 0))
+             (next-comm (at cr 1))
+             (e1 (if (or in-fence ind-now (fx= (len vis) 0))
+                   errs-rev
+                   (sdh-cmc-check-line doc-rel ln vis tot core acr errs-rev))))
+        (sdh-cmc-doc-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-comm is-blank
+          (or ind-now (and in-indent is-blank)) tot core acr e1))))
+
+  ;; Checks one doc under root for stale COMPILER_MODULES counts, skipping absent docs and failing closed on symlinks.
+  (def- sdh-cmc-check-one-doc ((root str) (doc-rel str) (tot i64) (core i64) (acr i64)) -> (list str) (!fs-ro !try)
+    (let* ((raw-p (path/normalize-lexical (sh/path-join root doc-rel)))
+           (st (sdh-try-lstat raw-p)))
+      (cond
+        ((null st) nil)
+        ((fx= (fxand (nth 2 st) 61440) 40960)
+         (list (cat "[SYMLINK] " doc-rel ": refusing symlinked doc file")))
+        ((not (fx= (fxand (nth 2 st) 61440) 32768))
+         (list (cat "[ERROR] " doc-rel ": expected a regular doc file")))
+        (t
+         (let ((vr (sdh-verify-direct-file root doc-rel)))
+           (if (not (eq (car vr) 'ok))
+             (list (cat "[SYMLINK] " doc-rel ": " (cdr vr)))
+             (let ((txt (sdh-read-file-fast raw-p)))
+               (if (null txt)
+                 (list (cat "[ERROR] " doc-rel ": failed to read doc file"))
+                 (sdh-cmc-doc-lines-loop doc-rel (s/split-lines txt) 1 nil nil t nil tot core acr nil)))))))))
+
+  ;; Iterates over docs accumulating [COMPILER-MOD-COUNT] errors across all checked compiler docs.
+  (def- sdh-cmc-check-docs-loop ((root str) (docs (list str)) (tot i64) (core i64) (acr i64)
+                                 (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null docs)
+      acc
+      (sdh-cmc-check-docs-loop root (cdr docs) tot core acr
+        (append acc (sdh-cmc-check-one-doc root (car docs) tot core acr)))))
+
+  ;; Verifies explicit compiler module counts in core docs match Makefile COMPILER_MODULES (total, core, and ACR).
+  (def sdh-check-compiler-mod-counts ((root str)) -> (list str) (!fs-ro !try)
+    (let* ((mk-p (path/normalize-lexical (sh/path-join root "Makefile")))
+           (st (sdh-try-lstat mk-p)))
+      (cond
+        ((null st) nil)
+        ((fx= (fxand (nth 2 st) 61440) 40960)
+         (list "[SYMLINK] Makefile: refusing symlinked Makefile"))
+        ((not (fx= (fxand (nth 2 st) 61440) 32768))
+         (list "[ERROR] Makefile: expected a regular file"))
+        (t
+         (let ((vr (sdh-verify-direct-file root "Makefile")))
+           (if (not (eq (car vr) 'ok))
+             (list (cat "[SYMLINK] Makefile: " (cdr vr)))
+             (let ((raw (sdh-read-file-fast mk-p)))
+               (if (null raw)
+                 (list "[ERROR] Makefile: failed to read Makefile")
+                 (let ((found (sdh-cmc-find-rhs-loop (s/split-lines raw) 0 0 'none)))
+                   (cond
+                     ((eq found 'none) nil)
+                     ((eq found 'bad)
+                      (list "[COMPILER-MOD-COUNT] Makefile: unsupported or duplicate COMPILER_MODULES assignment"))
+                     (t
+                      (let* ((cnts (sdh-cmc-parse-rhs (cdr found)))
+                             (tot (at cnts 0))
+                             (core (at cnts 1))
+                             (acr (at cnts 2)))
+                        (if (fx<= tot 0)
+                          (list "[COMPILER-MOD-COUNT] Makefile: failed to parse COMPILER_MODULES")
+                          (sdh-cmc-check-docs-loop root
+                            (list "README.md" "docs/README.md" "docs/ACR.md"
+                                  "docs/cli-and-tooling.md" "docs/internals.md" "docs/language-intro.md")
+                            tot core acr nil)))))))))))))))

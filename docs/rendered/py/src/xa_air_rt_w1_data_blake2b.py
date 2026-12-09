@@ -452,7 +452,9 @@ def xa_air_rt_w1d_blake2b_drivers():
                     ]
                 ],
                 [sym("memcpy"), [sym("i64->ptr"), [sym("+"), sym("oo"), 16]], sym("st"), sym("olen")],
-                [sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 192]
+                [sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 192],
+                [sym("call-void"), "rt_w1d_blake2b_compress", sym("st"), [sym("ptr->i64"), sym("blk")], 0, 0, 0],
+                [sym("call-void"), "rt_w1d_aead_zero_buf", sym("st"), 64]
             ]
         ],
         [
