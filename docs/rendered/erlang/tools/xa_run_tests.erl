@@ -2880,6 +2880,14 @@ xrt_mt_ml_jobs(Cfg) ->
             120
         ),
         xrt_cmd_job(
+            "wasm32-rt-diet",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/wasm32_rt_diet_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
             "wasm32-serial-par-r6",
             "",
             xrt_aln_script(Repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", nil),
