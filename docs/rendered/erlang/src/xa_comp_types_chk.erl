@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 99 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 100 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_gtyp_eval/5, xa_gtyp_cont/5, xa_gtyp_cont_at/5, xa_gtyp_chk_ret/5, xa_gtyp_chk_push_seq/4, xa_gtyp_chk_let_bnds/6, xa_gtyp_chk_test_only/4, xa_gtyp_chk_cond_cls/7, xa_gtyp_chk_push_tuple_elems/4, xa_gtyp_chk_case_cls/8, xa_gtyp_chk_push_any_list/3, xa_gtyp_chk_loop/3, xa_gtyp_fn_exp_p/2, xa_gtyp_chk_push_all/4, xa_gtyp_widened_p/1, xa_gtyp_alpha_eq_loop/3, xa_gtyp_stale_p/3, xa_gtyp_infer_round/16, xa_gtyp_infer_one/12, xa_gtyp_name_sym_set/3, xa_gtyp_body_callees/10, xa_gtyp_name_set/2, xa_gtyp_infer_names/5, xa_gtyp_infer_names_idx/4, xa_gtyp_call_graph/6, xa_gtyp_add_callers/3, xa_gtyp_rdeps_loop/3, xa_gtyp_name_set_exact/2, xa_gtyp_topo_loop/6, xa_gtyp_widen_deps/4, xa_gtyp_infer_fix/18, xa_gtyp_list_has_pair_p/1, xa_gtyp_chk_defuns/9, xa_gtyp_chk_defuns_idx/14, xa_gtyp_index_all/7, xa_gtyp_build_mono/7, xa_gtyp_build_ft2_norm/6, xa_gtyp_index_raws/3, xa_gtyp_check_mod_lim/7, xa_gtyp_infer_mod/9, xa_typ_chk_chunk_worker/1, xa_typ_chk_mk_tasks/6, xa_typ_chk_all_ok_p/3, xa_typ_chk_defuns_par/6, xa_typ_chk_defuns/5, xa_typ_st_has_only_ho_p/1, xa_typ_table_empty_p/1, xa_inline_type_guard_base/3, xa_inline_type_guard_core/3, xa_inline_or_guard/4, xa_inline_norm_lam_type/3, xa_inline_type_guard_stmt/5, xa_wrap_lam_param_guards/4, xa_wrap_lam_mv_ret_loop/6, xa_lam_rt_tail_guard_kind/1, xa_wrap_lam_single_ret_guard/4, xa_wrap_lam_ret_guard/5, xa_strip_la_list/4, xa_strip_la_clauses/4, xa_strip_la_eval/4, xa_strip_la_cont/4, xa_rw_need_loop/4, xa_rw_need_push/3, xa_rw_need_step/5, xa_strip_la_need_expr/4, xa_strip_la_defuns/3, xa_strip_let_ann_mod/1, xa_strict_check_raw_type_loop/4, xa_strict_push_let_bnds/2, xa_strict_push_case_cls/2, xa_strict_push_cond_cls/2, xa_strict_check_body_loop/3, xa_strict_check_typed_binders/4, xa_strict_check_fn_params/4, xa_strict_check_fields/3, xa_strict_check_data_vars/3, xa_strict_check_user_types/2, xa_strict_check_user_taliases/2, xa_strict_check_defuns/3, xa_strict_check_mod/1, xa_infer_types_mod_opts/3, xa_typ_gtyp_run_or_defer/8, xa_infer_types_mod_core/4, xa_infer_types_mod/1, xa_xif_merge_extft_loop/2, xa_xif_merge_extft/2]).
 
@@ -115,6 +115,10 @@ xa_gtyp_eval(Expr, Env, Kstk, State, Dyn) ->
                                             true -> xa_gtyp_cont(nil, Env, Kstk, State, Dyn);
                                             false ->
                                                 Scrut = al_car(Args),
+                                                _Lchk = case ((is_list(Scrut) andalso Scrut =/= []) andalso (al_car(Scrut) =:= 'if')) of
+                                                    true -> xa_mty_chk_legacy_case(Scrut, al_cdr(Args), Env, State, Dyn);
+                                                    false -> true
+                                                end,
                                                 Hasdef = xa_gtyp_case_has_def_p(al_cdr(Args), nil),
                                                 xa_gtyp_eval(Scrut, Env, al_cons(al_vec([8, Scrut, al_cdr(Args), Hasdef, Env]), Kstk), State, Dyn)
                                         end;
@@ -122,7 +126,13 @@ xa_gtyp_eval(Expr, Env, Kstk, State, Dyn) ->
                                             true -> xa_gtyp_cont("bool", Env, Kstk, State, Dyn);
                                             false -> case al_null(al_cdr(Args)) of
                                                 true -> xa_gtyp_eval(al_car(Args), Env, al_cons(al_vec([9, Env, nil]), Kstk), State, Dyn);
-                                                false -> Items = xa_gtyp_short_circuit_items(Args, true, Env, State, Dyn, nil),
+                                                false -> _Lchk_1 = case (al_pairp(al_car(Args)) andalso
+                                                    is_atom(al_car(al_car(Args))) andalso
+                                                    (al_str(al_car(al_car(Args))) =:= "__xa_plain_vec_p")) of
+                                                    true -> xa_mty_chk_legacy_and(Expr, Env, State, Dyn);
+                                                    false -> true
+                                                end,
+                                                Items = xa_gtyp_short_circuit_items(Args, true, Env, State, Dyn, nil),
                                                 xa_gtyp_eval(
                                                     al_car(Args),
                                                     Env,
@@ -524,43 +534,53 @@ xa_gtyp_cont_at(Val, Env, Kstk, State, Dyn) ->
                     State,
                     Dyn
                 );
-                _ -> Dval = xa_gtyp_deref(Val, al_car(Dyn)),
+                _ -> Dval = xa_gtyp_deref_raw(Val, al_car(Dyn)),
                 Multi = al_at(Fr, 2),
                 case ((Dval =:= "bool") orelse (Dval =:= "nil")) of
                     true -> xa_gtyp_cont("bool", al_at(Fr, 1), Rem, State, Dyn);
-                    false -> case (al_truthy(Multi) andalso
-                        (not (Dval =:= nil orelse Dval =:= [])) andalso
-                        (not (Dval =:= "__err__"))) of
-                        true -> xa_gtyp_cont(xa_gtyp_mk_opt_k(Dval, true), al_at(Fr, 1), Rem, State, Dyn);
-                        false -> xa_gtyp_cont(
-                            case al_truthy(Multi) of
-                                true -> nil;
-                                false -> Val
-                            end,
-                            al_at(Fr, 1),
-                            Rem,
-                            State,
-                            Dyn
-                        )
+                    false -> case (al_truthy(Multi) andalso al_truthy(xa_gtyp_ea_p(Dval))) of
+                        true -> xa_gtyp_cont(["ea"], al_at(Fr, 1), Rem, State, Dyn);
+                        false -> case (al_truthy(Multi) andalso al_truthy(xa_gtyp_ja_p(Dval))) of
+                            true -> xa_gtyp_cont(xa_gtyp_mk_ja([Dval, "nil"]), al_at(Fr, 1), Rem, State, Dyn);
+                            false -> case (al_truthy(Multi) andalso
+                                (not (Dval =:= nil orelse Dval =:= [])) andalso
+                                (not (Dval =:= "__err__"))) of
+                                true -> xa_gtyp_cont(xa_gtyp_mk_opt_k(Dval, true), al_at(Fr, 1), Rem, State, Dyn);
+                                false -> xa_gtyp_cont(
+                                    case al_truthy(Multi) of
+                                        true -> nil;
+                                        false -> Val
+                                    end,
+                                    al_at(Fr, 1),
+                                    Rem,
+                                    State,
+                                    Dyn
+                                )
+                            end
+                        end
                     end
                 end
             end
     end.
 
 %% `cont-at` kind-1 frame (branch join): widens `or` operands, joins the per-branch value into `nacc` with the current
-%% strictness mode, and either finalizes (last branch) or evaluates the next queued branch.
+%% strictness mode, and either finalizes (last branch, preserving non-exhaustive obligations/provenance via
+%% `xa-gtyp-join-nonexh`) or evaluates the next queued branch.
 % local
 xa_gtyp_cont_at_1(Val, Env, Fr, Rem, State, Dyn) ->
     Todo = al_at(Fr, 2),
     Keep = al_at(Fr, 3),
     Jval = case ((Keep =:= 'or') andalso (not (Todo =:= nil orelse Todo =:= []))) of
         true ->
-            Dv = xa_gtyp_deref(Val, al_car(Dyn)),
+            Dv = xa_gtyp_deref_raw(Val, al_car(Dyn)),
             case (Dv =:= "nil") of
                 true -> "__err__";
-                false -> case ((is_list(Dv) andalso Dv =/= []) andalso (al_car(Dv) =:= "?")) of
-                    true -> al_nth(1, Dv);
-                    false -> Val
+                false -> case al_truthy(xa_gtyp_ja_p(Dv)) of
+                    true -> xa_gtyp_ja_strip_nil(Dv);
+                    false -> case ((is_list(Dv) andalso Dv =/= []) andalso (al_car(Dv) =:= "?")) of
+                        true -> al_nth(1, Dv);
+                        false -> Val
+                    end
                 end
             end;
         false -> Val
@@ -582,7 +602,7 @@ xa_gtyp_cont_at_1(Val, Env, Fr, Rem, State, Dyn) ->
                             true -> nil;
                             false -> Nacc
                         end;
-                    false -> nil
+                    false -> xa_gtyp_join_nonexh(Nacc, al_car(Dyn1))
                 end,
                 Env,
                 Rem,
@@ -674,8 +694,9 @@ xa_gtyp_cont_at_3(Val, Fr, Rem, State, Dyn) ->
             )
     end.
 
-%% `cont-at` kind-7 frame (`cond` arm continuation): joins the just-finished test's result into `tacc`, decides whether
-%% the fallthrough is closed, and either runs the next clause or finalizes via `xa-gtyp-join-cond-arms`.
+%% `cont-at` kind-7 frame (`cond` arm continuation): joins the just-finished test's result into `tacc` (preserving
+%% join-synthesized `"ja"` provenance), decides whether the fallthrough is closed, and either runs the next clause or
+%% finalizes via `xa-gtyp-join-cond-arms`.
 % local
 xa_gtyp_cont_at_7(Val, Fr, Rem, State, Dyn) ->
     Cls = al_at(Fr, 1),
@@ -702,12 +723,15 @@ xa_gtyp_cont_at_7(Val, Fr, Rem, State, Dyn) ->
         false -> Arms
     end,
     StrictP = al_at(State, 10),
-    Dt = xa_gtyp_deref(xa_gtyp_primary_type(Val, al_car(Dyn)), al_car(Dyn)),
+    Dt = xa_gtyp_deref_raw(xa_gtyp_primary_type(Val, al_car(Dyn)), al_car(Dyn)),
     Vt0 = case al_truthy(Isdef) of
         true -> "bool";
-        false -> case ((is_list(Dt) andalso Dt =/= []) andalso (al_car(Dt) =:= "?") andalso al_pairp(al_cdr(Dt))) of
-            true -> xa_gtyp_deref(al_nth(1, Dt), al_car(Dyn));
-            false -> Dt
+        false -> case al_truthy(xa_gtyp_ja_p(Dt)) of
+            true -> xa_gtyp_ja_strip_nil(Dt);
+            false -> case ((is_list(Dt) andalso Dt =/= []) andalso (al_car(Dt) =:= "?") andalso al_pairp(al_cdr(Dt))) of
+                true -> xa_gtyp_deref_raw(al_nth(1, Dt), al_car(Dyn));
+                false -> Dt
+            end
         end
     end,
     Jr = case ((Tonly =:= nil orelse Tonly =:= []) orelse ((not al_truthy(Isdef)) andalso (Vt0 =:= "nil"))) of
@@ -747,8 +771,17 @@ xa_gtyp_cont_at_11(Val, Fr, Rem, State, Dyn) ->
     Declt = al_at(Fr, 1),
     Oenv = al_at(Fr, 2),
     Cval = xa_gtyp_primary_type(Val, al_car(Dyn)),
-    case (Declt =:= nil orelse Declt =:= []) of
-        true -> xa_gtyp_cont(Cval, Oenv, Rem, State, Dyn);
+    case ((Declt =:= nil orelse Declt =:= []) orelse al_truthy(xa_gtyp_ea_p(Declt))) of
+        true -> xa_gtyp_cont(
+            case (al_truthy(xa_gtyp_ea_p(Declt)) andalso al_null(xa_gtyp_deref_raw(Cval, al_car(Dyn)))) of
+                true -> Declt;
+                false -> Cval
+            end,
+            Oenv,
+            Rem,
+            State,
+            Dyn
+        );
         false -> case (Cval =:= "__err__") of
             true -> xa_gtyp_cont(Declt, Oenv, Rem, State, Dyn);
             false -> _Bc = xa_gtrec_chk_binder_cast(Cval, Declt, al_car(Dyn), "let binder"),
@@ -796,7 +829,8 @@ xa_gtyp_chk_ret(Expr, Env, Exp, State, Dyn) ->
     Tr = al_car(Er),
     Dyn1 = al_cdr(Er),
     _Nt = xa_nt_gchk_refined(Tr, Exp, State, Dyn1),
-    case ((Exp =:= nil orelse Exp =:= []) andalso al_null(xa_gtyp_eff_claim_neg_p(Tr, al_car(Dyn1)))) of
+    case (((Exp =:= nil orelse Exp =:= []) orelse al_truthy(xa_gtyp_ea_p(Exp))) andalso
+        al_null(xa_gtyp_eff_claim_neg_p(Tr, al_car(Dyn1)))) of
         true -> Dyn1;
         false ->
             Dtr = xa_gtyp_deref(Tr, al_car(Dyn1)),
@@ -1107,7 +1141,14 @@ xa_gtyp_chk_loop(Stk, State, Dyn) ->
                                 xa_gtyp_chk_loop(al_car(Ci), State, al_cdr(Ci));
                                 'cond' -> Cr = xa_gtyp_chk_cond_cls(Args, Env, Exp, State, Dyn, Rem, nil),
                                 xa_gtyp_chk_loop(al_cdr(Cr), State, al_car(Cr));
-                                'case' -> Sr = case (is_list(Args) andalso Args =/= []) of
+                                'case' -> _Lchk = case ((is_list(Args) andalso Args =/= []) andalso
+                                    al_pairp(al_cdr(Args)) andalso
+                                    al_pairp(al_car(Args)) andalso
+                                    (al_car(al_car(Args)) =:= 'if')) of
+                                    true -> xa_mty_chk_legacy_case(al_car(Args), al_cdr(Args), Env, State, Dyn);
+                                    false -> true
+                                end,
+                                Sr = case (is_list(Args) andalso Args =/= []) of
                                     true -> xa_gtyp_eval(al_car(Args), Env, nil, State, Dyn);
                                     false -> al_cons(nil, Dyn)
                                 end,
@@ -1609,7 +1650,7 @@ xa_gtyp_infer_one(Fn, Params, Body, Ptypes, Sktmap, Funs, Ft2, St0, Mset, Grtbl,
         Env0,
         nil,
         State,
-        xa_vlu_with_facts(xa_gtyp_init_dyn(St0, Wlim, W), Ptypes, nil)
+        xa_vlu_with_facts(xa_gtyp_with_fn(Fn, xa_gtyp_init_dyn(St0, Wlim, W)), Ptypes, nil)
     ),
     W1 = case (Wlim =:= nil orelse Wlim =:= []) of
         true -> W;
@@ -1971,13 +2012,24 @@ xa_gtyp_infer_fix(Names, Funs, Ft2, St0, HasGen, Msets, Selfs, Grtbl, Wlim, W, L
             end
     end.
 
-%% True when any element in type list `ts` is a compound pair (`(g ...)`, `(fn ...)`, `(or ...)`, etc.).
+%% True when any element in type list `ts` is a compound pair (`(g ...)`, `(fn ...)`, `(or ...)`, etc.), ignoring `("ea")`.
 xa_gtyp_list_has_pair_p(Ts) ->
     case (Ts =:= nil orelse Ts =:= []) of
         true -> nil;
-        false -> case al_pairp(al_car(Ts)) of
+        false -> case (al_pairp(al_car(Ts)) andalso (not al_truthy(xa_gtyp_ea_p(al_car(Ts))))) of
             true -> true;
             false -> xa_gtyp_list_has_pair_p(al_cdr(Ts))
+        end
+    end.
+
+%% Predicate returning `t` when every element in an evaluated parameter type list is `nil` or explicit `("ea")`.
+% local
+xa_gtyp_all_any_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case ((not al_null(al_car(Xs))) andalso (not al_truthy(xa_gtyp_ea_p(al_car(Xs))))) of
+            true -> nil;
+            false -> xa_gtyp_all_any_p(al_cdr(Xs))
         end
     end.
 
@@ -2128,7 +2180,7 @@ xa_gtyp_chk_defuns_idx(Names, Funs, Ft2, St0, HasGen, Gidx, Midx, Tpidx, Efidx, 
                     Dyn0 = xa_gtyp_chk_loop(
                         xa_gtyp_chk_push_seq(Body, Env0, Ret, nil),
                         State,
-                        xa_vlu_with_facts(xa_gtyp_init_dyn(St0, Wlim, W), Ptypes, Ret)
+                        xa_vlu_with_facts(xa_gtyp_with_fn(Fn, xa_gtyp_init_dyn(St0, Wlim, W)), Ptypes, Ret)
                     ),
                     Dyn = xa_gtyp_eff_tp_drain(State, Dyn0),
                     xa_gtyp_chk_defuns_idx(
@@ -2249,7 +2301,7 @@ xa_gtyp_build_mono(Ks, Gidx, Tpidx, Efidx, Alltp, St0, Acc) ->
                             true -> xa_gtyp_build_mono(al_cdr(Ks), Gidx, Tpidx, Efidx, Alltp, St0, Acc);
                             false ->
                                 Hasc = xa_gtyp_list_has_pair_p(Iptypes),
-                                Allnil = xa_gtyp_all_nil_p(Iptypes),
+                                Allnil = xa_gtyp_all_any_p(Iptypes),
                                 xa_gtyp_build_mono(
                                     al_cdr(Ks),
                                     Gidx,
@@ -2282,7 +2334,7 @@ xa_gtyp_build_ft2_norm(Ks, Ft2, Gidx, HasGen, St0, Acc) ->
                         false -> Rbase
                     end,
                     Hasc = xa_gtyp_list_has_pair_p(Ptypes),
-                    Allnil = xa_gtyp_all_nil_p(Ptypes),
+                    Allnil = xa_gtyp_all_any_p(Ptypes),
                     xa_gtyp_build_ft2_norm(
                         al_cdr(Ks),
                         Ft2,
@@ -2391,7 +2443,7 @@ xa_gtyp_check_mod_lim(Names, Funs, Tops, Ft2, St0, Msets, Wlim) ->
             Tdyn = xa_gtyp_chk_loop(
                 xa_gtyp_chk_push_seq(Tops, [nil], nil, nil),
                 Tstate,
-                xa_gtyp_init_dyn(St0_1, Wlim, W3)
+                xa_gtyp_with_fn("<top>", xa_gtyp_init_dyn(St0_1, Wlim, W3))
             ),
             _Dr = xa_gtyp_eff_tp_drain(Tstate, Tdyn),
             true

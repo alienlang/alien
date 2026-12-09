@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 38 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 39 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -972,6 +972,21 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
+/// True when reversed block body `body` contains any data payload op (anything other than label/align8/align16).
+// local
+[[nodiscard]] AlVal xa_be_wasm_body_has_payload_p(auto body) {
+  if (al_is_null(body)) {
+    return nullptr;
+  } else {
+    const auto op = al_head(al_head(body));
+    if ((op == int64_t{0}) || (op == int64_t{50}) || (op == int64_t{51})) {
+      return xa_be_wasm_body_has_payload_p(al_tail(body));
+    } else {
+      return true;
+    }
+  }
+}
+
 /// Split normalized data IR into atomic `(list labels insts)` blocks, keeping `rt_static_roots_start..end` contiguous.
 /// Fails closed if any data payload appears without a preceding label.
 [[nodiscard]] AlVal xa_be_wasm_split_data_blocks(auto ins, auto al, auto lbls, auto body, auto in_roots, auto acc) {
@@ -1000,7 +1015,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         return xa_be_wasm_split_data_blocks(al_tail(ins), al, lbls1, body1, true, acc);
       }
     } else if ((op == int64_t{50}) || (op == int64_t{51})) {
-      if (al_is_pair(body)) {
+      if (al_truthy(xa_be_wasm_body_has_payload_p(body))) {
         if (al_is_null(lbls)) {
           throw std::runtime_error(al_str("xa-be-wasm-split-data-blocks: unlabeled data item"));
         } else {
@@ -1013,6 +1028,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
             al_cons(al_list(lbls, xa_be_wasm_finalize_blk(al, body)), acc)
           );
         }
+      } else if (al_is_pair(body)) {
+        return xa_be_wasm_split_data_blocks(al_tail(ins), al, lbls, al_cons(x, body), nullptr, acc);
       } else {
         return xa_be_wasm_split_data_blocks(al_tail(ins), al_cons(x, al), lbls, body, nullptr, acc);
       }
@@ -1032,7 +1049,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
             acc1
           );
         }
-      } else if (al_is_pair(body) && (!(al_head(al_head(body)) == int64_t{0}))) {
+      } else if (al_truthy(xa_be_wasm_body_has_payload_p(body))) {
         if (al_is_null(lbls)) {
           throw std::runtime_error(al_str("xa-be-wasm-split-data-blocks: unlabeled data item"));
         } else {

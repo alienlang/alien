@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 184 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 189 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2233,6 +2233,10 @@ def xa_gtyp_int_lit_type(x):
 def xa_gtyp_mk_opt_k(t0, inf):
     if (t0 is None):
         return None
+    elif al_truthy(xa_gtyp_ea_p(t0)):
+        return ["ea"]
+    elif al_truthy(xa_gtyp_ja_p(t0)):
+        return xa_gtyp_mk_ja([t0, "nil"])
     elif al_equal(t0, "__err__"):
         return "nil"
     elif (al_equal(t0, "bool") or al_equal(t0, "list") or al_equal(t0, "nil")):
@@ -2266,17 +2270,28 @@ def xa_gtyp_or_member_p(m, xs):
         return xa_gtyp_or_member_p(m, tail(xs))
 
 # Adds one member to a closed-union accumulator `(reversed-members . nullable-flag)`, flattening nested
-# `("or" ...)`, extracting `"nil"` / `("?" T)` nullability, dropping bottom and duplicates; a gradual `any`
-# member poisons the whole union, recorded as the `'any` accumulator.
+# `("or" ...)` and join-synthesized `("ja" ...)`, extracting `"nil"` / `("?" T)` nullability, dropping bottom
+# and duplicates; explicit `("ea")` yields `'ea`, inferred `nil` yields `'any`, and an overflowing `"ja"` yields `'over`.
 def xa_gtyp_or_add(m, acc):
-    if al_eq(acc, sym("any")):
+    if al_eq(acc, sym("ea")):
+        return acc
+    elif al_truthy(xa_gtyp_ea_p(m)):
+        return sym("ea")
+    elif al_eq(acc, sym("any")):
         return acc
     elif (m is None):
         return sym("any")
+    elif al_eq(acc, sym("over")):
+        return acc
     elif al_equal(m, "__err__"):
         return acc
     elif al_equal(m, "nil"):
         return cons(head(acc), True)
+    elif al_truthy(xa_gtyp_ja_p(m)):
+        if al_eq(nth(1, m), sym("over")):
+            return sym("over")
+        else:
+            return xa_gtyp_or_add_list(nth(1, m), acc)
     elif (pairp(m) and al_equal(head(m), "?")):
         return xa_gtyp_or_add(nth(1, m), cons(head(acc), True))
     elif (pairp(m) and al_equal(head(m), "or")):
@@ -2322,23 +2337,45 @@ def xa_gtyp_mk_or_fin(rs, optp):
 def xa_gtyp_or_lim():
     return 32
 
-# Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
-# `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
-def xa_gtyp_mk_or_k(ms, inf):
+# Raises the closed-union member-budget diagnostic, naming the enclosing function when `subst` records `" ?fn"`.
+def xa_gtyp_or_budget_err(subst):
+    fn = (None if (subst is None) else subst.get(" ?fn"))
+    raise RuntimeError((
+    ("Type error in " + (fn + ": closed union exceeds the member type budget"))
+    if stringp(fn)
+    else "Type error: closed union exceeds the member type budget"
+))
+
+# Constructs the canonical closed-union type of `ms` under `subst`, carrying optional `'inf` provenance and naming
+# the enclosing function on member-budget overflow.
+def xa_gtyp_mk_or_k_in(ms, inf, subst):
     acc = xa_gtyp_or_add_list(ms, cons(None, None))
-    if al_eq(acc, sym("any")):
+    if al_eq(acc, sym("ea")):
+        return ["ea"]
+    elif al_eq(acc, sym("any")):
         return None
+    elif al_eq(acc, sym("over")):
+        return xa_gtyp_or_budget_err(subst)
     else:
         rs = reverse(head(acc))
         if (xa_list_len(rs) > xa_gtyp_or_lim()):
-            raise RuntimeError("Type error: closed union exceeds the member type budget")
+            return xa_gtyp_or_budget_err(subst)
         else:
             return xa_gtyp_mk_or_fin_k(rs, tail(acc), inf)
+
+# Constructs the canonical closed-union type of `ms` under `subst` (naming the enclosing function on budget overflow).
+def xa_gtyp_mk_or_in(ms, subst):
+    return xa_gtyp_mk_or_k_in(ms, None, subst)
+
+# Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
+# `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
+def xa_gtyp_mk_or_k(ms, inf):
+    return xa_gtyp_mk_or_k_in(ms, inf, None)
 
 # Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
 # `"nil"` members hoisted into a surrounding `("?" ...)`.
 def xa_gtyp_mk_or(ms):
-    return xa_gtyp_mk_or_k(ms, None)
+    return xa_gtyp_mk_or_k_in(ms, None, None)
 
 # Tests whether `nil` is a value of some member of a closed union (`"nil"`, `"bool"`, a `list` of any
 # shape, or a nullable `(? T)` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
@@ -2683,12 +2720,14 @@ def xa_gtyp_raw_eval(rawt, tmap, st0, kstk):
         else:
             return xa_gtyp_raw_cont(xa_gtyp_norm_base(ubase), tmap, st0, kstk)
     elif stringp(rawt):
-        return xa_gtyp_raw_cont(xa_gtyp_norm_base(rawt), tmap, st0, kstk)
+        return xa_gtyp_raw_cont((["ea"] if al_equal(rawt, "any") else xa_gtyp_norm_base(rawt)), tmap, st0, kstk)
     elif symbolp(rawt):
         low = string_downcase(str(rawt))
         thit = xa_avl_get(low, tmap)
         if (not (thit is None)):
             return xa_gtyp_raw_cont(tail(thit), tmap, st0, kstk)
+        elif al_equal(low, "any"):
+            return xa_gtyp_raw_cont(["ea"], tmap, st0, kstk)
         else:
             alltp = xa_sb_get_val(" ?all_tparams", st0)
             if (xa_sb_has_p(low, alltp) is None):
@@ -3109,15 +3148,35 @@ def xa_gtyp_uv_key(id):
     else:
         return str(id)
 
-# Follows unification-variable chains without a presence pair; a stored nil still means `any`.
-def xa_gtyp_deref(tp, subst):
+# Follows unification-variable chains without stripping join-synthesized `("ja" ...)` provenance; stored nil is `any`.
+def xa_gtyp_deref_raw(tp, subst):
     if (al_truthy(subst) and pairp(tp) and al_equal(head(tp), "uv")):
         key = xa_gtyp_uv_key(nth(1, tp))
         val = subst.get(key)
         if al_truthy(val):
-            return xa_gtyp_deref(val, subst)
+            return xa_gtyp_deref_raw(val, subst)
         elif (key in subst):
             return None
+        else:
+            return tp
+    else:
+        return tp
+
+# Follows unification-variable chains without a presence pair; stored nil, explicit `("ea")`, and join-synthesized
+# `("ja" ...)` all mean `any`.
+def xa_gtyp_deref(tp, subst):
+    if pairp(tp):
+        if (al_equal(head(tp), "ja") or al_equal(head(tp), "ea")):
+            return None
+        elif (al_truthy(subst) and al_equal(head(tp), "uv")):
+            key = xa_gtyp_uv_key(nth(1, tp))
+            val = subst.get(key)
+            if al_truthy(val):
+                return xa_gtyp_deref(val, subst)
+            elif (key in subst):
+                return None
+            else:
+                return tp
         else:
             return tp
     else:
@@ -3128,12 +3187,21 @@ def xa_gtyp_deref(tp, subst):
 def xa_gtyp_size_lim():
     return 4096
 
-# Rejects a generic type operation whose node count `n` passed the budget with a clean compile-time error.
-def xa_gtyp_size_chk(n, lim):
+# Rejects a generic type operation whose node count `n` passed `lim`, naming the enclosing function recorded in `subst`.
+def xa_gtyp_size_chk_in(n, lim, subst):
     if (n > lim):
-        raise RuntimeError("Type error: inferred type exceeds the type size budget")
+        fn = (None if (subst is None) else subst.get(" ?fn"))
+        raise RuntimeError((
+    ("Type error: inferred type exceeds the type size budget (in " + (fn + ")"))
+    if stringp(fn)
+    else "Type error: inferred type exceeds the type size budget"
+))
     else:
         return True
+
+# Rejects a generic type operation whose node count `n` passed the budget with a clean compile-time error.
+def xa_gtyp_size_chk(n, lim):
+    return xa_gtyp_size_chk_in(n, lim, None)
 
 # Module-wide generic inference work budget: 200000 charged type nodes in Tier-1 sandbox compiles (a typed program
 # plus the stdlib uses about 20000-60000), else unbounded (nil).
@@ -3148,7 +3216,7 @@ def xa_gtyp_size_n(stk, subst, n, lim):
     if ((stk is None) or (n > lim)):
         return n
     else:
-        t0 = xa_gtyp_deref(head(stk), subst)
+        t0 = xa_gtyp_deref_raw(head(stk), subst)
         rem = tail(stk)
         if (pairp(t0) and (al_equal(head(t0), "g") or al_equal(head(t0), "m"))):
             s1 = xa_rev_prepend(nth(2, t0), rem)
@@ -3200,7 +3268,7 @@ def xa_gtyp_make_state(fn, funs, ft2, st0, mset, grtbl, isinf, sktmap, wlim):
     ]
 
 # Charges a sub-expression's type size (capped by `xa-gtyp-size-lim`) to the work clock kept in the fresh-id counter
-# of `dyn` (ids only stay monotone) whenever `state` carries a budget, failing once the clock passes it.
+# of `dyn` whenever `state` carries a budget, failing once the clock passes it.
 def xa_gtyp_charge(val, wlim, dyn):
     w = (tail(dyn) + xa_gtyp_size_n([val], head(dyn), 0, xa_gtyp_size_lim()))
     if (w > wlim):
@@ -3216,10 +3284,11 @@ def xa_gtyp_resolve_eval(tp, subst, kstk):
     else:
         return xa_gtyp_resolve_ev(tp, subst, kstk, 0)
 
-# Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`.
+# Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
+# independent local budget so join provenance never inflates an enclosing type's size budget.
 def xa_gtyp_resolve_ev(tp, subst, kstk, n):
-    d = xa_gtyp_deref(tp, subst)
-    _c = xa_gtyp_size_chk(n, xa_gtyp_size_lim())
+    d = xa_gtyp_deref_raw(tp, subst)
+    _c = xa_gtyp_size_chk_in(n, xa_gtyp_size_lim(), subst)
     if (pairp(d) and (al_equal(head(d), "g") or al_equal(head(d), "m")) and pairp(nth(2, d))):
         args = nth(2, d)
         lits = xa_nth_safe(3, d)
@@ -3234,6 +3303,9 @@ def xa_gtyp_resolve_ev(tp, subst, kstk, n):
     elif al_truthy(xa_gtyp_or_p(d)):
         ms = nth(1, d)
         return xa_gtyp_resolve_ev(head(ms), subst, cons([9, None, tail(ms), xa_nth_safe(2, d)], kstk), (n + 1))
+    elif (al_truthy(xa_gtyp_ja_p(d)) and pairp(nth(1, d))):
+        ms = nth(1, d)
+        return xa_gtyp_resolve_ev(head(ms), subst, cons([11, None, tail(ms), (n + 1)], kstk), 0)
     elif (pairp(d) and al_equal(head(d), "?")):
         return xa_gtyp_resolve_ev(nth(1, d), subst, cons([6, xa_nth_safe(2, d)], kstk), (n + 1))
     elif (pairp(d) and al_equal(head(d), "fn")):
@@ -3308,7 +3380,7 @@ def xa_gtyp_resolve_cont(val, subst, kstk, n):
             todo = nth(2, fr)
             inf = nth(3, fr)
             if (todo is None):
-                return xa_gtyp_resolve_cont(xa_gtyp_mk_or_k(reverse(ndone), inf), subst, rem, n)
+                return xa_gtyp_resolve_cont(xa_gtyp_mk_or_k_in(reverse(ndone), inf, subst), subst, rem, n)
             else:
                 return xa_gtyp_resolve_ev(head(todo), subst, cons([9, ndone, tail(todo), inf], rem), n)
         elif al_equal(kind, 10):
@@ -3317,6 +3389,13 @@ def xa_gtyp_resolve_cont(val, subst, kstk, n):
                 if (nth(2, fr) is None)
                 else xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr))
             ), subst, rem, n)
+        elif al_equal(kind, 11):
+            ndone = cons(val, nth(1, fr))
+            todo = nth(2, fr)
+            if (todo is None):
+                return xa_gtyp_resolve_cont(xa_gtyp_mk_ja(reverse(ndone)), subst, rem, nth(3, fr))
+            else:
+                return xa_gtyp_resolve_ev(head(todo), subst, cons([11, ndone, tail(todo), nth(3, fr)], rem), n)
         else:
             ndone = cons(val, nth(2, fr))
             todo = nth(3, fr)
@@ -3345,6 +3424,8 @@ def xa_gtyp_fmt_eval_n(tp, subst, kstk, n):
         n1 = al_wrap((n + 1))
         if (d is None):
             return xa_gtyp_fmt_cont_n("any", subst, kstk, n1)
+        elif al_equal(d, "__unk__"):
+            return xa_gtyp_fmt_cont_n("unknown", subst, kstk, n1)
         elif al_equal(d, "__het__"):
             return xa_gtyp_fmt_cont_n("mixed", subst, kstk, n1)
         elif al_equal(d, "__err__"):

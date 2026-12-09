@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 201 fns, 0 structs | 37 effectful]
+% [Alien pure view (erlang) | 205 fns, 0 structs | 37 effectful]
 -module(alien_mod).
--export([xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq_vec/5, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs_with/3, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_mod_metas_to_entries/2, xa_xao_merge_unit_mods/3, xa_xao_prescan_mods/3, xa_xao_other_mod_metas/3, xa_xao_other_mods_for_unit/3, xa_xao_unit_defines_mod_p/2, xa_xao_collect_unit_priv_macs/5, xa_xao_filter_other_uid/3, xa_xao_strip_alias_defs/2, xa_xao_dedup_tagged_helpers/3, xa_xao_sib_forms_for_unit/5, xa_xao_pass1a_units/6, xa_xao_index_pass1a/5, xa_xao_mark_uids/3, xa_xao_pass1b_needed_uids/5, xa_xao_arw_mac_list/4, xa_xao_has_pending_sib_p/3, xa_xao_pass1b_pending_init/3, xa_xao_pass1b_wave/10, xa_xao_pass1b_finish/3, xa_xao_pass1b_fixpt/7, xa_xao_pass1_units/6, xa_xao_collect_priv_ext_helpers/6, xa_xao_priv_mac_ext_refs/2, xa_xao_unit_has_unqual_import_stk/1, xa_xao_imp_has_as_p/1, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_param_args_only/2, xa_xao_alias_call/3, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/3, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_read_pre_mods/2, xa_xao_expand_unit_core/3, xa_xao_put_type_ext_syms/4, xa_xao_alias_hit_p/1, xa_xao_collect_mac_type_ext_refs/4, xa_xao_add_data_type_tags/2, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_add_scan_def_lbls/2, xa_air_add_def_lbls_loop/3, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/5, xa_air_needed_hook_mask/3, xa_air_has_apply_loop/1, xa_air_rest_apply_plp_p/1, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_pub_roots/4, xa_air_shake_mod/4, xa_air_dropped_user_fns/5, xa_air_check_dropped_user_fns/2, xa_air_cli_tc_mode/0, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/13, xa_air_prep_cmod_canon_tail/3, xa_air_prep_cmod_head/13, xa_air_mt_std_roots/3, xa_air_prep_cmod_tail/5, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/4, xa_air_opt_hl_par_chunk/1, xa_air_opt_hl_split_loop/7, xa_air_opt_hl_merge_loop/4, xa_air_opt_hl_fns/3, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_str_digits_from_p/3, xa_air_strip_sroa_env/1, xa_air_lam_owner/1, xa_air_lbl_user_fid/2, xa_air_fn_bt_owner/2, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_lam_pair_p/1, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_extract_jtbls/5, xa_dump_air_mir_jtbl_strs/2, xa_dump_air_mir_jtbls_sexp_loop/2, xa_dump_air_mir_jtbls_sexp/1, xa_dump_air_mir_fns_loop/7, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_dump_air_m4b_mir_o2_to/2, xa_dump_air_a64_inst/1, xa_dump_air_a64_insts_loop/2, xa_dump_air_a64_insts/1, xa_dump_air_a64_fns_loop/8, xa_dump_air_a64_fns_ev_loop/9, xa_dump_air_a64_mir_sexp_core/2, xa_dump_air_a64_write/2, xa_dump_air_a64_append/2, xa_dump_air_a64_mir_to/2, xa_dump_air_a64_mir_o2_to/2, xa_dump_air_a64_s_lbls/2, xa_dump_air_a64_s_mir_to/2, xa_w13_st_src/1, xa_w13_st_fn_attrs/1, xa_w13_st_ret_line/1, xa_w13_st_reject_checks/2, xa_w13_st_air_checks/1, xa_w13_st_ops_ok_p/1, xa_w13_st_all_p/2, xa_w13_st_has_p/2, xa_w13_st_raises_p/2, xa_w13_st_mir_forms_p/1, xa_w13_st_be_checks/1, xa_w13_st_layout_checks/1, xa_w13_st_hook_checks/1, xa_w13_st_cflags_checks/1, xa_w13_st_nils/2, xa_w13_scaffold_selftest/0]).
+-export([xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq_vec/5, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs_with/3, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_mod_metas_to_entries/2, xa_xao_merge_unit_mods/3, xa_xao_prescan_mods/3, xa_xao_other_mod_metas/3, xa_xao_other_mods_for_unit/3, xa_xao_unit_defines_mod_p/2, xa_xao_collect_unit_priv_macs/5, xa_xao_filter_other_uid/3, xa_xao_strip_alias_defs/2, xa_xao_dedup_tagged_helpers/3, xa_xao_sib_forms_for_unit/5, xa_xao_pass1a_units/6, xa_xao_index_pass1a/5, xa_xao_mark_uids/3, xa_xao_pass1b_needed_uids/5, xa_xao_arw_mac_list/4, xa_xao_has_pending_sib_p/3, xa_xao_pass1b_pending_init/3, xa_xao_pass1b_wave/10, xa_xao_pass1b_finish/3, xa_xao_pass1b_fixpt/7, xa_xao_pass1_units/6, xa_xao_collect_priv_ext_helpers/7, xa_xao_priv_mac_ext_refs/2, xa_xao_unit_has_unqual_import_stk/1, xa_xao_imp_has_as_p/1, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all_ext/10, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_param_args_only/2, xa_xao_alias_call/3, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/3, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_read_pre_mods/2, xa_xao_expand_unit_core/3, xa_xao_put_type_ext_syms/4, xa_xao_alias_hit_p/1, xa_xao_collect_mac_type_ext_refs/4, xa_xao_add_data_type_tags/2, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_add_scan_def_lbls/2, xa_air_add_def_lbls_loop/3, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/5, xa_air_needed_hook_mask/3, xa_air_has_apply_loop/1, xa_air_rest_apply_plp_p/1, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_pub_roots/4, xa_air_shake_mod/4, xa_air_dropped_user_fns/5, xa_air_check_dropped_user_fns/2, xa_air_cli_tc_mode/0, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/13, xa_air_prep_cmod_canon_tail/3, xa_air_prep_cmod_head/13, xa_air_mt_std_roots/3, xa_air_prep_cmod_tail/5, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/4, xa_air_opt_hl_par_chunk/1, xa_air_opt_hl_split_loop/7, xa_air_opt_hl_merge_loop/4, xa_air_opt_hl_fns/3, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_str_digits_from_p/3, xa_air_strip_sroa_env/1, xa_air_lam_owner/1, xa_air_lbl_user_fid/2, xa_air_fn_bt_owner/2, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_lam_pair_p/1, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_extract_jtbls/5, xa_dump_air_mir_jtbl_strs/2, xa_dump_air_mir_jtbls_sexp_loop/2, xa_dump_air_mir_jtbls_sexp/1, xa_dump_air_mir_fns_loop/7, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_dump_air_m4b_mir_o2_to/2, xa_dump_air_a64_inst/1, xa_dump_air_a64_insts_loop/2, xa_dump_air_a64_insts/1, xa_dump_air_a64_fns_loop/8, xa_dump_air_a64_fns_ev_loop/9, xa_dump_air_a64_mir_sexp_core/2, xa_dump_air_a64_write/2, xa_dump_air_a64_append/2, xa_dump_air_a64_mir_to/2, xa_dump_air_a64_mir_o2_to/2, xa_dump_air_a64_s_lbls/2, xa_dump_air_a64_s_mir_to/2, xa_w13_st_src/1, xa_w13_st_fn_attrs/1, xa_w13_st_ret_line/1, xa_w13_st_reject_checks/2, xa_w13_st_air_checks/1, xa_w13_st_ops_ok_p/1, xa_w13_st_all_p/2, xa_w13_st_has_p/2, xa_w13_st_raises_p/2, xa_w13_st_mir_forms_p/1, xa_w13_st_be_checks/1, xa_w13_st_layout_checks/1, xa_w13_st_hook_checks/1, xa_w13_st_cflags_checks/1, xa_w13_st_nils/2, xa_w13_scaffold_selftest/0]).
 
 %% Record `<mod>/<sym>` entries from a module `(export ...)` clause into the unit's exported-symbol AVL set.
 xa_xao_add_mod_exps(Mname, Syms, Acc) ->
@@ -1236,7 +1236,7 @@ xa_xao_pass1b_wave(Uinfos, PubRmap0, Hmap, Tmap, PubRaw, Pending, Force, PendAcc
                     Pmacs = xa_xao_collect_unit_priv_macs(Um0, Uid, ModExps, Rmap, nil),
                     Mmap = xa_xao_index_mac_map(Pmacs, nil),
                     Todo = xa_xao_seed_mac_syms(Pmacs, Hmap, Tmap, nil),
-                    H0 = xa_xao_reach_all(Todo, Hmap, Tmap, Mmap, [nil], [nil], nil, nil),
+                    H0 = al_car(xa_xao_reach_all_ext(Todo, Hmap, Tmap, Mmap, [nil], [nil], nil, nil, nil, Rmap)),
                     Blocked = case (Force =:= nil orelse Force =:= []) of
                         true ->
                             xa_xao_has_pending_sib_p(H0, Uid, Pending);
@@ -1344,8 +1344,9 @@ xa_xao_pass1_units(Units, Uid, PubRmap, UinfoAcc, OuterTypes, OuterMods) ->
     Fin = xa_xao_pass1b_finish(Uinfos1, PubRmap, nil),
     al_cons(al_car(Fin), xa_append_fast(lists:reverse(UinfoAcc), al_cdr(Fin))).
 
-%% Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s.
-xa_xao_collect_priv_ext_helpers(Uinfos, Rmaps, Hmap, Tmap, Seen, Acc) ->
+%% Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s, expanding sibling
+%% exported macros (`emmap`) a private macro's helpers call while being defined.
+xa_xao_collect_priv_ext_helpers(Uinfos, Rmaps, Hmap, Tmap, Emmap, Seen, Acc) ->
     case (Uinfos =:= nil orelse Uinfos =:= []) of
         true -> Acc;
         false ->
@@ -1360,11 +1361,11 @@ xa_xao_collect_priv_ext_helpers(Uinfos, Rmaps, Hmap, Tmap, Seen, Acc) ->
             end,
             Pmacs = xa_xao_collect_unit_priv_macs(Um, Uid, ModExps, Rmap, nil),
             case (Pmacs =:= nil orelse Pmacs =:= []) of
-                true -> xa_xao_collect_priv_ext_helpers(al_cdr(Uinfos), Rmaps, Hmap, Tmap, Seen, Acc);
+                true -> xa_xao_collect_priv_ext_helpers(al_cdr(Uinfos), Rmaps, Hmap, Tmap, Emmap, Seen, Acc);
                 false ->
-                    Mmap = xa_xao_index_mac_map(Pmacs, nil),
+                    Mmap = xa_xao_merge_avl(xa_xao_index_mac_map(Pmacs, nil), Emmap),
                     Todo = xa_xao_seed_mac_syms(Pmacs, Hmap, Tmap, nil),
-                    H0 = xa_xao_reach_all(Todo, Hmap, Tmap, Mmap, [nil], [nil], nil, nil),
+                    H0 = al_car(xa_xao_reach_all_ext(Todo, Hmap, Tmap, Mmap, [nil], [nil], nil, nil, nil, Rmap)),
                     SibH = xa_xao_filter_other_uid(H0, Uid, nil),
                     Dd = xa_xao_dedup_tagged_helpers(SibH, Seen, nil),
                     xa_xao_collect_priv_ext_helpers(
@@ -1372,14 +1373,15 @@ xa_xao_collect_priv_ext_helpers(Uinfos, Rmaps, Hmap, Tmap, Seen, Acc) ->
                         Rmaps,
                         Hmap,
                         Tmap,
+                        Emmap,
                         al_car(Dd),
                         xa_append_fast(Acc, al_cdr(Dd))
                     )
             end
     end.
 
-%% Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
-%% plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+%% Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers and reached
+%% local macros) in one unit, plus whether full-prelude extraction is required; returns `(cons ext-refs need-full)`.
 xa_xao_priv_mac_ext_refs(U0, TypesAvl) ->
     Um0 = xa_expand_modules_with_mods_opt(U0, TypesAvl, nil, true),
     ModExps = xa_xao_unit_mod_exports(U0, nil),
@@ -1392,18 +1394,18 @@ xa_xao_priv_mac_ext_refs(U0, TypesAvl) ->
         false ->
             Mmap = xa_xao_index_mac_map(Pmacs, nil),
             Todo = xa_xao_seed_mac_syms(Pmacs, Hmap, Tmap, nil),
-            Helpers = xa_xao_reach_all(Todo, Hmap, Tmap, Mmap, [nil], [nil], nil, nil),
-            Ext0 = xa_xao_collect_mac_type_ext_refs(
-                Pmacs,
-                Hmap,
-                Tmap,
-                xa_xao_collect_todo_ext_refs(Todo, Hmap, Tmap, Mmap, nil)
-            ),
+            Rr = xa_xao_reach_all_ext(Todo, Hmap, Tmap, Mmap, [nil], [nil], nil, nil, nil, nil),
+            Helpers = al_car(Rr),
+            Ext0 = xa_xao_collect_mac_type_ext_refs(Pmacs, Hmap, Tmap, al_cdr(Rr)),
             ExtRefs = xa_xao_collect_helpers_ext_refs(Helpers, Hmap, Tmap, Mmap, Ext0),
-            NeedFull = case (not (ExtRefs =:= nil orelse ExtRefs =:= [])) of
-                true ->
-                    xa_xao_unit_has_unqual_import_stk([U0]);
-                false -> nil
+            NeedFull = case (not al_null(xa_xao_macgen_set(Pmacs, nil))) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (not (ExtRefs =:= nil orelse ExtRefs =:= [])) of
+                        true ->
+                            xa_xao_unit_has_unqual_import_stk([U0]);
+                        false -> nil
+                    end
             end,
             al_cons(ExtRefs, NeedFull)
     end.
@@ -1561,10 +1563,72 @@ xa_xao_tagged_extra_syms(Hf, Hmap) ->
         end
     end.
 
-%% Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
-xa_xao_reach_all(Todo, Hmap, Tmap, Mmap, Vseen, Tseen, Mseen, Facc) ->
+%% Record an unresolved type reference into `ext` unless it is a builtin type name.
+% local
+xa_xao_ext_put_type(Nm, Ext) ->
+    case al_truthy(xa_str_in(
+        Nm,
+        "i64",
+        "f64",
+        "bool",
+        "str",
+        "sym",
+        "any",
+        "vec",
+        "list",
+        "map",
+        "pair",
+        "pvec",
+        "slice",
+        "fn"
+    )) of
+        true -> Ext;
+        false -> xa_avl_put(Nm, true, Ext)
+    end.
+
+%% Record an unresolved value reference into `ext` unless it is a non-overridable special form.
+% local
+xa_xao_ext_put_val(Nm, Ext) ->
+    case al_truthy(xa_xao_special_form_p(Nm)) of
+        true -> Ext;
+        false -> xa_avl_put(Nm, true, Ext)
+    end.
+
+%% Tag macro body symbols as value requirements, resolving unmangled quoted names through `rmap` into `hmap` keys.
+% local
+xa_xao_tag_mac_syms(Syms, Mmap, Rmap, Acc) ->
+    case (Syms =:= nil orelse Syms =:= []) of
+        true -> Acc;
+        false ->
+            Nm = al_car(Syms),
+            Rhit = case (Rmap =:= nil orelse Rmap =:= []) of
+                true -> nil;
+                false -> xa_avl_get(Nm, Rmap)
+            end,
+            case (Rhit =:= nil orelse Rhit =:= []) of
+                true -> xa_xao_tag_mac_syms(al_cdr(Syms), Mmap, Rmap, al_cons(al_cons(nil, Nm), Acc));
+                false -> case al_null(xa_avl_get(Nm, Mmap)) of
+                    true -> xa_xao_tag_mac_syms(
+                        al_cdr(Syms),
+                        Mmap,
+                        Rmap,
+                        al_cons(al_cons(nil, string:lowercase(al_str(al_cdr(Rhit)))), Acc)
+                    );
+                    false -> xa_xao_tag_mac_syms(
+                        al_cdr(Syms),
+                        Mmap,
+                        Rmap,
+                        [al_cons(nil, string:lowercase(al_str(al_cdr(Rhit)))) | al_cons(al_cons(nil, Nm), Acc)]
+                    )
+                end
+            end
+    end.
+
+%% Transitive reachability closure collecting reached helpers/types and all unresolved external refs (including symbols
+%% surfaced when expanding macros in `mmap`, resolved through `rmap`), returning `(cons helpers ext-avl)`.
+xa_xao_reach_all_ext(Todo, Hmap, Tmap, Mmap, Vseen, Tseen, Mseen, Facc, Ext, Rmap) ->
     case (Todo =:= nil orelse Todo =:= []) of
-        true -> lists:reverse(Facc);
+        true -> al_cons(lists:reverse(Facc), Ext);
         false ->
             It = al_car(Todo),
             IsTreq = al_car(It),
@@ -1575,12 +1639,12 @@ xa_xao_reach_all(Todo, Hmap, Tmap, Mmap, Vseen, Tseen, Mseen, Facc) ->
                     Tvis = al_car(Tseen),
                     Temit = al_cdr(Tseen),
                     case (not al_null(xa_avl_get(Nm, Tvis))) of
-                        true -> xa_xao_reach_all(Rem, Hmap, Tmap, Mmap, Vseen, Tseen, Mseen, Facc);
+                        true -> xa_xao_reach_all_ext(Rem, Hmap, Tmap, Mmap, Vseen, Tseen, Mseen, Facc, Ext, Rmap);
                         false ->
                             Hit = xa_avl_get(Nm, Tmap),
                             case (Hit =:= nil orelse Hit =:= []) of
                                 true ->
-                                    xa_xao_reach_all(
+                                    xa_xao_reach_all_ext(
                                         Rem,
                                         Hmap,
                                         Tmap,
@@ -1588,7 +1652,9 @@ xa_xao_reach_all(Todo, Hmap, Tmap, Mmap, Vseen, Tseen, Mseen, Facc) ->
                                         Vseen,
                                         al_cons(xa_avl_put(Nm, true, Tvis), Temit),
                                         Mseen,
-                                        Facc
+                                        Facc,
+                                        xa_xao_ext_put_type(Nm, Ext),
+                                        Rmap
                                     );
                                 false ->
                                     Tagf = al_cdr(Hit),
@@ -1609,20 +1675,31 @@ end)),
                                         true -> nil;
                                         false -> xa_xao_tagged_extra_syms(Hf, Hmap)
                                     end,
-                                    xa_xao_reach_all(xa_rev_prepend(Hsyms, Rem), Hmap, Tmap, Mmap, Vseen, Tseen1, Mseen, Facc1)
+                                    xa_xao_reach_all_ext(
+                                        xa_rev_prepend(Hsyms, Rem),
+                                        Hmap,
+                                        Tmap,
+                                        Mmap,
+                                        Vseen,
+                                        Tseen1,
+                                        Mseen,
+                                        Facc1,
+                                        Ext,
+                                        Rmap
+                                    )
                             end
                     end;
                 false ->
                     Vvis = al_car(Vseen),
                     Vemit = al_cdr(Vseen),
                     case (not al_null(xa_avl_get(Nm, Vvis))) of
-                        true -> xa_xao_reach_all(Rem, Hmap, Tmap, Mmap, Vseen, Tseen, Mseen, Facc);
+                        true -> xa_xao_reach_all_ext(Rem, Hmap, Tmap, Mmap, Vseen, Tseen, Mseen, Facc, Ext, Rmap);
                         false ->
                             Mhit = xa_avl_get(Nm, Mmap),
                             case ((not (Mhit =:= nil orelse Mhit =:= [])) andalso al_null(xa_avl_get(Nm, Mseen))) of
                                 true ->
                                     Mf = al_cdr(Mhit),
-                                    Msyms = xa_umac_tag_val_syms(xa_umac_all_syms_loop([al_cdr(al_cdr(al_cdr(Mf)))], nil), nil),
+                                    Msyms = xa_xao_tag_mac_syms(xa_umac_all_syms_loop([al_cdr(al_cdr(al_cdr(Mf)))], nil), Mmap, Rmap, nil),
                                     Dhit = xa_avl_get(Nm, Hmap),
                                     IsData = ((not (Dhit =:= nil orelse Dhit =:= [])) andalso
                                         al_pairp(al_cdr(Dhit)) andalso
@@ -1630,7 +1707,7 @@ end)),
                                         is_atom(al_car(al_cdr(al_cdr(Dhit)))) andalso
                                         (string:lowercase(al_str(al_car(al_cdr(al_cdr(Dhit))))) =:= "data")),
                                     Todo1 = xa_rev_prepend(Msyms, Rem),
-                                    xa_xao_reach_all(
+                                    xa_xao_reach_all_ext(
                                         case al_truthy(IsData) of
                                             true -> al_cons(It, Todo1);
                                             false -> Todo1
@@ -1644,13 +1721,15 @@ end)),
                                         end,
                                         Tseen,
                                         xa_avl_put(Nm, true, Mseen),
-                                        Facc
+                                        Facc,
+                                        Ext,
+                                        Rmap
                                     );
                                 false ->
                                     Hit_1 = xa_avl_get(Nm, Hmap),
                                     case (Hit_1 =:= nil orelse Hit_1 =:= []) of
                                         true ->
-                                            xa_xao_reach_all(
+                                            xa_xao_reach_all_ext(
                                                 Rem,
                                                 Hmap,
                                                 Tmap,
@@ -1658,7 +1737,9 @@ end)),
                                                 al_cons(xa_avl_put(Nm, true, Vvis), Vemit),
                                                 Tseen,
                                                 Mseen,
-                                                Facc
+                                                Facc,
+                                                xa_xao_ext_put_val(Nm, Ext),
+                                                Rmap
                                             );
                                         false ->
                                             Tagf_1 = al_cdr(Hit_1),
@@ -1689,7 +1770,18 @@ end)),
                                                         true -> nil;
                                                         false -> xa_xao_tagged_extra_syms(Hf_1, Hmap)
                                                     end,
-                                                    xa_xao_reach_all(xa_rev_prepend(Hsyms_1, Rem), Hmap, Tmap, Mmap, Vseen1, Tseen1_1, Mseen, Facc1_1);
+                                                    xa_xao_reach_all_ext(
+                                                        xa_rev_prepend(Hsyms_1, Rem),
+                                                        Hmap,
+                                                        Tmap,
+                                                        Mmap,
+                                                        Vseen1,
+                                                        Tseen1_1,
+                                                        Mseen,
+                                                        Facc1_1,
+                                                        Ext,
+                                                        Rmap
+                                                    );
                                                 false ->
                                                     Already_2 = (not al_null(xa_avl_get(Fkey, Vemit))),
                                                     Vseen1_1 = al_cons(xa_avl_put(Nm, true, Vvis), xa_avl_put(Fkey, true, Vemit)),
@@ -1717,13 +1809,28 @@ end)),
                                                         true -> nil;
                                                         false -> xa_rev_prepend(xa_xao_tagged_extra_syms(Hf_1, Hmap), Hsyms0)
                                                     end,
-                                                    xa_xao_reach_all(xa_rev_prepend(Hsyms_2, Rem), Hmap, Tmap, Mmap, Vseen1_1, Tseen, Mseen, Facc1_2)
+                                                    xa_xao_reach_all_ext(
+                                                        xa_rev_prepend(Hsyms_2, Rem),
+                                                        Hmap,
+                                                        Tmap,
+                                                        Mmap,
+                                                        Vseen1_1,
+                                                        Tseen,
+                                                        Mseen,
+                                                        Facc1_2,
+                                                        Ext,
+                                                        Rmap
+                                                    )
                                             end
                                     end
                             end
                     end
             end
     end.
+
+%% Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
+xa_xao_reach_all(Todo, Hmap, Tmap, Mmap, Vseen, Tseen, Mseen, Facc) ->
+    al_car(xa_xao_reach_all_ext(Todo, Hmap, Tmap, Mmap, Vseen, Tseen, Mseen, Facc, nil, nil)).
 
 %% Identify macro-generating macros (macros whose bodies mention `defmacro`) requiring pre-harvesting across units.
 xa_xao_macgen_set(Tmacs, Acc) ->
@@ -2138,13 +2245,13 @@ xa_xao_macro_prelude_with_types(Units, OuterTypes, OuterMods) ->
     PrivRaw = al_car(RawPair),
     PubRaw = al_cdr(RawPair),
     Rmaps = al_nth(4, P2),
-    PrivExtH = xa_xao_collect_priv_ext_helpers(Uinfos, Rmaps, Hmap, Tmap, nil, nil),
+    Mmap0 = xa_xao_index_mac_map(Tmacs0, nil),
+    PrivExtH = xa_xao_collect_priv_ext_helpers(Uinfos, Rmaps, Hmap, Tmap, Mmap0, nil, nil),
     case ((Tmacs0 =:= nil orelse Tmacs0 =:= []) andalso (PrivExtH =:= nil orelse PrivExtH =:= [])) of
         true -> nil;
         false ->
-            Mmap0 = xa_xao_index_mac_map(Tmacs0, nil),
             Todo0 = xa_xao_seed_mac_syms(Tmacs0, Hmap, Tmap, nil),
-            Helpers0a = xa_xao_reach_all(Todo0, Hmap, Tmap, Mmap0, [nil], [nil], nil, nil),
+            Helpers0a = al_car(xa_xao_reach_all_ext(Todo0, Hmap, Tmap, Mmap0, [nil], [nil], nil, nil, nil, PubRmap)),
             Helpers0 = case (PrivExtH =:= nil orelse PrivExtH =:= []) of
                 true -> Helpers0a;
                 false -> al_cdr(xa_xao_dedup_tagged_helpers(xa_append_fast(Helpers0a, PrivExtH), nil, nil))
@@ -2168,7 +2275,7 @@ xa_xao_macro_prelude_with_types(Units, OuterTypes, OuterMods) ->
                     end,
                     Mmap1 = xa_xao_index_mac_map(Tmacs1, nil),
                     Todo1 = xa_rev_prepend(AlTodo, xa_xao_seed_mac_syms(Tmacs1, Hmap, Tmap, nil)),
-                    Helpers1a = xa_xao_reach_all(Todo1, Hmap, Tmap, Mmap1, [nil], [nil], nil, nil),
+                    Helpers1a = al_car(xa_xao_reach_all_ext(Todo1, Hmap, Tmap, Mmap1, [nil], [nil], nil, nil, nil, PubRmap)),
                     Helpers1 = case (PrivExtH =:= nil orelse PrivExtH =:= []) of
                         true -> Helpers1a;
                         false -> al_cdr(xa_xao_dedup_tagged_helpers(xa_append_fast(Helpers1a, PrivExtH), nil, nil))

@@ -919,7 +919,7 @@ fun xaGtrecJoin(d1: Any?, d2: Any?, dyn: Any?, strictP: Any?): Any? {
             xaGtrecFFields(xaGtrecFlat(if (xaGtrecTermP(d1) != null) d1 else d2, dyn.first)),
             dyn.first
         ) != null -> {
-            return Pair(xaGtypMkOr(listOf(d1, d2)), dyn)
+            return Pair(xaGtypMkOrIn(listOf(d1, d2), dyn.first), dyn)
         }
         (d1 == "map" || d2 == "map") -> {
             return Pair("map", dyn)
@@ -929,7 +929,7 @@ fun xaGtrecJoin(d1: Any?, d2: Any?, dyn: Any?, strictP: Any?): Any? {
             return Pair("map", dyn)
         }
         (xaGtypOrP(d1) != null || xaGtypOrP(d2) != null) -> {
-            return Pair(xaGtypMkOr(listOf(d1, d2)), dyn)
+            return Pair(xaGtypMkOrIn(listOf(d1, d2), dyn.first), dyn)
         }
         else -> {
             return Pair(null, dyn)
@@ -1196,6 +1196,9 @@ fun xaGtrecOpGetOr(fv: Any?, kt: Any?, dt: Any?, state: Any?, dyn: Any?): Any? {
             val ft = nth(2L, f)
             val fit = if (dd == "nil") dyn else xaGtrecFits(dt, ft, dyn)
             when {
+                ((nth(1L, f)) == null && xaGtypJaWashP(dt, ft, dyn.first) != null) -> {
+                    return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, null)
+                }
                 (fit == null && xaGtrecFRigidP(fv) == null && (xaGtypEffCastBadP(ft, dyn.first)) == null) -> {
                     return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, null)
                 }

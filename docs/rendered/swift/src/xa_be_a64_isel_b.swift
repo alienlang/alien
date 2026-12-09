@@ -742,20 +742,28 @@ func xaBeA64UseLseP(_ cmod: Any?) -> Any? {
     }
 }
 
-/// Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`.
+/// Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
+/// last flag wins, else `nil`.
 func xaBeA64CliLseAfterDdP(_ argv: Any?, _ seenDd: Any?, _ mode: Any?) -> Any? {
     if !pairp(argv) {
         return mode
     } else {
         let a = argv.0
-        if (seenDd != nil && a == "--a64-lse") {
-            return xaBeA64CliLseAfterDdP(argv.1, true, "on")
-        } else if (seenDd != nil && a == "--no-a64-lse") {
-            return xaBeA64CliLseAfterDdP(argv.1, true, "off")
-        } else if a == "--" {
-            return xaBeA64CliLseAfterDdP(argv.1, true, mode)
+        let rest = argv.1
+        if !(seenDd != nil) {
+            return xaBeA64CliLseAfterDdP(rest, a == "--", mode)
+        } else if a == "--a64-lse" {
+            return xaBeA64CliLseAfterDdP(rest, true, "on")
+        } else if a == "--no-a64-lse" {
+            return xaBeA64CliLseAfterDdP(rest, true, "off")
+        } else if xaFfiCliObjValFlagP(a) != nil {
+            if pairp(rest) {
+                return xaBeA64CliLseAfterDdP(rest.1, true, mode)
+            } else {
+                return mode
+            }
         } else {
-            return xaBeA64CliLseAfterDdP(argv.1, seenDd, mode)
+            return xaBeA64CliLseAfterDdP(rest, true, mode)
         }
     }
 }

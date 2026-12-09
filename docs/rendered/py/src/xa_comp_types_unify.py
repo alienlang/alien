@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 171 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -292,7 +292,7 @@ def xa_gtyp_absorb_deep_loop(stk, subst, n):
     if (stk is None):
         return subst
     else:
-        _c = xa_gtyp_size_chk(n, (4 * xa_gtyp_size_lim()))
+        _c = xa_gtyp_size_chk_in(n, (4 * xa_gtyp_size_lim()), subst)
         fk = xa_gtyp_flex_bot_key(head(stk), subst)
         subst_2 = (
             subst
@@ -896,7 +896,7 @@ def xa_gtyp_eff_tp_recheck(fn, frec, ghit, tpavl, neg, state, w):
         (None if (fntps is None) else xa_gtyp_skolem_tmap(fntps, None))
     )
     ptypes = xa_rest_fix_ptypes(fn, st0, xa_gtyp_raw_list(rawps, sktmap, st0, None))
-    dyni = xa_gtyp_init_dyn(st0, wlim, w)
+    dyni = xa_gtyp_with_fn(fn, xa_gtyp_init_dyn(st0, wlim, w))
     gret = (xa_sb_get_val(fn, grtbl) if (tail(ghit) is None) else None)
     gfr = (
         None
@@ -1360,7 +1360,7 @@ def xa_gtyp_unify_loop_n(stk, subst, n0):
         pr = head(stk)
         rem = tail(stk)
         n = (n0 + 1)
-        _c = xa_gtyp_size_chk(n, (4 * xa_gtyp_size_lim()))
+        _c = xa_gtyp_size_chk_in(n, (4 * xa_gtyp_size_lim()), subst)
         t1 = xa_gtyp_deref(head(pr), subst)
         t2 = xa_gtyp_deref(tail(pr), subst)
         if al_eq(t1, sym("xa-gtyp-inv-recheck")):
@@ -1403,6 +1403,12 @@ def xa_gtyp_unify_loop_n(stk, subst, n0):
             return cons(None, subst)
         elif ((t1 is None) and al_truthy(xa_gtrec_top_rec_p(t2, subst))):
             return cons(None, subst)
+        elif ((t1 is None) and
+            pairp(t2) and
+            al_equal(head(t2), "uv") and
+            (al_truthy(xa_gtyp_ja_p(xa_gtyp_deref_raw(head(pr), subst))) or
+                al_truthy(xa_gtyp_ea_p(xa_gtyp_deref_raw(head(pr), subst))))):
+            return xa_gtyp_unify_loop_n(rem, xa_avl_put(xa_gtyp_uv_key(nth(1, t2)), xa_gtyp_deref_raw(head(pr), subst), subst), n)
         elif ((t1 is None) and pairp(t2) and (not al_equal(head(t2), "eff"))):
             return xa_gtyp_unify_loop_n(rem, xa_gtyp_absorb_unk_deep(tail(pr), subst), n)
         elif (al_equal(t2, "__err__") and pairp(t1) and al_equal(head(t1), "uv")):
@@ -1874,7 +1880,7 @@ def xa_gtyp_unify_or_some_plain(t1, ms, subst, n):
     if (ms is None):
         return cons(None, subst)
     else:
-        _c = xa_gtyp_size_chk(n, (4 * xa_gtyp_size_lim()))
+        _c = xa_gtyp_size_chk_in(n, (4 * xa_gtyp_size_lim()), subst)
         r = xa_gtyp_unify_loop_n([cons(t1, head(ms))], subst, n)
         if (al_truthy(head(r)) and al_truthy(xa_vlu_tx_trial_ok_p(tail(r)))):
             return r
@@ -1897,7 +1903,7 @@ def xa_gtyp_unify_or_every(ss, tk, subst, n):
     if (ss is None):
         return cons(True, subst)
     else:
-        _c = xa_gtyp_size_chk(n, (4 * xa_gtyp_size_lim()))
+        _c = xa_gtyp_size_chk_in(n, (4 * xa_gtyp_size_lim()), subst)
         r = xa_gtyp_unify_loop_n([cons(head(ss), tk)], subst, n)
         if al_truthy(head(r)):
             return xa_gtyp_unify_or_every(tail(ss), tk, tail(r), (n + 1))
@@ -1951,6 +1957,13 @@ def xa_gtyp_init_dyn(st0, wlim, w):
         s6 = (s5 if (fn is None) else xa_avl_put(" ?fnnoms", fn, s5))
         s7 = (s6 if (nmk is None) else xa_avl_put(" ?effntp", nmk, s6))
         return cons((s7 if (mk is None) else xa_avl_put(" ?efftp", mk, s7)), gid)
+
+# Records the enclosing function name `fn` in `dyn`'s substitution under `" ?fn"` so deep diagnostics name it.
+def xa_gtyp_with_fn(fn, dyn):
+    if stringp(fn):
+        return cons(xa_avl_put(" ?fn", fn, head(dyn)), tail(dyn))
+    else:
+        return dyn
 
 # True when the substitution `subst` of a generic-checker run (`xa-gtyp-init-dyn`) belongs to a `--strict-types`
 # compile (`" ?strict_tc"` in the module table it holds under `" ?st0"`).
@@ -2620,15 +2633,22 @@ def xa_gtyp_pid_split_p(d1, d2, subst):
 # Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
 # an unknown actual fails only against a positively claiming expected type, an unknown expected type only against a negatively claiming actual, and an unknown actual binds the open expected variables to `any`.
 def xa_gtyp_unify_one(t1, t2, dyn):
-    if ((t1 is None) and al_truthy(xa_gtyp_eff_cast_bad_p(t2, xa_gtyp_absorb_unk_deep(t2, head(dyn))))):
+    p1 = al_or(xa_gtyp_ja_p(t1), lambda: xa_gtyp_ea_p(t1))
+    a1 = (True if (t1 is None) else p1)
+    a2 = (True if (t2 is None) else al_or(xa_gtyp_ja_p(t2), lambda: xa_gtyp_ea_p(t2)))
+    d2 = (xa_gtyp_deref_raw(t2, head(dyn)) if al_truthy(p1) else None)
+    if (al_truthy(p1) and al_truthy(xa_gtyp_open_uv_p(d2))):
+        return cons(True, cons(xa_avl_put(xa_gtyp_uv_key(nth(1, d2)), t1, head(dyn)), tail(dyn)))
+    elif (al_truthy(a1) and
+        al_truthy(xa_gtyp_eff_cast_bad_p(t2, xa_gtyp_absorb_unk_deep(t2, head(dyn))))):
         return cons(None, dyn)
-    elif (t1 is None):
+    elif al_truthy(a1):
         return cons(True, cons(xa_gtyp_absorb_unk_deep(t2, head(dyn)), tail(dyn)))
     elif al_truthy(xa_gtrec_map_boundary_p(t1, t2, head(dyn))):
         return cons(True, cons(xa_gtyp_absorb_unk_deep(t2, head(dyn)), tail(dyn)))
-    elif ((t2 is None) and al_truthy(xa_gtyp_eff_claim_neg_p(t1, head(dyn)))):
+    elif (al_truthy(a2) and al_truthy(xa_gtyp_eff_claim_neg_p(t1, head(dyn)))):
         return cons(None, dyn)
-    elif ((t2 is None) or
+    elif (al_truthy(a2) or
         al_equal(t1, "__err__") or
         al_equal(t2, "__err__") or
         (stringp(t1) and al_equal(t1, t2))):
@@ -3269,17 +3289,14 @@ def xa_gtyp_join_vn_other_elem(dother):
     else:
         return sym("none")
 
-# Joins a length-indexed vector `dv` with a non-indexed partner. A bare vector kind claims nothing at all,
-# so the gradual join keeps `dv`'s element and length as an INFERRED index (static index rejection stays
-# off, the runtime guard stays on), unless that element makes a definite effect claim (`xa-gtyp-eff-claim-p`
-# under `subst`): the bare branch's unknown elements would then pass for `(Router !pure)`, so the join drops to
-# the bare kind. A `(vec T)` partner with the same element keeps that element and drops only the length;
-# anything else falls back to the common kind, which claims nothing about elements.
+# Joins a length-indexed vector `dv` with a non-indexed partner. A bare polymorphic `"vec"` claims nothing about its
+# elements, so joining it with `(vec T N)` always drops to bare `"vec"` (never inventing `T` for the unknown elements).
+# A bare packed kind (`i64-vec`, `f64-vec`, ...) already guarantees its element type, so its gradual join keeps `dv`'s
+# length as an INFERRED index (static index rejection stays off, runtime guard stays on). A `(vec T)` partner with the
+# same element keeps that element and drops only the length; anything else falls back to `"vec"` or `nil`.
 def xa_gtyp_join_vn_one(dv, dother, subst):
     oe = xa_gtyp_join_vn_other_elem(dother)
-    if (al_equal(dother, nth(1, dv)) and
-        al_equal(dother, "vec") and
-        al_truthy(xa_gtyp_claim_bot_p([["?", nth(2, dv)]], subst))):
+    if (al_equal(dother, nth(1, dv)) and al_equal(dother, "vec")):
         return "vec"
     elif al_equal(dother, nth(1, dv)):
         return xa_gtyp_mk_vn_k(nth(1, dv), nth(2, dv), nth(3, dv), sym("inf"))

@@ -366,6 +366,8 @@
            ((equal op "ret") 21)
            ((equal op "rep-movsb") 54)
            ((equal op "rep-movsq") 55)
+           ((equal op "rep-stosb") 243)
+           ((equal op "rep-stosq") 244)
            ((equal op "rdtsc") 68)
            ((equal op "ror-ri32") 137)
            ((equal op "ror-ri64") 183)
@@ -1953,7 +1955,7 @@
 (def xa-gcd-regpos (op)
   (case op
     ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 191 52 53 54 55 68 75 103 104 105 142 150 186
-      227 228 229 230 231 232 233 234 237) nil)
+      227 228 229 230 231 232 233 234 237 243 244) nil)
     ((1 22 23 24 25 26 27 28 29 30 37 56 69 77 78 189 139 163) '(1 2))
     ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 238 67 70 80 84 93 132 137 183 138 207 141 177 178 235 236)
      '(1))
@@ -2698,6 +2700,8 @@
     (240 (xa-gas-xx "  sha1nexte " (nth 1 ins) (nth 2 ins)))
     (241 (xa-gas-xx "  sha1msg1 " (nth 1 ins) (nth 2 ins)))
     (242 (xa-gas-xx "  sha1msg2 " (nth 1 ins) (nth 2 ins)))
+    (243 "  rep stosb\n")
+    (244 "  rep stosq\n")
     (161 (xa-gas-xxx "  vfmadd231sd " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (162 (xa-gas-xxx "  vfmadd231ss " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (163 (xa-cat5 "  xor " (xa-reg32-name (nth 1 ins)) ", " (xa-reg32-name (nth 2 ins)) "\n"))

@@ -1096,7 +1096,7 @@
      (cond ((equal idx 0) "u8-vec") ((equal idx 1) 1) (t "str")))
     ((and (equal argc 5) (equal hn "u8-vec-copy-str-2d"))
      (cond ((equal idx 0) "u8-vec") ((equal idx 4) "str") (t 1)))
-    ((and (equal argc 5) (equal hn "u8-vec-copy")) (if (or (equal idx 0) (equal idx 2)) "u8-vec" 1))
+    ((and (equal argc 5) (xa-str-in hn "u8-vec-copy" "u8-vec-eq-range")) (if (or (equal idx 0) (equal idx 2)) "u8-vec" 1))
     ((and (equal argc 8) (equal hn "u8-vec-blit-2d")) (if (or (equal idx 0) (equal idx 3)) "u8-vec" 1))
     (t nil)))
 
@@ -1724,6 +1724,8 @@
 (def xa-gtyp-mk-opt-k (t0 inf)
   (cond
     ((null t0) nil)
+    ((xa-gtyp-ea-p t0) (list "ea"))
+    ((xa-gtyp-ja-p t0) (xa-gtyp-mk-ja (list t0 "nil")))
     ((equal t0 "__err__") "nil")
     ((or (equal t0 "bool") (equal t0 "list") (equal t0 "nil")) t0)
     ((and (pairp t0) (equal (car t0) "?"))
@@ -1743,14 +1745,19 @@
     (t (xa-gtyp-or-member-p m (cdr xs)))))
 
 ;; Adds one member to a closed-union accumulator `(reversed-members . nullable-flag)`, flattening nested
-;; `("or" ...)`, extracting `"nil"` / `("?" T)` nullability, dropping bottom and duplicates; a gradual `any`
-;; member poisons the whole union, recorded as the `'any` accumulator.
+;; `("or" ...)` and join-synthesized `("ja" ...)`, extracting `"nil"` / `("?" T)` nullability, dropping bottom
+;; and duplicates; explicit `("ea")` yields `'ea`, inferred `nil` yields `'any`, and an overflowing `"ja"` yields `'over`.
 (def xa-gtyp-or-add (m acc)
   (cond
+    ((eq acc 'ea) acc)
+    ((xa-gtyp-ea-p m) 'ea)
     ((eq acc 'any) acc)
     ((null m) 'any)
+    ((eq acc 'over) acc)
     ((equal m "__err__") acc)
     ((equal m "nil") (cons (car acc) t))
+    ((xa-gtyp-ja-p m)
+     (if (eq (nth 1 m) 'over) 'over (xa-gtyp-or-add-list (nth 1 m) acc)))
     ((and (pairp m) (equal (car m) "?")) (xa-gtyp-or-add (nth 1 m) (cons (car acc) t)))
     ((and (pairp m) (equal (car m) "or")) (xa-gtyp-or-add-list (nth 1 m) acc))
     ((xa-gtyp-or-member-p m (car acc)) acc)
@@ -1778,21 +1785,41 @@
 ;; runs for union subtyping.
 (def xa-gtyp-or-lim () 32)
 
+;; Raises the closed-union member-budget diagnostic, naming the enclosing function when `subst` records `" ?fn"`.
+(def xa-gtyp-or-budget-err (subst)
+  (let ((fn (if (null subst) nil (get subst " ?fn"))))
+    (error
+      (if (stringp fn)
+        (cat "Type error in " (cat fn ": closed union exceeds the member type budget"))
+        "Type error: closed union exceeds the member type budget"))))
+
+;; Constructs the canonical closed-union type of `ms` under `subst`, carrying optional `'inf` provenance and naming
+;; the enclosing function on member-budget overflow.
+(def xa-gtyp-mk-or-k-in (ms inf subst)
+  (let ((acc (xa-gtyp-or-add-list ms (cons nil nil))))
+    (cond
+      ((eq acc 'ea) (list "ea"))
+      ((eq acc 'any) nil)
+      ((eq acc 'over) (xa-gtyp-or-budget-err subst))
+      (t
+       (let ((rs (reverse (car acc))))
+         (if (> (xa-list-len rs) (xa-gtyp-or-lim))
+           (xa-gtyp-or-budget-err subst)
+           (xa-gtyp-mk-or-fin-k rs (cdr acc) inf)))))))
+
+;; Constructs the canonical closed-union type of `ms` under `subst` (naming the enclosing function on budget overflow).
+(def xa-gtyp-mk-or-in (ms subst)
+  (xa-gtyp-mk-or-k-in ms nil subst))
+
 ;; Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
 ;; `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
 (def xa-gtyp-mk-or-k (ms inf)
-  (let ((acc (xa-gtyp-or-add-list ms (cons nil nil))))
-    (if (eq acc 'any)
-      nil
-      (let ((rs (reverse (car acc))))
-        (if (> (xa-list-len rs) (xa-gtyp-or-lim))
-          (error "Type error: closed union exceeds the member type budget")
-          (xa-gtyp-mk-or-fin-k rs (cdr acc) inf))))))
+  (xa-gtyp-mk-or-k-in ms inf nil))
 
 ;; Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
 ;; `"nil"` members hoisted into a surrounding `("?" ...)`.
 (def xa-gtyp-mk-or (ms)
-  (xa-gtyp-mk-or-k ms nil))
+  (xa-gtyp-mk-or-k-in ms nil nil))
 
 ;; Tests whether `nil` is a value of some member of a closed union (`"nil"`, `"bool"`, a `list` of any
 ;; shape, or a nullable `(? T)` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
@@ -2031,18 +2058,21 @@
          (let ((args (cdr rawt)))
            (xa-gtyp-raw-eval (car args) tmap st0 (cons (list 0 ubase nil (cdr args)) kstk)))
          (xa-gtyp-raw-cont (xa-gtyp-norm-base ubase) tmap st0 kstk))))
-    ((stringp rawt) (xa-gtyp-raw-cont (xa-gtyp-norm-base rawt) tmap st0 kstk))
+    ((stringp rawt)
+     (xa-gtyp-raw-cont (if (equal rawt "any") (list "ea") (xa-gtyp-norm-base rawt)) tmap st0 kstk))
     ((symbolp rawt)
      (let* ((low (string-downcase (str rawt)))
             (thit (xa-avl-get low tmap)))
-       (if (not (null thit))
-         (xa-gtyp-raw-cont (cdr thit) tmap st0 kstk)
-         (let ((alltp (xa-sb-get-val " ?all_tparams" st0)))
-           (cond
-             ((null (xa-sb-has-p low alltp)) (xa-gtyp-raw-cont (xa-gtyp-norm-base (xa-gtyp-sym-type low st0)) tmap st0 kstk))
-             ((null (xa-tparam-shadowed-p low st0 t)) (xa-gtyp-raw-cont (list "tp" low) tmap st0 kstk))
-             ((xa-gtyp-lr-slot-p kstk st0) (xa-gtyp-raw-cont (xa-gtyp-lr-term low tmap) tmap st0 kstk))
-             (t (xa-gtyp-raw-cont (xa-gtyp-norm-base (xa-gtyp-sym-type low st0)) tmap st0 kstk)))))))
+       (cond
+         ((not (null thit)) (xa-gtyp-raw-cont (cdr thit) tmap st0 kstk))
+         ((equal low "any") (xa-gtyp-raw-cont (list "ea") tmap st0 kstk))
+         (t
+          (let ((alltp (xa-sb-get-val " ?all_tparams" st0)))
+            (cond
+              ((null (xa-sb-has-p low alltp)) (xa-gtyp-raw-cont (xa-gtyp-norm-base (xa-gtyp-sym-type low st0)) tmap st0 kstk))
+              ((null (xa-tparam-shadowed-p low st0 t)) (xa-gtyp-raw-cont (list "tp" low) tmap st0 kstk))
+              ((xa-gtyp-lr-slot-p kstk st0) (xa-gtyp-raw-cont (xa-gtyp-lr-term low tmap) tmap st0 kstk))
+              (t (xa-gtyp-raw-cont (xa-gtyp-norm-base (xa-gtyp-sym-type low st0)) tmap st0 kstk))))))))
     ((and (pairp rawt) (symbolp (car rawt)))
      (let* ((hs (string-downcase (str (car rawt))))
             (tm (xa-sb-get-val (cat " ?typmeta:" hs) st0)))
@@ -2367,26 +2397,50 @@
 (def xa-gtyp-uv-key (id)
   (if (and (numberp id) (not (f64p id))) id (str id)))
 
-;; Follows unification-variable chains without a presence pair; a stored nil still means `any`.
-(def xa-gtyp-deref (tp subst)
+;; Follows unification-variable chains without stripping join-synthesized `("ja" ...)` provenance; stored nil is `any`.
+(def xa-gtyp-deref-raw (tp subst)
   (if (and subst (pairp tp) (equal (car tp) "uv"))
     (let* ((key (xa-gtyp-uv-key (nth 1 tp)))
            (val (get subst key)))
       (cond
-        (val (xa-gtyp-deref val subst))
+        (val (xa-gtyp-deref-raw val subst))
         ((has subst key) nil)
         (t tp)))
+    tp))
+
+;; Follows unification-variable chains without a presence pair; stored nil, explicit `("ea")`, and join-synthesized
+;; `("ja" ...)` all mean `any`.
+(def xa-gtyp-deref (tp subst)
+  (if (pairp tp)
+    (cond
+      ((or (equal (car tp) "ja") (equal (car tp) "ea")) nil)
+      ((and subst (equal (car tp) "uv"))
+       (let* ((key (xa-gtyp-uv-key (nth 1 tp)))
+              (val (get subst key)))
+         (cond
+           (val (xa-gtyp-deref val subst))
+           ((has subst key) nil)
+           (t tp))))
+      (t tp))
     tp))
 
 ;; Size budget (term nodes) for one resolved/unified generic type: resolution copies shared sub-terms per occurrence,
 ;; so `(cons v v)` chains and nested generic calls (`(dup (dup ...))`) would otherwise grow exponentially.
 (def xa-gtyp-size-lim () 4096)
 
+;; Rejects a generic type operation whose node count `n` passed `lim`, naming the enclosing function recorded in `subst`.
+(def xa-gtyp-size-chk-in (n lim subst)
+  (if (> n lim)
+    (let ((fn (if (null subst) nil (get subst " ?fn"))))
+      (error
+        (if (stringp fn)
+          (cat "Type error: inferred type exceeds the type size budget (in " (cat fn ")"))
+          "Type error: inferred type exceeds the type size budget")))
+    t))
+
 ;; Rejects a generic type operation whose node count `n` passed the budget with a clean compile-time error.
 (def xa-gtyp-size-chk (n lim)
-  (if (> n lim)
-    (error "Type error: inferred type exceeds the type size budget")
-    t))
+  (xa-gtyp-size-chk-in n lim nil))
 
 ;; Module-wide generic inference work budget: 200000 charged type nodes in Tier-1 sandbox compiles (a typed program
 ;; plus the stdlib uses about 20000-60000), else unbounded (nil).
@@ -2397,7 +2451,7 @@
 (def xa-gtyp-size-n (stk subst n lim)
   (if (or (null stk) (> n lim))
     n
-    (let ((t0 (xa-gtyp-deref (car stk) subst))
+    (let ((t0 (xa-gtyp-deref-raw (car stk) subst))
           (rem (cdr stk)))
       (cond
         ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m")))
@@ -2435,7 +2489,7 @@
     (and (not (null st0)) (not (null (xa-sb-get-val " ?has-struct-data" st0))))))
 
 ;; Charges a sub-expression's type size (capped by `xa-gtyp-size-lim`) to the work clock kept in the fresh-id counter
-;; of `dyn` (ids only stay monotone) whenever `state` carries a budget, failing once the clock passes it.
+;; of `dyn` whenever `state` carries a budget, failing once the clock passes it.
 (def xa-gtyp-charge (val wlim dyn)
   (let ((w (+ (cdr dyn) (xa-gtyp-size-n (list val) (car dyn) 0 (xa-gtyp-size-lim)))))
     (if (> w wlim)
@@ -2447,10 +2501,11 @@
 (def xa-gtyp-resolve-eval (tp subst kstk)
   (if (and (null kstk) (not (pairp tp))) tp (xa-gtyp-resolve-ev tp subst kstk 0)))
 
-;; Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`.
+;; Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
+;; independent local budget so join provenance never inflates an enclosing type's size budget.
 (def xa-gtyp-resolve-ev (tp subst kstk n)
-  (let ((d (xa-gtyp-deref tp subst))
-        (_c (xa-gtyp-size-chk n (xa-gtyp-size-lim))))
+  (let ((d (xa-gtyp-deref-raw tp subst))
+        (_c (xa-gtyp-size-chk-in n (xa-gtyp-size-lim) subst)))
     (cond
       ((and (pairp d) (or (equal (car d) "g") (equal (car d) "m")) (pairp (nth 2 d)))
        (let ((args (nth 2 d))
@@ -2466,6 +2521,9 @@
       ((xa-gtyp-or-p d)
        (let ((ms (nth 1 d)))
          (xa-gtyp-resolve-ev (car ms) subst (cons (list 9 nil (cdr ms) (xa-nth-safe 2 d)) kstk) (+ n 1))))
+      ((and (xa-gtyp-ja-p d) (pairp (nth 1 d)))
+       (let ((ms (nth 1 d)))
+         (xa-gtyp-resolve-ev (car ms) subst (cons (list 11 nil (cdr ms) (+ n 1)) kstk) 0)))
       ((and (pairp d) (equal (car d) "?"))
        (xa-gtyp-resolve-ev (nth 1 d) subst (cons (list 6 (xa-nth-safe 2 d)) kstk) (+ n 1)))
       ((and (pairp d) (equal (car d) "fn"))
@@ -2534,7 +2592,7 @@
                (todo (nth 2 fr))
                (inf (nth 3 fr)))
            (if (null todo)
-             (xa-gtyp-resolve-cont (xa-gtyp-mk-or-k (reverse ndone) inf) subst rem n)
+             (xa-gtyp-resolve-cont (xa-gtyp-mk-or-k-in (reverse ndone) inf subst) subst rem n)
              (xa-gtyp-resolve-ev (car todo) subst (cons (list 9 ndone (cdr todo) inf) rem) n))))
         ((equal kind 10)
          (xa-gtyp-resolve-cont
@@ -2542,6 +2600,12 @@
              (if (equal (nth 1 fr) "vec") (list "g" "vec" (list val)) (nth 1 fr))
              (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)))
            subst rem n))
+        ((equal kind 11)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr)))
+           (if (null todo)
+             (xa-gtyp-resolve-cont (xa-gtyp-mk-ja (reverse ndone)) subst rem (nth 3 fr))
+             (xa-gtyp-resolve-ev (car todo) subst (cons (list 11 ndone (cdr todo) (nth 3 fr)) rem) n))))
         (t
          (let ((ndone (cons val (nth 2 fr)))
                (todo (nth 3 fr)))
@@ -2567,6 +2631,7 @@
           (n1 (fx+ n 1)))
       (cond
         ((null d) (xa-gtyp-fmt-cont-n "any" subst kstk n1))
+        ((equal d "__unk__") (xa-gtyp-fmt-cont-n "unknown" subst kstk n1))
         ((equal d "__het__") (xa-gtyp-fmt-cont-n "mixed" subst kstk n1))
         ((equal d "__err__") (xa-gtyp-fmt-cont-n "?" subst kstk n1))
         ((xa-nt-code-p d) (xa-gtyp-fmt-cont-n (xa-nt-code-name d) subst kstk n1))

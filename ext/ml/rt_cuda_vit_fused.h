@@ -29749,6 +29749,14 @@ static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdevi
         VT_ERR("ERR_UNSUPPORTED", "VIT_GEMM: no cuBLASLt heuristic for %dx%dx%d (status %d)", e->m, e->n, e->k, (int)s);
         return false;
     }
+    /* Ramp GPU clocks to steady boost before timing candidate 0 (avoids cold-clock bias after weight I/O). */
+    for (int i = 0; i < count; ++i) {
+        if (cand[i].state != CUBLAS_STATUS_SUCCESS || (int64_t)cand[i].workspace_size > e->ws) continue;
+        for (int r = 0; r < 12; ++r)
+            (void)rt_vit_gemm_run(st, e, &cand[i].algo, cand[i].workspace_size, a, b, d, ws);
+        (void)st->cu.cuStreamSynchronize(st->cu.stream);
+        break;
+    }
     float best = INFINITY;
     for (int i = 0; i < count; ++i) {
         if (cand[i].state != CUBLAS_STATUS_SUCCESS || (int64_t)cand[i].workspace_size > e->ws) continue;

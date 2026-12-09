@@ -1723,6 +1723,8 @@ typedef struct {
     RtOptimZombie *zombies;
     int n_zombies;
     int cap_zombies;
+    CUdeviceptr multi_step_dev;
+    size_t multi_step_alloc;
 } RtOptimCtx;
 
 static void rt_optim_err(char *errcode, const char *code, char *errbuf, size_t errsz, const char *msg) {
@@ -1810,6 +1812,7 @@ static void rt_cuda_optim_ctx_free(void *p) {
     for (int i = 0; i < cx->n_zombies; ++i) {
         if (cx->zombies[i].dev && st && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->zombies[i].dev);
     }
+    if (cx->multi_step_dev && st && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->multi_step_dev);
     if (cx->train.mod && st && st->cu.cuModuleUnload) st->cu.cuModuleUnload(cx->train.mod);
     if (cx->topt.mod && st && st->cu.cuModuleUnload) st->cu.cuModuleUnload(cx->topt.mod);
     for (int i = 0; i < RT_TRAIN_MAX_LISTS; ++i) {
@@ -2014,14 +2017,12 @@ static bool rt_optim_check_live(RtState *st, RtOptimList *l, char *errcode, char
     return true;
 }
 
-/* Only handles minted by OPTIM_STATE_NEW (and still live) are accepted, so an
- * ordinary f32 tensor can never be mistaken for (and corrupted as) the state. */
-static RtSlot *rt_optim_state_slot(RtState *st, const char *tok, RtOptimStateReg **out_reg,
-                                   char *errcode, char *errbuf, size_t errsz) {
+/* Returns the live CUDA state slot for handle h iff it was minted by OPTIM_STATE_NEW. */
+static RtSlot *rt_optim_state_by_handle(RtState *st, uint64_t h, RtOptimStateReg **out_reg,
+                                        char *errcode, char *errbuf, size_t errsz) {
     RtOptimCtx *cx = (RtOptimCtx *)st->cu.optim_ctx;
-    uint64_t h = 0;
     RtOptimStateReg *reg = NULL;
-    if (cx && rt_parse_u64(tok, &h) && h != 0) {
+    if (cx && h != 0) {
         for (int i = 0; i < RT_OPTIM_MAX_STATES; ++i) {
             if (cx->states[i].h == h) { reg = &cx->states[i]; break; }
         }
@@ -2034,6 +2035,19 @@ static RtSlot *rt_optim_state_slot(RtState *st, const char *tok, RtOptimStateReg
     }
     if (out_reg) *out_reg = reg;
     return s;
+}
+
+/* Only handles minted by OPTIM_STATE_NEW (and still live) are accepted, so an
+ * ordinary f32 tensor can never be mistaken for (and corrupted as) the state. */
+static RtSlot *rt_optim_state_slot(RtState *st, const char *tok, RtOptimStateReg **out_reg,
+                                   char *errcode, char *errbuf, size_t errsz) {
+    uint64_t h = 0;
+    if (!rt_parse_u64(tok, &h)) {
+        rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                     "optim state must be a CUDA f32 slot from OPTIM_STATE_NEW");
+        return NULL;
+    }
+    return rt_optim_state_by_handle(st, h, out_reg, errcode, errbuf, errsz);
 }
 
 /* GradScaler scale must be a normal f32 whose f32 reciprocal is finite. */

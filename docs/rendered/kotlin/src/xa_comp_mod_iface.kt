@@ -4737,7 +4737,8 @@ fun xaXaoSpecialFormP(nm: Any?): Any? {
         xaStrIn(nm, "begin", "and", "or", "not", "lambda", "case", "match", "bind", "values") != null)
 }
 
-// Collect top-level (non-module) public def/struct/data/type names defined in a unit into a list of lowercase strings.
+// Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
+// strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
 fun xaXaoCollectPubDefs(forms: Any?, acc: Any?): Any? {
     if (pairp(forms) == null) {
         if (acc == null) {
@@ -4783,6 +4784,9 @@ fun xaXaoCollectPubDefs(forms: Any?, acc: Any?): Any? {
                     (symbolp(nth(1L, f)) || (pairp(nth(1L, f)) && symbolp((nth(1L, f)).first)))) -> {
                     val tn = nth(0L, xaParseTypeHdr(nth(1L, f), "Type error"))
                     return xaXaoCollectPubDefs(forms.second, xaAvlPut("@t:" + tn, true, xaAvlPut(tn, true, acc)))
+                }
+                (hn == "defmacro" && symbolp(nth(1L, f))) -> {
+                    return xaXaoCollectPubDefs(forms.second, xaAvlPut(stringDowncase((nth(1L, f)).toString()), true, acc))
                 }
                 else -> {
                     return xaXaoCollectPubDefs(forms.second, acc)
@@ -4878,50 +4882,49 @@ fun xaXaoUnitPreludeSlice(uforms: Any?, uidStr: Any?): Any? {
             val pubRaw = (nth(3L, p2)).second
             when {
                 tmacs0 == null -> {
-                    return listOf(
-                        listOf(
-                            "xao-unit-pre",
-                            types,
-                            mods,
-                            null,
-                            null,
-                            null,
-                            pubDefs,
-                            if (hasm != null) (xaXaoPrivMacExtRefs(u0, typesAvl)).first else null
-                        )
-                    )
+                    val pmr = if (hasm != null) xaXaoPrivMacExtRefs(u0, typesAvl) else Pair(null, null)
+                    return listOf(listOf("xao-unit-pre", types, mods, null, null, pmr.second, pubDefs, pmr.first))
                 }
                 (xaXaoMacgenSet(tmacs0, null)) != null -> {
                     return listOf(listOf("xao-unit-pre", types, mods, true, null, true, pubDefs, null))
                 }
                 else -> {
+                    val pmr = if (hasm != null) xaXaoPrivMacExtRefs(u0, typesAvl) else Pair(null, null)
                     val mmap0 = xaXaoIndexMacMap(tmacs0, null)
                     val todo0 = xaXaoSeedMacSyms(tmacs0, hmap, tmap, null)
-                    val helpers0 = xaXaoReachAll(todo0, hmap, tmap, mmap0, Pair(null, null), Pair(null, null), null, null)
-                    val ext0 = xaXaoCollectMacTypeExtRefs(
-                        tmacs0,
+                    val rr0 = xaXaoReachAllExt(
+                        todo0,
                         hmap,
                         tmap,
-                        xaXaoCollectTodoExtRefs(todo0, hmap, tmap, mmap0, null)
+                        mmap0,
+                        Pair(null, null),
+                        Pair(null, null),
+                        null,
+                        null,
+                        null,
+                        p1.first
                     )
-                    val extRefs = xaAppendFast(
-                        xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0),
-                        if (hasm != null) (xaXaoPrivMacExtRefs(u0, typesAvl)).first else null
-                    )
+                    val helpers0 = rr0.first
+                    val ext0 = xaXaoCollectMacTypeExtRefs(tmacs0, hmap, tmap, rr0.second)
+                    val extRefs = xaAppendFast(xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0), pmr.first)
                     val pal = xaXaoCollectPubAliases(helpers0, pubRaw, null, null)
                     val items = xaXaoWrapPreItems(xaAppendFast(helpers0, tmacs0), null)
-                    return listOf(
-                        listOf(
-                            "xao-unit-pre",
-                            types,
-                            mods,
-                            true,
-                            xaAppendFast(items, pal.second),
-                            null,
-                            pubDefs,
-                            extRefs
+                    if (pmr.second != null) {
+                        return listOf(listOf("xao-unit-pre", types, mods, true, null, true, pubDefs, null))
+                    } else {
+                        return listOf(
+                            listOf(
+                                "xao-unit-pre",
+                                types,
+                                mods,
+                                true,
+                                xaAppendFast(items, pal.second),
+                                null,
+                                pubDefs,
+                                extRefs
+                            )
                         )
-                    )
+                    }
                 }
             }
         }

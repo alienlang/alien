@@ -140,6 +140,27 @@
       (let ((b (xae-expect-idx (nth 3 args) "u8-vec-fill")))
         (u8-vec-fill d off cnt b)))))
 
+;; Recursive byte-range comparison helper for xae-b-u8-vec-eq-range.
+(def xae-u8-eq-range-loop (a aoff b boff i cnt)
+  (cond
+    ((>= i cnt) t)
+    ((not (= (u8-vec-ref a (+ aoff i)) (u8-vec-ref b (+ boff i)))) nil)
+    (t (xae-u8-eq-range-loop a aoff b boff (+ i 1) cnt))))
+
+;; Checked byte-range equality between two u8-vecs validating receivers and bounds.
+(def xae-b-u8-vec-eq-range (args genv)
+  (xae-arity-exact args 5 "u8-vec-eq-range")
+  (let* ((a (xae-expect-u8vec (car args) "u8-vec-eq-range"))
+         (b (xae-expect-u8vec (nth 2 args) "u8-vec-eq-range"))
+         (aoff (xae-expect-cidx (nth 1 args) "u8-vec-eq-range"))
+         (boff (xae-expect-cidx (nth 3 args) "u8-vec-eq-range"))
+         (cnt (xae-expect-cidx (nth 4 args) "u8-vec-eq-range"))
+         (al (u8-vec-len a))
+         (bl (u8-vec-len b)))
+    (if (or (< aoff 0) (< boff 0) (< cnt 0) (> aoff al) (> boff bl) (> cnt (- al aoff)) (> cnt (- bl boff)))
+      (xae-raise "Index out of bounds")
+      (xae-u8-eq-range-loop a aoff b boff 0 cnt))))
+
 ;; Registers the word builtins in the global binding map built by xae-make-env-ex.
 (def xae-word-reg-builtins ((m xae-sym-map)) -> xae-sym-map
   (xae-reg-builtins m
@@ -149,7 +170,7 @@
       bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! f64->bits bits->f64
       i64-popcnt i64-ctz i64-clz crc32-ieee-str crc32-ieee-u8-vec adler32-update adler32-combine
       u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56
-      u8-vec-copy u8-vec-fill)))
+      u8-vec-copy u8-vec-fill u8-vec-eq-range)))
 
 ;; Last pure dispatch stage: the word builtins, else the unknown-builtin error.
 (def xae-dispatch-word (bname arg-vals genv)
@@ -192,4 +213,5 @@
     (u8-vec-set-u56 (xae-u8-set-word arg-vals "u8-vec-set-u56" 7 u8-vec-set-u56))
     (u8-vec-copy (xae-b-u8-vec-copy arg-vals genv))
     (u8-vec-fill (xae-b-u8-vec-fill arg-vals genv))
+    (u8-vec-eq-range (xae-b-u8-vec-eq-range arg-vals genv))
     (else (xae-raise (cat "Unknown builtin: " (str bname))))))

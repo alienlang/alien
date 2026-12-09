@@ -197,15 +197,15 @@
            (s32 (sb-bcond s31 (enc/cc-ne) loop-lbl)))
       (sb-b s32 slow-lbl)))
 
-  ;; Validate the kind and arena ID against the first space containing the header.
+  ;; Validate the kind and arena ID in one fused little-endian halfword load+compare
+  ;; against the matched space (both iOS ARM64 & Android arm64-v8a targets are strictly LE).
   (def- emit-obj-kind ((s StubB) (tag i64)) -> StubB
-    (let* ((s1 (sb-w s (enc/ins-ldrb 10 9 0)))
-           (s2 (sb-w s1 (enc/ins-cmp-w-imm 10 tag)))
-           (s3 (sb-bcond s2 (enc/cc-ne) 1))
-           (s4 (sb-w s3 (enc/ins-ldrb 10 9 1)))
-           (s5 (sb-w s4 (enc/ins-ldrb 11 12 24)))
-           (s6 (sb-w s5 (enc/ins-cmp-w-reg 10 11))))
-      (sb-bcond s6 (enc/cc-ne) 1)))
+    (let* ((s1 (sb-w s (enc/ins-ldrh 10 9 0))) ; kind_tag | (arena_id << 8)
+           (s2 (sb-w s1 (enc/ins-ldrb 11 12 24))) ; space->arena_id
+           (s3 (sb-w s2 (enc/ins-movz 13 tag 0)))
+           (s4 (sb-w s3 (enc/ins-orr-lsl 11 13 11 8))) ; tag | (space->arena_id << 8)
+           (s5 (sb-w s4 (enc/ins-cmp-w-reg 10 11))))
+      (sb-bcond s5 (enc/cc-ne) 1)))
 
   ;; -1: __a64_mk_pair(x1=car, x0=cdr) -> x0=AM_TAG_PAIR (or AM_NIL on err)
   (def- build-mk-pair () -> StubChunk
@@ -218,10 +218,9 @@
            (s6 (sb-w s5 (enc/ins-ldp 11 12 10 0))) ; base, cap
            (s7 (sb-cbz s6 11 t 1))
            (s8 (sb-w s7 (enc/ins-ldr-x 13 10 2))) ; used (offset 16)
-           (s9 (sb-w s8 (enc/ins-cmp-reg 12 13)))
+           (s9 (sb-w s8 (enc/ins-subs-reg 14 12 13))) ; avail = cap - used (carry clear if cap < used)
            (s10 (sb-bcond s9 (enc/cc-lo) 1))
-           (s11 (sb-w s10 (enc/ins-sub-reg 14 12 13))) ; avail = cap - used
-           (s12 (sb-w s11 (enc/ins-cmp-imm 14 24)))
+           (s12 (sb-w s10 (enc/ins-cmp-imm 14 24)))
            (s13 (sb-bcond s12 (enc/cc-lo) 1))
            (s14 (sb-w s13 (enc/ins-str-x 9 19 12))) ; commit work
            (s15 (sb-w s14 (enc/ins-add-imm 14 13 24)))
@@ -284,10 +283,9 @@
            (s12 (sb-w s11 (enc/ins-ldp 12 13 11 0))) ; base, cap
            (s13 (sb-cbz s12 12 t 1))
            (s14 (sb-w s13 (enc/ins-ldr-x 14 11 2))) ; used
-           (s15 (sb-w s14 (enc/ins-cmp-reg 13 14)))
+           (s15 (sb-w s14 (enc/ins-subs-reg 15 13 14))) ; avail = cap - used
            (s16 (sb-bcond s15 (enc/cc-lo) 1))
-           (s17 (sb-w s16 (enc/ins-sub-reg 15 13 14))) ; avail
-           (s18 (sb-w s17 (enc/ins-lsl3 9 2))) ; payload = count * 8
+           (s18 (sb-w s16 (enc/ins-lsl3 9 2))) ; payload = count * 8
            (s19 (sb-w s18 (enc/ins-add-imm 16 9 8))) ; total = 8 + payload
            (s20 (sb-w s19 (enc/ins-cmp-reg 15 16)))
            (s21 (sb-bcond s20 (enc/cc-lo) 1))
@@ -540,13 +538,12 @@
            (s4 (sb-w s3 (enc/ins-and-not7 9 val-reg)))
            (s5 (emit-spaces-scan s4 loop-lbl next-lbl hit-lbl slow-lbl))
            (s6 (sb-lbl s5 hit-lbl))
-           (s7 (sb-w s6 (enc/ins-ldrb 10 9 0))) ; kind_tag
-           (s8 (sb-w s7 (enc/ins-cmp-w-imm 10 2)))
-           (s9 (sb-bcond s8 (enc/cc-ne) slow-lbl))
-           (s10 (sb-w s9 (enc/ins-ldrb 10 9 1))) ; hdr->arena_id
-           (s11 (sb-w s10 (enc/ins-ldrb 11 12 24))) ; space->arena_id
-           (s12 (sb-w s11 (enc/ins-cmp-w-reg 10 11)))
-           (s13 (sb-bcond s12 (enc/cc-ne) slow-lbl))
+           (s7 (sb-w s6 (enc/ins-ldrh 10 9 0))) ; kind_tag | (arena_id << 8)
+           (s8 (sb-w s7 (enc/ins-ldrb 11 12 24))) ; space->arena_id
+           (s9 (sb-w s8 (enc/ins-movz 13 2 0))) ; AM_TAG_STR
+           (s10 (sb-w s9 (enc/ins-orr-lsl 11 13 11 8)))
+           (s11 (sb-w s10 (enc/ins-cmp-w-reg 10 11)))
+           (s13 (sb-bcond s11 (enc/cc-ne) slow-lbl))
            (s14 (sb-w s13 (enc/ins-ldr-w 15 9 1))) ; payload_len (zero-ext to x15)
            (s15 (sb-w s14 (enc/ins-add-imm 10 15 8))) ; 8 + payload_len
            (s16 (sb-w s15 (enc/ins-cmp-reg 10 14))) ; <= rem (x14)
@@ -584,10 +581,9 @@
            (s5 (sb-w s4 (enc/ins-ldr-w 11 19 20))) ; ctx->nspaces (offset 80)
            (s6 (sb-w s5 (enc/ins-cmp-w-imm 11 4)))
            (s7 (sb-bcond s6 (enc/cc-hi) 1))
-           (s8 (sb-w s7 (enc/ins-ldrb 12 10 0))) ; slot->loaded
-           (s9 (sb-cbz s8 12 nil 1))
-           (s10 (sb-w s9 (enc/ins-ldrb 13 10 1))) ; slot->is_aot
-           (s11 (sb-cbz s10 13 nil 1))
+           (s8 (sb-w s7 (enc/ins-ldrh 12 10 0))) ; slot->loaded | (slot->is_aot << 8) == 0x0101
+           (s9 (sb-w s8 (enc/ins-cmp-w-imm 12 257)))
+           (s11 (sb-bcond s9 (enc/cc-ne) 1))
            (s12 (sb-w s11 (enc/ins-ldr-w 12 9 26))) ; app->cfg.bc_max_strs (offset 104)
            (s13 (sb-w s12 (enc/ins-cmp-reg 1 12)))
            (s14 (sb-bcond s13 (enc/cc-hs) 1))

@@ -22,7 +22,6 @@
 
 (import result :as res)
 (import sh :as sh)
-(import str :as s)
 (import touch.bridges :as br)
 (import ml_mobile.ampk_defs :as ad)
 (import ml_mobile.ampk_format :as af)
@@ -504,17 +503,21 @@
                    (str (len src)) " B"))
        src))))
 
+;; Return t iff needle appears anywhere inside hay (pure builtin, --strict-types clean without lib/str.aln).
+(def- has-substr ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
 ;; Pillar 3d (audio_rt Web): verify ext/audio_rt/web AudioWorklet runtime glue exports read-only.
 (def- verify-studio-audio-web () -> i64 (!io !fs-ro !try)
   (let* ((ring (read-file "ext/audio_rt/web/adsp_ring.mjs"))
          (proc (read-file "ext/audio_rt/web/adsp_processor.mjs"))
          (main-js (read-file "ext/audio_rt/web/adsp_main.mjs")))
-    (need (and (s/contains ring "export const ADSP_ABI = 1")
-               (s/contains ring "export const EV_BANK = 3"))
+    (need (and (has-substr ring "export const ADSP_ABI = 1")
+               (has-substr ring "export const EV_BANK = 3"))
           "ext/audio_rt/web/adsp_ring.mjs ABI v1 + EV_BANK exports")
-    (need (s/contains proc "createAdspProcessorClass")
+    (need (has-substr proc "createAdspProcessorClass")
           "ext/audio_rt/web/adsp_processor.mjs processor class export")
-    (need (and (s/contains main-js "createAdspWorklet") (s/contains main-js "CaptureController"))
+    (need (and (has-substr main-js "createAdspWorklet") (has-substr main-js "CaptureController"))
           "ext/audio_rt/web/adsp_main.mjs worklet + capture controller exports")
     (print "[OK] studio audio_rt Web AudioWorklet glue (adsp_ring + adsp_processor + adsp_main) verified")
     0))

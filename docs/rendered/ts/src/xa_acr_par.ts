@@ -406,12 +406,18 @@ function xaAcrParSpawnRoutines(): unknown {
                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 24n, sym("srsp")]
                       ]
                     ],
-                    [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("w")], 56n, 1n],
                     [sym("call-void"), "rt_acr_tbl_insert", sym("act")],
                     [
                       sym("let"),
                       [[sym("wake_peer"), sym("i64"), 0n], [sym("need_wake"), sym("i64"), 0n]],
                       [sym("call-void"), "rt_spin_lock", sym("w")],
+                      [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("w")],
+                        56n,
+                        [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 56n], 1n]
+                      ],
                       [sym("call-void"), "rt_acr_runq_push_locked", sym("w"), sym("act")],
                       [
                         sym("if"),

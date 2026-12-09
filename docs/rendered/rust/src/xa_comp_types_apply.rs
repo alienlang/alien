@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 70 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -81,10 +81,12 @@ fn xa_gtyp_apply_map_fold(hn: Val, args_orig: Val, arg_vals: Val, env: Val, stat
         cons(tret, dyn4)
     } else if (tret == "__err__") {
         cons(tinit, dyn4)
-    } else if tinit.is_none() {
-        cons(xa_gtyp_fold_unk_join(tret, head(dyn4)), dyn4)
-    } else if tret.is_none() {
-        cons(xa_gtyp_fold_unk_join(tinit, head(dyn4)), dyn4)
+    } else if (tinit.is_none() || al_truthy(&(xa_gtyp_ea_p(tinit))) || al_truthy(&(xa_gtyp_ja_p(tinit)))) {
+        cons(xa_gtyp_fold_unk_join(tinit, tret, head(dyn4)), dyn4)
+    } else if (tret.is_none() || al_truthy(&(xa_gtyp_ea_p(tret))) || al_truthy(&(xa_gtyp_ja_p(tret)))) {
+        cons(xa_gtyp_fold_unk_join(tret, tinit, head(dyn4)), dyn4)
+    } else if al_truthy(&(xa_gtyp_ja_wash_p(tinit, tret, head(dyn4)))) {
+        xa_gtyp_join2_strict(tinit, tret, dyn4, state[10])
     } else {
         let ur = xa_gtyp_unify_one(tinit, tret, dyn4);
         if al_truthy(&(head(ur))) {
@@ -211,10 +213,12 @@ pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val
             cons(tret, dyn4)
         } else if (tret == "__err__") {
             cons(tinit, dyn4)
-        } else if tinit.is_none() {
-            cons(xa_gtyp_fold_unk_join(tret, head(dyn4)), dyn4)
-        } else if tret.is_none() {
-            cons(xa_gtyp_fold_unk_join(tinit, head(dyn4)), dyn4)
+        } else if (tinit.is_none() || al_truthy(&(xa_gtyp_ea_p(tinit))) || al_truthy(&(xa_gtyp_ja_p(tinit)))) {
+            cons(xa_gtyp_fold_unk_join(tinit, tret, head(dyn4)), dyn4)
+        } else if (tret.is_none() || al_truthy(&(xa_gtyp_ea_p(tret))) || al_truthy(&(xa_gtyp_ja_p(tret)))) {
+            cons(xa_gtyp_fold_unk_join(tret, tinit, head(dyn4)), dyn4)
+        } else if al_truthy(&(xa_gtyp_ja_wash_p(tinit, tret, head(dyn4)))) {
+            xa_gtyp_join2_strict(tinit, tret, dyn4, state[10])
         } else {
             let ur = xa_gtyp_unify_one(tinit, tret, dyn4);
             if al_truthy(&(head(ur))) {
@@ -497,7 +501,7 @@ pub fn xa_gtyp_probe_body(fn_: Val, funs: Val, ft2: Val, st0: Val, msets: Val, g
     let ptypes = xa_gtyp_raw_list(rawps, ptmap, st0, None);
     let env0 = xa_gtyp_env_bind_params(nth(2, frec), ptypes, cons(None, None));
     let state = xa_gtyp_make_state(fn_, funs, ft2, st0, msets.get(fn_), grtbl, true, sktmap, wlim);
-    let d0 = xa_gtyp_init_dyn(st0, wlim, w);
+    let d0 = xa_gtyp_with_fn(fn_, xa_gtyp_init_dyn(st0, wlim, w));
     let er = xa_gtyp_eval(
         xa_typ_last_expr(body),
         env0,
@@ -1622,6 +1626,163 @@ pub fn xa_gtyp_cond_local_never_nil_p(test: Val, env: Val, state: Val, subst: Va
     }
 }
 
+/// Pushes the paired structural children of `a` and `b` so `xa-gtyp-ja-wash-loop` detects any join-synthesized `"ja"`
+/// paired against a negative-obligation member at top level or inside a compound type (including het-vec vs tuple).
+// local
+fn xa_gtyp_ja_wash_push(a: Val, b: Val, rem: Val, subst: Val) -> Val {
+    if (pairp(a) && (head(a) == "?") && pairp(b) && (head(b) == "?")) {
+        cons(cons(nth(1, a), nth(1, b)), rem)
+    } else if (pairp(a) && (head(a) == "?")) {
+        cons(cons(nth(1, a), b), rem)
+    } else if (pairp(b) && (head(b) == "?")) {
+        cons(cons(a, nth(1, b)), rem)
+    } else if (pairp(a) && (head(a) == "u")) {
+        cons(cons(nth(1, a), b), cons(cons(nth(2, a), b), rem))
+    } else if (pairp(b) && (head(b) == "u")) {
+        cons(cons(a, nth(1, b)), cons(cons(a, nth(2, b)), rem))
+    } else if (pairp(a).is_none() || pairp(b).is_none()) {
+        rem
+    } else if (al_truthy(&(xa_gtrec_term_p(a))) && al_truthy(&(xa_gtrec_term_p(b)))) {
+        xa_gtrec_claim_pairs(a, b, rem)
+    } else if ((head(a) == "values") &&
+        (head(b) == "values") &&
+        (xa_list_len(nth(1, a)) == xa_list_len(nth(1, b)))) {
+        xa_gtyp_push_pairs(nth(1, a), nth(1, b), rem)
+    } else if (((head(a) == "g") || (head(a) == "m")) &&
+        ((head(b) == "g") || (head(b) == "m")) &&
+        (nth(1, a) == nth(1, b)) &&
+        (xa_list_len(nth(2, a)) == xa_list_len(nth(2, b)))) {
+        xa_gtyp_push_pairs(nth(2, a), nth(2, b), rem)
+    } else if ((head(a) == "g") &&
+        (head(b) == "g") &&
+        (nth(1, a) == "list") &&
+        (xa_list_len(nth(2, a)) == 1) &&
+        (nth(1, b) == "pair") &&
+        (xa_list_len(nth(2, b)) == 2)) {
+        let r1 = cons(cons(head(nth(2, a)), head(nth(2, b))), rem);
+        if (xa_gtyp_deref(nth(1, nth(2, b)), subst) == "nil") {
+            r1
+        } else {
+            cons(cons(a, nth(1, nth(2, b))), r1)
+        }
+    } else if ((head(a) == "g") &&
+        (head(b) == "g") &&
+        (nth(1, a) == "pair") &&
+        (xa_list_len(nth(2, a)) == 2) &&
+        (nth(1, b) == "list") &&
+        (xa_list_len(nth(2, b)) == 1)) {
+        let r1 = cons(cons(head(nth(2, a)), head(nth(2, b))), rem);
+        if (xa_gtyp_deref(nth(1, nth(2, a)), subst) == "nil") {
+            r1
+        } else {
+            cons(cons(nth(1, nth(2, a)), b), r1)
+        }
+    } else if ((head(a) == "fn") && (head(b) == "fn") && (xa_list_len(nth(1, a)) == xa_list_len(nth(1, b)))) {
+        cons(cons(nth(2, a), nth(2, b)), rem)
+    } else if (al_truthy(&(xa_gtyp_het_vec_slots_p(a))) &&
+        al_truthy(&(xa_gtyp_het_vec_slots_p(b))) &&
+        (xa_list_len(nth(2, a)) == xa_list_len(nth(2, b)))) {
+        xa_gtyp_push_pairs(nth(2, a), nth(2, b), rem)
+    } else if (al_truthy(&(xa_gtyp_het_vec_slots_p(a))) &&
+        (head(b) == "g") &&
+        (nth(1, b) == "tuple") &&
+        (xa_list_len(nth(2, a)) == xa_list_len(nth(2, b)))) {
+        xa_gtyp_push_pairs(nth(2, a), nth(2, b), rem)
+    } else if (al_truthy(&(xa_gtyp_het_vec_slots_p(b))) &&
+        (head(a) == "g") &&
+        (nth(1, a) == "tuple") &&
+        (xa_list_len(nth(2, a)) == xa_list_len(nth(2, b)))) {
+        xa_gtyp_push_pairs(nth(2, a), nth(2, b), rem)
+    } else if ((head(a) == "g") &&
+        (nth(1, a) == "vec") &&
+        pairp(xa_nth_safe(3, a)) &&
+        (head(b) == "g") &&
+        (nth(1, b) == "tuple") &&
+        (xa_list_len(nth(3, a)) == xa_list_len(nth(2, b)))) {
+        xa_gtyp_push_pairs(nth(3, a), nth(2, b), rem)
+    } else if ((head(b) == "g") &&
+        (nth(1, b) == "vec") &&
+        pairp(xa_nth_safe(3, b)) &&
+        (head(a) == "g") &&
+        (nth(1, a) == "tuple") &&
+        (xa_list_len(nth(3, b)) == xa_list_len(nth(2, a)))) {
+        xa_gtyp_push_pairs(nth(2, a), nth(3, b), rem)
+    } else {
+        rem
+    }
+}
+
+/// Worklist worker of `xa-gtyp-ja-wash-p`: true when some paired slot puts a non-explicit `any` (`nil` or `("ja" ...)`)
+/// against a type owing a negative effect obligation, so unification must not silently wash that slot; fails closed on overflow.
+// local
+fn xa_gtyp_ja_wash_loop(stk: Val, subst: Val, n: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let pr = head(stk);
+        let a = xa_gtyp_deref_raw(head(pr), subst);
+        let b = xa_gtyp_deref_raw(tail(pr), subst);
+        let rem = tail(stk);
+        if (n > (4 * xa_gtyp_size_lim())) {
+            true
+        } else if (al_truthy(&(xa_gtyp_ea_p(a))) ||
+            al_truthy(&(xa_gtyp_ea_p(b))) ||
+            (a == "__err__") ||
+            (b == "__err__")) {
+            xa_gtyp_ja_wash_loop(rem, subst, (n + 1))
+        } else if ((pairp(a) && (head(a) == "eff")) || (pairp(b) && (head(b) == "eff"))) {
+            xa_gtyp_ja_wash_loop(rem, subst, (n + 1))
+        } else if ((a.is_none() || al_truthy(&(xa_gtyp_ja_p(a)))) &&
+            al_truthy(&(xa_gtyp_eff_claim_neg_p(b, subst)))) {
+            true
+        } else if ((b.is_none() || al_truthy(&(xa_gtyp_ja_p(b)))) &&
+            al_truthy(&(xa_gtyp_eff_claim_neg_p(a, subst)))) {
+            true
+        } else if (a.is_none() || b.is_none() || al_truthy(&(xa_gtyp_ja_p(a))) || al_truthy(&(xa_gtyp_ja_p(b)))) {
+            xa_gtyp_ja_wash_loop(rem, subst, (n + 1))
+        } else {
+            xa_gtyp_ja_wash_loop(xa_gtyp_ja_wash_push(a, b, rem, subst), subst, (n + 1))
+        }
+    }
+}
+
+/// True when unifying `t1` and `t2` would silently wash a non-explicit `any` (`nil` or `("ja" ...)`) slot into a
+/// negative-obligation member at top level or inside a compound type.
+pub fn xa_gtyp_ja_wash_p(t1: Val, t2: Val, subst: Val) -> Val {
+    if al_truthy(&(if pairp(t1) {
+            true
+        } else {
+            if pairp(t2) {
+                true
+            } else {
+                al_or(
+                    (if stringp(t1) { xa_typ_is_struct_p(t1) } else { None }),
+                    || (if stringp(t2) { xa_typ_is_struct_p(t2) } else { None })
+                )
+            }
+        })) {
+        xa_gtyp_ja_wash_loop(vec![cons(t1, t2)], subst, 0)
+    } else {
+        None
+    }
+}
+
+/// Finalizes a non-exhaustive `cond`/`case` join `acc`: keeps `(? acc)` when `acc` owes a negative effect obligation so
+/// the implicit `nil` fallthrough never widens the obligation away, preserves explicit `("ea")` and join-synthesized
+/// provenance `("ja" ...)` for concrete or `"ja"` accumulators, and keeps inferred `nil` for `nil`/`"__err__"`.
+pub fn xa_gtyp_join_nonexh(acc: Val, subst: Val) -> Val {
+    let d = xa_gtyp_deref_raw(acc, subst);
+    if al_truthy(&(xa_gtyp_ea_p(d))) {
+        vec!["ea"]
+    } else if (d.is_none() || (d == "__err__")) {
+        None
+    } else if al_truthy(&(xa_gtyp_eff_claim_neg_p(d, subst))) {
+        xa_gtyp_join_nil_with(d, true)
+    } else {
+        xa_gtyp_mk_ja(vec![d, "nil"])
+    }
+}
+
 /// Evaluates each reachable `cond` test before refining the environments for its body and fallthrough; `exh` records
 /// that a never-`nil` local test already closed the fallthrough, and `tacc` holds pre-joined test-only clause types.
 pub fn xa_gtyp_eval_cond(cls: Val, env: Val, arms: Val, tacc: Val, kstk: Val, state: Val, dyn_: Val, exh: Val) -> Val {
@@ -1635,12 +1796,12 @@ pub fn xa_gtyp_eval_cond(cls: Val, env: Val, arms: Val, tacc: Val, kstk: Val, st
 }
 
 /// Joins the reachable `cond` bodies after the last reachable test, seeding the accumulator with pre-joined
-/// test-only clause types `tacc`; a non-exhaustive `cond` falls through to `nil` (widened to `any`).
+/// test-only clause types `tacc`; a non-exhaustive `cond` finalizes via `xa-gtyp-join-nonexh`.
 pub fn xa_gtyp_join_cond_arms(arms: Val, tacc: Val, exhaustive: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Val {
     let items = reverse(arms);
     if items.is_none() {
         xa_gtyp_cont(
-            (if (al_truthy(&(exhaustive)) && (!(tacc == "__err__"))) { tacc } else { None }),
+            (if (tacc == "__err__") { None } else { (if al_truthy(&(exhaustive)) { tacc } else { xa_gtyp_join_nonexh(tacc, head(dyn_)) }) }),
             env,
             kstk,
             state,

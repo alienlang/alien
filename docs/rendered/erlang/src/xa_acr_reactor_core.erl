@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 18 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 19 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_reactor_core_routines/0, xa_acr_reactor_wait_routines/0, xa_acr_reactor_signal_routines/0]).
 
@@ -311,9 +311,9 @@ xa_acr_reactor_core_shard_routines() ->
         ]
     ].
 
-%% Emit route locking, epoll event packing and the indexed deadline min-heap.
+%% Emit route locking for shard selection and re-homing.
 % local
-xa_acr_reactor_core_heap_routines() ->
+xa_acr_reactor_core_route_routines() ->
     [
         [
             routine,
@@ -340,37 +340,67 @@ xa_acr_reactor_core_heap_routines() ->
                 ],
                 [
                     'if',
-                    ['and', ['!=', cw, 0], ['!=', hp, 0], ['==', ['load-acq', i64, ['i64->ptr', hp], 0], 0]],
+                    ['and', ['!=', cw, 0], ['!=', hp, 0]],
                     [
                         'let*',
                         [
-                            [nws, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0]],
-                            [
-                                want,
-                                i64,
-                                [
-                                    'if',
-                                    ['and', ['>', nws, 1], ['!=', persist, 2]],
-                                    ['+', [urem, [xadd, i64, ['i64->ptr', ['sym-addr', "acr_reactor_home_rr"]], 0, 1], nws], 1],
-                                    ['+', [load, i64, ['i64->ptr', cw], 72], 1]
-                                ]
-                            ],
-                            [shs, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_wshards"]], 0]]
+                            [cell0, i64, ['load-acq', i64, ['i64->ptr', hp], 0]],
+                            [want0, i64, ['+', [load, i64, ['i64->ptr', cw], 72], 1]],
+                            [shs0, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_wshards"]], 0]]
                         ],
                         [
                             'if',
-                            ['and', ['!=', shs, 0], ['<=', want, nws]],
+                            ['and', ['==', cell0, want0], ['!=', shs0, 0]],
                             [
                                 'let',
-                                [[sp, i64, ['+', shs, [shl, ['-', want, 1], 7]]]],
-                                ['call-void', "rt_spin_lock", sp],
+                                [[sp0, i64, ['+', shs0, [shl, ['-', want0, 1], 7]]]],
+                                ['if', ['!=', [xchg, i64, ['i64->ptr', sp0], 0, 1], 0], ['call-void', "rt_spin_lock", sp0]],
                                 [
-                                    'let-mv',
-                                    [['_seen', i64], [ok, b1]],
-                                    [cas, i64, ['i64->ptr', hp], 0, 0, want],
-                                    ['if', ok, [ret, sp]]
+                                    'if',
+                                    [
+                                        'and',
+                                        ['==', ['load-acq', i64, ['i64->ptr', hp], 0], want0],
+                                        ['==', [load, i64, ['i64->ptr', sp0], 64], want0]
+                                    ],
+                                    [ret, sp0]
                                 ],
-                                ['call-void', "rt_spin_unlock", sp]
+                                ['store-rel', i64, ['i64->ptr', sp0], 0, 0]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['==', cell0, 0],
+                            [
+                                'let*',
+                                [
+                                    [nws, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0]],
+                                    [
+                                        want,
+                                        i64,
+                                        [
+                                            'if',
+                                            ['and', ['>', nws, 1], ['!=', persist, 2]],
+                                            ['+', [urem, [xadd, i64, ['i64->ptr', ['sym-addr', "acr_reactor_home_rr"]], 0, 1], nws], 1],
+                                            want0
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['and', ['!=', shs0, 0], ['<=', want, nws]],
+                                    [
+                                        'let',
+                                        [[sp, i64, ['+', shs0, [shl, ['-', want, 1], 7]]]],
+                                        ['if', ['!=', [xchg, i64, ['i64->ptr', sp], 0, 1], 0], ['call-void', "rt_spin_lock", sp]],
+                                        [
+                                            'let-mv',
+                                            [['_seen', i64], [ok, b1]],
+                                            [cas, i64, ['i64->ptr', hp], 0, 0, want],
+                                            ['if', ok, [ret, sp]]
+                                        ],
+                                        ['store-rel', i64, ['i64->ptr', sp], 0, 0]
+                                    ]
+                                ]
                             ]
                         ]
                     ]
@@ -398,7 +428,7 @@ xa_acr_reactor_core_heap_routines() ->
                                 ]
                             ]
                         ],
-                        ['call-void', "rt_spin_lock", sp],
+                        ['if', ['!=', [xchg, i64, ['i64->ptr', sp], 0, 1], 0], ['call-void', "rt_spin_lock", sp]],
                         [
                             'if',
                             ['and', ['==', tag, 0], ['==', [call, "rt_acr_reactor_claim_fallback", hp], 0]],
@@ -474,7 +504,13 @@ xa_acr_reactor_core_heap_routines() ->
                 ]
             ],
             [ret, 0]
-        ],
+        ]
+    ].
+
+%% Emit epoll event packing and the indexed deadline min-heap.
+% local
+xa_acr_reactor_core_heap_routines() ->
+    [
         [
             routine,
             "rt_acr_reactor_pack_ev",
@@ -1260,12 +1296,12 @@ xa_acr_reactor_core_poll_routines() ->
                                         ['>', n, 0],
                                         [
                                             progn,
-                                            ['call-void', "rt_spin_lock", sh],
+                                            ['if', ['!=', [xchg, i64, ['i64->ptr', sh], 0, 1], 0], ['call-void', "rt_spin_lock", sh]],
                                             [
                                                 'let-mv',
                                                 [[wake, i64], [info, i64]],
                                                 [call, "rt_acr_reactor_dispatch_locked", sh, ev_buf, n, 0],
-                                                ['call-void', "rt_spin_unlock", sh],
+                                                ['store-rel', i64, ['i64->ptr', sh], 0, 0],
                                                 [
                                                     'if',
                                                     ['and', ['!=', ['and', info, 1], 0], ['==', sid, [load, i64, ['i64->ptr', w], 72]]],
@@ -2887,7 +2923,36 @@ xa_acr_reactor_core_publish_routines() ->
                                 ]
                             ]
                         ],
-                        ['call-void', "rt_acr_reactor_link_locked", whd, w]
+                        [
+                            'let',
+                            [
+                                [old_hd, i64, [load, i64, ['i64->ptr', whd], 0]],
+                                [fh, i64, [load, i64, ['i64->ptr', sp], 8]],
+                                [owner, i64, [load, i64, ['i64->ptr', sb], 64]]
+                            ],
+                            [store, i64, ['i64->ptr', w], 0, old_hd],
+                            [store, i64, ['i64->ptr', w], 8, 0],
+                            ['if', ['!=', old_hd, 0], [store, i64, ['i64->ptr', old_hd], 8, w]],
+                            [store, i64, ['i64->ptr', whd], 0, w],
+                            [store, i64, ['i64->ptr', w], 120, fh],
+                            [store, i64, ['i64->ptr', w], 128, 0],
+                            ['if', ['!=', fh, 0], [store, i64, ['i64->ptr', fh], 128, w]],
+                            [store, i64, ['i64->ptr', sp], 8, w],
+                            [
+                                'if',
+                                ['!=', owner, 0],
+                                [
+                                    'let',
+                                    [[cw, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122896]], 0]]],
+                                    [
+                                        'if',
+                                        ['and', ['!=', cw, 0], ['==', ['+', [load, i64, ['i64->ptr', cw], 72], 1], owner]],
+                                        ['store-rel', i64, ['i64->ptr', sb], 32, ['+', [load, i64, ['i64->ptr', sb], 32], 1]],
+                                        [xadd, i64, ['i64->ptr', sb], 32, 1]
+                                    ]
+                                ]
+                            ]
+                        ]
                     ],
                     [
                         'let',
@@ -3088,6 +3153,7 @@ xa_acr_reactor_core_routines() ->
     xa_acr_reactor_concat(
         [
             xa_acr_reactor_core_shard_routines(),
+            xa_acr_reactor_core_route_routines(),
             xa_acr_reactor_core_heap_routines(),
             xa_acr_reactor_core_link_routines(),
             xa_acr_reactor_core_fdst_routines(),

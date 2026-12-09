@@ -816,14 +816,14 @@ pub fn xa_gtrec_join(d1: Val, d2: Val, dyn_: Val, strict_p: Val) -> Val {
     if (al_truthy(&(xa_gtrec_term_p(d1))) && al_truthy(&(xa_gtrec_term_p(d2)))) {
         xa_gtrec_join_rr(d1, d2, dyn_, strict_p)
     } else if al_truthy(&(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(xa_gtrec_flat((if al_truthy(&(xa_gtrec_term_p(d1))) { d1 } else { d2 }), head(dyn_))), head(dyn_)))) {
-        cons(xa_gtyp_mk_or(vec![d1, d2]), dyn_)
+        cons(xa_gtyp_mk_or_in(vec![d1, d2], head(dyn_)), dyn_)
     } else if ((d1 == "map") || (d2 == "map")) {
         cons("map", dyn_)
     } else if ((pairp(d1) && ((head(d1) == "g") || (head(d1) == "m")) && (nth(1, d1) == "map")) ||
         (pairp(d2) && ((head(d2) == "g") || (head(d2) == "m")) && (nth(1, d2) == "map"))) {
         cons("map", dyn_)
     } else if (al_truthy(&(xa_gtyp_or_p(d1))) || al_truthy(&(xa_gtyp_or_p(d2)))) {
-        cons(xa_gtyp_mk_or(vec![d1, d2]), dyn_)
+        cons(xa_gtyp_mk_or_in(vec![d1, d2], head(dyn_)), dyn_)
     } else {
         cons(None, dyn_)
     }
@@ -1073,7 +1073,9 @@ pub fn xa_gtrec_op_get_or(fv: Val, kt: Val, dt: Val, state: Val, dyn_: Val) -> V
         let f = xa_gtrec_field(fs, k);
         let ft = nth(2, f);
         let fit = (if (dd == "nil") { dyn_ } else { xa_gtrec_fits(dt, ft, dyn_) });
-        if (fit.is_none() &&
+        if ((nth(1, f)).is_none() && al_truthy(&(xa_gtyp_ja_wash_p(dt, ft, head(dyn_))))) {
+            xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn_, None)
+        } else if (fit.is_none() &&
             xa_gtrec_f_rigid_p(fv).is_none() &&
             (xa_gtyp_eff_cast_bad_p(ft, head(dyn_))).is_none()) {
             xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn_, None)

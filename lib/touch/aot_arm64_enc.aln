@@ -15,7 +15,7 @@
           ins-asr-imm ins-sub-asr63 ins-lsrv-w
           ins-mul ins-smulh ins-sdiv ins-udiv ins-msub ins-negs
           ins-cmp-reg ins-cmp-imm ins-cmp-asr63 ins-ccmp-imm ins-cset ins-csel ins-cneg
-          ins-ldr-x ins-str-x ins-ldr-w ins-str-w ins-ldrsw ins-ldrb ins-strb
+          ins-ldr-x ins-str-x ins-ldr-w ins-str-w ins-ldrsw ins-ldrh ins-ldrb ins-strb
           ins-ldrb-post1 ins-strb-post1
           ins-ldr-x-post8 ins-str-x-post8 ins-ldr-x-reg-lsl3
           ins-stp ins-ldp ins-stp-pre ins-ldp-post ins-stp-post
@@ -260,6 +260,10 @@
   ;; LDRSW Xt, [Xn, #uimm12*4] & LDRB Wt, [Xn, #uimm12].
   (def ins-ldrsw ((rt i64) (rn i64) (uimm12 i64)) -> i64
     (fxor 3112173568 (fxor (fxshl (fxand uimm12 4095) 10) (fxor (fxshl rn 5) rt))))
+
+  ;; LDRH Wt, [Xn, #uimm12*2].
+  (def ins-ldrh ((rt i64) (rn i64) (uimm12 i64)) -> i64
+    (fxor 2034237440 (fxor (fxshl (fxand uimm12 4095) 10) (fxor (fxshl rn 5) rt))))
 
   (def ins-ldrb ((rt i64) (rn i64) (uimm12 i64)) -> i64
     (fxor 960495616 (fxor (fxshl (fxand uimm12 4095) 10) (fxor (fxshl rn 5) rt))))
