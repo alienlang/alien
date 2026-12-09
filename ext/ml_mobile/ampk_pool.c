@@ -2,6 +2,8 @@
  * Lives inside Region 0 of the static slab: zero heap allocation after open, static work-range
  * dispatch, bounded spin then condvar park, ampk_fenv_call on every worker task, and measured
  * stack touch at startup. */
+#define _DARWIN_C_SOURCE 1
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "ampk_rt_internal.h"
@@ -68,30 +70,22 @@ struct ampk_pool {
     void *ctx;
     uint32_t total_items;
     int rc[AMPK_POOL_MAX_WORKERS];
+    uintptr_t worker_top[AMPK_POOL_MAX_WORKERS];
     pthread_t threads[AMPK_POOL_MAX_WORKERS];
     ampk_worker_arg args[AMPK_POOL_MAX_WORKERS];
 };
 
-/* Touch `AMPK_STACK_TOUCH_BYTES` of the worker stack so startup pages are charged before open returns
- * and return the measured byte delta from the caller's anchor address. */
+/* Touch `AMPK_STACK_TOUCH_BYTES` of the worker stack so startup pages are charged before open returns. */
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-static uint32_t touch_worker_stack(uintptr_t top_addr) {
+static void touch_worker_stack(void) {
     volatile uint8_t probe[AMPK_STACK_TOUCH_BYTES];
     for (size_t i = 0; i < sizeof(probe); i += 4096u) probe[i] = 0u;
     probe[sizeof(probe) - 1u] = 0u;
-    uintptr_t bot_addr = (uintptr_t)&probe[0];
-    uintptr_t end_addr = (uintptr_t)&probe[sizeof(probe) - 1u];
-    uintptr_t d1 = (top_addr >= bot_addr) ? (top_addr - bot_addr) : (bot_addr - top_addr);
-    uintptr_t d2 = (top_addr >= end_addr) ? (top_addr - end_addr) : (end_addr - top_addr);
-    uintptr_t diff = d1 > d2 ? d1 : d2;
-    return (diff > UINT32_MAX) ? UINT32_MAX : (uint32_t)diff;
 }
 
 typedef struct {
-    ampk_pool *pool;
-    uintptr_t top_addr;
     ampk_par_task_fn fn;
     void *ctx;
     uint32_t tid;
@@ -107,13 +101,19 @@ static void record_stack_depth(ampk_pool *pool, uint32_t used) {
     }
 }
 
+/* Called from the deepest kernel leaf frame (attn_worker) to record exact real stack depth from
+ * worker_main's stack top to the leaf frame's lowest local variable. Zero UB, zero guesses. */
+void ampk_pool_record_sp(void *pool_mem, uint32_t tid, uintptr_t leaf_addr) {
+    ampk_pool *p = (ampk_pool *)pool_mem;
+    if (!p || tid == 0u || tid >= p->n_threads) return;
+    uintptr_t top = p->worker_top[tid];
+    if (top == 0u) return;
+    uintptr_t diff = (top >= leaf_addr) ? (top - leaf_addr) : (leaf_addr - top);
+    record_stack_depth(p, (diff > UINT32_MAX) ? UINT32_MAX : (uint32_t)diff);
+}
+
 static int worker_fenv_trampoline(void *p) {
     worker_fenv_ctx *c = (worker_fenv_ctx *)p;
-    volatile uint8_t frame_mark = 0u;
-    uintptr_t cur = (uintptr_t)&frame_mark;
-    uintptr_t diff = (c->top_addr >= cur) ? (c->top_addr - cur) : (cur - c->top_addr);
-    /* Add conservative 2048 B leaf-kernel frame bound for attn_worker / matmul_worker locals. */
-    record_stack_depth(c->pool, (uint32_t)(diff + 2048u));
     return c->fn(c->ctx, c->tid, c->begin, c->end);
 }
 
@@ -130,7 +130,8 @@ static void *worker_main(void *arg) {
     ampk_worker_arg *wa = (ampk_worker_arg *)arg;
     ampk_pool *p = wa->pool;
     uint32_t tid = wa->tid;
-    record_stack_depth(p, touch_worker_stack(top_addr));
+    p->worker_top[tid] = top_addr;
+    touch_worker_stack();
 
     /* Signal startup warm-up complete. */
     pthread_mutex_lock(&p->mu);
@@ -162,7 +163,7 @@ static void *worker_main(void *arg) {
         slice_for(tid, p->n_threads, p->total_items, &beg, &end);
         int rc = AMPK_OK;
         if (beg < end) {
-            worker_fenv_ctx fc = {p, top_addr, p->fn, p->ctx, tid, beg, end};
+            worker_fenv_ctx fc = {p->fn, p->ctx, tid, beg, end};
             rc = ampk_fenv_call(worker_fenv_trampoline, &fc);
         }
         p->rc[tid] = rc;
@@ -307,5 +308,6 @@ int ampk_pool_run(void *pool, uint32_t total_items, ampk_par_task_fn fn, void *c
     return fn(ctx, 0u, 0u, total_items);
 }
 void ampk_pool_destroy(void *pool) { (void)pool; }
+void ampk_pool_record_sp(void *pool, uint32_t tid, uintptr_t leaf_addr) { (void)pool; (void)tid; (void)leaf_addr; }
 uint32_t ampk_pool_max_stack_used(const void *pool) { (void)pool; return 0u; }
 #endif
