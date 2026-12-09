@@ -427,6 +427,10 @@ static void applyVisualProps(AMUIKitViewController *vc, AMUIKitNode *n,
 static void applyTransform(AMUIKitViewController *vc, AMUIKitNode *n) {
   CGAffineTransform target = am_uikit_build_transform(
       n.translateXQ4, n.translateYQ4, n.rotateQ4, n.scaleQ8);
+  if (n.view.layer.animationKeys.count == 0 &&
+      CGAffineTransformEqualToTransform(n.view.transform, target)) {
+    return;
+  }
   applyVisualProps(vc, n, ^{ n.view.transform = target; }, NO);
 }
 
@@ -828,8 +832,8 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     if (vc.suppressAnimations || vc.themeSwitching ||
         am_ios_host_is_bulk_update(vc.alienHost) ||
         !n.hasAppliedInitialFrame || n.animDurationMs <= 0) {
-      v.alpha = alpha;
-    } else {
+      if (v.layer.animationKeys.count != 0 || v.alpha != alpha) v.alpha = alpha;
+    } else if (v.layer.animationKeys.count != 0 || v.alpha != alpha) {
       applyVisualProps(vc, n, ^{ v.alpha = alpha; }, YES);
     }
     break;
