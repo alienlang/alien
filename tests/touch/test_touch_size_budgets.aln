@@ -79,9 +79,9 @@
 
 (def- audit-wasm-ip ((path str)) -> bool (!fs-ro !try)
   (let* ((raw (read-file path))
-         (bad (list "producers" "sourceMappingURL" "facebook" "internalmeta" "devvm" "/home/yariv" "/usr/local/fbcode"))
+         (bad (list "producers" "sourceMappingURL" "/home/" "/Users/" "/usr/local/" "clang version"))
          (hit (has-any-substr raw bad)))
-    (need (equal hit "") (cat "Wasm IP/metadata leak in " path ": " hit))
+    (need (equal hit "") (cat "Wasm metadata/path leak in " path ": " hit))
     t))
 
 (def- gz9 ((path str)) -> i64 !exec
