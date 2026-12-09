@@ -104,6 +104,16 @@
   (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
         "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
 
+;; The ml_mobile text runtime units and runtime harness (Section 10.2).
+(def- mlm-runtime-srcs () -> (list str)
+  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
+        "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_validate.c"
+        "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
+        "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
+        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
+        "tests/ml_mobile/runtime_harness.c"))
+
 ;; Write the container and plan fixtures and their expected verdicts into wd/mlm-format and wd/mlm-plan; returns
 ;; 0, or 1 after a [FAIL] line when either emission fails.
 (def- mlm-format-emit ((wd str)) -> i64 (!io !exec)
@@ -123,7 +133,11 @@
         (make-check (vec (cat (tier-name t0) " ml_mobile format_harness (plan)")
                          (list (art wd t0 "ampk_format_harness") (cat wd "/mlm-plan/plan_fixtures.bin") (cat wd "/mlm-plan/plan_expected.txt"))
                          (san-env) nil 120)
-                    "[PASS] format harness")))
+                    "[PASS] format harness")
+        (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (layout1)")
+                         (list (art wd t0 "ampk_runtime_harness") "layout1")
+                         (san-env) nil 120)
+                    "[PASS] layout1 parity")))
 
 ;; The production floating-point flags of every ml_mobile unit (Section 5.1).
 (def- mlm-flags () -> (list str)
@@ -299,12 +313,16 @@
                    (cons (vec (cat (tier-name t0) " ml_mobile format_harness build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa nil) (append (mlm-format-srcs) (list "-o" (art wd t0 "ampk_format_harness"))))))
                               nil nil 300)
+                   (cons (vec (cat (tier-name t0) " ml_mobile runtime_harness build")
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa nil) (append (mlm-runtime-srcs)
+                                      (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness"))))))
+                              nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa nil) (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
                                                                                                   (art wd t0 "ampk_tier_dotprod.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil))))
+                         (link-specs wd t0 (touch-harnesses) nil)))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.
