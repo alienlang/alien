@@ -62,16 +62,16 @@
 
   ;; Inline byte clamp to [0, 255] matching proved media_geom/clamp-u8 exactly.
   (defmacro clamp-u8-inl (v)
-    `(let ((__v ,v)) (if (fx< __v 0) 0 (if (fx> __v 255) 255 __v))))
+    `(let ((v# ,v)) (if (fx< v# 0) 0 (if (fx> v# 255) 255 v#))))
 
   ;; Inline unsigned 32-bit wraparound product split into 16-bit halves (overflow-free in 61-bit fixnums).
   (defmacro mul32-inl (a b)
-    `(let* ((__a ,a) (__b ,b)
-            (__alo (fxand __a 65535))
-            (__ahi (fxand (fxshr __a 16) 65535))
-            (__b32 (fxand __b 4294967295))
-            (__blo (fxand __b 65535)))
-       (fxand (fx+ (fx* __alo __b32) (fxshl (fx* __ahi __blo) 16)) 4294967295)))
+    `(let ((a# ,a) (b# ,b))
+       (let* ((alo# (fxand a# 65535))
+              (ahi# (fxand (fxshr a# 16) 65535))
+              (b32# (fxand b# 4294967295))
+              (blo# (fxand b# 65535)))
+         (fxand (fx+ (fx* alo# b32#) (fxshl (fx* ahi# blo#) 16)) 4294967295))))
 
   ;; Exact unsigned 32-bit wraparound product split into 16-bit halves (overflow-free in 61-bit fixnums).
   (def mul32 ((a i64) (b i64)) -> i64

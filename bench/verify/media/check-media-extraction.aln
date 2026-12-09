@@ -228,6 +228,61 @@
 (def- live-var-in-list? ((xs (list any)) (vname str)) -> bool
   (cond ((null xs) nil) ((live-var-in-expr? (car xs) vname) t) (t (live-var-in-list? (cdr xs) vname))))
 
+;; Counts live non-discarded calls to callee inside expression e (respecting dead branches and shadowing).
+(def- count-live-calls-in-expr ((e any) (callee str)) -> i64
+  (if (not (pairp e))
+    0
+    (let ((hd (car e)) (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd callee))
+         (fx+ 1 (count-live-calls-in-list tl callee)))
+        ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+         (count-live-calls-in-binds (car tl) (cdr tl) callee 0))
+        ((and (stringp hd) (equal hd "bind"))
+         (fx+ (count-live-calls-in-expr (nth 1 tl) callee)
+              (count-live-calls-in-seq (cdr (cdr tl)) callee)))
+        ((and (stringp hd) (equal hd "if"))
+         (let* ((test (car tl))
+                (ct (const-truth test))
+                (then-br (if (pairp (cdr tl)) (car (cdr tl)) nil))
+                (else-br (if (and (pairp (cdr tl)) (pairp (cdr (cdr tl)))) (car (cdr (cdr tl))) nil)))
+           (cond
+             ((eq ct 'true) (fx+ (count-live-calls-in-expr test callee) (count-live-calls-in-expr then-br callee)))
+             ((eq ct 'false) (fx+ (count-live-calls-in-expr test callee) (count-live-calls-in-expr else-br callee)))
+             (t (fx+ (count-live-calls-in-expr test callee)
+                     (fx+ (count-live-calls-in-expr then-br callee) (count-live-calls-in-expr else-br callee)))))))
+        ((and (stringp hd) (equal hd "progn"))
+         (count-live-calls-in-seq tl callee))
+        ((and (stringp hd) (or (equal hd "def") (equal hd "def-")))
+         (count-live-calls-in-seq (cdr (cdr tl)) callee))
+        (t (count-live-calls-in-list tl callee))))))
+
+;; Counts live calls in final expression of sequence xs.
+(def- count-live-calls-in-seq ((xs (list any)) (callee str)) -> i64
+  (cond
+    ((null xs) 0)
+    ((null (cdr xs)) (count-live-calls-in-expr (car xs) callee))
+    (t (count-live-calls-in-seq (cdr xs) callee))))
+
+;; Sums live calls across a list of argument expressions.
+(def- count-live-calls-in-list ((xs (list any)) (callee str)) -> i64
+  (if (null xs)
+    0
+    (fx+ (count-live-calls-in-expr (car xs) callee) (count-live-calls-in-list (cdr xs) callee))))
+
+;; Sums live calls across non-discarded bindings whose bound vars reach a live sink, plus body.
+(def- count-live-calls-in-binds ((binds (list any)) (body (list any)) (callee str) (acc i64)) -> i64
+  (if (null binds)
+    (fx+ acc (count-live-calls-in-seq body callee))
+    (let* ((b (car binds))
+           (rest (cdr binds))
+           (vname (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+           (add (if (and (not (equal vname "_")) (var-reaches-live? rest body vname))
+                  (count-live-calls-in-expr rhs callee)
+                  0)))
+      (count-live-calls-in-binds rest body callee (fx+ acc add)))))
+
 ;; Checks whether any non-discarded binding in binds calls callee and its var reaches a live sink.
 (def- live-call-in-binds? ((binds (list any)) (body (list any)) (callee str)) -> bool
   (if (null binds)
@@ -391,6 +446,7 @@
          (f-ypl (parse-def-form my "(def yuv-to-rgba-plan "))
          (f-lpx (parse-def-form ml "(def- lut-pixel! "))
          (f-lr4 (parse-def-form ml "(def- lut-row4! "))
+         (f-lrs (parse-def-form ml "(def- lut-rows! "))
          (f-bs0 (parse-def-form mz "(def resize-band-sy0 "))
          (f-bs1 (parse-def-form mz "(def resize-band-sy1 "))
          (f-ba (parse-def-form mz "(def- build-bilin-axis "))
@@ -399,6 +455,7 @@
          (f-hb4 (parse-def-form mz "(def- h-bilin-row4! "))
          (f-ha (parse-def-form mz "(def- h-area-ch! "))
          (f-ha4 (parse-def-form mz "(def- h-area-row4! "))
+         (f-hpr (parse-def-form mz "(def- h-pass-rows! "))
          (f-vb (parse-def-form mz "(def- v-bilin-row! "))
          (f-va (parse-def-form mz "(def- v-area-row! "))
          (checks
@@ -449,7 +506,9 @@
              (list "media_lut:lut-row4!:w1" (live-call-in-expr? f-lr4 "mg/lut-tet-w1"))
              (list "media_lut:lut-row4!:w2" (live-call-in-expr? f-lr4 "mg/lut-tet-w2"))
              (list "media_lut:lut-row4!:w3" (live-call-in-expr? f-lr4 "mg/lut-tet-w3"))
-             (list "media_lut:lut-row4!:interp" (live-call-in-expr? f-lr4 "mg/lut-tet-interp"))
+             (list "media_lut:lut-row4!:interp" (fx>= (count-live-calls-in-expr f-lr4 "mg/lut-tet-interp") 3))
+             (list "media_lut:lut-rows!:dispatch4" (live-call-in-expr? f-lrs "lut-row4!"))
+             (list "media_lut:lut-rows!:dispatch3" (live-call-in-expr? f-lrs "lut-row!"))
              (list "media_resize:band-sy0:bilin" (live-call-in-expr? f-bs0 "mg/bilinear-x0"))
              (list "media_resize:band-sy0:area" (live-call-in-expr? f-bs0 "mg/area-tap-start"))
              (list "media_resize:band-sy1:bilin" (live-call-in-expr? f-bs1 "mg/bilinear-x1"))
@@ -457,12 +516,16 @@
              (list "media_resize:build-bilin-axis:w0" (live-call-in-expr? f-ba "mg/bilinear-w0"))
              (list "media_resize:build-bilin-axis:w1" (live-call-in-expr? f-ba "mg/bilinear-w1"))
              (list "media_resize:build-area-row:ov" (live-call-in-expr? f-ar "mg/area-overlap"))
+             (list "media_resize:h-pass-rows!:bilin4" (live-call-in-expr? f-hpr "h-bilin-row4!"))
+             (list "media_resize:h-pass-rows!:bilin" (live-call-in-expr? f-hpr "h-bilin-row!"))
+             (list "media_resize:h-pass-rows!:area4" (live-call-in-expr? f-hpr "h-area-row4!"))
+             (list "media_resize:h-pass-rows!:area" (live-call-in-expr? f-hpr "h-area-row!"))
              (list "media_resize:h-bilin-ch!" (live-call-in-expr? f-hb "mg/bilinear-h-q8"))
-             (list "media_resize:h-bilin-row4!" (live-call-in-expr? f-hb4 "mg/bilinear-h-q8"))
+             (list "media_resize:h-bilin-row4!:lanes4" (fx>= (count-live-calls-in-expr f-hb4 "mg/bilinear-h-q8") 4))
              (list "media_resize:h-area-ch!" (live-call-in-expr? f-ha "mg/area-h-q8"))
-             (list "media_resize:h-area-row4!" (live-call-in-expr? f-ha4 "mg/area-h-q8"))
-             (list "media_resize:v-bilin-row!" (live-call-in-expr? f-vb "mg/bilinear-v-u8"))
-             (list "media_resize:v-area-row!" (live-call-in-expr? f-va "mg/area-v-u8")))))
+             (list "media_resize:h-area-row4!:lanes4" (fx>= (count-live-calls-in-expr f-ha4 "mg/area-h-q8") 4))
+             (list "media_resize:v-bilin-row!:lanes5" (fx>= (count-live-calls-in-expr f-vb "mg/bilinear-v-u8") 5))
+             (list "media_resize:v-area-row!:lanes5" (fx>= (count-live-calls-in-expr f-va "mg/area-v-u8") 5)))))
     (missing-checks checks nil)))
 
 ;; Collects labels of failed caller checks.
@@ -558,6 +621,14 @@
                        "(plane-row-stride pl) rspan max-bytes)"
                        "(plane-row-stride pl) rspan max-bytes))) (or t fits?))"))
              (miss12 (check-all-caller-links pf pu pn im mf-sc2 mr my ml mz))
+             ;; 13) Missing alpha-lane mg/bilinear-h-q8 call inside h-bilin-row4! (only 3 lanes live instead of 4)
+             (mz-lane (replace-once mz "(mg/bilinear-h-q8 w0 (fxshr p0 24) w1 (fxshr p1 24))" "0"))
+             (miss13 (check-all-caller-links pf pu pn im mf mr my ml mz-lane))
+             ;; 14) Disabled RGBA h-bilin-row4! dispatch in h-pass-rows!
+             (mz-disp (replace-once mz
+                        "(h-bilin-row4! src srow hbuf hrow (resizeplan-x-idx plan) (resizeplan-x-w plan) 0 dst-w)"
+                        "hbuf"))
+             (miss14 (check-all-caller-links pf pu pn im mf mr my ml mz-disp))
              (_ (sh/rm-rf tmp)))
         (cond
           ((fx= (at r1 0) 0) (progn (print-err "[FAIL] media proof self-test: import Std spoof was accepted") 1))
@@ -572,7 +643,9 @@
           ((null miss10) (progn (print-err "[FAIL] media proof self-test: predicate discarded inside test was accepted") 1))
           ((null miss11) (progn (print-err "[FAIL] media proof self-test: nested short-circuited predicate was accepted") 1))
           ((null miss12) (progn (print-err "[FAIL] media proof self-test: bound var in (or t fits?) was accepted") 1))
-          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=12") 0)))))))
+          ((null miss13) (progn (print-err "[FAIL] media proof self-test: dropped alpha lane in h-bilin-row4! was accepted") 1))
+          ((null miss14) (progn (print-err "[FAIL] media proof self-test: disabled h-bilin-row4! dispatch was accepted") 1))
+          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=14") 0)))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
