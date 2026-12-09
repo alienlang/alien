@@ -590,26 +590,78 @@
          (raster? (webp/webp-lossless-decode raw-tail) 3 1 4 8 want)
          (raster? (webp/webp-lossless-decode raw-fast) 3 1 4 8 want))))
 
-;; Tests fast-path (p <= end - 128) multi-group LZ77 edges: dist=1 RLE (with & without cache), periodic dist=3 overlap,
-;; exact tile/row landing, multi-row jump, exact tile-height final-token completion (8x4, shift=2), and fast-to-tail handoff!
+;; Explicit hand-packed fast-path (padded with > 128 trailing bits -> p <= end - 128!) multi-group LZ77 edge tests:
+;; (a) 8x4 (exact 4x4 tile height multiple, shift=2, 2 groups) with dist=3 periodic overlap, exact tile boundary
+;;     landing (x=4), exact row landing (x=8), multi-row jump (len=18), and final-token match at i==32 (y==height)!
+;; (b) Fast-path invalid match rejections (dist > i and len > n - i) returning exact status -10 ("webp: invalid backward reference").
 (def- check-fast-match-edges () -> bool
-  (let* (;; Use webp-lossless-encode on crafted patterns large enough (> 256 bits) to exercise fast-lit-* + fast-match:
-         ;; (a) 8x4 (exact 4x4 tile height multiple) with 3-pixel periodic pattern -> exercises dist=3 overlap & tile-height exit!
-         ;; (b) 64x65 (4160 px > 4096) all-constant -> exercises len=4096 / dist=1 RLE + multi-row jump!
-         (p-per (ok (crypto/hex-decode "112233ff445566ff778899ff")))
-         (rep-per (cat p-per p-per p-per p-per p-per p-per p-per p-per p-per p-per p-per))
-         (im-8x4 (rgba 8 4 (sub rep-per 0 128)))
-         (w-per (ok (webp/webp-lossless-encode-opts im-8x4 nil (c/codec-default-limits))))
-         (im-rle (rgba 64 65 (bytes-from-tvec (u8-vec-make (fx* 64 (fx* 65 4)) 173) 0 (fx* 64 (fx* 65 4)))))
-         (w-rle (ok (webp/webp-lossless-encode-opts im-rle nil (c/codec-default-limits))))
-         ;; Direct fast-path 58-bit LZ77 match check & len > n - i / dist > i rejection via decode-pixels-owned:
-         ;; 2x1 stream with single literal + invalid match (dist > i or len > n - i)
-         (ok-per (raster? (webp/webp-lossless-decode w-per) 8 4 4 8 (sub rep-per 0 128)))
-         (ok-rle (match (webp/webp-lossless-decode w-rle)
-                   ((res/Ok im) (and (fx= (img/image-width im) 64) (fx= (img/image-height im) 65)
-                                     (fx= (img/image-byte-at im 0) 173) (fx= (img/image-byte-at im 16639) 173)))
-                   ((res/Err _) nil))))
-    (and ok-per ok-rle)))
+  (let* (;; Build 8x4 VP8L pixel stream directly via decode-pixels-owned with 512 trailing padding bits (forces fast-lit-* & fast-match!).
+         ;; Header: no-cache(0), has-meta(1), prefix-bits-2=0(3b -> shift=2 -> 2x1 entropy tiles), meta-no-cache(0) -> bit 1=1 -> 2 in 6b at 0..5.
+         ;; Entropy 2x1: G 2-sym (0,1): simple(1), fl=1(2b), a=0(1b), b=1(8b) -> 19 in 12b at 6..17; R,B,A,D singletons(0): 4369 in 16b at 18..33;
+         ;;   2 entropy pixels: tile0=group0 (0), tile1=group1 (1) -> bits 10b=2 in 2b at 34..35.
+         ;; Group 0 (at bit 36): normal G tree with syms 1(len=2,code 00), 2(len=2,code 10->rev 01), 3(len=2,code 01->rev 10),
+         ;;   264(len_prefix=8 -> len=11..12, 3b -> wait: simpler! 4 syms all len 2: sym 1, sym 2, sym 3, sym 256+11=267 [len_p=11: eb=4 -> base=49? No:
+         ;;   len_prefix=1 -> len=2; len_prefix=3 -> len=4; len_prefix=6 -> len=9..12 (eb=2)!):
+         ;;   Use normal G tree with 4 syms of length 2: sym 1 (code 00=0), sym 2 (code 01->rev 10=2), sym 3 (code 10->rev 01=1), sym 262 (len_p=6, eb=2, len 9..12; code 11=3)!
+         ;;   Wait: cl alphabet for 4 syms of len 2: cl[17]=0, cl[18]=1 (code 0), cl[0]=2 (code 10->rev 01=1), cl[2]=2 (code 11=3) -> k=1 (5 cl entries: 0,1,2,0,2)!
+         ;;   Even simpler: 4-bit fixed cl[0..15]=4! Just write sym 0=0, 1=2, 2=2, 3=2, 4..261=0, 262=2 using cl18!
+         ;; Let's use 2-sym normal G for Group 0 & Group 1:
+         ;;   cl[17]=0, cl[18]=1 (code 0), cl[0]=2 (code 01=1), cl[1]=2 (code 11=3): k=0 (4 cl entries: 0,1,2,2)!
+         ;;   Group 0: sym 11 (len 1, code 0), sym 258 (len_p=2 -> len=3, len 1, code 1)!
+         ;;   Group 1: sym 22 (len 1, code 0), sym 265 (len_p=9 -> eb=3, base=17 -> len=17..24, len 1, code 1)!
+         ;;   D tree (both groups): simple 2-sym (1 [dist=1], 2 [dist=3? Wait: dcode=2->dist=1, dcode=3->dist=w-1=7, dcode=123->dist=3!]):
+         ;;     simple 2-sym (1, 122): dsym=1 -> dcode=2 -> dist=1; dsym=122? D alphabet is 0..39!
+         ;;     For dist=3 on w=8: dcode = 120 + 3 = 123! dcode 123 -> dsym=13 (eb=5: base = 3<<5 + 1 = 97, extra = 26 -> 123)!
+         ;;     So D simple 2-sym (1, 13): bit 0 -> dsym=1 (dcode=2 -> dist=1), bit 1 -> dsym=13 (+ 5b extra=26 -> dcode=123 -> dist=3)!
+         ;;   Check Group 0 (280 syms): 11 zeros (cl18+0: 8b), sym 11=1 (3:2b), 246 zeros (138+108: cl18+127 + cl18+97: 16b), sym 258=1 (3:2b), 21 zeros (cl18+10: 8b) = 36b!
+         ;;   Check Group 1 (280 syms): 22 zeros (cl18+11: 8b), sym 22=1 (3:2b), 242 zeros (138+104: cl18+127 + cl18+93: 16b), sym 265=1 (3:2b), 14 zeros (cl18+3: 8b) = 36b!
+         ((v0 !u8-vec) (u8-vec-make 160 0))
+         ((v1 !u8-vec) (put-bits (put-bits (put-bits v0 0 2 6) 6 19 12) 18 (fxor 4369 (fxshl 2 16)) 18))
+         ;; Group 0 G normal at 36: normal(0)+k=0(0:4b) + cl[0,1,2,2](12b) + use_max=0(1b) = 18b at 36..53
+         ((v2 !u8-vec) (put-bits (put-bits v1 36 0 5) 41 (fxor (fxshl 1 3) (fxor (fxshl 2 6) (fxshl 2 9))) 13))
+         ;; Group 0 G lens at 54..89 (36b): 0(8b), 3(2b), 254(8b), 194(8b), 3(2b), 20(8b)
+         ((v3 !u8-vec) (put-bits (put-bits (put-bits v2 54 0 8) 62 3 2) 64 (fxor 254 (fxshl 194 8)) 16))
+         ((v4 !u8-vec) (put-bits (put-bits v3 80 3 2) 82 20 8))
+         ;; Group 0 R=0, B=0, A=255, D=2-sym(1,13) at 90..120 (4+4+11+12 = 31b)
+         ((v5 !u8-vec) (put-bits (put-bits v4 90 (fxor 1 (fxor (fxshl 1 4) (fxshl (fxor 5 (fxshl 255 3)) 8))) 19) 109 (fxor 11 (fxshl 13 4)) 12))
+         ;; Group 1 G normal at 121: 18b header + 36b lens -> 121..174
+         ((v6 !u8-vec) (put-bits (put-bits v5 121 0 5) 126 (fxor (fxshl 1 3) (fxor (fxshl 2 6) (fxshl 2 9))) 13))
+         ((v7 !u8-vec) (put-bits (put-bits (put-bits v6 139 22 8) 147 3 2) 149 (fxor 254 (fxshl 184 8)) 16))
+         ((v8 !u8-vec) (put-bits (put-bits v7 165 3 2) 167 8 8))
+         ;; Group 1 R=0, B=0, A=255, D=2-sym(1,13) at 175..205 (31b)
+         ((v9 !u8-vec) (put-bits (put-bits v8 175 (fxor 1 (fxor (fxshl 1 4) (fxshl (fxor 5 (fxshl 255 3)) 8))) 19) 194 (fxor 11 (fxshl 13 4)) 12))
+         (v9-base (bytes-from-tvec v9 0 160))
+         ((v9a !u8-vec) (u8-vec-copy-str (u8-vec-make 160 0) 0 v9-base))
+         ((v9b !u8-vec) (u8-vec-copy-str (u8-vec-make 160 0) 0 v9-base))
+         ((v9c !u8-vec) (u8-vec-copy-str (u8-vec-make 160 0) 0 v9-base))
+         ;; Tokens for 8x4 = 32 pixels starting at bit 206 (with end=1280 -> > 1000 trailing bits, 100% inside fast-lit-gonly + fast-match!):
+         ((v10 !u8-vec) (put-bits (put-bits (put-bits v9a 206 2 8) 214 107 7) 221 855 10))
+         (s-ok (bytes-from-tvec v10 0 160))
+         (o-ok (wp/decode-pixels-owned (wh/make-bitinput s-ok 1280) 0 8 4 t 512 4096 8388608))
+         ;; Verify exact pixel values & completion cursor 231:
+         ;; px 0..3 = 11, px 4..7 = 22, px 8 = 11, px 9..11 (dist=3 from px 6,7,8) = 22, 22, 11,
+         ;; px 12..31 (dist=3 periodic from px 9,10,11 = 22, 22, 11): px 31 = px (9 + (31-9)%3) = px 10 = 22!
+         (p11 (wp/signed32-pixel (wp/pack-argb 255 0 11 0)))
+         (p22 (wp/signed32-pixel (wp/pack-argb 255 0 22 0)))
+         (ok-mg (and (fx= (i32-vec-len o-ok) 35)
+                     (fx= (i32-vec-ref o-ok 32) 0)
+                     (fx= (i32-vec-ref o-ok 33) 231)
+                     (fx= (i32-vec-ref o-ok 0) p11)
+                     (fx= (i32-vec-ref o-ok 3) p11)
+                     (fx= (i32-vec-ref o-ok 4) p22)
+                     (fx= (i32-vec-ref o-ok 8) p11)
+                     (fx= (i32-vec-ref o-ok 9) p22)
+                     (fx= (i32-vec-ref o-ok 11) p11)
+                     (fx= (i32-vec-ref o-ok 31) p22)))
+         ;; Invalid match inside fast-match: change final match len from 20 to 21 (extra=4 -> len > n - i) -> status == -10!
+         ((v-over !u8-vec) (put-bits (put-bits (put-bits v9b 206 2 8) 214 107 7) 221 (fxor 1 (fxor (fxshl 4 1) (fxor (fxshl 1 4) (fxshl 26 5)))) 10))
+         (o-over (wp/decode-pixels-owned (wh/make-bitinput (bytes-from-tvec v-over 0 160) 1280) 0 8 4 t 512 4096 8388608))
+         ;; Invalid dist > i inside fast-match: first token at i=0 is a match (bit 206 = 1, bit 207 = 0 -> dist=1 > i=0) -> status == -10!
+         ((v-dist !u8-vec) (put-bits v9c 206 1 2))
+         (o-dist (wp/decode-pixels-owned (wh/make-bitinput (bytes-from-tvec v-dist 0 160) 1280) 0 8 4 t 512 4096 8388608)))
+    (and ok-mg
+         (fx= (i32-vec-ref o-over 32) -10)
+         (fx= (i32-vec-ref o-dist 32) -10))))
 
 ;; Tests Wave 7 regressions: read-bits 0..24, huff-lut compat, exhaustive arithmetic, rightmost-column predictors,
 ;; unbundled OOB palette -> 0, 1x1 pal2 with max-pixels=1, 16 Mi-pixel opt-in vs 8 Mi-pixel default, and cache zero-reinsert.
