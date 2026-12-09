@@ -34,7 +34,10 @@ bool am_prim_grid_item(AmPrimGrid g, int64_t i, AmPrimRect *out) {
 }
 
 AmPrimRange am_prim_grid_window(AmPrimGrid g, int64_t y, int64_t h, int64_t pad) {
-    if (h <= 0) return (AmPrimRange){0, 0};
+    if (h <= 0 || g.count <= 0 || g.columns <= 0 || g.h <= 0 || g.y_gap < 0 ||
+        g.h > ITEM_LIMIT || g.y_gap > ITEM_LIMIT) {
+        return (AmPrimRange){0, 0};
+    }
     AmPrimRange b = viewport(y, h, pad);
     int64_t step = g.h + g.y_gap;
     int64_t first = b.first < 0 ? 0 : (b.first + g.y_gap) / step;

@@ -501,6 +501,112 @@
          (fails (+ fails (check "bc-rejects-event-ctor" (bc/bc-err? (bc/bc-emit m2))))))
     fails))
 
+;; Build canonical (k=0) or one of 13 near-miss lowered pack-layout-flags bodies (each bound, both ops, shifts, the
+;; inner operand, an extra clause, sentinel).
+(def- plf-nearmiss-body ((k i64)) -> fe/MirExpr
+  (let* ((wv (fe/MEVar "__plf_0_w")) (acv (fe/MEVar "__plf_0_ac")) (rv (fe/MEVar "__plf_0_r"))
+         (b (lambda ((op str) (v fe/MirExpr) (n i64)) -> fe/MirExpr (fe/MEBinOp op v (fe/MEInt n))))
+         (cs (list (funcall b ">=" wv (if (= k 1) -1 0)) (funcall b "<=" wv (if (= k 2) 3 2))
+                   (funcall b ">=" acv (if (= k 9) -1 0)) (funcall b "<=" acv (if (= k 3) 6 5))
+                   (funcall b ">=" rv (if (= k 10) -1 0)) (funcall b "<=" rv (if (= k 4) 2 1))))
+         (ok (fe/MEAnd (if (= k 12) (append cs (list (funcall b "<=" wv 1))) cs)))
+         (packed (fe/MEBinOp (if (= k 5) "+" "bit-or")
+                   (fe/MEBinOp (if (= k 11) "+" "bit-or") (if (= k 13) acv wv) (funcall b "shl" acv (if (= k 6) 3 2)))
+                   (funcall b "shl" rv (if (= k 7) 4 5)))))
+    (fe/MEIf ok packed (fe/MEInt (if (= k 8) -2 -1)))))
+
+;; Check that k=0 rewrites to pack-layout-flags while every near-miss k=1..13 stays let* without discarding edits.
+(def- check-plf-nearmiss-loop ((base-m fe/MirMod) (k i64) (fails i64)) -> i64 !io
+  (if (> k 13)
+    fails
+    (let* ((lt (fe/MELet (list (fe/make-mirbind "__plf_0_w" (fe/MEInt 1))
+                               (fe/make-mirbind "__plf_0_ac" (fe/MEInt 2))
+                               (fe/make-mirbind "__plf_0_r" (fe/MEInt 0)))
+                         (plf-nearmiss-body k)))
+           (m (fe/make-mirmod 0 (fe/mirmod-types base-m) (fe/mirmod-state-type base-m)
+                              (fe/mirmod-schema-desc base-m) (fe/mirmod-schema-hash-bytes base-m)
+                              (cons (fe/make-mirfn "init" 0 nil nil (fe/MTI59) lt) (cdr (fe/mirmod-fns base-m)))
+                              0 1 2 65535 65535))
+           (em (fem/fe-emit-native-alien m))
+           (plf (r15-contains? em "(pack-layout-flags 1 2 0)"))
+           (good (if (= k 0) plf (and (not plf) (r15-contains? em "(let* ((__plf_0_w 1) (__plf_0_ac 2) (__plf_0_r 0))")))))
+      (check-plf-nearmiss-loop base-m (+ k 1) (+ fails (check (cat "plf-nearmiss-" (str k)) good))))))
+
+;; Check that a canonical-body MELet stays let* when the r rhs reads ac (k=0) or w (k=1), or the ac rhs reads w through
+;; a nested let binding (k=2): rewriting any of them to pack-layout-flags would unbind the temp.
+(def- check-plf-capture-loop ((base-m fe/MirMod) (k i64) (fails i64)) -> i64 !io
+  (if (> k 2)
+    fails
+    (let* ((wv (fe/MEVar "__plf_0_w")) (acv (fe/MEVar "__plf_0_ac"))
+           (acx (if (= k 2) (fe/MELet (list (fe/make-mirbind "y" wv)) (fe/MEVar "y")) (fe/MEInt 2)))
+           (rx (cond ((= k 0) (fe/MEBinOp "+" acv (fe/MEInt 1))) ((= k 1) (fe/MEBinOp "+" wv (fe/MEInt 1))) (t (fe/MEInt 0))))
+           (lt (fe/MELet (list (fe/make-mirbind "__plf_0_w" (fe/MEInt 1)) (fe/make-mirbind "__plf_0_ac" acx)
+                               (fe/make-mirbind "__plf_0_r" rx))
+                         (fe/fe-pack-layout-flags-body "__plf_0_w" "__plf_0_ac" "__plf_0_r")))
+           (m (fe/make-mirmod 0 (fe/mirmod-types base-m) (fe/mirmod-state-type base-m)
+                              (fe/mirmod-schema-desc base-m) (fe/mirmod-schema-hash-bytes base-m)
+                              (cons (fe/make-mirfn "init" 0 nil nil (fe/MTI59) lt) (cdr (fe/mirmod-fns base-m)))
+                              0 1 2 65535 65535))
+           (em (fem/fe-emit-native-alien m))
+           (good (and (not (r15-contains? em "pack-layout-flags")) (r15-contains? em "(let* ((__plf_0_w 1) (__plf_0_ac "))))
+      (check-plf-capture-loop base-m (+ k 1) (+ fails (check (cat "plf-capture-" (str k)) good))))))
+
+;; Verify hygienic lowering of nested dynamic pack-layout-flags (MED-1) and exact body/capture checks in fe_emit (MED-2).
+(def- test-plf-hygiene () -> i64 !io
+  (let* ((fails 0)
+         (src (cat "(def init () 0)\n"
+                   "(def update (s e) (cons s nil))\n"
+                   "(def view ((s i64)) -> VNode\n"
+                   "  (let ((f (pack-layout-flags s (pack-layout-flags s 0 0) 0)))\n"
+                   "    (v-spacer f (default-style))))\n"))
+         (r1 (fe/fe-compile src))
+         (fails (+ fails (check "plf-nested-compile" (fe/fe-ok? r1))))
+         (m1 (fe/fe-ok-mir r1))
+         (vf (nth 2 (fe/mirmod-fns m1)))
+         (outer-plf (match (fe/mirfn-body vf) ((fe/MELet bs _) (fe/mirbind-val (car bs))) (_ (fe/MENil))))
+         (outer-w (match outer-plf ((fe/MELet bs _) (fe/mirbind-name (car bs))) (_ "")))
+         (inner-plf (match outer-plf ((fe/MELet bs _) (fe/mirbind-val (nth 1 bs))) (_ (fe/MENil))))
+         (inner-w (match inner-plf ((fe/MELet bs _) (fe/mirbind-name (car bs))) (_ "")))
+         (fails (+ fails (check "plf-nested-distinct-temps" (and (not (equal outer-w "")) (not (equal outer-w inner-w))))))
+         (s1 (fem/fe-emit-native-alien m1))
+         (r2 (fe/fe-compile s1))
+         (fails (+ fails (check "plf-nested-roundtrip-compile" (fe/fe-ok? r2))))
+         (s2 (fem/fe-emit-native-alien (fe/fe-ok-mir r2)))
+         (fails (+ fails (check "plf-nested-roundtrip-fixpoint"
+                           (and (equal s1 s2)
+                                (r15-contains? s1 "(pack-layout-flags s (pack-layout-flags s 0 0) 0)")
+                                (equal (bc/bc-ok-bytes (bc/bc-emit m1)) (bc/bc-ok-bytes (bc/bc-emit (fe/fe-ok-mir r2))))))))
+         ;; MED-2a: MELet with __plf_{w,ac,r} and a different body must preserve let* and never discard body.
+         (base-m (fe/fe-ok-mir (fe/fe-compile "(def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (custom-let (fe/MELet (list (fe/make-mirbind "__plf_w" (fe/MEInt 1))
+                                     (fe/make-mirbind "__plf_ac" (fe/MEInt 2))
+                                     (fe/make-mirbind "__plf_r" (fe/MEInt 0)))
+                               (fe/MEBinOp "+" (fe/MEVar "__plf_w") (fe/MEInt 999))))
+         (m-cust (fe/make-mirmod 0 (fe/mirmod-types base-m) (fe/mirmod-state-type base-m)
+                                 (fe/mirmod-schema-desc base-m) (fe/mirmod-schema-hash-bytes base-m)
+                                 (cons (fe/make-mirfn "init" 0 nil nil (fe/MTI59) custom-let) (cdr (fe/mirmod-fns base-m)))
+                                 0 1 2 65535 65535))
+         (em-cust (fem/fe-emit-native-alien m-cust))
+         (fails (+ fails (check "plf-emit-preserves-custom-body"
+                           (and (not (r15-contains? em-cust "pack-layout-flags"))
+                                (r15-contains? em-cust "(let* ((__plf_w 1) (__plf_ac 2) (__plf_r 0)) (mob+ __plf_w 999))")))))
+         ;; MED-2b: MELet whose second rhs references the first binder must stay let* (rewriting would unbind __plf_0_w).
+         (cap-let (fe/MELet (list (fe/make-mirbind "__plf_0_w" (fe/MEInt 1))
+                                  (fe/make-mirbind "__plf_0_ac" (fe/MEBinOp "+" (fe/MEVar "__plf_0_w") (fe/MEInt 1)))
+                                  (fe/make-mirbind "__plf_0_r" (fe/MEInt 0)))
+                            (fe/fe-pack-layout-flags-body "__plf_0_w" "__plf_0_ac" "__plf_0_r")))
+         (m-cap (fe/make-mirmod 0 (fe/mirmod-types base-m) (fe/mirmod-state-type base-m)
+                                (fe/mirmod-schema-desc base-m) (fe/mirmod-schema-hash-bytes base-m)
+                                (cons (fe/make-mirfn "init" 0 nil nil (fe/MTI59) cap-let) (cdr (fe/mirmod-fns base-m)))
+                                0 1 2 65535 65535))
+         (em-cap (fem/fe-emit-native-alien m-cap))
+         (fails (+ fails (check "plf-emit-preserves-seq-capture"
+                           (and (not (r15-contains? em-cap "pack-layout-flags"))
+                                (r15-contains? em-cap "(let* ((__plf_0_w 1) (__plf_0_ac (mob+ __plf_0_w 1))")))))
+         (fails (check-plf-nearmiss-loop base-m 0 fails))
+         (fails (check-plf-capture-loop base-m 0 fails)))
+    fails))
+
 ;; Run all frontend positive/negative checks and live C AMBC verifier + VM execution checks.
 (def- test-fe-bc ((dir str)) -> i64 (!io !fs !exec)
   (let* ((fails 0)
@@ -582,7 +688,8 @@
          (fails (+ fails (check "w19d-accessor-pred-collision-rejected" (fe/fe-err? bad-pred-col))))
          (fails (+ fails (check "w19d-case-struct-collision-rejected" (fe/fe-err? bad-case-col))))
          (fails (+ fails (check "w19d-accessor-ctor-collision-rejected" (fe/fe-err? bad-ctor-col))))
-         (fails (+ fails (test-r15-fe dir))))
+         (fails (+ fails (test-r15-fe dir)))
+         (fails (+ fails (test-plf-hygiene))))
     (if (= fails 0)
       (progn (print "[PASS] test_wave2a_fe_bc: all frontend, AMBC verify, and VM execution checks passed") 0)
       (progn

@@ -682,8 +682,8 @@
     (check-trap-first name ptx)
     (check (cat name ": trap before st.shared") (fx< (string-find ptx "trap;" 0) (idx-or-end ptx "st.shared")))
     (check (cat name ": 1 header-placed pragma") (fx= (ptxprog-pragmas prog) 1))
-    (check (cat name ": uses .cs streaming load/store")
-           (and (s/contains ptx "ld.global.cs.v4.b32") (s/contains ptx "st.global.cs.v4.b32")))
+    (check (cat name ": uses .cs streaming load + 128-bit store")
+           (and (s/contains ptx "ld.global.cs.v4.b32") (s/contains ptx "st.global.v4.b32")))
     (check (cat name ": has 8 KiB sm_db") (s/contains ptx "sm_db[2048]"))
     ;; Semantic fail-closed trap checks across every guard
     (check (cat name ": ntid.x=128 -> trap") (eq (car (ptx-run prog (put base "%ntid.x" 128) 'dispatch)) 'trap))

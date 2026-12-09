@@ -1963,6 +1963,10 @@
         nil "main" "[PASS] m13_bp_bug22_recsys_test" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr8_r89_overlap_order_test" "tests/ml/m13_cr8_r89_overlap_order_test.aln"
         nil "main" "M13_CR8_R89_OVERLAP_ORDER_PASSED" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_moe_v2_test" "tests/ml/m13_cr17_moe_v2_test.aln"
+        nil "main" "M13_CR17_MOE_V2_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr18_autolower_test" "tests/ml/m13_cr18_autolower_test.aln"
+        nil "main" "M13_CR18_AUTOLOWER_PASS" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")

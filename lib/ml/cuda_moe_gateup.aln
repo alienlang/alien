@@ -59,38 +59,6 @@
     (if (moe-gu-cfg-ok-p c) t
       (error (cat who ": invalid fused-gu MoeRouteCfg (requires valid swiglu config)"))))
 
-  ;; Emits pointer element-alignment check: traps (719) when any pointer in ptrs violates mask.
-  (def- elem-align-check ((ptrs (list str)) (mask i64)) -> (list str)
-    (append (elem-align-or ptrs t)
-            (list (cat "and.b64 %rd30, %rd30, " (str mask))
-                  "setp.ne.u64 %p29, %rd30, 0")))
-
-  ;; Helper accumulating bitwise OR of pointer registers into %rd30.
-  (def- elem-align-or ((ptrs (list str)) (first bool)) -> (list str)
-    (if (null ptrs) nil
-      (cons (if first (cat "mov.u64 %rd30, " (car ptrs))
-              (cat "or.b64 %rd30, %rd30, " (car ptrs)))
-            (elem-align-or (cdr ptrs) nil))))
-
-  ;; Fail-closed CTA-uniform launch guard checking block dims (threads, 1, 1), grid.z == 1,
-  ;; optional grid.y == 1 (when grid1d is true), all slice lengths, u32 overflow, and extra bounds.
-  (def- guard-gu ((threads i64) (grid1d bool) (needs (list any)) (extra (list (list str)))) -> (list str)
-    (append (list (mr/ins "mov.u32 %r92, %ntid.x")
-                  (mr/ins (cat "setp.ne.u32 %p28, %r92, " (str threads)))
-                  (mr/ins "mov.u32 %r92, %ntid.y") (mr/ins "setp.ne.u32 %p29, %r92, 1")
-                  (mr/ins "or.pred %p28, %p28, %p29")
-                  (mr/ins "mov.u32 %r92, %ntid.z") (mr/ins "setp.ne.u32 %p29, %r92, 1")
-                  (mr/ins "or.pred %p28, %p28, %p29")
-                  (mr/ins "mov.u32 %r92, %nctaid.z") (mr/ins "setp.ne.u32 %p29, %r92, 1")
-                  (mr/ins "or.pred %p28, %p28, %p29"))
-            (if grid1d
-              (list (mr/ins "mov.u32 %r92, %nctaid.y") (mr/ins "setp.ne.u32 %p29, %r92, 1")
-                    (mr/ins "or.pred %p28, %p28, %p29"))
-              nil)
-            (mr/need-lines needs nil)
-            (mr/extra-lines extra)
-            (list (mr/ins "@%p28 trap"))))
-
   ;; Emits SwiGLU backward (dg, du) from (g, u, da) in f32 (clobbers %f44..%f47).
   (def- swiglu-bwd-op ((dg str) (du str) (g str) (u str) (da str)) -> (list str)
     (list (mr/ins (cat "neg.f32 %f44, " g))
@@ -168,13 +136,13 @@
            (needs (list '("%rd20" "%r80" "%r81" "2") '("%rd21" "%r80" "%r81")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0")
                         '("setp.eq.u32 %p29, %r81, 0")
-                        (elem-align-check '("%rd1" "%rd2") (fx- esz 1))
+                        (mr/elem-align-check '("%rd1" "%rd2") (fx- esz 1))
                         (flat1d-grid-check "%r80" "%r81" vw))))
       (mr/cat-lines
         (list
           (mr/head (moe-swiglu-split-name dt) (mr/decl-params ps) 128 0)
           (mr/load-params ps 1 80)
-          (guard-gu 128 t needs extra)
+          (mr/guard-gu 128 t needs extra)
           (mr/map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x" "mad.lo.u32 %r3, %r1, 128, %r2"))
           (list (mr/ins (cat "and.b32 %r4, %r81, " vmask))
                 (mr/ins "setp.ne.u32 %p0, %r4, 0") (mr/ins "@%p0 bra Lss_scalar")
@@ -281,13 +249,13 @@
            (needs (list '("%rd20" "%r80" "%r81" "2") '("%rd21" "%r80" "%r81") '("%rd22" "%r80" "%r81" "2")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0")
                         '("setp.eq.u32 %p29, %r81, 0")
-                        (elem-align-check '("%rd1" "%rd2" "%rd3") (fx- esz 1))
+                        (mr/elem-align-check '("%rd1" "%rd2" "%rd3") (fx- esz 1))
                         (flat1d-grid-check "%r80" "%r81" vw))))
       (mr/cat-lines
         (list
           (mr/head (moe-swiglu-split-bwd-name dt) (mr/decl-params ps) 128 0)
           (mr/load-params ps 1 80)
-          (guard-gu 128 t needs extra)
+          (mr/guard-gu 128 t needs extra)
           (mr/map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x" "mad.lo.u32 %r3, %r1, 128, %r2"))
           (list (mr/ins (cat "and.b32 %r4, %r81, " vmask))
                 (mr/ins "setp.ne.u32 %p0, %r4, 0") (mr/ins "@%p0 bra Lsb_scalar")
@@ -368,12 +336,12 @@
                           "setp.lt.u64 %p29, %rd22, %rd30")
                         '("mul.wide.u32 %rd30, %r81, %r82"
                           "setp.gt.u64 %p29, %rd30, 4294967295")
-                        (elem-align-check '("%rd1" "%rd2" "%rd3" "%rd4") 3))))
+                        (mr/elem-align-check '("%rd1" "%rd2" "%rd3" "%rd4") 3))))
       (mr/cat-lines
         (list
           (mr/head (moe-fast-scan-slots-name) (mr/decl-params ps) 256 4608)
           (mr/load-params ps 1 80)
-          (guard-gu 256 t needs extra)
+          (mr/guard-gu 256 t needs extra)
           (mr/map-ins '("mov.u32 %r1, %tid.x" "shr.u32 %r2, %r1, 5"
                         "and.b32 %r3, %r1, 31" "mov.u32 %r4, %lanemask_lt"
                         "setp.ge.u32 %p0, %r1, %r81" "@%p0 bra Lfs_scan0"))
@@ -537,8 +505,8 @@
                         '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 8")
                         '("setp.eq.u32 %p29, %r83, 0") '("setp.gt.u32 %p29, %r83, 64")
                         '("setp.eq.u32 %p29, %r84, 0")
-                        (elem-align-check '("%rd1" "%rd4") (fx- esz 1))
-                        (elem-align-check '("%rd2" "%rd3") 3)
+                        (mr/elem-align-check '("%rd1" "%rd4") (fx- esz 1))
+                        (mr/elem-align-check '("%rd2" "%rd3") 3)
                         '("mul.wide.u32 %rd30, %r80, %r82" "mul.wide.u32 %rd31, %r83, %r84"
                           "add.u64 %rd30, %rd30, %rd31"
                           "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91"
@@ -554,7 +522,7 @@
         (list
           (mr/head (moe-permute-scatter-zero-name dt) (mr/decl-params ps) 128 0)
           (mr/load-params ps 1 80)
-          (guard-gu 128 nil needs extra)
+          (mr/guard-gu 128 nil needs extra)
           (mr/map-ins '("mov.u32 %r1, %ctaid.x" "mul.lo.u32 %r2, %r80, %r82"
                         "setp.ge.u32 %p0, %r1, %r2" "@%p0 bra Lpz_zero"))
           (mr/addr "%rd32" "%rd2" "%r1" 4)
@@ -666,14 +634,14 @@
                         '("setp.eq.u32 %p29, %r81, 0")
                         '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 8")
                         '("setp.eq.u32 %p29, %r83, 0")
-                        (elem-align-check '("%rd1" "%rd4") (fx- esz 1))
-                        (elem-align-check '("%rd2" "%rd3") 3)
+                        (mr/elem-align-check '("%rd1" "%rd4") (fx- esz 1))
+                        (mr/elem-align-check '("%rd2" "%rd3") 3)
                         (flat1d-grid-check "%r80" "%r81" vw))))
       (mr/cat-lines
         (list
           (mr/head (moe-unpermute-fast-name dt) (mr/decl-params ps) 128 0)
           (mr/load-params ps 1 80)
-          (guard-gu 128 t needs extra)
+          (mr/guard-gu 128 t needs extra)
           (mr/map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x" "mad.lo.u32 %r3, %r1, 128, %r2"))
           (list (mr/ins (cat "and.b32 %r4, %r81, " vmask))
                 (mr/ins "setp.ne.u32 %p0, %r4, 0") (mr/ins "@%p0 bra Luf_scalar")
@@ -754,43 +722,9 @@
   ;; Pure CUDA-Graph PLAN_CREATE builders & effect-polymorphic lifecycle
   ;; ---------------------------------------------------------------------------
 
-  ;; Emitted plan lines (reversed) and next register index.
-  (struct Gpe (rev (list str)) (n i64))
-
-  ;; Appends one PLAN_CREATE op line.
-  (def- emit ((p Gpe) (line str)) -> Gpe
-    (make-gpe (cons line (gpe-rev p)) (fx+ (gpe-n p) 1)))
-
-  ;; Most recently emitted register index.
-  (def- last-reg ((p Gpe)) -> i64 (fx- (gpe-n p) 1))
-
-  ;; Register reference token "r:<i>".
-  (def- rref ((i i64)) -> str (cat "r:" (str i)))
-
-  ;; Emits ALLOC dt n [UNINIT].
-  (def- alloc ((p Gpe) (dt sym) (n i64) (zero bool)) -> Gpe
-    (emit p (cat "ALLOC " (str dt) " " (str n) (if zero "" " UNINIT"))))
-
-  ;; Emits BMM a b batch m n k ta tb.
-  (def- bmm ((p Gpe) (a str) (b str) (batch i64) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> Gpe
-    (emit p (string-join (list "BMM" a b (str batch) (str m) (str n) (str k) (if ta "1" "0") (if tb "1" "0")) " ")))
-
-  ;; Emits KERNEL_LAUNCH for a named kernel in kids, failing closed if missing.
-  (def- klaunch ((p Gpe) (kids (map str i64)) (name str) (grid (list i64)) (bx i64) (args (list str))) -> Gpe
-    (let ((kid (map-get-or kids name -1)))
-      (if (fx< kid 1)
-        (error (cat "moe-route-plan-build-fused-gu: missing kernel id for " name))
-        (emit p (string-join
-                  (append (list "KERNEL_LAUNCH" (str kid)
-                                (str (car grid)) (str (car (cdr grid))) (str (car (cdr (cdr grid))))
-                                (str bx) "1" "1" "0" (str (length args)))
-                          args)
-                  " ")))))
-
-  ;; Looks up a required input ref, failing closed if absent.
-  (def- ref-of ((who str) (refs (map str str)) (k str)) -> str
-    (let ((v (map-get-or refs k "")))
-      (if (fx> (len v) 0) v (error (cat who ": missing input ref for " k)))))
+  ;; Local wrapper for pe-klaunch in fused Gate+Up plans.
+  (def- klaunch ((p mr/Mpe) (kids (map str i64)) (name str) (grid (list i64)) (bx i64) (args (list str))) -> mr/Mpe
+    (mr/pe-klaunch "moe-route-plan-build-fused-gu" p kids name grid bx args))
 
   ;; Ordered input keys for fused Gate+Up forward plans (w_gate_up [E, D, 2*H], w_down [E, H, D]).
   (def moe-gateup-input-keys () -> (list str)
@@ -863,48 +797,48 @@
            (tt (mr/moeroutecfg-t-tok c)) (dd (mr/moeroutecfg-d-dim c))
            (ee (mr/moeroutecfg-n-exp c)) (kk (mr/moeroutecfg-top-k c)) (hh (mr/moeroutecfg-ffn-dim c))
            (ec (mr/moe-eff-cap c)) (tk (fx* tt kk)) (erows (fx* ee ec)) (two-h (fx* 2 hh))
-           (rx (ref-of "moe-route-plan-build-fused-gu" refs "x"))
-           (rlog (ref-of "moe-route-plan-build-fused-gu" refs "router_logits"))
-           (rwgu (ref-of "moe-route-plan-build-fused-gu" refs "w_gate_up"))
-           (rwd (ref-of "moe-route-plan-build-fused-gu" refs "w_down"))
-           (p0 (make-gpe nil 0))
+           (rx (mr/pe-ref-of "moe-route-plan-build-fused-gu" refs "x"))
+           (rlog (mr/pe-ref-of "moe-route-plan-build-fused-gu" refs "router_logits"))
+           (rwgu (mr/pe-ref-of "moe-route-plan-build-fused-gu" refs "w_gate_up"))
+           (rwd (mr/pe-ref-of "moe-route-plan-build-fused-gu" refs "w_down"))
+           (p0 (mr/make-mpe nil 0))
            ;; 1. Top-K softmax routing.
-           (p1 (alloc p0 'i32 tk nil)) (r-ids (last-reg p1))
-           (p2 (alloc p1 'f32 tk nil)) (r-w (last-reg p2))
-           (p3 (alloc p2 'i32 ee t)) (r-cnt (last-reg p3))
+           (p1 (mr/pe-alloc p0 'i32 tk nil)) (r-ids (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 'f32 tk nil)) (r-w (mr/pe-last-reg p2))
+           (p3 (mr/pe-alloc p2 'i32 ee t)) (r-cnt (mr/pe-last-reg p3))
            (p4 (klaunch p3 kids (mr/moe-topk-softmax-route-name) (mr/moe-topk-softmax-route-grid tt) 256
-                        (list (cat "r:f32:" rlog) (cat "w:i32:" (rref r-ids))
-                              (cat "w:f32:" (rref r-w)) (cat "w:i32:" (rref r-cnt))
+                        (list (cat "r:f32:" rlog) (cat "w:i32:" (mr/pe-rref r-ids))
+                              (cat "w:f32:" (mr/pe-rref r-w)) (cat "w:i32:" (mr/pe-rref r-cnt))
                               (cat "s:u32:" (str tt)) (cat "s:u32:" (str ee)) (cat "s:u32:" (str kk)))))
            ;; 2. Warp-ballot + popc deterministic prefix scan & slot assignment.
-           (p5 (alloc p4 'i32 (fx+ ee 1) nil)) (r-off (last-reg p5))
-           (p6 (alloc p5 'i32 tk nil)) (r-sidx (last-reg p6))
+           (p5 (mr/pe-alloc p4 'i32 (fx+ ee 1) nil)) (r-off (mr/pe-last-reg p5))
+           (p6 (mr/pe-alloc p5 'i32 tk nil)) (r-sidx (mr/pe-last-reg p6))
            (p7 (klaunch p6 kids (moe-fast-scan-slots-name) (moe-fast-scan-slots-grid) 256
-                        (list (cat "r:i32:" (rref r-cnt)) (cat "r:i32:" (rref r-ids))
-                              (cat "w:i32:" (rref r-off)) (cat "w:i32:" (rref r-sidx))
+                        (list (cat "r:i32:" (mr/pe-rref r-cnt)) (cat "r:i32:" (mr/pe-rref r-ids))
+                              (cat "w:i32:" (mr/pe-rref r-off)) (cat "w:i32:" (mr/pe-rref r-sidx))
                               (cat "s:u32:" (str tk)) (cat "s:u32:" (str ee)) (cat "s:u32:" (str ec)))))
            ;; 3. Coalesced scatter + tail-row zero into UNINIT X_perm[E, C, D] (no full-buffer memset).
-           (p8 (alloc p7 dt (fx* erows dd) nil)) (r-xp (last-reg p8))
+           (p8 (mr/pe-alloc p7 dt (fx* erows dd) nil)) (r-xp (mr/pe-last-reg p8))
            (p9 (klaunch p8 kids (moe-permute-scatter-zero-name dt)
                         (moe-permute-scatter-zero-grid dt tt dd kk ee ec) 128
-                        (list (cat "r:" dts ":" rx) (cat "r:i32:" (rref r-sidx))
-                              (cat "r:i32:" (rref r-cnt)) (cat "w:" dts ":" (rref r-xp))
+                        (list (cat "r:" dts ":" rx) (cat "r:i32:" (mr/pe-rref r-sidx))
+                              (cat "r:i32:" (mr/pe-rref r-cnt)) (cat "w:" dts ":" (mr/pe-rref r-xp))
                               (cat "s:u32:" (str tt)) (cat "s:u32:" (str dd))
                               (cat "s:u32:" (str kk)) (cat "s:u32:" (str ee)) (cat "s:u32:" (str ec)))))
            ;; 4. Single fused Gate+Up BMM: [E, C, D] x [E, D, 2*H] -> GU[E, C, 2*H].
-           (p10 (bmm p9 (rref r-xp) rwgu ee ec two-h dd nil nil)) (r-gu (last-reg p10))
+           (p10 (mr/pe-bmm p9 (mr/pe-rref r-xp) rwgu ee ec two-h dd nil nil)) (r-gu (mr/pe-last-reg p10))
            ;; 5. Flat 1D 128-bit coalesced split SwiGLU -> Act[E, C, H].
-           (p11 (alloc p10 dt (fx* erows hh) nil)) (r-act (last-reg p11))
+           (p11 (mr/pe-alloc p10 dt (fx* erows hh) nil)) (r-act (mr/pe-last-reg p11))
            (p12 (klaunch p11 kids (moe-swiglu-split-name dt) (moe-swiglu-split-grid dt erows hh) 128
-                         (list (cat "r:" dts ":" (rref r-gu)) (cat "w:" dts ":" (rref r-act))
+                         (list (cat "r:" dts ":" (mr/pe-rref r-gu)) (cat "w:" dts ":" (mr/pe-rref r-act))
                                (cat "s:u32:" (str erows)) (cat "s:u32:" (str hh)))))
            ;; 6. Batched Down BMM: [E, C, H] x [E, H, D] -> Y_perm[E, C, D].
-           (p13 (bmm p12 (rref r-act) rwd ee ec dd hh nil nil)) (r-yp (last-reg p13))
+           (p13 (mr/pe-bmm p12 (mr/pe-rref r-act) rwd ee ec dd hh nil nil)) (r-yp (mr/pe-last-reg p13))
            ;; 7. Flat 1D zero-smem zero-atomic weighted unpermute -> Y[T, D].
-           (p14 (alloc p13 dt (fx* tt dd) nil)) (r-y (last-reg p14))
+           (p14 (mr/pe-alloc p13 dt (fx* tt dd) nil)) (r-y (mr/pe-last-reg p14))
            (p15 (klaunch p14 kids (moe-unpermute-fast-name dt) (moe-unpermute-fast-grid dt tt dd) 128
-                         (list (cat "r:" dts ":" (rref r-yp)) (cat "r:i32:" (rref r-sidx))
-                               (cat "r:f32:" (rref r-w)) (cat "w:" dts ":" (rref r-y))
+                         (list (cat "r:" dts ":" (mr/pe-rref r-yp)) (cat "r:i32:" (mr/pe-rref r-sidx))
+                               (cat "r:f32:" (mr/pe-rref r-w)) (cat "w:" dts ":" (mr/pe-rref r-y))
                                (cat "s:u32:" (str tt)) (cat "s:u32:" (str dd))
                                (cat "s:u32:" (str kk)) (cat "s:u32:" (str erows)))))
            (rm (put (put (put (put (put (put (put (put (put (put (map) "y" r-y) "topk_ids" r-ids) "topk_w" r-w)
@@ -913,7 +847,7 @@
            (oregs (if train (list r-y r-ids r-w r-cnt r-off r-sidx r-xp r-gu r-act r-yp)
                     (list r-y r-ids r-w r-cnt r-off r-sidx)))
            (onames (if train (moe-gateup-train-output-keys) (moe-gateup-output-keys))))
-      (mr/make-moerouteplan (reverse (gpe-rev p15)) oregs onames rm ec)))
+      (mr/make-moerouteplan (reverse (mr/mpe-rev p15)) oregs onames rm ec)))
 
   ;; Pure CUDA-Graph PLAN_CREATE builder for fused Gate+Up Sparse MoE forward (inference outputs).
   (def moe-route-plan-build-fused-gu ((c mr/MoeRouteCfg) (kids (map str i64)) (refs (map str str))) -> mr/MoeRoutePlan
@@ -931,63 +865,44 @@
            (ee (mr/moeroutecfg-n-exp c)) (kk (mr/moeroutecfg-top-k c)) (hh (mr/moeroutecfg-ffn-dim c))
            (ec (mr/moe-eff-cap c)) (tk (fx* tt kk)) (erows (fx* ee ec)) (two-h (fx* 2 hh))
            (w "moe-route-plan-build-fused-gu-bwd")
-           (rdy (ref-of w refs "dy")) (rxp (ref-of w refs "x_perm"))
-           (rgu (ref-of w refs "gu")) (ract (ref-of w refs "act"))
-           (ryp (ref-of w refs "y_perm")) (rwgu (ref-of w refs "w_gate_up"))
-           (rwd (ref-of w refs "w_down")) (rsidx (ref-of w refs "scatter_idx"))
-           (rids (ref-of w refs "topk_ids")) (rw (ref-of w refs "topk_w"))
-           (p0 (make-gpe nil 0))
+           (rdy (mr/pe-ref-of w refs "dy")) (rxp (mr/pe-ref-of w refs "x_perm"))
+           (rgu (mr/pe-ref-of w refs "gu")) (ract (mr/pe-ref-of w refs "act"))
+           (ryp (mr/pe-ref-of w refs "y_perm")) (rwgu (mr/pe-ref-of w refs "w_gate_up"))
+           (rwd (mr/pe-ref-of w refs "w_down")) (rsidx (mr/pe-ref-of w refs "scatter_idx"))
+           (rids (mr/pe-ref-of w refs "topk_ids")) (rw (mr/pe-ref-of w refs "topk_w"))
+           (p0 (mr/make-mpe nil 0))
            ;; 1. Unpermute backward: dY -> dY_perm (zero-init for unused rows) + dw.
-           (p1 (alloc p0 dt (fx* erows dd) t)) (r-dyp (last-reg p1))
-           (p2 (alloc p1 'f32 tk nil)) (r-dw (last-reg p2))
+           (p1 (mr/pe-alloc p0 dt (fx* erows dd) t)) (r-dyp (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 'f32 tk nil)) (r-dw (mr/pe-last-reg p2))
            (p3 (klaunch p2 kids (mr/moe-unpermute-bwd-name dt) (mr/moe-unpermute-bwd-grid tt kk) 256
                         (list (cat "r:" dts ":" rdy) (cat "r:" dts ":" ryp)
                               (cat "r:i32:" rsidx) (cat "r:f32:" rw)
-                              (cat "w:" dts ":" (rref r-dyp)) (cat "w:f32:" (rref r-dw))
+                              (cat "w:" dts ":" (mr/pe-rref r-dyp)) (cat "w:f32:" (mr/pe-rref r-dw))
                               (cat "s:u32:" (str tt)) (cat "s:u32:" (str dd))
                               (cat "s:u32:" (str kk)) (cat "s:u32:" (str erows)))))
            ;; 2. Down BMM backward: dAct = dY_perm @ W_down^T, dW_down = Act^T @ dY_perm.
-           (p4 (bmm p3 (rref r-dyp) rwd ee ec hh dd nil t)) (r-dact (last-reg p4))
-           (p5 (bmm p4 ract (rref r-dyp) ee hh dd ec t nil)) (r-dwd (last-reg p5))
+           (p4 (mr/pe-bmm p3 (mr/pe-rref r-dyp) rwd ee ec hh dd nil t)) (r-dact (mr/pe-last-reg p4))
+           (p5 (mr/pe-bmm p4 ract (mr/pe-rref r-dyp) ee hh dd ec t nil)) (r-dwd (mr/pe-last-reg p5))
            ;; 3. Split SwiGLU backward: GU, dAct -> dGU[E, C, 2*H].
-           (p6 (alloc p5 dt (fx* erows two-h) nil)) (r-dgu (last-reg p6))
+           (p6 (mr/pe-alloc p5 dt (fx* erows two-h) nil)) (r-dgu (mr/pe-last-reg p6))
            (p7 (klaunch p6 kids (moe-swiglu-split-bwd-name dt) (moe-swiglu-split-bwd-grid dt erows hh) 128
-                        (list (cat "r:" dts ":" rgu) (cat "r:" dts ":" (rref r-dact))
-                              (cat "w:" dts ":" (rref r-dgu))
+                        (list (cat "r:" dts ":" rgu) (cat "r:" dts ":" (mr/pe-rref r-dact))
+                              (cat "w:" dts ":" (mr/pe-rref r-dgu))
                               (cat "s:u32:" (str erows)) (cat "s:u32:" (str hh)))))
            ;; 4. Single fused Gate+Up BMM backward: dX_perm = dGU @ W_gate_up^T, dW_gate_up = X_perm^T @ dGU.
-           (p8 (bmm p7 (rref r-dgu) rwgu ee ec dd two-h nil t)) (r-dxp (last-reg p8))
-           (p9 (bmm p8 rxp (rref r-dgu) ee dd two-h ec t nil)) (r-dwgu (last-reg p9))
+           (p8 (mr/pe-bmm p7 (mr/pe-rref r-dgu) rwgu ee ec dd two-h nil t)) (r-dxp (mr/pe-last-reg p8))
+           (p9 (mr/pe-bmm p8 rxp (mr/pe-rref r-dgu) ee dd two-h ec t nil)) (r-dwgu (mr/pe-last-reg p9))
            ;; 5. Top-K softmax backward: dw -> d_logits[T, E].
-           (p10 (alloc p9 'f32 (fx* tt ee) nil)) (r-dlog (last-reg p10))
+           (p10 (mr/pe-alloc p9 'f32 (fx* tt ee) nil)) (r-dlog (mr/pe-last-reg p10))
            (p11 (klaunch p10 kids (mr/moe-topk-softmax-bwd-name) (mr/moe-topk-softmax-bwd-grid tt) 256
                          (list (cat "r:f32:" rw) (cat "r:i32:" rids)
-                               (cat "r:f32:" (rref r-dw)) (cat "w:f32:" (rref r-dlog))
+                               (cat "r:f32:" (mr/pe-rref r-dw)) (cat "w:f32:" (mr/pe-rref r-dlog))
                                (cat "s:u32:" (str tt)) (cat "s:u32:" (str ee)) (cat "s:u32:" (str kk)))))
            (rm (put (put (put (put (put (map) "dx_perm" r-dxp) "dw_gate_up" r-dwgu)
                               "dw_down" r-dwd) "d_logits" r-dlog) "dw" r-dw)))
-      (mr/make-moerouteplan (reverse (gpe-rev p11))
+      (mr/make-moerouteplan (reverse (mr/mpe-rev p11))
                             (list r-dxp r-dwgu r-dwd r-dlog r-dw)
                             (moe-gateup-bwd-output-keys) rm ec)))
-
-  ;; Loads every kernel spec via load-fn into a name -> kid map.
-  (def- (load-all-gu! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
-                           (ks (list mr/MoeRouteKSpec)) (acc (map str i64))) -> (pair sym any) !e
-    (if (null ks) (cons 'ok acc)
-      (let* ((k (car ks))
-             (nm (mr/moeroutekspec-name k))
-             (r (funcall load-fn nm (mr/moeroutekspec-ptx k) (mr/moeroutekspec-threads k))))
-        (cond
-          ((eq (car r) 'err) r)
-          ((not (fx> (cdr r) 0))
-           (cons 'err (cat "moe-route-plan-compile-fused-gu!: non-positive kernel id for " nm)))
-          (t (load-all-gu! load-fn (cdr ks) (put acc nm (cdr r))))))))
-
-  ;; Returns the first missing key in refs, or "" when all keys are present.
-  (def- first-missing ((ks (list str)) (refs (map str str))) -> str
-    (if (null ks) ""
-      (let ((v (map-get-or refs (car ks) "")))
-        (if (fx> (len v) 0) (first-missing (cdr ks) refs) (car ks)))))
 
   ;; Shared compiler helper for forward and backward plans; loads portable sm_80 PTX
   ;; (forward-compatible across sm_80/86/90/100; use moe-gateup-*-kernels-for "sm_90" for native sm_90).
@@ -1002,10 +917,10 @@
     (cond
       ((not (moe-gu-cfg-ok-p c)) (cons 'err (cat who ": invalid fused-gu MoeRouteCfg")))
       ((fx< n-in 0) (cons 'err (cat who ": negative n-in")))
-      (t (let ((miss (first-missing req-keys refs)))
+      (t (let ((miss (mr/pe-first-missing req-keys refs)))
            (if (fx> (len miss) 0)
              (cons 'err (cat who ": missing input ref for " miss))
-             (let ((kr (load-all-gu! load-fn (funcall ks-fn c) (map))))
+             (let ((kr (mr/pe-load-all-kernels! who load-fn (funcall ks-fn c) (map))))
                (if (eq (car kr) 'err) kr
                  (let* ((kids (cdr kr))
                         (plan (funcall bld-fn c kids refs))
