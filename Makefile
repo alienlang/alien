@@ -1316,7 +1316,10 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_svc_test.aln; \
-	build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln
+	build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln; \
+	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
+	ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln; \
+	if command -v node >/dev/null 2>&1; then ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_e2e_test.mjs; else echo "[SKIP] tests/web/desktop_e2e_test.mjs: node not found"; fi
 
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
 # OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean: 0-drift re-extraction from lib/os_net_access.aln,
