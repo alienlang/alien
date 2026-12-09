@@ -3,7 +3,7 @@
 ;;; these kernels instead of carrying copy-pasted PK, secondary-index, ColSegment and reactive loops.
 
 (module db.embed_lite_core
-  (export gen-bal gen-code account-fixture-row pk-sum idx-sum seg-sum-ge sum-ge-reps reactive-run)
+  (export gen-bal gen-code account-fixture-row pk-sum idx-sum seg-sum-ge sum-ge-reps fixture-sum-ge-reps reactive-run)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -75,6 +75,17 @@
       ((res/Ok seg) (col-sum-rep-loop seg thresh reps 0))
       ((res/Err _) -1)))
 
+  ;; Fill a ColSegment's balance lane from the deterministic accounts fixture without boxing DbRows.
+  (def- fill-fixture-vals ((vals !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) vals
+      (fill-fixture-vals (i64-vec-set vals i (gen-bal i)) (fx+ i 1) n)))
+
+  ;; Build the balance ColSegment directly from the fixture and run reps filtered SUM (>= thresh) scans.
+  (def fixture-sum-ge-reps ((n-rows i64) (thresh i64) (reps i64)) -> i64
+    (let ((seg (st/make-colsegment "0123456789abcdef" 1 0 2 (i64-vec-make 0 0)
+                 (fill-fixture-vals (i64-vec-make n-rows 0) 0 n-rows) (i64-vec-make n-rows 1))))
+      (col-sum-rep-loop seg thresh reps 0)))
+
   ;; Apply ticks i..n-ticks to snap while maintaining the live (sum, count) and published delta version.
   ;; At the end the aggregate must equal a ColSegment recompute; any mismatch or failed update yields nil.
   (def- react-loop ((snap st/DbSnap) (th i64) (sum i64) (cnt i64) (ver i64) (n-rows i64) (i i64) (n-ticks i64))
@@ -83,7 +94,7 @@
       (let ((pr (seg-sum-ge snap th)))
         (if (and pr (fx= (car pr) sum) (fx= (cdr pr) cnt)) (cons sum ver) nil))
       (let* ((pk (fxmod (fx* i 37) n-rows))
-             (new-bal (fxmod (fx+ (fx* i 7919) 101) 100000))
+             (new-bal (fxmod (fx+ (fx* (fxmod i 100000) 7919) 101) 100000))
              (old-bal (acct/row-balance (get (acct/account-rows snap) pk)))
              (next (acct/try-update-balance-row snap (account-fixture-row pk new-bal)))
              (dsum (fx- (if (fx>= new-bal th) new-bal 0) (if (fx>= old-bal th) old-bal 0)))

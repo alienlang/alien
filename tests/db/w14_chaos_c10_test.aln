@@ -600,9 +600,11 @@
          (aln (cat dir "/driver.aln")) (wasm (cat dir "/driver.wasm")) (stripped (cat dir "/driver_rel.wasm"))
          (_w1 (write-file aln (s2-wasm-driver-src)))
          (cmp (sys-exec (list "build/alien" "--target" "wasm32" "--lib" "-O2" "--lib-dir" "lib"
+                              "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16"
                               "--file" aln "--out-obj" wasm) ""))
          (_okc (if (fx= (at cmp 0) 0) t (error (cat "s2 wasm32 compile failed: " (at cmp 2)))))
-         (rel (sys-exec (list "build/alien" "--target" "wasm32" "--lib" "-O2" "--lib-dir" "lib" "--wasm-strip"
+         (rel (sys-exec (list "build/alien" "--target" "wasm32" "--lib" "-O2" "--lib-dir" "lib"
+                              "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16"
                               "--file" aln "--out-obj" stripped) ""))
          (_okr (if (fx= (at rel 0) 0) t (error (cat "s2 wasm32 --wasm-strip compile failed: " (at rel 2))))))
     (cons wasm stripped)))
