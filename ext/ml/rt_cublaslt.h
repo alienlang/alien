@@ -173,7 +173,7 @@ typedef struct {
 typedef struct {
     RtLtKey key;
     uint64_t used; /* LRU clock; 0 = free slot */
-    uint32_t have, tried; /* bucket bits with an algorithm / already queried */
+    uint32_t have, tried, warmed; /* bucket bits with an algorithm / already queried / already warmed */
     RtLtAlgo algo[RT_LT_FAM_BUCKETS];
 } RtLtFamily;
 
@@ -2666,6 +2666,7 @@ static uint32_t rt_lt_family_fill(struct RtCublasLt *lt, RtLtFamily *f, RtLtKey 
                 if (h[i].state == CUBLAS_STATUS_SUCCESS && h[i].workspace_size <= RT_LT_WORKSPACE_BYTES) {
                     f->algo[b] = h[i].algo;
                     f->have |= bit;
+                    f->warmed &= ~bit;
                     got |= bit;
                     break;
                 }
@@ -2726,7 +2727,7 @@ static bool rt_lt_family_derive(struct RtCublasLt *lt, const RtLtFamily *f, RtLt
  * RT_LT_FAM_WARM_MAX_FMA, temporary descriptors sized to M_warm = min(M, max(1, MAX_FMA / (N * K))) rows
  * of the same buffers keep warming within both the buffer bounds and the FMA budget. D is overwritten by
  * the real GEMM afterwards (beta = 0, forward epilogue, no C input). Not counted as cuBLAS calls. */
-static void rt_lt_family_warm(RtState *st, const RtLtStreamBufs *bufs, RtLtFamily *f, uint32_t got,
+static void rt_lt_family_warm(RtState *st, const RtLtStreamBufs *bufs, RtLtFamily *f, uint32_t pending,
                               const RtLtEntry *e, const RtSlot *a, const RtSlot *b, RtSlot *d, RtSlot *bias) {
     struct RtCublasLt *lt = st->cublaslt;
     uint64_t nk = (uint64_t)e->key.n * (uint64_t)e->key.k;
@@ -2750,19 +2751,31 @@ static void rt_lt_family_warm(RtState *st, const RtLtStreamBufs *bufs, RtLtFamil
     void *out = (void *)(uintptr_t)d->dev_ptr;
     const void *first = (const void *)(uintptr_t)b->dev_ptr;
     for (int i = 0; i < RT_LT_FAM_BUCKETS; ++i) {
-        bool dup = !(got & (UINT32_C(1) << i)) || memcmp(&f->algo[i], &e->algo, sizeof(e->algo)) == 0;
-        for (int j = 0; j < i && !dup; ++j)
-            dup = (got & (UINT32_C(1) << j)) && memcmp(&f->algo[j], &f->algo[i], sizeof(f->algo[i])) == 0;
-        size_t ws = 0;
-        if (!dup && rt_lt_algo_fits(lt, warm_e, &f->algo[i], &ws)) {
-            if (rt_lt_matmul_ex(st, bufs, warm_e, first, a, out, out, 0.0f, &f->algo[i], ws) !=
-                CUBLAS_STATUS_SUCCESS) {
-                uint32_t rem = got & (~UINT32_C(0) << i);
-                f->have &= ~rem;
-                f->tried &= ~rem;
-                break;
-            }
+        uint32_t bit = UINT32_C(1) << i;
+        if (!(pending & bit)) continue;
+        bool dup = memcmp(&f->algo[i], &e->algo, sizeof(e->algo)) == 0;
+        for (int j = 0; j < RT_LT_FAM_BUCKETS && !dup; ++j)
+            dup = (f->warmed & (UINT32_C(1) << j)) && memcmp(&f->algo[j], &f->algo[i], sizeof(f->algo[i])) == 0;
+        if (dup) {
+            f->warmed |= bit;
+            continue;
         }
+        size_t ws = 0;
+        if (!rt_lt_algo_fits(lt, warm_e, &f->algo[i], &ws)) {
+            f->warmed |= bit;
+            continue;
+        }
+        if (rt_lt_matmul_ex(st, bufs, warm_e, first, a, out, out, 0.0f, &f->algo[i], ws) != CUBLAS_STATUS_SUCCESS) {
+            /* Drop the failing bucket permanently (keep its tried bit set to prevent infinite retry stalls),
+             * and allow strictly later unattempted buckets to be retried on a subsequent shape. */
+            uint32_t rem = pending & (~UINT32_C(0) << i);
+            uint32_t rem_after = (i + 1 < RT_LT_FAM_BUCKETS) ? (pending & (~UINT32_C(0) << (i + 1))) : 0u;
+            f->have &= ~rem;
+            f->warmed &= ~rem;
+            f->tried &= ~rem_after;
+            break;
+        }
+        f->warmed |= bit;
     }
     if (warm_e == &tmp) rt_lt_entry_destroy(lt, &tmp);
 }
@@ -2783,14 +2796,15 @@ static RtLtEntry *rt_lt_cold_bucket_entry(RtState *st, const RtLtStreamBufs *buf
     RtLtFamily *f = rt_lt_family_get(lt, key);
     uint32_t all = (UINT32_C(1) << RT_LT_FAM_BUCKETS) - 1u;
     bool filled = (f->tried & all) != all;
-    uint32_t got = filled ? rt_lt_family_fill(lt, f, key, bias) : 0u;
+    if (filled) (void)rt_lt_family_fill(lt, f, key, bias);
     RtLtEntry *slot = NULL;
     if (rt_lt_cache_lookup(lt, key, &slot) || !slot || !f->have || !rt_lt_family_derive(lt, f, slot, key, bias))
         return NULL;
     slot->used = ++lt->clock;
-    if (got) rt_lt_family_warm(st, bufs, f, got, slot, a, b, d, bias);
+    uint32_t pending = f->have & ~f->warmed;
+    if (pending) rt_lt_family_warm(st, bufs, f, pending, slot, a, b, d, bias);
     lt->sym.lt_cache_misses++;
-    if (filled)
+    if (filled || pending)
         rt_sym_gemm_note_stall(&lt->sym, t0);
     else
         lt->sym.lt_bucket_hits++;
