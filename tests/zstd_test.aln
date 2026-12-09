@@ -146,9 +146,46 @@
        (reject "n=6 depth=11 corrupt 4th stream (ff01)"
                (z/decompress (hex "28b52ffd0000b500006680048aba9876543210010001000100070707ff0100")) "zstd: invalid Huffman literals")))
 
+;; Repeats string s k times into a strbuf.
+(def- rep-bytes ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-bytes s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Aggregate multi-frame stream budgets: sequences, empty Huffman blocks, and frame count share caps across frames,
+;; while valid frequently-flushed non-empty blocks are not falsely refused.
+(def- stream-budget () -> bool
+  (let* ((wire (hex "28b52ffd000044000008610154010008012d0000086201fc01"))
+         (skip (cat (hex "502a4d1803000000") "abc"))
+         (want "aaaaaaaaaaaabbbbbbbbbbbb")
+         (empty-blk (hex "3c000002c00080100100"))
+         (empty-last (hex "3d000002c00080100100"))
+         (empty-frame (cat (hex "28b52ffd0000") empty-blk empty-blk empty-last))
+         ;; 100 small flushed 4-byte raw blocks in one frame (previously rejected by per-frame 16 + cap/1024 cap).
+         (flush-blk (cat (hex "200000") "tok\n"))
+         (flush-last (cat (hex "210000") "tok\n"))
+         (flush-frame (cat (hex "28b52ffd0000") (rep-bytes flush-blk 99 (strbuf-new 700)) flush-last))
+         (ok-flush (match (z/decompress-stream-budget flush-frame 4096 1024 1000 64 64)
+                     ((res/Ok s) (equal s (rep-bytes "tok\n" 100 (strbuf-new 400))))
+                     ((res/Err _) nil)))
+         (ok-cat (match (z/decompress-stream-budget (cat wire skip wire) 64 1024 4 8 8)
+                   ((res/Ok s) (equal s (cat want want)))
+                   ((res/Err _) nil)))
+         (rej-seq (match (z/decompress-stream-budget (cat wire wire) 64 1024 3 8 8)
+                    ((res/Err (z/ZstdWorkBudget)) t)
+                    (_ nil)))
+         (rej-empty (match (z/decompress-stream-budget empty-frame 64 1024 10 2 8)
+                      ((res/Err (z/ZstdWorkBudget)) t)
+                      (_ nil)))
+         (rej-frames (match (z/decompress-stream-budget (cat wire wire wire) 128 1024 10 8 2)
+                       ((res/Err (z/ZstdWorkBudget)) t)
+                       (_ nil)))
+         (rej-win (match (z/decompress-stream-budget (cat (hex "28b52ffd00ff010000")) 64 1024 10 8 8)
+                    ((res/Err (z/ZstdUnsupported _)) t)
+                    (_ nil))))
+    (and ok-flush ok-cat rej-seq rej-empty rej-frames rej-win)))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (paired-literals) (grouped-literals) (empty-fourth-stream)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)

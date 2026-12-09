@@ -290,7 +290,7 @@ Alien supports both **block contract clauses** and **inline parameter/return ref
   - When the body may update that parameter in place (`put`, `*-set`, `strbuf-push-*!`, in-place SIMD/beam builtins like `f64-beam-reset` or `f32-vec-dot-rows`, or a `!T` callee argument), the body runs on a private copy (`!strbuf` clones into a fresh builder).
   - A parameter the body only reads or moves is never updated in place, even through `if`, `cond`, or `let` joins.
 - **Automated proof discharge**: Under `alien-lean` and one-command `alien --verify [--opt] [--json]` (or `alien --verify-native`), contracts, inline refinements, and `decreases` clauses are automatically discharged (`0 sorry` in Lean 4), including:
-  - Provable bounds enforcement on packed vectors ([`i64-vec`](api-reference.md#packed-i64-vec-7), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-11), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10)).
+  - Provable bounds enforcement on packed vectors ([`i64-vec`](api-reference.md#packed-i64-vec-7), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-19), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10)).
   - Exhaustiveness of guarded and ADT `match` expressions.
 - **Macro pruning preservation**: Private helpers (`def-`) that carry contracts or refinements are never pruned after macro expansion.
 - **Traits & constrained generics**:
