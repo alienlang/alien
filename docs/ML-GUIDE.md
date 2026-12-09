@@ -2032,6 +2032,9 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
 - **Single-GPU A100-40GB Tabular `PLE` & `Flash-NODE` Oblivious Trees (CUDA Graph vs PyTorch `2.8.0+cu128` Eager; [`results_a100_tabular.json`](../bench/ml/results_a100_tabular.json)):**
   - Fused `PLE` (`B=4096, D_in=128, K=8`): **3.36x** (`FP32`, `153.7 us`), **7.44x** (`BF16`, `115.6 us`), and **6.99x** (`BF16` + atoms, `125.3 us`).
   - `Flash-NODE` & `NODE` oblivious trees (`d=6`, full step in 1 CUDA Graph): **3.77x** (`FP32`+AdamW `1,150.9 us`), **5.72x** (`TF32`+AdamW `764.8 us`), **6.36x** (`BF16` `622.9 us`), and **5.11x** (`B=4096` `NODE BF16` `899.0 us`, **0** PyTorch wins across all 7 cells).
+- **Single-GPU A100-40GB Low-Rank `DCN-V2` Cross & Dense `Bilinear-FM` (CUDA Graph vs PyTorch `2.8.0+cu128` Eager & Manual CUDAGraph; [`results_a100_recsys_cross.json`](../bench/ml/results_a100_recsys_cross.json)):**
+  - Low-rank `DCN-V2` (`B=4096, L=2`, `BF16`): **1.37x** vs CG on `D=1024` fwd (`114.6 us`, **1.50x** eager), **1.04x** vs CG on `D=1024` train (`436.7 us`, **2.28x** eager), ties CG on SiLU (`0.98x`) and `D=2048` (`1.00x`).
+  - Dense `Bilinear-FM` (`B=4096, D=1024, R=128`): **1.10x** vs CG on `FP32` train (`324.9 us`, **2.00x** eager), **2.10x-3.98x** vs eager on `BF16` (`0.78x` fwd / `0.95x` train vs CG).
 
 ---
 
@@ -2200,18 +2203,17 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 259 `.aln` modules total; 152 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 259 `.aln` modules total; 153 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
     - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 143 hand-modeled in `bench/verify/ml/*.lean` = 352 total, `0 sorry`).
   - **Alien-S-GPU, certifying tile DSL & codegen backends (19)**:
     - IR & DSL: `gpu_ir.aln`, `gpu_fe.aln`, `gpu_verify.aln`, `gpu_bank_check.aln`, `defkernel.aln`, `air_ptx.aln`, `flash_attn.aln`, `triton.aln`, `triton_autotune.aln`, `triton_emit.aln`, `triton_pat.aln`.
     - Simulators & codegen: `simt_sim.aln`, `ptx_emit.aln`, `ptx_parse.aln`, `ptx_interp.aln`, `cpu_emit.aln`, `cpu_lower.aln`, `kernels.aln`, `tensor_kernels.aln`.
-  - **CUDA, Apple Metal & Vulkan accelerators (29)**:
+  - **CUDA, Apple Metal & Vulkan accelerators (30)**:
     - CUDA ops & quant: `cuda_ops.aln`, `cuda_cublaslt.aln`, `cuda_flash_attn.aln`, `cuda_xform_ops.aln`, `cuda_paged_attn.aln`, `cuda_quant.aln`, `cuda_quant_w4_turbo.aln`, `cuda_kv_quant.aln` (FP8/INT8 KV-quant), `cuda_lora.aln` (LoRA/QLoRA).
     - CUDA runtime & planning: `cuda_sampling.aln`, `cuda_optim.aln`, `cuda_optim_ffi.aln`, `cuda_graph.aln`, `cuda_streams.aln`, `cuda_mem_plan.aln`, `cuda_mem_slots.aln`, `cuda_checkpoint.aln`, `cuda_fuse_lower.aln`.
-    - CUDA fused RecSys, tabular & Metal/Vulkan: `cuda_fuse_recsys.aln`, `cuda_dcn_tc_gemm.aln`, `cuda_dcn_tc_dyn.aln`, `cuda_dlrm_fused.aln`, `cuda_mmoe_fused.aln`, `cuda_optim_guard_fused.aln`, `cuda_recsys_v2.aln`, `cuda_ple.aln`, `cuda_node_tree.aln`, `cuda_node_flash.aln`, `metal_rt.aln` (Apple Silicon Metal & Vulkan `MTL_*` compute sessions).
-- `lib/ml/cuda_recsys_cross.aln`: pure `--caps none` 128-bit vectorized PTX kernels and CUDA-Graph plans for multi-layer Low-Rank DCN-V2 Cross (plain/sigmoid/SiLU gated) and Dense Bilinear-FM (`F32`/`BF16`/`F16`, zero-atomic deterministic backward).
+    - CUDA fused RecSys, tabular & Metal/Vulkan: `cuda_fuse_recsys.aln`, `cuda_dcn_tc_gemm.aln`, `cuda_dcn_tc_dyn.aln`, `cuda_dlrm_fused.aln`, `cuda_mmoe_fused.aln`, `cuda_optim_guard_fused.aln`, `cuda_recsys_v2.aln`, `cuda_recsys_cross.aln` (multi-layer Low-Rank DCN-V2 & Bilinear-FM), `cuda_ple.aln`, `cuda_node_tree.aln`, `cuda_node_flash.aln`, `metal_rt.aln` (Apple Silicon Metal & Vulkan `MTL_*` compute sessions).
   - **Runtime bridge, execution & static planning (17)**:
     - Daemon & exec: `runtime.aln`, `runtime_build.aln`, `runtime_bulk.aln`, `runtime_ffi.aln`, `exec_rt.aln`, `exec_rt_cuda.aln`, `exec_rt_lower.aln`, `exec_wire.aln`, plus C11 daemon [`ext/ml/alien_ml_rt.c`](../ext/ml/alien_ml_rt.c).
     - Fusion & planning: `fuse_rt.aln`, `fuse_rt_cpu.aln`, `fuse_rt_preload.aln`, `fuse_rt_util.aln`, `fuse_rt_wire.aln`, `static_gen.aln`, `static_plan.aln`, `plan_opt_rt.aln`, `plan_dcn_fuse.aln`.
