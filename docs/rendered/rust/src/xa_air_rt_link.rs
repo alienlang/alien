@@ -193,9 +193,14 @@ pub fn xa_air_rt_add_tramp_lbls(m: Val) -> Val {
     let __th_32 = xa_sb_put("rt_fe25519_sub_hw", vec!["rt_fe25519_sub_hw", None, 3], __th_31);
     let __th_33 = xa_sb_put("rt_p256_add_hw", vec!["rt_p256_add_hw", None, 3], __th_32);
     let __th_34 = xa_sb_put("rt_p256_sub_hw", vec!["rt_p256_sub_hw", None, 3], __th_33);
-    let __th_35 = xa_sb_put("rt_ffi_bmi2_probe", vec!["rt_ffi_bmi2_probe", None, 1], __th_34);
-    let __th_36 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["rt_ffi_leb128_dec_bmi2", None, 5], __th_35);
-    xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["rt_ffi_leb128_enc_bmi2", None, 5], __th_36)
+    let __th_35 = xa_sb_put("rt_p256_dbl_hw", vec!["rt_p256_dbl_hw", None, 2], __th_34);
+    let __th_36 = xa_sb_put("rt_p256_madd_hw", vec!["rt_p256_madd_hw", None, 4], __th_35);
+    let __th_37 = xa_sb_put("rt_fe25519_ed_dbl_hw", vec!["rt_fe25519_ed_dbl_hw", None, 3], __th_36);
+    let __th_38 = xa_sb_put("rt_fe25519_ed_add_hw", vec!["rt_fe25519_ed_add_hw", None, 4], __th_37);
+    let __th_39 = xa_sb_put("rt_ecc_lookup_hw", vec!["rt_ecc_lookup_hw", None, 5], __th_38);
+    let __th_40 = xa_sb_put("rt_ffi_bmi2_probe", vec!["rt_ffi_bmi2_probe", None, 1], __th_39);
+    let __th_41 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["rt_ffi_leb128_dec_bmi2", None, 5], __th_40);
+    xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["rt_ffi_leb128_enc_bmi2", None, 5], __th_41)
 }
 
 /// True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -668,6 +673,10 @@ fn xa_air_rt_bclo_table_b(m1: Val) -> Val {
         vec!["fd_pwrite_u8_slice", 5, "rt_b_fd_pwrite_u8"],
         vec!["crc32c_u8_vec", 4],
         vec!["crc32c_str", 4],
+        vec!["crc32_ieee_u8_vec", 4],
+        vec!["crc32_ieee_str", 4],
+        vec!["adler32_update", 4],
+        vec!["adler32_combine", 3],
         vec!["fd_fsync_dir", 1],
         vec!["fd_flock", 2],
         vec!["fd_mmap_ro", 3],
@@ -755,6 +764,8 @@ fn xa_air_rt_bclo_table_b(m1: Val) -> Val {
         vec!["bytes_sha384", 1],
         vec!["bytes_sha1", 1],
         vec!["bytes_hmac_sha1", 2],
+        vec!["bytes_hmac_sha256_init", 1],
+        vec!["bytes_hmac_sha256_mac", 2],
         vec!["bytes_blake2b", 3],
         vec!["bytes_blake2b_param", 5],
         vec!["bytes_keccak_f1600", 1],
@@ -2476,6 +2487,11 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_fe25519_sub_hw",
         "rt_p256_add_hw",
         "rt_p256_sub_hw",
+        "rt_p256_dbl_hw",
+        "rt_p256_madd_hw",
+        "rt_fe25519_ed_dbl_hw",
+        "rt_fe25519_ed_add_hw",
+        "rt_ecc_lookup_hw",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",

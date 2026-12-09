@@ -955,6 +955,10 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             return 2
         } else if nm == "rt_b_at" {
             return 2
+        } else if nm == "rt_b_adler32_combine" {
+            return 3
+        } else if nm == "rt_b_adler32_update" {
+            return 4
         } else {
             return -1
         }
@@ -970,6 +974,7 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_bytes_sha512" ||
             nm == "rt_b_bytes_sha384" ||
             nm == "rt_b_bytes_sha1" ||
+            nm == "rt_b_bytes_hmac_sha256_init" ||
             nm == "rt_b_bytes_keccak_f1600_4x") {
             return 1
         } else if (nm == "rt_b_bytes_u32_at" ||
@@ -987,7 +992,8 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_bytes_scan_atom" ||
             nm == "rt_b_bytes_find_html_special" ||
             nm == "rt_b_bytes_aes128_ecb_block" ||
-            nm == "rt_b_bytes_hmac_sha1") {
+            nm == "rt_b_bytes_hmac_sha1" ||
+            nm == "rt_b_bytes_hmac_sha256_mac") {
             return 2
         } else if (nm == "rt_b_bytes_patch_u32" ||
             nm == "rt_b_bytes_write_file" ||
@@ -1040,7 +1046,10 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_cdar" ||
             nm == "rt_b_char_code") {
             return 1
-        } else if (nm == "rt_b_crc32c_str" || nm == "rt_b_crc32c_u8_vec") {
+        } else if (nm == "rt_b_crc32c_str" ||
+            nm == "rt_b_crc32c_u8_vec" ||
+            nm == "rt_b_crc32_ieee_str" ||
+            nm == "rt_b_crc32_ieee_u8_vec") {
             return 4
         } else {
             return -1
