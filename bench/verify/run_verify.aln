@@ -1549,7 +1549,9 @@
                 (rv-first-reason (rv-member-shadow-reason tok comps "constructor")
                                  (rv-member-capture-reason "constructor" tok comps full dcl)))))
     (cond
-      ((null why) (rv-scan-decls-loop code q n st nil ind pub prv aud (rv-dmaps-track dcl tok full)))
+      ((null why)
+       (rv-scan-decls-loop code q n st nil ind pub prv aud
+         (rv-dmaps-add-ctor (rv-dmaps-track dcl tok full) tok)))
       ((eq ind 'tac)
        (cons 'err (cat "ambiguous '| " tok "' after a tactic block inside an inductive declaration (a constructor"
                        " name or a tactic alternative): " why)))
@@ -1682,7 +1684,7 @@
            (cons 'err (cat "forbidden 'namespace " nm "': component '" core "' is a Lean core name, so core"
                            " references inside it would resolve to the file's own declarations")))
           ((not (null hit)) (cons 'err (rv-capture-msg (cat "'namespace " nm "'") ns hit dcl)))
-          (t (rv-scan-decls-loop code ed n st2 nil ind pub prv aud dcl)))))))
+          (t (rv-scan-decls-loop code ed n st2 nil ind pub prv aud (rv-dmaps-add-parts dcl nm))))))))
 
 ;; Push the scope opened by `section` or `section <name>` (an unnamed section is closed by a bare `end`).
 (def rv-scan-section (code i n st priv ind pub prv aud dcl)
@@ -2000,14 +2002,29 @@
 ;; `where` entry and field, and every `let rec` binding. doc-marks (slot 9) is the keep-docs stripped code
 ;; (`rv-strip-lean-keep-docs`, aligned byte for byte with the scanned code), or "" when doc comments are not marked.
 (def rv-dmaps-empty ()
-  (vec (map) (map) (map) (map) (map) (map) (cons "" "") nil (map) ""))
+  (vec (map) (map) (map) (map) (map) (map) (cons "" "") nil (map) "" (map)))
 
 ;; Return dmaps with slot k replaced by v.
 (def rv-dmaps-set (dmaps k v)
   (vec (if (fx= k 0) v (at dmaps 0)) (if (fx= k 1) v (at dmaps 1)) (if (fx= k 2) v (at dmaps 2))
        (if (fx= k 3) v (at dmaps 3)) (if (fx= k 4) v (at dmaps 4)) (if (fx= k 5) v (at dmaps 5))
        (if (fx= k 6) v (at dmaps 6)) (if (fx= k 7) v (at dmaps 7)) (if (fx= k 8) v (at dmaps 8))
-       (if (fx= k 9) v (at dmaps 9))))
+       (if (fx= k 9) v (at dmaps 9)) (if (fx= k 10) v (at dmaps 10))))
+
+;; Insert every dot-separated component of parts into map m.
+(def rv-put-parts (parts m)
+  (if (null parts)
+    m
+    (let ((p (car parts)))
+      (rv-put-parts (cdr parts) (if (fx= (len p) 0) m (put m p t))))))
+
+;; Record every dot-separated component of nm in dmaps slot 10 for extracted/prelude shadowing checks.
+(def rv-dmaps-add-parts (dmaps nm)
+  (if (fx= (len nm) 0) dmaps (rv-dmaps-set dmaps 10 (rv-put-parts (rv-split-dots nm) (at dmaps 10)))))
+
+;; Record an inductive constructor's name components in dmaps slot 10 for extracted/prelude shadowing checks.
+(def rv-dmaps-add-ctor (dmaps tok)
+  (rv-dmaps-add-parts dmaps tok))
 
 ;; Record a declared theorem's full name in dmaps slot 0.
 (def rv-dmaps-add-dcl (dmaps full)
@@ -2040,13 +2057,14 @@
 ;; resolves to inside P (a `namespace`, or a dotted declaration `P.x`) and after `open P`, and in slot 8 the full name
 ;; of a member named after a bare-resolvable core name of rv-core-member-name-p (checked at each later use instead).
 (def rv-dmaps-track (dmaps nm full)
-  (let ((m (rv-last-dot-comp nm))
-        (pre (rv-name-prefix full)))
+  (let* ((dmaps0 (rv-dmaps-add-parts (rv-dmaps-add-parts dmaps nm) full))
+         (m (rv-last-dot-comp nm))
+         (pre (rv-name-prefix full)))
     (cond
-      ((fx= (len pre) 0) dmaps)
-      ((rv-core-method-name-p m) (rv-dmaps-set dmaps 4 (put (at dmaps 4) pre m)))
-      ((rv-core-member-name-p m) (rv-dmaps-set dmaps 8 (put (at dmaps 8) full t)))
-      (t dmaps))))
+      ((fx= (len pre) 0) dmaps0)
+      ((rv-core-method-name-p m) (rv-dmaps-set dmaps0 4 (put (at dmaps0 4) pre m)))
+      ((rv-core-member-name-p m) (rv-dmaps-set dmaps0 8 (put (at dmaps0 8) full t)))
+      (t dmaps0))))
 
 ;; Record each namespace of cands in dmaps slot 5 as possibly opened.
 (def rv-dmaps-add-opens (dmaps cands)
@@ -4228,7 +4246,7 @@
 (def rv-scan-decls-loop (code i n st priv ind pub prv aud dcl)
   (if (fx>= i n)
     (if (null st)
-      (cons 'ok (vec (reverse pub) (reverse prv) (reverse aud)))
+      (cons 'ok (vec (reverse pub) (reverse prv) (reverse aud) dcl))
       (cons 'err (cat "unterminated Lean scope '" (at (car st) 1) "' at end of file")))
     (let ((c (byte code i)))
       (cond
@@ -5611,6 +5629,87 @@
                   (cat (at sp 1) " " (at sp 0) " must exit " (str (at sp 2))
                        " (got " (str (at res 0)) ")"))))
       (rv-st-check-gate-fixtures self-exe tdir (cdr specs) (fx+ idx 1) ok2))))
+
+;; Run live Lean 4 positive and negative kernel checks for an explicit-binder pattern-matching contract entry.
+(def rv-st-pattern-def-contract-lean (tdir lean-bin ok) (!io !fs !exec !try)
+  (let* ((bdir (sh/path-join tdir "binder_pat"))
+         (_mk (sh/mkdir-p bdir))
+         (mod-p (sh/path-join bdir "BinderPatMod.lean"))
+         (oln-p (sh/path-join bdir "BinderPatMod.olean"))
+         (env-p (list (cons "LEAN_PATH" bdir)))
+         (mod-src (cat "namespace BinderPatMod\n"
+                       "def areaSum (d n_src n_dst : Int) : Nat → Int\n"
+                       "  | 0 => d\n"
+                       "  | k + 1 => areaSum d n_src n_dst k + n_src + n_dst\n"
+                       "end BinderPatMod\n"))
+         (w0 (rv-try-write-file mod-p mod-src))
+         (c0 (if (car w0)
+               (sh/exec-timeout 60 env-p (list lean-bin "-DwarningAsError=true" "-R" bdir "-o" oln-p mod-p) "")
+               (vec 1 "" "")))
+         (e-ok (cat "def areaSum (d n_src n_dst : Int) : Nat → Int\n"
+                    "  | 0 => d\n"
+                    "  | k + 1 => areaSum d n_src n_dst k + n_src + n_dst"))
+         (e-bad-arm (cat "def areaSum (d n_src n_dst : Int) : Nat → Int\n"
+                         "  | 0 => 0\n"
+                         "  | k + 1 => areaSum d n_src n_dst k + n_src + n_dst"))
+         (e-bad-ty (cat "def areaSum (d n_src n_dst : Nat) : Nat → Int\n"
+                        "  | 0 => d\n"
+                        "  | k + 1 => areaSum d n_src n_dst k + n_src + n_dst"))
+         (r-ok (rv-render-contract-check-entry "BinderPatMod" e-ok))
+         (r-ba (rv-render-contract-check-entry "BinderPatMod" e-bad-arm))
+         (r-bt (rv-render-contract-check-entry "BinderPatMod" e-bad-ty))
+         (hdr "import BinderPatMod\nset_option linter.unusedVariables false\nnamespace _ContractCheck\n")
+         (p-ok (sh/path-join bdir "ChkOk.lean"))
+         (p-ba (sh/path-join bdir "ChkBadArm.lean"))
+         (p-bt (sh/path-join bdir "ChkBadTy.lean"))
+         (_w1 (if (eq (car r-ok) 'ok) (rv-try-write-file p-ok (cat hdr (cdr r-ok) "end _ContractCheck\n")) (cons nil "")))
+         (_w2 (if (eq (car r-ba) 'ok) (rv-try-write-file p-ba (cat hdr (cdr r-ba) "end _ContractCheck\n")) (cons nil "")))
+         (_w3 (if (eq (car r-bt) 'ok) (rv-try-write-file p-bt (cat hdr (cdr r-bt) "end _ContractCheck\n")) (cons nil "")))
+         (k-ok (if (and (fx= (at c0 0) 0) (eq (car r-ok) 'ok))
+                 (sh/exec-timeout 60 env-p (list lean-bin "-DwarningAsError=true" p-ok) "")
+                 (vec 1 "" "")))
+         (k-ba (if (and (fx= (at c0 0) 0) (eq (car r-ba) 'ok))
+                 (sh/exec-timeout 60 env-p (list lean-bin "-DwarningAsError=true" p-ba) "")
+                 (vec 0 "" "")))
+         (k-bt (if (and (fx= (at c0 0) 0) (eq (car r-bt) 'ok))
+                 (sh/exec-timeout 60 env-p (list lean-bin "-DwarningAsError=true" p-bt) "")
+                 (vec 0 "" "")))
+         (ok (rv-st-check ok (fx= (at c0 0) 0) "BinderPatMod.lean must compile cleanly"))
+         (ok (rv-st-check ok (fx= (at k-ok 0) 0) "clean-scope check must accept matching explicit-binder pattern-def"))
+         (ok (rv-st-check ok (not (fx= (at k-ba 0) 0)) "clean-scope check must reject tampered arm in explicit-binder pattern-def"))
+         (ok (rv-st-check ok (not (fx= (at k-bt 0) 0)) "clean-scope check must reject tampered binder type in explicit-binder pattern-def")))
+    ok))
+
+;; Unit + live Lean kernel self-tests for rv-render-contract-check-entry with explicit/implicit pattern-def binders.
+(def rv-st-pattern-def-contract-units (tdir ok) (!io !fs !exec !try)
+  (let* ((r0 (rv-render-contract-check-entry "M" "def f : Nat → Int\n  | 0 => 0\n  | k + 1 => f k + 1"))
+         (r1 (rv-render-contract-check-entry "M"
+               "def areaOverlapSum (d n_src n_dst : Int) : Nat → Int\n  | 0 => 0\n  | k + 1 => areaOverlapSum d n_src n_dst k + d"))
+         (r2 (rv-render-contract-check-entry "M" "def gx (x : Int) : Nat → Int\n  | 0 => x\n  | k + 1 => gx x k + x"))
+         (r3 (rv-render-contract-check-entry "M" "def gi {α : Type} (a : α) : Nat → α\n  | 0 => a\n  | k + 1 => gi a k"))
+         (r-wild (rv-render-contract-check-entry "M" "def bad (_ : Int) : Nat → Int\n  | 0 => 0\n  | k + 1 => k"))
+         (r-pat (rv-render-contract-check-entry "M" "def bad ((a, b) : Int × Int) : Nat → Int\n  | 0 => a\n  | k + 1 => b"))
+         (r-res (rv-render-contract-check-entry "M" "def bad (__rv_scrut : Int) : Nat → Int\n  | 0 => 0\n  | k + 1 => k"))
+         (r-qual (rv-render-contract-check-entry "M" "def bad (a.b : Int) : Nat → Int\n  | 0 => 0\n  | k + 1 => k"))
+         (ok (rv-st-check ok (and (eq (car r0) 'ok) (s/contains (cdr r0) "example : Nat → Int := M.f\n")
+                                  (s/contains (cdr r0) "example : ∀ __rv_scrut, M.f __rv_scrut = match __rv_scrut with"))
+               "no-binder pattern-def must render cleanly"))
+         (ok (rv-st-check ok (and (eq (car r1) 'ok)
+                                  (s/contains (cdr r1) "example : ∀ (d n_src n_dst : Int), Nat → Int := M.areaOverlapSum\n")
+                                  (s/contains (cdr r1) "example (d n_src n_dst : Int) : ∀ __rv_scrut, M.areaOverlapSum d n_src n_dst __rv_scrut = match __rv_scrut with"))
+               "multi-binder explicit pattern-def must preserve binders in type and equation checks"))
+         (ok (rv-st-check ok (and (eq (car r2) 'ok)
+                                  (s/contains (cdr r2) "example (x : Int) : ∀ __rv_scrut, M.gx x __rv_scrut = match __rv_scrut with"))
+               "pattern-def binder named 'x' must not collide with scrutinee variable"))
+         (ok (rv-st-check ok (and (eq (car r3) 'ok)
+                                  (s/contains (cdr r3) "example : ∀ {α : Type} (a : α), Nat → α := M.gi\n")
+                                  (s/contains (cdr r3) "example {α : Type} (a : α) : ∀ __rv_scrut, M.gi a __rv_scrut = match __rv_scrut with"))
+               "implicit + explicit pattern-def binders must skip implicit args in explicit application"))
+         (ok (rv-st-check ok (and (eq (car r-wild) 'err) (eq (car r-pat) 'err)
+                                  (eq (car r-res) 'err) (eq (car r-qual) 'err))
+               "unsupported explicit binders (_, pattern, __rv_scrut, qualified) must fail closed"))
+         (lean-bin (sh/find-lean)))
+    (if (null lean-bin) ok (rv-st-pattern-def-contract-lean tdir lean-bin ok))))
 
 ;; Run the complete --summary-selftest suite covering headlines, fail-closed log validation, and CLI exit-2 regressions.
 (def rv-run-summary-selftest (self-exe) (!io !fs !exec !try)
@@ -7059,6 +7158,8 @@
              (ok (rv-st-check ok (equal (rv-build-synth-axiom-audits (list "A.t" "B.u") nil)
                                         "#print axioms _root_.A.t\n#print axioms _root_.B.u\n")
                    "synthetic ACR axiom audit builder must emit _root_-qualified #print axioms lines"))
+             ;; Pattern-def explicit-binder contract renderer unit + live Lean kernel self-tests.
+             (ok (rv-st-pattern-def-contract-units tdir ok))
              (_rm (sh/rm-rf tdir)))
         (if ok
           (progn (print "[PASS] run_verify.aln summary-selftest") 0)
@@ -8388,9 +8489,13 @@
         (if (not (eq (car g) 'ok))
           (progn (print-err (cat "[REJECT] " (cdr g))) 1)
           (let* ((cov (rv-check-audit-coverage (cdr g) label (not scan-mode)))
-                 (mc (if (and (eq (car cov) 'ok) (not scan-mode) (equal label "MediaProofs.lean"))
-                       (rv-check-media-proof-gates raw (at (cdr g) 0) label root)
-                       cov)))
+                 (mc (cond
+                       ((or (not (eq (car cov) 'ok)) scan-mode) cov)
+                       ((or (equal label "MediaProofs.lean")
+                            (equal label "AlienDbExtractedProof.lean")
+                            (equal label "AlienDbSafety.lean"))
+                        (rv-check-proof-file-gates raw (at (cdr g) 0) (at (cdr g) 3) label root))
+                       (t (rv-check-extracted-shadowing raw (at (cdr g) 3) label root)))))
             (if (not (eq (car mc) 'ok))
               (progn (print-err (cat "[REJECT] " (cdr mc))) 1)
               (progn
@@ -8804,26 +8909,42 @@
     ((null (member (car names) allowed)) (car names))
     (t (rv-first-disallowed-import (cdr names) allowed))))
 
-;; Enforce strict per-module import allowlist on the parsed import list of AlienFS, HW-HAL, and Media modules.
+;; Enforce strict per-module import allowlist on the parsed import list of AlienFS, HW-HAL, Media, and AlienDB modules.
 (def rv-check-module-imports (raw label)
-  (if (equal label "MediaProofs.lean")
-    (let* ((imps (rv-lean-file-imports raw))
-           (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "MediaExtracted"))))
-      (cond
-        ((not (null bad))
-         (cons 'err (cat label ": forbidden import '" bad "' outside strict Media Init-only allowlist")))
-        ((null (member "MediaExtracted" imps))
-         (cons 'err (cat label ": missing mandatory 'import MediaExtracted'")))
-        (t (cons 'ok nil))))
-    (let* ((fs (rv-alienfs-allowed-imports label))
-           (allowed (if (null fs) (rv-alienhal-allowed-imports label) fs)))
-      (if (null allowed)
-        (cons 'ok nil)
-        (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) allowed)))
-          (if (null bad)
-            (cons 'ok nil)
-            (cons 'err (cat label ": forbidden import '" bad "' outside strict " (rv-os-proof-family label)
-                            " local-only allowlist"))))))))
+  (cond
+    ((equal label "MediaProofs.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "MediaExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict Media Init-only allowlist")))
+         ((null (member "MediaExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import MediaExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "AlienDbExtractedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienDbExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienDB Init-only allowlist")))
+         ((null (member "AlienDbExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import AlienDbExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "AlienDbSafety.lean")
+     (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
+       (if (null bad)
+         (cons 'ok nil)
+         (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienDB Init-only allowlist")))))
+    (t
+     (let* ((fs (rv-alienfs-allowed-imports label))
+            (allowed (if (null fs) (rv-alienhal-allowed-imports label) fs)))
+       (if (null allowed)
+         (cons 'ok nil)
+         (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) allowed)))
+           (if (null bad)
+             (cons 'ok nil)
+             (cons 'err (cat label ": forbidden import '" bad "' outside strict " (rv-os-proof-family label)
+                             " local-only allowlist")))))))))
 
 ;; Collapses ASCII whitespace runs (space, tab, CR, LF) in s into single spaces for comment-stripped contract matching.
 (def rv-collapse-ws (s i n in-ws sb)
@@ -8836,38 +8957,639 @@
         (ws (rv-collapse-ws s (fx+ i 1) n t (strbuf-push-byte! sb 32)))
         (t (rv-collapse-ws s (fx+ i 1) n nil (strbuf-push-byte! sb b)))))))
 
-;; Verifies every frozen spec/theorem contract line appears verbatim in comment-stripped, whitespace-collapsed Lean source.
-(def rv-check-contract-lines (norm lines)
+;; True when UTF-8 left angle bracket `⟨` (U+27E8) starts at s[p..n).
+(def rv-utf8-angle-open-p (s p n)
+  (and (fx< (fx+ p 2) n)
+       (fx= (byte s p) 226)
+       (fx= (byte s (fx+ p 1)) 159)
+       (fx= (byte s (fx+ p 2)) 168)))
+
+;; True when UTF-8 right angle bracket `⟩` (U+27E9) starts at s[p..n).
+(def rv-utf8-angle-close-p (s p n)
+  (and (fx< (fx+ p 2) n)
+       (fx= (byte s p) 226)
+       (fx= (byte s (fx+ p 1)) 159)
+       (fx= (byte s (fx+ p 2)) 169)))
+
+;; Advance past a Lean string, raw string, or char literal starting at s[i..n) when present, returning end index or -1.
+(def rv-skip-lean-literal (s i n gap)
+  (let ((c (byte s i)))
+    (cond
+      ((fx= c 34) (car (rv-lean-string-scan s (fx+ i 1) n nil)))
+      ((and (fx= c 114) (or gap (and (fx> i 0) (rv-lean-open-delim-p (byte s (fx- i 1))))))
+       (let ((j (rv-scan-hashes s (fx+ i 1) n)))
+         (if (and (fx< j n) (fx= (byte s j) 34))
+           (let* ((close-tok (cat "\"" (sub s (fx+ i 1) j)))
+                  (k (string-find s close-tok (fx+ j 1))))
+             (if (fx< k 0) n (fx+ k (len close-tok))))
+           -1)))
+      ((and (fx= c 39) (or gap (and (fx> i 0) (rv-lean-open-delim-p (byte s (fx- i 1))))))
+       (rv-match-lean-char-lit s i n))
+      (t -1))))
+
+;; Strip only Lean line and nested block/doc comments while keeping string, raw-string, and char literals verbatim.
+(def rv-strip-comments-only-loop (s i n seg gap acc)
+  (if (fx>= i n)
+    (bytes-concat (reverse (rv-strip-flush s seg i acc)))
+    (let ((c (byte s i)))
+      (cond
+        ((rv-ws-p c) (rv-strip-comments-only-loop s (fx+ i 1) n seg t acc))
+        ((and gap (fx= c 45) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 45))
+         (let* ((nl (bytes-find-byte s (fx+ i 2) 10))
+                (nxt (if (fx< nl 0) n nl)))
+           (rv-strip-comments-only-loop s nxt n nxt t (rv-strip-flush s seg i acc))))
+        ((and gap (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 45))
+         (let* ((l2 (if (fx< (fx+ i 2) n) (rv-utf8-char-len s (fx+ i 2) n) 0))
+                (ed (if (fx< (fx+ i 2) n) (rv-lean-comment-end s (fx+ (fx+ i 2) (if (fx> l2 0) l2 1)) n 1) -1))
+                (nxt (if (fx< ed 0) n ed))
+                (flushed (rv-strip-flush s seg i acc)))
+           (rv-strip-comments-only-loop s nxt n nxt t (cons " " (rv-push-nl (rv-count-lf s i nxt 0) flushed)))))
+        ((fx= c 34)
+         (let* ((ed (car (rv-lean-string-scan s (fx+ i 1) n nil)))
+                (nxt (if (fx< ed 0) n ed)))
+           (rv-strip-comments-only-loop s nxt n seg t acc)))
+        ((fx= c 39)
+         (let ((ce (if (or gap (and (fx> i 0) (rv-lean-open-delim-p (byte s (fx- i 1)))))
+                     (rv-match-lean-char-lit s i n)
+                     -1)))
+           (if (fx> ce 0)
+             (rv-strip-comments-only-loop s ce n seg t acc)
+             (rv-strip-comments-only-loop s (fx+ i 1) n seg nil acc))))
+        ((fx> (rv-lean-id-first-len s i n) 0)
+         (let ((j (if (fx= c 114) (rv-scan-hashes s (fx+ i 1) n) n)))
+           (if (and (fx< j n) (fx= (byte s j) 34))
+             (let* ((close-tok (cat "\"" (sub s (fx+ i 1) j)))
+                    (k (string-find s close-tok (fx+ j 1)))
+                    (nxt (if (fx< k 0) n (fx+ k (len close-tok)))))
+               (rv-strip-comments-only-loop s nxt n seg t acc))
+             (rv-strip-comments-only-loop s (rv-lean-ident-end s i n) n seg nil acc))))
+        (t (rv-strip-comments-only-loop s (fx+ i 1) n seg nil acc))))))
+
+;; Strip Lean comments while preserving string/char literals and newlines for exact contract matching.
+(def rv-strip-lean-comments-only (raw)
+  (rv-strip-comments-only-loop raw 0 (len raw) 0 t nil))
+
+;; Collapse ASCII whitespace in s and trim leading/trailing spaces.
+(def rv-norm-ws (s)
+  (s/trim (rv-collapse-ws s 0 (len s) nil (strbuf-new (len s)))))
+
+;; True when tok starts a new top-level or namespace Lean command that terminates a preceding `def` body.
+(def rv-contract-def-stop-kw-p (tok)
+  (or (equal tok "theorem") (equal tok "def") (equal tok "private") (equal tok "protected")
+      (equal tok "noncomputable") (equal tok "partial") (equal tok "abbrev") (equal tok "structure")
+      (equal tok "inductive") (equal tok "coinductive") (equal tok "class") (equal tok "instance")
+      (equal tok "namespace") (equal tok "section") (equal tok "end") (equal tok "variable")
+      (equal tok "universe") (equal tok "example") (equal tok "mutual")))
+
+;; Scan from i (right after `theorem <name>`) to locate its body-introducing `:=` at bracket depth 0,
+;; matching inner `let`/`have` `:=` bindings so statements containing `let x :=` are never truncated.
+(def rv-find-thm-assign (code i n depth seen-colon pending-let gap)
+  (if (fx>= i n)
+    -1
+    (let ((c (byte code i)))
+      (cond
+        ((rv-ws-p c) (rv-find-thm-assign code (fx+ i 1) n depth seen-colon pending-let t))
+        ((let ((le (rv-skip-lean-literal code i n gap))) (fx> le 0))
+         (rv-find-thm-assign code (rv-skip-lean-literal code i n gap) n depth seen-colon pending-let t))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123))
+         (rv-find-thm-assign code (fx+ i 1) n (fx+ depth 1) seen-colon pending-let nil))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (rv-find-thm-assign code (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) seen-colon pending-let nil))
+        ((or (rv-utf8-brace-open-p code i n) (rv-utf8-angle-open-p code i n))
+         (rv-find-thm-assign code (fx+ i 3) n (fx+ depth 1) seen-colon pending-let nil))
+        ((or (rv-utf8-brace-close-p code i n) (rv-utf8-angle-close-p code i n))
+         (rv-find-thm-assign code (fx+ i 3) n (if (fx> depth 0) (fx- depth 1) 0) seen-colon pending-let nil))
+        ((and (fx= depth 0) (fx= c 58) (fx< (fx+ i 1) n) (fx= (byte code (fx+ i 1)) 61))
+         (if (fx> pending-let 0)
+           (rv-find-thm-assign code (fx+ i 2) n depth seen-colon (fx- pending-let 1) nil)
+           i))
+        ((and (fx= depth 0) (fx= c 58)
+              (not (and (fx< (fx+ i 1) n) (or (fx= (byte code (fx+ i 1)) 61) (fx= (byte code (fx+ i 1)) 58)))))
+         (rv-find-thm-assign code (fx+ i 1) n depth t pending-let nil))
+        ((and (fx= depth 0) (fx= c 35)) -1)
+        ((rv-digit-p c)
+         (rv-find-thm-assign code (rv-scan-lean-numeral code i n) n depth seen-colon pending-let nil))
+        ((fx> (rv-lean-id-first-len code i n) 0)
+         (let* ((ed (rv-lean-ident-end code i n))
+                (tok (sub code i ed)))
+           (cond
+             ((and (fx= depth 0) seen-colon (or (equal tok "let") (equal tok "have")))
+              (rv-find-thm-assign code ed n depth seen-colon (fx+ pending-let 1) nil))
+             ((and (fx= depth 0) (or (equal tok "theorem") (equal tok "end"))) -1)
+             (t (rv-find-thm-assign code ed n depth seen-colon pending-let nil)))))
+        (t (rv-find-thm-assign code (fx+ i 1) n depth seen-colon pending-let nil))))))
+
+;; Scan from i (right after `def <name>`) to the start of the next top-level command at bracket depth 0.
+(def rv-find-def-end (code i n depth gap)
+  (if (fx>= i n)
+    n
+    (let ((c (byte code i)))
+      (cond
+        ((rv-ws-p c) (rv-find-def-end code (fx+ i 1) n depth t))
+        ((let ((le (rv-skip-lean-literal code i n gap))) (fx> le 0))
+         (rv-find-def-end code (rv-skip-lean-literal code i n gap) n depth t))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123)) (rv-find-def-end code (fx+ i 1) n (fx+ depth 1) nil))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (rv-find-def-end code (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) nil))
+        ((or (rv-utf8-brace-open-p code i n) (rv-utf8-angle-open-p code i n))
+         (rv-find-def-end code (fx+ i 3) n (fx+ depth 1) nil))
+        ((or (rv-utf8-brace-close-p code i n) (rv-utf8-angle-close-p code i n))
+         (rv-find-def-end code (fx+ i 3) n (if (fx> depth 0) (fx- depth 1) 0) nil))
+        ((and (fx= depth 0)
+              (or (fx= c 35) (and (fx= c 64) (fx< (fx+ i 1) n) (fx= (byte code (fx+ i 1)) 91))))
+         i)
+        ((rv-digit-p c) (rv-find-def-end code (rv-scan-lean-numeral code i n) n depth nil))
+        ((fx> (rv-lean-id-first-len code i n) 0)
+         (let* ((ed (rv-lean-ident-end code i n))
+                (tok (sub code i ed)))
+           (if (and (fx= depth 0) (rv-contract-def-stop-kw-p tok))
+             i
+             (rv-find-def-end code ed n depth nil))))
+        (t (rv-find-def-end code (fx+ i 1) n depth nil))))))
+
+;; Append value v to the list stored at key k in map m.
+(def rv-map-push-list (m k v)
+  (put m k (cons v (if (has m k) (get m k) nil))))
+
+;; Extract every top-level/namespace `theorem` header and `def`/`private def` definition from comments-only-stripped
+;; Lean code into a map keyed by `"theorem <name>"` or `"def <name>"` -> list of whitespace-collapsed texts.
+(def rv-extract-contract-decls-loop (code i n depth priv-pos gap acc)
+  (if (fx>= i n)
+    acc
+    (let ((c (byte code i)))
+      (cond
+        ((rv-ws-p c) (rv-extract-contract-decls-loop code (fx+ i 1) n depth priv-pos t acc))
+        ((let ((le (rv-skip-lean-literal code i n gap))) (fx> le 0))
+         (rv-extract-contract-decls-loop code (rv-skip-lean-literal code i n gap) n depth -1 t acc))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123))
+         (rv-extract-contract-decls-loop code (fx+ i 1) n (fx+ depth 1) -1 nil acc))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (rv-extract-contract-decls-loop code (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) -1 nil acc))
+        ((or (rv-utf8-brace-open-p code i n) (rv-utf8-angle-open-p code i n))
+         (rv-extract-contract-decls-loop code (fx+ i 3) n (fx+ depth 1) -1 nil acc))
+        ((or (rv-utf8-brace-close-p code i n) (rv-utf8-angle-close-p code i n))
+         (rv-extract-contract-decls-loop code (fx+ i 3) n (if (fx> depth 0) (fx- depth 1) 0) -1 nil acc))
+        ((rv-digit-p c)
+         (rv-extract-contract-decls-loop code (rv-scan-lean-numeral code i n) n depth -1 nil acc))
+        ((fx= c 46)
+         (let ((de (rv-scan-dots code i n)))
+           (if (and (fx= (fxmod (fx- de i) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
+             (rv-extract-contract-decls-loop code (rv-lean-ident-end code de n) n depth -1 nil acc)
+             (rv-extract-contract-decls-loop code de n depth -1 nil acc))))
+        ((fx> (rv-lean-id-first-len code i n) 0)
+         (let* ((ed (rv-lean-ident-end code i n))
+                (tok (sub code i ed)))
+           (cond
+             ((and (fx= depth 0) (equal tok "private"))
+              (rv-extract-contract-decls-loop code ed n depth i nil acc))
+             ((and (fx= depth 0) (rv-decl-modifier-p tok))
+              (rv-extract-contract-decls-loop code ed n depth priv-pos nil acc))
+             ((and (fx= depth 0) (equal tok "theorem"))
+              (let* ((p (rv-skip-ws code ed n))
+                     (ned (rv-lean-name-end code p n))
+                     (nm (if (fx> ned p) (sub code p ned) ""))
+                     (asgn (if (and (fx> ned p) (not (rv-lean-kw-p nm)))
+                             (rv-find-thm-assign code ned n 0 nil 0 t)
+                             -1)))
+                (if (fx< asgn 0)
+                  (rv-extract-contract-decls-loop code ed n depth -1 nil acc)
+                  (->> (rv-norm-ws (sub code i asgn))
+                    (rv-map-push-list acc (cat "theorem " nm))
+                    (rv-extract-contract-decls-loop code
+                      (fx+ asgn 2)
+                      n
+                      depth
+                      -1
+                      nil)))))
+             ((and (fx= depth 0) (equal tok "def"))
+              (let* ((p (rv-skip-ws code ed n))
+                     (ned (rv-lean-name-end code p n))
+                     (nm (if (fx> ned p) (sub code p ned) "")))
+                (if (or (fx<= ned p) (rv-lean-kw-p nm))
+                  (rv-extract-contract-decls-loop code ed n depth -1 nil acc)
+                  (let* ((dend (rv-find-def-end code ned n 0 t))
+                         (st (if (fx>= priv-pos 0) priv-pos i)))
+                    (->> (rv-norm-ws (sub code st dend))
+                      (rv-map-push-list acc (cat "def " nm))
+                      (rv-extract-contract-decls-loop code dend n depth -1 t))))))
+             (t (rv-extract-contract-decls-loop code ed n depth -1 nil acc)))))
+        (t (rv-extract-contract-decls-loop code (fx+ i 1) n depth -1 nil acc))))))
+
+;; Parse a frozen contract file into a list of multi-line (or single-line) declaration entries.
+;; A non-blank line starting at column 0 starts a new entry; indented lines continue it; blank lines end it.
+(def rv-parse-contract-entries-loop (lines cur acc)
+  (if (null lines)
+    (reverse (if (null cur) acc (cons cur acc)))
+    (let ((ln (car lines)))
+      (cond
+        ((s/blank-p ln)
+         (rv-parse-contract-entries-loop (cdr lines) nil (if (null cur) acc (cons cur acc))))
+        ((or (fx= (byte ln 0) 32) (fx= (byte ln 0) 9))
+         (let ((nxt (if (null cur) (s/trim ln) (cat cur "\n" ln))))
+           (rv-parse-contract-entries-loop (cdr lines) nxt acc)))
+        (t
+         (rv-parse-contract-entries-loop (cdr lines) ln (if (null cur) acc (cons cur acc))))))))
+
+;; Parse a contract file body into an ordered list of raw Lean declaration entries.
+(def rv-parse-contract-entries (txt)
+  (rv-parse-contract-entries-loop (s/split-lines txt) nil nil))
+
+;; Extract the `"<kw> <name>"` declaration head key from a frozen contract entry, or nil for other lines.
+(def rv-contract-head-key (ln)
+  (let* ((pfx (cond
+                ((s/starts-with ln "theorem ") "theorem ")
+                ((s/starts-with ln "def ") "def ")
+                ((s/starts-with ln "private def ") "private def ")
+                (t nil))))
+    (if (null pfx)
+      nil
+      (let* ((st (len pfx))
+             (ed (rv-lean-name-end ln st (len ln)))
+             (kw (if (equal pfx "private def ") "def " pfx)))
+        (if (fx> ed st) (cat kw (sub ln st ed)) nil)))))
+
+;; Verify every frozen contract entry binds to exactly one top-level/namespace declaration of that keyword and name
+;; whose comment-stripped (strings-preserved) normalized header matches verbatim (no substring search).
+(def rv-check-contract-entries (decls entries label)
+  (if (null entries)
+    (cons 'ok nil)
+    (let* ((want (rv-norm-ws (car entries)))
+           (hk (rv-contract-head-key want))
+           (snip (sub want 0 (if (fx< (len want) 72) (len want) 72))))
+      (cond
+        ((fx= (len want) 0) (rv-check-contract-entries decls (cdr entries) label))
+        ((null hk) (cons 'err (cat label ": malformed contract entry '" snip "'")))
+        ((not (has decls hk))
+         (cons 'err (cat label ": statement contract mismatch for '" snip "'")))
+        (t
+         (let ((hits (get decls hk)))
+           (cond
+             ((not (fx= (length hits) 1))
+              (cons 'err (cat label ": duplicate or shadowed contract declaration '" hk "'")))
+             ((not (equal (car hits) want))
+              (cons 'err (cat label ": statement contract mismatch for '" snip "'")))
+             (t (rv-check-contract-entries decls (cdr entries) label)))))))))
+
+;; Repository-relative path of the frozen statement contract for label, or nil when label has none.
+(def rv-contract-relpath (label)
   (cond
-    ((null lines) (cons 'ok nil))
-    ((fx= (len (car lines)) 0) (rv-check-contract-lines norm (cdr lines)))
-    (t
-     (let* ((ln (car lines))
-            (pat (if (s/starts-with ln "theorem ") (cat ln " := by") ln)))
-       (if (s/contains norm pat)
-         (rv-check-contract-lines norm (cdr lines))
-         (cons 'err (cat "MediaProofs.lean: statement contract mismatch for '"
-                         (sub ln 0 (if (fx< (len ln) 72) (len ln) 72)) "'")))))))
+    ((equal label "MediaProofs.lean") "bench/verify/media/MediaContract.txt")
+    ((equal label "AlienDbExtractedProof.lean") "bench/verify/db/AlienDbExtractedContract.txt")
+    ((equal label "AlienDbSafety.lean") "bench/verify/db/AlienDbSafetyContract.txt")
+    (t nil)))
 
-;; Checks MediaProofs.lean against its frozen statement contract bench/verify/media/MediaContract.txt.
-(def rv-check-media-contract (raw root) (!fs-ro !exec !try)
-  (if (null root)
-    (cons 'err "MediaProofs.lean: cannot locate repo root for MediaContract.txt")
-    (let ((rd (rv-read-nonlink-file (sh/path-join root "bench/verify/media/MediaContract.txt"))))
-      (if (not (car rd))
-        (cons 'err (cat "MediaProofs.lean: cannot read bench/verify/media/MediaContract.txt: " (cdr rd)))
-        (let* ((lines (s/split-lines (cdr rd)))
-               (stripped (rv-blank-doc-marks (rv-strip-lean-keep-docs raw)))
-               (norm (rv-collapse-ws stripped 0 (len stripped) nil (strbuf-new (len stripped)))))
-          (if (null lines)
-            (cons 'err "MediaProofs.lean: MediaContract.txt is empty")
-            (rv-check-contract-lines norm lines)))))))
+;; Checks a proof file against its frozen statement contract file via exact per-declaration binding.
+(def rv-check-file-contract (raw label root) (!fs-ro !exec !try)
+  (let ((rel (rv-contract-relpath label)))
+    (cond
+      ((null rel) (cons 'ok nil))
+      ((null root) (cons 'err (cat label ": cannot locate repo root for " rel)))
+      (t
+       (let ((rd (rv-read-nonlink-file (sh/path-join root rel))))
+         (if (not (car rd))
+           (cons 'err (cat label ": cannot read " rel ": " (cdr rd)))
+           (let* ((entries (rv-parse-contract-entries (cdr rd)))
+                  (code (rv-strip-lean-comments-only raw))
+                  (decls (rv-extract-contract-decls-loop code 0 (len code) 0 -1 t (map))))
+             (if (null entries)
+               (cons 'err (cat label ": " rel " is empty"))
+               (rv-check-contract-entries decls entries label)))))))))
 
-;; Runs required-theorems, strict MediaExtracted-only imports, and frozen statement-contract checks for MediaProofs.lean.
-(def rv-check-media-proof-gates (raw pub label root) (!fs-ro !exec !try)
+;; Find the first bare `:` (neither `:=` nor `::`) at bracket depth 0 in entry starting from i, or -1.
+(def rv-find-entry-colon (s i n depth gap)
+  (if (fx>= i n)
+    -1
+    (let ((c (byte s i)))
+      (cond
+        ((rv-ws-p c) (rv-find-entry-colon s (fx+ i 1) n depth t))
+        ((let ((le (rv-skip-lean-literal s i n gap))) (fx> le 0))
+         (rv-find-entry-colon s (rv-skip-lean-literal s i n gap) n depth t))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123)) (rv-find-entry-colon s (fx+ i 1) n (fx+ depth 1) nil))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (rv-find-entry-colon s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) nil))
+        ((or (rv-utf8-brace-open-p s i n) (rv-utf8-angle-open-p s i n))
+         (rv-find-entry-colon s (fx+ i 3) n (fx+ depth 1) nil))
+        ((or (rv-utf8-brace-close-p s i n) (rv-utf8-angle-close-p s i n))
+         (rv-find-entry-colon s (fx+ i 3) n (if (fx> depth 0) (fx- depth 1) 0) nil))
+        ((and (fx= depth 0) (fx= c 58)
+              (not (and (fx< (fx+ i 1) n) (or (fx= (byte s (fx+ i 1)) 61) (fx= (byte s (fx+ i 1)) 58)))))
+         i)
+        (t (rv-find-entry-colon s (fx+ i 1) n depth nil))))))
+
+;; Find the first `:=` or `|` at bracket depth 0 in s starting from i, returning (cons kind idx) or nil.
+(def rv-find-def-body-sep (s i n depth gap)
+  (if (fx>= i n)
+    nil
+    (let ((c (byte s i)))
+      (cond
+        ((rv-ws-p c) (rv-find-def-body-sep s (fx+ i 1) n depth t))
+        ((let ((le (rv-skip-lean-literal s i n gap))) (fx> le 0))
+         (rv-find-def-body-sep s (rv-skip-lean-literal s i n gap) n depth t))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123)) (rv-find-def-body-sep s (fx+ i 1) n (fx+ depth 1) nil))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (rv-find-def-body-sep s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) nil))
+        ((or (rv-utf8-brace-open-p s i n) (rv-utf8-angle-open-p s i n))
+         (rv-find-def-body-sep s (fx+ i 3) n (fx+ depth 1) nil))
+        ((or (rv-utf8-brace-close-p s i n) (rv-utf8-angle-close-p s i n))
+         (rv-find-def-body-sep s (fx+ i 3) n (if (fx> depth 0) (fx- depth 1) 0) nil))
+        ((and (fx= depth 0) (fx= c 58) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 61)) (cons 'assign i))
+        ((and (fx= depth 0) (fx= c 124)) (cons 'bar i))
+        (t (rv-find-def-body-sep s (fx+ i 1) n depth nil))))))
+
+;; Advance past a balanced bracket group starting right after its opener at s[i..n), returning the index after the closer or -1.
+(def rv-skip-balanced-group (s i n depth gap)
+  (if (fx>= i n)
+    -1
+    (let ((c (byte s i)))
+      (cond
+        ((rv-ws-p c) (rv-skip-balanced-group s (fx+ i 1) n depth t))
+        ((let ((le (rv-skip-lean-literal s i n gap))) (fx> le 0))
+         (rv-skip-balanced-group s (rv-skip-lean-literal s i n gap) n depth t))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123)) (rv-skip-balanced-group s (fx+ i 1) n (fx+ depth 1) nil))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (if (fx= depth 1) (fx+ i 1) (rv-skip-balanced-group s (fx+ i 1) n (fx- depth 1) nil)))
+        ((or (rv-utf8-brace-open-p s i n) (rv-utf8-angle-open-p s i n))
+         (rv-skip-balanced-group s (fx+ i 3) n (fx+ depth 1) nil))
+        ((or (rv-utf8-brace-close-p s i n) (rv-utf8-angle-close-p s i n))
+         (if (fx= depth 1) (fx+ i 3) (rv-skip-balanced-group s (fx+ i 3) n (fx- depth 1) nil)))
+        (t (rv-skip-balanced-group s (fx+ i 1) n depth nil))))))
+
+;; True when tok is a plain unqualified explicit binder variable name safe to pass to `mod.nm` alongside `__rv_scrut`.
+(def rv-valid-binder-var-p (tok)
+  (and (fx> (len tok) 0)
+       (not (equal tok "_"))
+       (not (equal tok "__rv_scrut"))
+       (not (s/contains tok "."))
+       (not (rv-lean-kw-p tok))))
+
+;; Parse explicit variable names inside one `(...)` binder group starting right after `(` at s[i..n).
+;; Returns (cons 'ok (cons next-idx reversed-vars)) or (cons 'err msg).
+(def rv-parse-paren-binder-vars (s i n acc)
+  (let ((p (rv-skip-ws s i n)))
+    (if (fx>= p n)
+      (cons 'err "unclosed '(' in pattern-def binder")
+      (let ((c (byte s p)))
+        (cond
+          ((fx= c 41)
+           (if (null acc)
+             (cons 'err "empty '()' in pattern-def binder")
+             (cons 'ok (cons (fx+ p 1) acc))))
+          ((fx= c 58)
+           (if (null acc)
+             (cons 'err "missing binder name before ':' in pattern-def binder")
+             (let ((end (rv-skip-balanced-group s (fx+ p 1) n 1 nil)))
+               (if (fx< end 0)
+                 (cons 'err "unclosed '(' in pattern-def binder type")
+                 (cons 'ok (cons end acc))))))
+          ((fx> (rv-lean-id-first-len s p n) 0)
+           (let* ((ed (rv-lean-ident-end s p n))
+                  (tok (sub s p ed)))
+             (if (not (rv-valid-binder-var-p tok))
+               (cons 'err (cat "unsupported explicit binder name '" tok "' in pattern-def"))
+               (rv-parse-paren-binder-vars s ed n (cons tok acc)))))
+          (t (cons 'err "unsupported explicit binder syntax in pattern-def")))))))
+
+;; Extract the ordered list of explicit argument variable names from a pattern-def binder prefix.
+;; Implicit `{...}`, strict-implicit `⦃...⦄`, and instance `[...]` groups are skipped; unsupported explicit binders fail closed.
+(def rv-extract-pattern-def-args-loop (s i n acc)
+  (let ((p (rv-skip-ws s i n)))
+    (if (fx>= p n)
+      (cons 'ok (reverse acc))
+      (let ((c (byte s p)))
+        (cond
+          ((fx= c 40)
+           (let ((r (rv-parse-paren-binder-vars s (fx+ p 1) n nil)))
+             (if (not (eq (car r) 'ok))
+               r
+               (rv-extract-pattern-def-args-loop s (car (cdr r)) n (append (cdr (cdr r)) acc)))))
+          ((or (fx= c 91) (fx= c 123))
+           (let ((end (rv-skip-balanced-group s (fx+ p 1) n 1 nil)))
+             (if (fx< end 0)
+               (cons 'err "unclosed implicit/instance binder in pattern-def")
+               (rv-extract-pattern-def-args-loop s end n acc))))
+          ((rv-utf8-brace-open-p s p n)
+           (let ((end (rv-skip-balanced-group s (fx+ p 3) n 1 nil)))
+             (if (fx< end 0)
+               (cons 'err "unclosed strict-implicit binder in pattern-def")
+               (rv-extract-pattern-def-args-loop s end n acc))))
+          ((fx> (rv-lean-id-first-len s p n) 0)
+           (let* ((ed (rv-lean-ident-end s p n))
+                  (tok (sub s p ed)))
+             (if (not (rv-valid-binder-var-p tok))
+               (cons 'err (cat "unsupported bare binder name '" tok "' in pattern-def"))
+               (rv-extract-pattern-def-args-loop s ed n (cons tok acc)))))
+          (t (cons 'err "unsupported binder syntax in pattern-def")))))))
+
+;; Render one frozen contract entry into a clean-environment Lean 4 kernel check declaration.
+(def rv-render-contract-check-entry (mod entry)
+  (cond
+    ((s/starts-with entry "theorem ")
+     (let* ((n (len entry))
+            (ned (rv-lean-name-end entry 8 n))
+            (nm (sub entry 8 ned))
+            (cidx (rv-find-entry-colon entry ned n 0 t)))
+       (if (fx< cidx 0)
+         (cons 'err (cat "contract entry missing ':' for theorem " nm))
+         (let ((binders (s/trim (sub entry ned cidx)))
+               (ret (s/trim (sub entry (fx+ cidx 1) n))))
+           (cons 'ok
+             (if (fx= (len binders) 0)
+               (cat "example :\n    " ret " :=\n  " mod "." nm "\n")
+               (cat "example :\n    ∀ " binders ",\n    " ret " :=\n  " mod "." nm "\n")))))))
+    ((or (s/starts-with entry "def ") (s/starts-with entry "private def "))
+     (let* ((d (if (s/starts-with entry "private ") (sub entry 8 (len entry)) entry))
+            (n (len d))
+            (ned (rv-lean-name-end d 4 n))
+            (nm (sub d 4 ned))
+            (sep (rv-find-def-body-sep d ned n 0 t)))
+       (cond
+         ((null sep) (cons 'err (cat "contract entry missing ':=' or '|' for def " nm)))
+         ((eq (car sep) 'assign) (cons 'ok (cat d "\n")))
+         (t
+          (let ((cidx (rv-find-entry-colon d ned n 0 t)))
+            (if (or (fx< cidx 0) (fx>= cidx (cdr sep)))
+              (cons 'err (cat "contract pattern-def missing ':' for def " nm))
+              (let* ((binders (s/trim (sub d ned cidx)))
+                     (ty (s/trim (sub d (fx+ cidx 1) (cdr sep))))
+                     (arms (s/trim (sub d (cdr sep) n)))
+                     (args-r (if (fx= (len binders) 0)
+                               (cons 'ok nil)
+                               (rv-extract-pattern-def-args-loop binders 0 (len binders) nil))))
+                (if (not (eq (car args-r) 'ok))
+                  (cons 'err (cat "contract pattern-def " nm ": " (cdr args-r)))
+                  (let* ((args (cdr args-r))
+                         (arg-app (if (null args) "" (cat " " (string-join args " "))))
+                         (ty-ex (if (fx= (len binders) 0)
+                                  (cat "example : " ty " := " mod "." nm "\n")
+                                  (cat "example : ∀ " binders ", " ty " := " mod "." nm "\n")))
+                         (eq-hdr (if (fx= (len binders) 0)
+                                   "example : ∀ __rv_scrut, "
+                                   (cat "example " binders " : ∀ __rv_scrut, "))))
+                    (cons 'ok
+                      (cat "abbrev " nm " := " mod "." nm "\n"
+                           ty-ex
+                           eq-hdr mod "." nm arg-app " __rv_scrut = match __rv_scrut with\n  " arms " :=\n"
+                           "  fun __rv_scrut => by cases __rv_scrut <;> rfl\n")))))))))))
+    (t (cons 'err (cat "unsupported contract entry: " (sub entry 0 (if (fx< (len entry) 60) (len entry) 60)))))))
+
+;; Render all contract entries into a list of clean-environment Lean check fragments.
+(def rv-render-contract-entries-loop (mod entries acc)
+  (if (null entries)
+    (cons 'ok (bytes-concat (reverse acc)))
+    (let ((r (rv-render-contract-check-entry mod (car entries))))
+      (if (eq (car r) 'ok)
+        (rv-render-contract-entries-loop mod (cdr entries) (cons (cat (cdr r) "\n") acc))
+        r))))
+
+;; Return the clean-environment Lean header for the contract-checked module label (never opening extracted proof modules).
+(def rv-contract-check-header (label)
+  (cond
+    ((equal label "AlienDbExtractedProof.lean")
+     (cat "import AlienPrelude\nimport AlienDbExtracted\nimport AlienDbExtractedProof\n"
+          "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
+          "namespace _ContractCheck\nopen AlienPrelude\nopen AlienDbExtracted\nvariable [AValModel]\n\n"))
+    ((equal label "MediaProofs.lean")
+     (cat "import AlienPrelude\nimport MediaExtracted\nimport MediaProofs\n"
+          "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
+          "namespace _ContractCheck\nopen AlienPrelude\nopen MediaExtracted\n\n"))
+    ((equal label "AlienDbSafety.lean")
+     (cat "import AlienDbSafety\n"
+          "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
+          "namespace _ContractCheck\nopen AlienDbSafety\n\n"))
+    (t nil)))
+
+;; Re-elaborate and kernel-verify every frozen contract statement against the compiled proof `.olean` in a clean scope,
+;; blocking decoy carriers, truncated `let` bodies, literal retargets, and prelude/extracted symbol shadowing.
+(def rv-run-lean-contract-check (root rel label mod snap-dir lean-bin env-pairs tsecs) (!fs !exec !try)
+  (let ((hdr (rv-contract-check-header label)))
+    (cond
+      ((null hdr) (cons 'ok nil))
+      ((null root) (cons 'err (cat label ": cannot locate repo root for " rel)))
+      (t
+       (let ((rd (rv-read-nonlink-file (sh/path-join root rel))))
+         (if (not (car rd))
+           (cons 'err (cat label ": cannot read " rel ": " (cdr rd)))
+           (let* ((entries (rv-parse-contract-entries (cdr rd)))
+                  (body (rv-render-contract-entries-loop mod entries nil)))
+             (if (not (eq (car body) 'ok))
+               (cons 'err (cat label ": " (cdr body)))
+               (let* ((chk-path (sh/path-join snap-dir "_ContractCheck.lean"))
+                      (src (cat hdr (cdr body) "end _ContractCheck\n"))
+                      (wr (rv-try-write-file chk-path src)))
+                 (if (not (car wr))
+                   (cons 'err (cat label ": failed to write _ContractCheck.lean: " (cdr wr)))
+                   (let* ((res (sh/exec-timeout tsecs env-pairs (list lean-bin "-DwarningAsError=true" chk-path) ""))
+                          (out (cat (at res 1) (at res 2))))
+                     (cond
+                       ((not (fx= (at res 0) 0))
+                        (cons 'err (cat label ": clean-environment Lean contract verification failed (exit "
+                                        (str (at res 0)) ")" (if (fx> (len out) 0) (cat "\n" out) ""))))
+                       ((fx> (len (s/trim out)) 0)
+                        (cons 'err (cat label ": clean-environment Lean contract verification printed unexpected output\n"
+                                        out)))
+                       (t (cons 'ok nil))))))))))))))
+
+;; Insert each string in keys into map acc.
+(def rv-copy-map-keys (keys acc)
+  (if (null keys) acc (rv-copy-map-keys (cdr keys) (put acc (car keys) t))))
+
+;; Insert the final dot-separated component of each name in keys into map acc.
+(def rv-add-last-comps (keys acc)
+  (if (null keys) acc (rv-add-last-comps (cdr keys) (put acc (rv-last-dot-comp (car keys)) t))))
+
+;; Collect every declaration basename and namespace/path component recorded by the declaration scanner
+;; (defs, abbrevs, theorems, named instances, where helpers, structure fields, let-rec bindings, classes,
+;; nominal types, inductive constructors, and opened namespace components).
+(def rv-dcl-all-basenames (dcl)
+  (rv-add-last-comps (map-keys (at dcl 2))
+    (rv-add-last-comps (map-keys (at dcl 1))
+      (rv-copy-map-keys (map-keys (at dcl 10))
+        (rv-copy-map-keys (map-keys (at dcl 3)) (map))))))
+
+;; True when tok introduces a top-level or namespace declaration in an extracted or prelude Lean module.
+(def rv-ext-decl-kw-p (tok)
+  (or (equal tok "def") (equal tok "abbrev") (equal tok "structure")
+      (equal tok "inductive") (equal tok "coinductive") (equal tok "class")
+      (equal tok "theorem")))
+
+;; Collect the unqualified basenames of all declarations in comment/string-stripped extracted or prelude Lean code.
+(def rv-scan-extracted-names (code i n acc)
+  (if (fx>= i n)
+    acc
+    (let ((c (byte code i)))
+      (cond
+        ((rv-digit-p c) (rv-scan-extracted-names code (rv-scan-lean-numeral code i n) n acc))
+        ((fx> (rv-lean-id-first-len code i n) 0)
+         (let* ((ed (rv-lean-ident-end code i n))
+                (tok (sub code i ed)))
+           (if (not (rv-ext-decl-kw-p tok))
+             (rv-scan-extracted-names code ed n acc)
+             (let* ((p (rv-skip-ws code ed n))
+                    (ned (rv-lean-name-end code p n))
+                    (nm (if (fx> ned p) (sub code p ned) "")))
+               (if (and (fx> ned p) (not (rv-lean-kw-p nm)))
+                 (rv-scan-extracted-names code ned n (put acc (rv-last-dot-comp nm) t))
+                 (rv-scan-extracted-names code ed n acc))))))
+        (t (rv-scan-extracted-names code (fx+ i 1) n acc))))))
+
+;; Return the first key in proof-keys that collides with ext-names, or nil.
+(def rv-first-shadow-hit (proof-keys ext-names)
+  (cond
+    ((null proof-keys) nil)
+    ((has ext-names (car proof-keys)) (car proof-keys))
+    (t (rv-first-shadow-hit (cdr proof-keys) ext-names))))
+
+;; Check whether imps imports any registered 'extracted or 'prelude bridge module.
+(def rv-imps-need-prelude-p (imps)
+  (if (null imps)
+    nil
+    (let ((e (rv-crypto-module-entry (car imps))))
+      (if (and (not (null e)) (or (eq (at e 1) 'extracted) (eq (at e 1) 'prelude)))
+        t
+        (rv-imps-need-prelude-p (cdr imps))))))
+
+;; Reject any local declaration or namespace component colliding with a symbol in an imported 'extracted or 'prelude module.
+(def rv-check-extracted-imports-loop (imps proof-keys label root) (!fs-ro !exec !try)
+  (if (null imps)
+    (cons 'ok nil)
+    (let* ((imp (car imps))
+           (entry (rv-crypto-module-entry imp)))
+      (cond
+        ((or (null entry) (not (or (eq (at entry 1) 'extracted) (eq (at entry 1) 'prelude))))
+         (rv-check-extracted-imports-loop (cdr imps) proof-keys label root))
+        ((null root)
+         (cons 'err (cat label ": cannot locate repo root to verify extracted bindings for '" imp "'")))
+        (t
+         (let ((rd (rv-read-nonlink-file (sh/path-join root (at entry 2)))))
+           (if (not (car rd))
+             (cons 'err (cat label ": cannot read module '" (at entry 2) "': " (cdr rd)))
+             (let* ((code (rv-strip-lean-comments-and-strings (cdr rd)))
+                    (seed0 (put (map) imp t))
+                    (seed (if (eq (at entry 1) 'prelude)
+                            (put (put (put seed0 "unmodelled" t) "isPid" t) "isUnmodelledTag" t)
+                            seed0))
+                    (ext-names (rv-scan-extracted-names code 0 (len code) seed))
+                    (hit (rv-first-shadow-hit proof-keys ext-names))
+                    (kind-lbl (if (eq (at entry 1) 'prelude) "prelude" "extracted")))
+               (if (not (null hit))
+                 (cons 'err (cat label ": forbidden local declaration shadowing " kind-lbl " symbol '"
+                                 hit "' from imported module '" imp "'"))
+                 (rv-check-extracted-imports-loop (cdr imps) proof-keys label root))))))))))
+
+;; Enforce that a proof file importing any 'extracted or 'prelude bridge module never shadows an extracted or prelude symbol.
+(def rv-check-extracted-shadowing (raw dcl label root) (!fs-ro !exec !try)
+  (let* ((imps (rv-lean-file-imports raw))
+         (all-imps (if (and (rv-imps-need-prelude-p imps) (null (member "AlienPrelude" imps)))
+                     (append imps (list "AlienPrelude"))
+                     imps)))
+    (rv-check-extracted-imports-loop all-imps (map-keys (rv-dcl-all-basenames dcl)) label root)))
+
+;; Runs required-theorems, strict imports, frozen statement-contract, and extracted-shadowing gates for a proof file.
+(def rv-check-proof-file-gates (raw pub dcl label root) (!fs-ro !exec !try)
   (let* ((rq0 (rv-check-required-theorems pub label))
-         (rq1 (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0)))
-    (if (eq (car rq1) 'ok) (rv-check-media-contract raw root) rq1)))
+         (rq1 (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0))
+         (rq2 (if (eq (car rq1) 'ok) (rv-check-file-contract raw label root) rq1)))
+    (if (eq (car rq2) 'ok) (rv-check-extracted-shadowing raw dcl label root) rq2)))
 
 ;; Required public theorems of bench/verify/media/MediaProofs.lean (mobile media obligations P1-P8).
 (def rv-media-required-theorems ()
@@ -8885,6 +9607,205 @@
           "p8_lut_pos_idx_frac_bounds" "p8_lut_tet_weights_sum" "p8_lut_tet_axis_weights"
           "p8_lut_identity_exact" "p8_lut_identity_3d_exact" "p8_lut_affine_within_one" "p8_premul_u8_exact")))
 
+;; Required public theorems of bench/verify/db/AlienDbExtractedProof.lean (68 extracted-code theorems across 11 lib/db modules).
+(def rv-db-extracted-required-theorems ()
+  (rv-prefix-names "AlienDbExtractedProof."
+    (list "backup_u32_valid_iff" "backup_u32_boundary_edges" "backup_suite_valid_iff"
+          "backup_suites_distinct_and_valid" "backup_constants_well_formed" "backup_chunk_count_zero_is_one"
+          "backup_chunk_count_positive_exact" "backup_total_ciphertext_no_fix61_overflow"
+          "wasm_wal_u32_iff" "wasm_wal_u32_agrees_with_backup_u32" "wasm_wal_valid_length_iff"
+          "wasm_wal_valid_length_rejects_zero" "wasm_wal_valid_length_rejects_oversized"
+          "wasm_wal_valid_length_rejects_unknown_op" "wasm_wal_frame_size_no_i61_overflow"
+          "db_u60_valid_iff" "db_i61_valid_iff" "db_u60_implies_i61"
+          "pager_fixp_eq_db_i61_valid" "db_row_cap_fits_wal_and_backup_max"
+          "pager_layout_word_exact_and_no_overflow" "pager_layout_word_bitfields_roundtrip"
+          "pager_layout_word_injective" "pager_vacuum_err_codes_positive"
+          "pager_vacuum_err_codes_pairwise_distinct"
+          "htap_pk_in_range_iff" "htap_ranges_overlap_iff" "htap_ranges_overlap_symm"
+          "htap_ranges_overlap_witness_iff" "htap_check_disjoint_against_iff"
+          "reactive_sub_offset_exact" "reactive_sub_offset_bounds_and_disjoint"
+          "reactive_table_offset_exact_and_disjoint" "reactive_row_offset_bounds_and_disjoint"
+          "reactive_signed_word_iff" "reactive_contribution_spec"
+          "reactive_join_sum_exact_formula" "reactive_join_sum_split_roundtrip"
+          "reactive_join_sum_injective"
+          "wasm_valid_rows_iff" "wasm_valid_rows_staging_byte_bound"
+          "wasm_valid_rows_rejects_nonpositive_and_overflow"
+          "alnr_in_p_iff" "alnr_in_p_empty_interval" "alnr_in_p_disjoint_adjacent"
+          "alnr_in_p_partition_cover" "alnr_reroute_p_iff" "alnr_reroute_excludes_lost_and_ok"
+          "alnr_move_ranges_rejects_inverted" "alnr_move_ranges_rejects_out_of_bounds"
+          "alnr_move_ranges_rejects_wraparound_merge"
+          "alnr_move_ranges_prefix_split_conserves_keyspace"
+          "alnr_move_ranges_suffix_split_conserves_keyspace"
+          "alnr_move_ranges_full_merge_conserves_keyspace"
+          "alnr_move_ranges_right_merge_conserves_keyspace"
+          "alnr_route_gid_spec" "alnr_route_for_prefers_unfrozen"
+          "sql_ident_start_iff" "sql_ident_cont_iff" "sql_ident_start_subset_cont"
+          "sql_ident_cont_printable_ascii_only" "sql_ident_cont_excludes_sqli_metachars"
+          "pager_inl_count_exact" "pager_inl_count_bounds_and_minimal" "pager_inl_count_monotone"
+          "pager_inl_word_ok_iff" "pager_inl_head_ok_implies_negative_and_bounded"
+          "pager_inl_head_pack_roundtrip")))
+
+;; Required public theorem stems (1/3) of bench/verify/db/AlienDbSafety.lean.
+(def rv-db-safety-required-p1 ()
+  (list
+    "empty_wellKeyed" "put_wellKeyed" "del_wellKeyed" "index_coherent_empty" "index_coherent_del"
+    "index_coherent_put" "index_coherent_apply_ops" "replayFrames_append" "replay_opFrames_accum"
+    "replay_encodeTxn_idle" "replay_encodeTxns_idle" "wal_fsm_rejects_nested_begin" "wal_recovery_atomic"
+    "wal_uncommitted_tail_preserves_committed" "wal_torn_tail_preserves_committed"
+    "wal_strict_fails_on_corrupt" "wal_nonvacuity_torn_tail" "mvcc_snapshot_immutable"
+    "mvcc_read_monotonic" "si_fcw_overlap_rejected" "si_missing_lease_rejected"
+    "si_schema_mismatch_rejected" "si_fcw_disjoint_preserves_both" "filter_fusion_sound"
+    "filter_commute_sound" "index_seek_sound" "graphDelEdge_not_mem" "graphDelEdge_len_absent"
+    "graph_count_exact_add_new" "graph_count_exact_del" "graph_count_exact_overwrite"
+    "graph_inverse_symmetric_same_shard" "graph_inverse_symmetric_self" "graph_follower_invalidation_fresh"
+    "graph_refill_fence_prevents_stale_cache" "graph_refill_fence_accepts_fresh"
+    "graph_flush_all_clears_cache" "graph_post_flush_refill_fence_safe" "twopc_all_yes_required_for_commit"
+    "twopc_any_no_forces_abort" "applyPartCmd_prepared_commit" "applyPartCmd_prepared_abort"
+    "recoverCohort_commit_all_prepared" "recoverCohort_no_decision_aborts" "applyPartCmd_idempotent"
+    "applyDirToAll_idempotent" "twopc_conservation_all_outcomes" "twopc_recovery_conservation"
+    "recoverCohort_complete_noop" "recoverCohort_preserves_length" "mmap_handle_encode_decode_roundtrip"
+    "mmap_alloc_close_reuse_rejects_stale_handle" "mmap_valid_read_within_st_size"
+    "mmap_finish_munmap_blocked_by_active_reader" "mmap_begin_close_blocks_acquire_reader"
+    "mmap_release_restores_munmap_eligibility" "delta_empty_identity" "delta_apply_preserves_outside"
+    "delta_apply_single" "delta_apply_single_key" "diffKeys_fst_eq" "diffKeys_mem_fst"
+    "delta_apply_covers_all_keys" "delta_plus_wal_replay_eq" "lz4_rejects_overcap" "lz4_rejects_bad_crc"
+    "lz4_rejects_bad_xxh" "lz4_accepts_valid" "ssi_concurrent_symm" "ssi_no_self_concurrent"
+    "ssi_committed_before_snap_not_concurrent" "ssi_rw_requires_concurrent"
+    "ssi_dangerous_structure_aborts_pivot" "ssi_write_skew_2txn_impossible"
+    "ssi_doctor_oncall_invariant_preserved" "ssi_pred_range_phantom_detected"
+    "ssi_pred_table_phantom_detected" "ssi_read_only_anomaly_prevented" "ssi_fcw_ww_conflict_rejected"
+    "ssi_disjoint_single_key_zero_false_abort" "ssi_one_way_rw_no_false_abort"
+    "ssi_committed_rw_graph_no_3cycle" "ssi_potential_strict_mono" "ssi_serializability_acyclic"
+    "ssi_gc_safe_no_concurrent_active" "ssi_gc_preserves_sticky_out_conflict" "bstar_shift_right_sorted"
+    "bstar_shift_left_sorted" "bstar_shift_right_conserves_len" "bstar_shift_right_conserves_mem"
+    "bstar_shift_right_lookup_exact" "pitr_prefix_monotone" "pitr_restore_excludes_post_disaster"
+    "pitr_restore_exact_target" "pitr_restore_ts_excludes_post_disaster" "pitr_archive_contiguous_no_gap"
+    "pitr_corrupt_manifest_rejected" "split_partition_disjoint" "split_dual_write_preserves_key"
+    "split_cutover_read_equivalence" "split_stale_epoch_rejected" "split_epoch_strictly_monotone"
+    "notify_rollback_silent" "notify_commit_delivers_all" "notify_unlisten_stops_delivery"
+    "notify_channel_isolation" "notify_no_premature_delivery" "dist_topk_eq_global"
+    "dist_topk_empty_shard_identity" "dist_topk_reshard_invariant" "dist_topk_sorted"
+    "dist_topk_length_and_sound" "shard_partition_perm" "coloc_join_eq_global" "coloc_left_join_eq_global"
+    "broadcast_inner_join_eq_global" "broadcast_left_join_eq_global" "left_join_null_padding_exact"
+    "dist_ssi_local_rw_lifts" "dist_ssi_path_respects_order"))
+
+;; Required public theorem stems (2/3) of bench/verify/db/AlienDbSafety.lean.
+(def rv-db-safety-required-p2 ()
+  (list
+    "dist_ssi_cross_shard_pivot_aborted" "dist_ssi_cross_shard_write_skew_impossible"
+    "dist_ssi_disjoint_zero_false_abort" "dist_ssi_local_check_insufficient" "merge_conserves_all_keys"
+    "merge_cutover_read_equivalence" "merge_epoch_monotone_stale_rejected" "split_then_merge_roundtrip"
+    "auto_rebalance_respects_bounds" "cidx_tag_strict_order" "cidx_enc_int_strict_mono"
+    "cidx_enc_int_payload_fits_15hex" "cidx_enc_int_injective" "cidx_escape_no_nul" "cidx_escape_injective"
+    "cidx_escape_lex_mono" "cidx_escape_terminated_lex_mono" "cidx_float_neg_zero_eq_pos_zero"
+    "cidx_float_strict_order" "cidx_float_finite_lt_nan" "cidx_prefix_bounds_include_matching"
+    "cidx_prefix_bounds_exclude_nonmatching" "aql_hash_inner_eq_nl" "aql_hash_left_eq_nl"
+    "aql_inner_excludes_null_key" "aql_left_preserves_null_key" "aql_merge_inner_eq_nl" "aql_filter_conj"
+    "aql_filter_map_commute" "aql_col_sum_ge_eq_foldl" "aql_agg_merge_assoc" "aql_agg_merge_comm"
+    "aql_agg_merge_homomorphism" "aql_matview_stale_and_refresh_idempotent" "adbw_header_fail_closed"
+    "gc_batch_apply_eq_sequential" "gc_batch_durability_all_or_nothing"
+    "gc_torn_tail_recovers_valid_prefix" "gc_empty_batch_identity" "gc_append_homomorphism"
+    "gc_transfer_conserves_balance" "gc_transfer_batch_conserves_balance"
+    "gc_transfer_wal_crash_conserves_balance" "apg1_empty_wf" "apg1_w4_bounds_and_roundtrip"
+    "apg1_redist_right_preserves_wf_and_count" "apg1_redist_left_preserves_wf_and_count"
+    "slotted_page_insert_wf" "slotted_page_delete_and_compact_wf" "pager_secidx_update_removes_old_key"
+    "pager_secidx_update_coherent" "pager_secidx_batch_put_update_del_coherent"
+    "alnr_stage_group_linearizable" "alnr_commit_group_publish_linearizable"
+    "alnr_commit_strict_durable_prefix" "alnr_commit_io_err_fences_no_publish"
+    "alnr_commit_encode_err_no_publish_no_fence" "alnr_fenced_rejects_all_subsequent_writes"
+    "alnr_pipe_reply_preserves_budget" "alnr_pipeline_never_overflows_frame_limit"
+    "wal_writer_close_once_invalidates_all_copies" "wal_writer_stale_token_rejected_on_reuse"
+    "wal_sync_always_zero_buffered_and_synced" "wal_sync_buffered_flush_drains_all"
+    "wal_writer_offset_monotone" "build_ord_pk_inorder_exact" "build_ord_pk_bst_and_log_height"
+    "bulk_put_rows_rejects_dup_and_preserves_meta" "dan_resolve_unreachable_never_aborts"
+    "dan_resolve_committed_primary_never_aborts" "dan_resolve_abort_requires_primary_confirmation"
+    "dan_quorum_strict_majority_intersection" "dan_isolated_primary_never_acks_ok"
+    "dan_move_conserves_row_count" "dan_move_conserves_balance_sum"
+    "dan_hybrid_empty_fts_preserves_vec_hits" "opt_bounds_sound_for_pred"
+    "opt_access_residual_filter_exact" "opt_pk_aligned_seek_exact" "opt_hash_join_swap_preserves_rows"
+    "opt_source_order_restores_projection" "opt_sort_merge_join_eq_nl_join"
+    "opt_histogram_bucket_count_conservation" "branch_fork_commit_isolates_parent"
+    "branch_commit_strictly_monotone_lsn" "branch_as_of_exact" "branch_merge_disjoint_commutes"
+    "branch_merge_convergent_idempotent" "branch_merge_conflict_zero_partial_mutation"
+    "stream_count_delta_conservation" "stream_sum_delta_conservation" "stream_unsubscribe_lsn_barrier"
+    "wf_frame_offset_non_overlap" "wf_disk_off_exact" "wf_sync_durable_before_visible"
+    "wf_put_io_error_fences_and_no_publish" "wf_retire_one_shot_prevents_double_close"
+    "wf_stale_token_rejected_after_reuse" "wf_torn_tail_recovers_exact_committed_prefix"
+    "wf_mid_log_corruption_fails_closed" "wf_checkpoint_crash_equiv" "gin_extract_monotone_contains"
+    "gin_zero_false_negatives" "gin_fast_path_sound" "gin_zero_false_positives" "gin_contains_exact_iff"
+    "gin_put_preserves_old_snapshot_and_coherence" "gin_del_preserves_old_snapshot_and_removes_pk"
+    "cover_integral_float_canonical" "cover_tuple_injective_up_to_numeric_canon"
+    "pipe_durable_read_never_exceeds_synced" "pipe_held_released_only_after_synced"
+    "pipe_sync_error_fail_stop" "commit_la_fenced_by_abort_tombstone" "commit_la_commit_blocks_late_abort"
+    "paged_move_dirty_delta_exact" "paged_move_mig_commit_conserves_rows_and_sum"
+    "rejoin_install_phase01_cannot_win_promotion" "tls_read_msg_none_closes_exactly_once"
+    "ai_mem_graph_namespace_meta_isolation"))
+
+;; Required public theorem stems (3/3) of bench/verify/db/AlienDbSafety.lean.
+(def rv-db-safety-required-p3 ()
+  (list
+    "ai_mem_future_timestamp_clamped_zero" "ai_mem_recency_decay_monotone"
+    "ai_mem_better_strict_total_order" "ai_mem_fork_episode_isolated"
+    "ai_mem_commit_episode_conflict_no_partial_mutation" "dw_partition_cover_and_disjoint"
+    "dw_validate_next_enforces_strict_lsn_tx_mono" "dw_incremental_dirty_rebuild_exact_parity"
+    "import_allowlist_transitive_closure" "import_disallowed_heavy_unreachable"
+    "import_acr_net_isolated_from_embedded" "wasm_stage_overflow_poisons_and_aborts_commit"
+    "wasm_commit_dup_pk_atomic_abort" "wasm_rollback_leaves_snap_identical"
+    "wasm_stage_row_rejects_null_misaligned_oob" "wasm_stage_row_non_overlapping_24b"
+    "w13_wb_read_your_writes" "w13_wb_put_other_key_preserved" "w13_wb_flush_get_equiv"
+    "w13_wb_flush_clears_buffer" "w13_wb_flush_idempotent" "w13_wb_scan_range_flush_equiv"
+    "w13_nowal_fdatasync_err_short_circuits_wal" "w13_nowal_fdatasync_err_preserves_pre_session_ckpt"
+    "w13_pager_mmap_get_err_fenced" "w13_pager_wb_pool_budget" "w13_wasm_wal_nonconsecutive_lsn_rejected"
+    "w13_wasm_wal_max_lsn_boundary_rejected" "w13_wasm_wal_hdr_crc_corrupt_fails_closed"
+    "w13_wasm_wal_mid_stream_payload_crc_fails_closed" "w13_wasm_wal_torn_tail_recovers_exact_prefix"
+    "w13_wasm_wal_base_corrupt_fails_closed" "w13_wasm_wal_checkpoint_tail_equiv"
+    "w13_wasm_acc_insert_integer_row_preserves_parity" "w13_wasm_acc_update_balance_row_preserves_parity"
+    "w13_wasm_acc_update_balance_same_code_reuses_indexes" "w13_direct_items_pipelined_demote_blocks_put"
+    "w13_direct_items_pipelined_role_attach_never_skips_repl"
+    "w13_direct_items_demoted_never_commits_any_tail" "w13_member_stale_epoch_fenced"
+    "w13_member_epoch_strictly_monotone" "w13_member_repeat_idempotent"
+    "w13_member_quorum_majority_intersection" "w13_snap_chunk_install_idempotent"
+    "w13_snap_install_phase01_seq_zero" "w13_snap_half_installed_non_promotable"
+    "w13_aql_scan_neg_lo_clamp_equiv" "w13_aql_scan_filter_union_equiv" "w13_aql_part_merge_assoc"
+    "w13_aql_part_merge_comm" "w13_aql_part_merge_empty_left" "w13_aql_part_merge_homomorphism"
+    "w13_aql_topk_two_way_merge_exact" "w13_aql_topk_cardinality" "w13_aql_rrf_rank_strict_antitone"
+    "w13_aql_rrf_tie_break_strict_total_order" "w13_htap_collapse_last_write_wins"
+    "w13_htap_collapse_put_then_del_cancels" "w13_htap_collapse_disjoint_fput_fdel"
+    "w13_htap_zone_prune_suppress_exact" "w13_htap_suppress_removes_all_sup_pks"
+    "w13_htap_upsert_no_double_count" "w13_htap_delete_reinsert_exact"
+    "w13_htap_stale_lsn_fenced_unchanged" "w13_htap_stale_txid_fenced_unchanged"
+    "w13_htap_compact_preserves_sum_and_count" "w14_vac_pre_rename_err_preserves_db_and_removes_vac"
+    "w14_vac_requires_empty_wal_before_rename" "w14_vac_live_keys_conserved_no_resurrection"
+    "w14_vac_compact_zero_dead_pages" "w14_vac_dead_pct_bounds_and_zero_after_compact"
+    "w14_vac_leaf_partition_covers_exact_m" "w14_stage_blocks_eio_fails_closed"
+    "w14_stage_recs_flush_marker_resets_acc" "w14_stage_replay_eio_sets_err_and_fences"
+    "w14_mins_replay_bounds_guard_rejects_malformed" "w14_wasm_strip_preserves_magic_version"
+    "w14_wasm_strip_rejects_bad_header" "w14_wasm_strip_preserves_all_non_debug_sections_verbatim"
+    "w14_wasm_strip_drops_only_debug_custom_sections" "w14_wasm_strip_never_grows_size"
+    "w14_load_ordered_lanes_requires_empty_snap" "w14_load_ordered_lanes_requires_strictly_ascending_pks"
+    "w14_load_ordered_lanes_matches_general_put" "w14_fill_colseg_pks_length_exact"
+    "w14_fill_colseg_pks_preserves_sorted_order" "w14_bjoin_inner_distributed_eq_oracle"
+    "w14_bjoin_left_distributed_eq_oracle" "w14_bjoin_null_key_never_matches"
+    "w14_cjoin_copart_rows_eq_oracle" "w14_cjoin_copart_agg_homomorphism"
+    "w14_sidx_scatter_gather_eq_exact" "w14_sidx_eq_is_singleton_range"
+    "w14_2pc_coalesce_commits_only_sets_deadline" "w14_2pc_coalesce_holds_replies_until_nsynced"
+    "w14_2pc_coalesce_sync_err_fails_all_held" "w14_stream_wm_monotone"
+    "w14_stream_wm_strict_advance_on_fresh" "w14_stream_fresh_dedup_exact"
+    "w14_stream_cdc_non_primary_rejected" "w14_stream_cdc_quorum_required_for_replicated"
+    "w14_stream_cdc_only_serves_committed_le_hw" "w14_stream_cdc_gap_older_than_retained_fails_closed"
+    "w14_stream_cdc_gap_ahead_of_hw_fails_closed" "w14_stream_missing_group_triggers_rediscover"
+    "w14_stream_rediscovery_resumes_from_preserved_wm" "w14_dist_htap_disjoint_ranges_no_pk_collision"
+    "w14_dist_htap_disjoint_batches_commute" "w14_dist_htap_stale_or_oob_rejected_unchanged"
+    "w14_dist_htap_union_rebuild_sum_count_parity" "w14_adbe_suite_dispatch_only_1_or_2"
+    "w14_adbe_hkdf_info_header_domain_separation" "w14_adbe_all_zero_key_or_salt_rejected"
+    "w14_adbe_open_length_preguard_prevents_wrap" "w14_adbe_chunk_nonce_unique"
+    "w14_adbe_anti_rollback_fencing"))
+
+;; Required public theorems of bench/verify/db/AlienDbSafety.lean (all 356 public safety theorems).
+(def rv-db-safety-required-theorems ()
+  (rv-prefix-names "AlienDbSafety."
+    (append (rv-db-safety-required-p1) (append (rv-db-safety-required-p2) (rv-db-safety-required-p3)))))
+
 ;; The mandatory public theorem names of the proof module named label (nil when it has none).
 (def rv-required-theorems (label)
   (cond
@@ -8894,6 +9815,8 @@
     ((equal label "AlienWebWave75Safety.lean") (rv-wave75-required-theorems))
     ((equal label "AlienWebWave8Safety.lean") (rvp/wave8-required-theorems))
     ((equal label "MediaProofs.lean") (rv-media-required-theorems))
+    ((equal label "AlienDbExtractedProof.lean") (rv-db-extracted-required-theorems))
+    ((equal label "AlienDbSafety.lean") (rv-db-safety-required-theorems))
     ((equal label "OsAccessSafety.lean") (rv-prefix-names "OsAccessSafety." (rv-alienfs-safety-stems)))
     ((equal label "OsAccessObligations.lean") (rv-alienfs-obligations-required))
     ((equal label "AlienOsAccessCert.lean") (rv-alienfs-cert-required))
@@ -9017,6 +9940,7 @@
                     ((s/starts-with (at entry 2) "bench/verify/os/OsDev") "./bench/verify/run_verify.aln --alienhal-extract")
                     ((s/starts-with (at entry 2) "bench/verify/os/") "./bench/verify/run_verify.aln --alienfs-extract")
                     ((s/starts-with (at entry 2) "bench/verify/media/") "./bench/verify/run_verify.aln --media-extract")
+                    ((s/starts-with (at entry 2) "bench/verify/db/") "./bench/verify/run_verify.aln --db-extract")
                     (t "make crypto-extract"))))
          (cons 'err (cat (at entry 0) ".lean is stale or hand-edited: it differs from a fresh alien-lean extraction"
                          (if (null (at entry 3)) "" (cat " of " (at entry 3))) " (run " cmd ")"))))
@@ -9041,14 +9965,15 @@
            (progn (print (cat "[PASS] " mod " matches a fresh alien-lean extraction")) 0)
            (progn (print-err (cat "[FAIL] " mod ": " (cdr r))) 1)))))))
 
-;; Rewrites registered 'extracted/'prelude bridge modules selected by pfx (or all non-os/non-media modules when pfx is "").
+;; Rewrites registered 'extracted/'prelude bridge modules selected by pfx (or all non-os/non-media/non-db modules when pfx is "").
 (def rv-run-extract-prefix (root entries pfx) (!io !fs !exec !try)
   (cond
     ((null entries) 0)
     ((or (not (rv-crypto-generated-p (at (car entries) 1)))
          (if (equal pfx "")
            (or (s/starts-with (at (car entries) 2) "bench/verify/os/")
-               (s/starts-with (at (car entries) 2) "bench/verify/media/"))
+               (s/starts-with (at (car entries) 2) "bench/verify/media/")
+               (s/starts-with (at (car entries) 2) "bench/verify/db/"))
            (not (s/starts-with (at (car entries) 2) pfx))))
      (rv-run-extract-prefix root (cdr entries) pfx))
     (t
@@ -9084,8 +10009,12 @@
               (rq (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov))
               (mi (if (eq (car rq) 'ok) (rv-check-module-imports raw label) rq))
               (ps (if (eq (car mi) 'ok) (rv-check-pinned-statements raw label) mi))
+              (fc (if (and (eq (car ps) 'ok) (eq (at entry 1) 'proof)) (rv-check-file-contract raw label root) ps))
+              (sh (if (and (eq (car fc) 'ok) (eq (at entry 1) 'proof))
+                    (rv-check-extracted-shadowing raw (at (cdr g) 3) label root)
+                    fc))
               (fresh (cond
-                       ((not (eq (car ps) 'ok)) ps)
+                       ((not (eq (car sh) 'ok)) sh)
                        ((rv-crypto-generated-p (at entry 1)) (rv-crypto-regen-check root entry raw snap-dir))
                        (t (cons 'ok nil)))))
          (if (not (eq (car fresh) 'ok))
@@ -9258,9 +10187,8 @@
                  (rq0 (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov))
                  (rq1 (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0))
                  (rq2 (if (eq (car rq1) 'ok) (rv-check-pinned-statements raw label) rq1))
-                 (rq (if (and (eq (car rq2) 'ok) (equal label "MediaProofs.lean"))
-                       (rv-check-media-contract raw root)
-                       rq2)))
+                 (rq3 (if (eq (car rq2) 'ok) (rv-check-file-contract raw label root) rq2))
+                 (rq (if (eq (car rq3) 'ok) (rv-check-extracted-shadowing raw (at (cdr g) 3) label root) rq3)))
             (cond
               ((not (eq (car rq) 'ok))
                (progn (print-err (cat "[REJECT] " (cdr rq))) 1))
@@ -9277,7 +10205,13 @@
                                         (cat raw "\n" (rv-build-synth-axiom-audits pub nil))
                                         raw))
                           (expected-aud (if synth-p pub file-aud))
-                          (snap-path (sh/path-join snap-dir "snapshot.lean"))
+                          (contract-rel (rv-contract-relpath label))
+                          (contract-mod (if (and (not (null contract-rel)) (s/ends-with label ".lean"))
+                                          (sub label 0 (fx- (len label) 5))
+                                          nil))
+                          (snap-path (sh/path-join snap-dir
+                                                   (if (null contract-mod) "snapshot.lean" (cat contract-mod ".lean"))))
+                          (olean-path (if (null contract-mod) nil (sh/path-join snap-dir (cat contract-mod ".olean"))))
                           (w7-chk (if (equal label "AlienWebWave7Safety.lean") (rv-integrity-check label path raw root lean-bin) (cons 'ok nil)))
                           (wr (if (eq (car w7-chk) 'ok) (rv-try-write-file snap-path snap-bytes) (cons nil "")))
                           (prep (if (and (eq (car w7-chk) 'ok) (car wr)) (rv-crypto-prepare root path raw snap-dir lean-bin) (cons 'ok nil))))
@@ -9295,19 +10229,32 @@
                           1))
                        (t
                        (let* ((tsecs (rv-detect-acr-timeout))
-                              (res (sh/exec-timeout tsecs (cdr prep) (list lean-bin "-DwarningAsError=true" snap-path) ""))
-                              (_rm (sh/rm-rf snap-dir))
+                              (lean-cmd (if (null olean-path)
+                                          (list lean-bin "-DwarningAsError=true" snap-path)
+                                          (list lean-bin "-DwarningAsError=true" "-R" snap-dir "-o" olean-path snap-path)))
+                              (res (sh/exec-timeout tsecs (cdr prep) lean-cmd ""))
                               (out (cat (at res 1) (at res 2)))
-                              (chk (rv-check-acr-lean-output out (at res 0) label expected-aud)))
-                         (if (not (eq (car chk) 'ok))
-                           (progn
-                             (if (fx> (len out) 0) (print-err out) nil)
-                             (print-err (cat "[REJECT] " (cdr chk)))
-                             1)
-                           (progn
-                             (print (cat "[OK] " label ": " (str (length pub)) " public theorem(s), "
-                                         (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
-                             0))))))))))))))))
+                              (chk (rv-check-acr-lean-output out (at res 0) label expected-aud))
+                              (kchk (if (and (eq (car chk) 'ok) (not (null contract-mod)))
+                                      (rv-run-lean-contract-check root contract-rel label contract-mod
+                                                                  snap-dir lean-bin (cdr prep) tsecs)
+                                      (cons 'ok nil)))
+                              (_rm (sh/rm-rf snap-dir)))
+                         (cond
+                           ((not (eq (car chk) 'ok))
+                            (progn
+                              (if (fx> (len out) 0) (print-err out) nil)
+                              (print-err (cat "[REJECT] " (cdr chk)))
+                              1))
+                           ((not (eq (car kchk) 'ok))
+                            (progn
+                              (print-err (cat "[REJECT] " (cdr kchk)))
+                              1))
+                           (t
+                            (progn
+                              (print (cat "[OK] " label ": " (str (length pub)) " public theorem(s), "
+                                          (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
+                              0)))))))))))))))))
 
 ;; Dispatch single-mode verification and extraction commands out of xa-cli-main.
 (def rv-dispatch-single-mode (self-exe opts audit-file scan-file acr-file lean-opt) (!io !fs !exec !try)
@@ -9325,6 +10272,7 @@
       ((get opts "alienfs-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/"))
       ((get opts "alienhal-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/OsDev"))
       ((get opts "media-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/media/"))
+      ((get opts "db-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/db/"))
       (t 1))))
 
 ;; Main CLI entrypoint for run_verify.aln: parses flags, runs --summary-selftest or full Workload 5 verification.
@@ -9346,6 +10294,7 @@
                              "lib/os_net_access.aln)"))
                   (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os_dev_access.aln")
                   (list "media-extract" 'flag nil nil "Regenerate the checked-in extracted mobile-media module bench/verify/media/MediaExtracted.lean from lib/png_geom.aln")
+                  (list "db-extract" 'flag nil nil "Regenerate the checked-in extracted AlienDB module bench/verify/db/AlienDbExtracted.lean from lib/db/*.aln")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
                   (list "check" 'flag nil nil "Verify generated output without modifying files (used with --gen-w7-vectors / --gen-w8-vectors)")
@@ -9410,10 +10359,16 @@
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --media-extract cannot be combined with other mode flags") 2))
+           ((and (get opts "db-extract")
+                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
+                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
+                     (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
+                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
+            (progn (print-err "ERROR: --db-extract cannot be combined with other mode flags") 2))
            ((or (not (null audit-file)) (not (null scan-file)) (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
                 (not (null (get opts "check-crypto-extraction")))
                 (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
-                (get opts "media-extract") (not (null acr-file)))
+                (get opts "media-extract") (get opts "db-extract") (not (null acr-file)))
             (rv-dispatch-single-mode self-exe opts audit-file scan-file acr-file lean-opt))
            ((get opts "summary-selftest")
             (rv-run-summary-selftest self-exe))

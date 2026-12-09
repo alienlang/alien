@@ -86,7 +86,7 @@ static uint64_t fnv1a_f32_buf(uint64_t h, const float *buf, uint32_t n, float *m
   for (uint32_t i = 0; i < n; i++) {
     float v = buf[i];
     float av = v < 0.0f ? -v : v;
-    if (av > *max_abs) *max_abs = av;
+    if (isnan(av) || av > *max_abs) *max_abs = av;
     unsigned char bytes[4];
     memcpy(bytes, &v, 4u);
     for (int b = 0; b < 4; b++) {
@@ -143,13 +143,24 @@ static void *producer_thread_main(void *arg) {
   return NULL;
 }
 
-static uint64_t period_offset_ns(const adsp_periodic_cfg_t *cfg, uint64_t idx) {
+static int period_offset_checked(const adsp_periodic_cfg_t *cfg, uint64_t idx, uint64_t *out) {
   if (cfg->period_ns_override > 0u) {
-    return idx * (uint64_t)cfg->period_ns_override;
+    if (idx > UINT64_MAX / (uint64_t)cfg->period_ns_override) return -1;
+    *out = idx * (uint64_t)cfg->period_ns_override;
+    return 0;
   }
   /* Exact cumulative frames * 1e9 / sample_rate avoids per-period truncation drift. */
   unsigned __int128 num = (unsigned __int128)idx * (unsigned __int128)cfg->frames * 1000000000ull;
-  return (uint64_t)(num / (unsigned __int128)cfg->sample_rate);
+  unsigned __int128 q = num / (unsigned __int128)cfg->sample_rate;
+  if (q > (unsigned __int128)UINT64_MAX) return -1;
+  *out = (uint64_t)q;
+  return 0;
+}
+
+static uint64_t period_offset_ns(const adsp_periodic_cfg_t *cfg, uint64_t idx) {
+  uint64_t out = 0ull;
+  (void)period_offset_checked(cfg, idx, &out);
+  return out;
 }
 
 static void *audio_thread_main(void *arg) {
@@ -201,11 +212,16 @@ static void *audio_thread_main(void *arg) {
     ctx->thread_err = -20;
     return NULL;
   }
-  uint64_t first_span = period_offset_ns(cfg, 1ull);
+  uint64_t first_span = 0ull;
+  uint64_t total_span = 0ull;
+  if (period_offset_checked(cfg, 1ull, &first_span) != 0 ||
+      period_offset_checked(cfg, (uint64_t)cfg->periods + 1ull, &total_span) != 0) {
+    ctx->thread_err = -21;
+    return NULL;
+  }
   if (first_span == 0ull) first_span = 1ull;
-  uint64_t total_span = period_offset_ns(cfg, (uint64_t)cfg->periods + 1ull);
   uint64_t now_ns = ts_to_ns(&now_ts);
-  if (now_ns > UINT64_MAX - first_span - total_span) {
+  if (first_span > UINT64_MAX - total_span || now_ns > UINT64_MAX - (first_span + total_span)) {
     ctx->thread_err = -21;
     return NULL;
   }
