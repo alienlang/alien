@@ -19,8 +19,8 @@
 ;;;     reusing ml.cuda_dlrm_fused forward kernels, cuBLAS/cuBLASLt GEMMs, and the 3 backward kernels.
 ;;;
 ;;; Launch safety: every kernel loads all slice lengths and traps fail-closed before touching global
-;;; memory unless blockDim.x == 256, every slice holds its documented element count, every partial
-;;; product stays below 2^32, all scalar bounds hold, and grid dimensions cover all output elements.
+;;; memory unless blockDim == (256, 1, 1), gridDim.z == 1, every slice holds its documented element count,
+;;; every partial product stays below 2^32, all scalar bounds hold, and grid dimensions stay within safe bounds.
 
 (module ml.cuda_dlrm_train_fused
   (import ml.cuda_dlrm_fused :as df)
@@ -112,22 +112,25 @@
            (d (dlrmtraincfg-d c))
            (bdims (dlrmtraincfg-bot-dims c))
            (tdims (dlrmtraincfg-top-dims c))
-           (lk (dlrmtraincfg-loss-kind c))
-           (idim (df/dlrm-inter-dim nt d))
-           (gx (ceil-div b 8)))
+           (lk (dlrmtraincfg-loss-kind c)))
       (and (dlrm-train-dt-ok-p dt)
            (dlrm-train-loss-ok-p lk)
+           (fx>= nt 1) (fx<= nt 4096)
+           (fx>= d 1) (fx<= d 4096)
            (fx>= din 1) (fx<= din 2147483647)
            (pairp bdims) (pairp tdims)
            (fx= (last-i64 bdims) d)
            (fx= (last-i64 tdims) 1)
-           (df/dlrm-dot-interact-concat-args-ok-p b nt d idim)
-           (df/dlrm-index-ok-p b din)
-           (df/dlrm-index-ok-p 2 gx)
-           (dims-ok-p b bdims)
-           (dims-ok-p b tdims)
-           (weights-ok-p din bdims)
-           (weights-ok-p idim tdims))))
+           (let ((idim (df/dlrm-inter-dim nt d))
+                 (gx (ceil-div b 8)))
+             (and (df/dlrm-dot-interact-concat-args-ok-p b nt d idim)
+                  (df/dlrm-index-ok-p b din)
+                  (fx<= gx 536870912)
+                  (df/dlrm-index-ok-p 2 gx)
+                  (dims-ok-p b bdims)
+                  (dims-ok-p b tdims)
+                  (weights-ok-p din bdims)
+                  (weights-ok-p idim tdims))))))
 
   ;; Fails closed on an invalid DlrmTrainCfg.
   (def- check-cfg! ((who str) (c DlrmTrainCfg)) -> bool
@@ -259,10 +262,13 @@
     (if (null xs) nil
       (append (map-ins (car xs)) (list (ins "or.pred %p28, %p28, %p29")) (extra-lines (cdr xs)))))
 
-  ;; Fail-closed CTA-uniform launch guard: traps unless blockDim.x == 256, all slices meet element
-  ;; counts, all products < 2^32, and all extra scalar bounds hold.
+  ;; Fail-closed CTA-uniform launch guard: traps unless blockDim == (256, 1, 1), gridDim.z == 1,
+  ;; all slices meet element counts, all products < 2^32, and all extra scalar/grid bounds hold.
   (def- guard ((needs (list any)) (extra (list (list str)))) -> (list str)
-    (append (list (ins "mov.u32 %r92, %ntid.x") (ins "setp.ne.u32 %p28, %r92, 256"))
+    (append (list (ins "mov.u32 %r92, %ntid.x") (ins "setp.ne.u32 %p28, %r92, 256")
+                  (ins "mov.u32 %r92, %ntid.y") (ins "setp.ne.u32 %p29, %r92, 1") (ins "or.pred %p28, %p28, %p29")
+                  (ins "mov.u32 %r92, %ntid.z") (ins "setp.ne.u32 %p29, %r92, 1") (ins "or.pred %p28, %p28, %p29")
+                  (ins "mov.u32 %r92, %nctaid.z") (ins "setp.ne.u32 %p29, %r92, 1") (ins "or.pred %p28, %p28, %p29"))
             (need-lines needs nil)
             (extra-lines extra)
             (list (ins "@%p28 trap"))))
@@ -464,8 +470,9 @@
                        (list "setp.eq.u32 %p29, %r81, 0")
                        (list "setp.gt.u32 %p29, %r81, 2147483647")
                        (list "setp.eq.u32 %p29, %r82, 0")
-                       (list "setp.gt.u32 %p29, %r82, 2147483647")
+                       (list "setp.gt.u32 %p29, %r82, 536870912")
                        (list "mov.u32 %r93, %nctaid.x" "setp.ne.u32 %p29, %r93, %r82")
+                       (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")
                        (list "mul.wide.u32 %rd28, %r82, 8" "cvt.u64.u32 %rd29, %r80"
                              "setp.lt.u64 %p29, %rd28, %rd29")))
           (list (ins "mov.u32 %r0, %ctaid.x")
@@ -535,7 +542,8 @@
           (guard (list (list "%rd20" "2" "%r80") (list "%rd21" "1") (list "%rd22" "1"))
                  (list (list "setp.eq.u32 %p29, %r80, 0")
                        (list "setp.gt.u32 %p29, %r80, 2147483647")
-                       (list "mov.u32 %r93, %nctaid.x" "setp.ne.u32 %p29, %r93, 1")))
+                       (list "mov.u32 %r93, %nctaid.x" "setp.ne.u32 %p29, %r93, 1")
+                       (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")))
           (list (ins "mov.u32 %r1, %tid.x")
                 (ins "and.b32 %r2, %r1, 31")
                 (ins "shr.u32 %r3, %r1, 5")
@@ -635,6 +643,7 @@
                        (list "setp.eq.u32 %p29, %r82, 0")
                        (list "setp.gt.u32 %p29, %r82, 65535")
                        (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, %r82")
+                       (list "mov.u32 %r93, %nctaid.x" "setp.gt.u32 %p29, %r93, 16777216")
                        (list "mov.u32 %r93, %nctaid.x" "mul.wide.u32 %rd28, %r93, 256"
                              "cvt.u64.u32 %rd29, %r81" "setp.lt.u64 %p29, %rd28, %rd29")))
           (list (ins "mov.u32 %r0, %ctaid.x")
@@ -705,6 +714,8 @@
                        (list "setp.gt.u32 %p29, %r80, 65535")
                        (list "setp.eq.u32 %p29, %r81, 0")
                        (list "setp.gt.u32 %p29, %r81, 2147483647")
+                       (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")
+                       (list "mov.u32 %r93, %nctaid.x" "setp.gt.u32 %p29, %r93, 16777216")
                        (list "mov.u32 %r93, %nctaid.x" "mul.wide.u32 %rd28, %r93, 256"
                              "cvt.u64.u32 %rd29, %r81" "setp.lt.u64 %p29, %rd28, %rd29")))
           (list (ins "mov.u32 %r0, %ctaid.x")
@@ -965,7 +976,8 @@
                        (list "add.u32 %r93, %r81, 1" "mul.lo.u32 %r93, %r81, %r93"
                              "shr.u32 %r93, %r93, 1" "add.u32 %r93, %r93, %r82"
                              "setp.lt.u32 %p29, %r83, %r93")
-                       (list "mov.u32 %r93, %nctaid.x" "setp.lt.u32 %p29, %r93, %r80")))
+                       (list "mov.u32 %r93, %nctaid.x" "setp.lt.u32 %p29, %r93, %r80")
+                       (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")))
           (list (ins "mov.u32 %r0, %ctaid.x")
                 (ins "setp.ge.u32 %p0, %r0, %r80")
                 (ins "@%p0 bra L_DONE")
@@ -1352,18 +1364,25 @@
                                             (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
                                             (c DlrmTrainCfg) (refs (map str str)) (n-in i64))
     -> (pair sym any) !e
-    (if (not (dlrm-train-cfg-ok-p c))
-      (cons 'err "dlrm-fused-train-plan-compile!: invalid DlrmTrainCfg")
-      (let ((miss (first-missing-ref (dlrm-fused-train-input-keys c) refs)))
-        (if (fx> (len miss) 0)
-          (cons 'err (cat "dlrm-fused-train-plan-compile!: missing input ref for " miss))
-          (let ((kr (load-all-kernels! load-fn (dlrm-fused-train-kernels c) (map))))
-            (if (eq (car kr) 'err) kr
-              (let* ((kids (cdr kr))
-                     (plan (dlrm-fused-train-plan-build c kids refs))
-                     (pr (funcall create-fn n-in (dlrmtrainplan-out-regs plan) (dlrmtrainplan-lines plan))))
-                (if (eq (car pr) 'err) pr
-                  (cons 'ok (make-dlrmtrainhandle (cdr pr) plan kids))))))))))
+    (cond
+      ((not (dlrm-train-cfg-ok-p c))
+       (cons 'err "dlrm-fused-train-plan-compile!: invalid DlrmTrainCfg"))
+      ((not (fx> n-in 0))
+       (cons 'err "dlrm-fused-train-plan-compile!: n-in must be positive"))
+      (t
+       (let ((miss (first-missing-ref (dlrm-fused-train-input-keys c) refs)))
+         (if (fx> (len miss) 0)
+           (cons 'err (cat "dlrm-fused-train-plan-compile!: missing input ref for " miss))
+           (let ((kr (load-all-kernels! load-fn (dlrm-fused-train-kernels c) (map))))
+             (if (eq (car kr) 'err) kr
+               (let* ((kids (cdr kr))
+                      (plan (dlrm-fused-train-plan-build c kids refs))
+                      (pr (funcall create-fn n-in (dlrmtrainplan-out-regs plan) (dlrmtrainplan-lines plan))))
+                 (cond
+                   ((eq (car pr) 'err) pr)
+                   ((not (fx> (cdr pr) 0))
+                    (cons 'err "dlrm-fused-train-plan-compile!: non-positive plan id"))
+                   (t (cons 'ok (make-dlrmtrainhandle (cdr pr) plan kids))))))))))))
 
   ;; Executes a compiled DlrmTrainHandle via run-fn (pid in-hs donate-hs -> (ok . out-hs) | (err . msg)).
   (def (dlrm-fused-train-plan-run! !e) ((run-fn (fn (i64 (list i64) (list i64)) (pair sym any) !e))
