@@ -1,0 +1,364 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_desktop_hw_test.aln -- AlienOS T3-HW hardware adapter test suite (Track osh-6-hw-wiring)
+;;;
+;;; Verifies lib/os_ui_hw.aln against real lib/os_hal_inputd.aln (P7), lib/os_hal_sensor.aln (P6),
+;;; lib/os_media.aln, and Section 4.2/7.7/10.3 hardware invariants across 5 groups with full
+;;; Round-1 adversarial regression coverage.
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import os_ui_hw :as hw)
+(import os_hal_inputd :as inpd)
+(import os_hal_sensor :as sens)
+
+;; Assert predicate p or raise labeled error msg.
+(def- chk ((p bool) (msg str)) -> bool
+  (if p t (error (cat "FAIL [run_os_desktop_hw_test]: " msg))))
+
+;; ---------------------------------------------------------------------------
+;; Group 1: P3 Scanout, EV-L Latch, Quarantine Takeover & RECOVERING Handoff
+;; ---------------------------------------------------------------------------
+
+;; Drive 9 unclosed vb_seq gap faults inside a rolling 1,000 ms window to verify >8 faults/sec trigger.
+(def- trigger-9-faults ((s hw/UiHwScanout) (k i64) (vb i64) (ser i64)) -> hw/UiHwScanout
+  (if (fx>= k 9) s
+    (let ((r (hw/os-ui-hw-scanout-vblank s 1 vb ser 999 (fx+ 2000 (fx* k 20)))))
+      (trigger-9-faults (res/ok-val r) (fx+ k 1) (fx+ vb 2) (fx+ ser 1)))))
+
+;; Test Group 1: P3 scanout baseline, monotonic vb_seq, unchanged-blank gap closure, pre-fence flip,
+;; rolling faults, deadline ticks, NEVER-UNLOCKED lock completion, blank-req binding & 3-retry RECOVERING.
+(def- test-p3-scanout () -> bool !io
+  (let* ((s0 (hw/os-ui-hw-scanout-new 7 1))
+         (_u0 (chk (res/err-p (hw/os-ui-hw-scanout-submit s0 1 (hw/HW-FC-LOCK) t 0 0 1000)) "unbaselined submit"))
+         ;; Baseline producer inc=1 once; duplicate/retired inc rejected
+         (s1 (res/ok-val (hw/os-ui-hw-scanout-baseline s0 7 1 1 10 100)))
+         (_d0 (chk (res/err-p (hw/os-ui-hw-scanout-baseline s1 7 1 1 11 101)) "dup baseline"))
+         ;; Illegal direct NEVER -> UNLOCKED refused; ordinary refused while locked
+         (_il (chk (res/err-p (hw/os-ui-hw-scanout-set-lock s1 (hw/HW-LOCK-UNLOCKED))) "illegal direct unlock"))
+         (_o0 (chk (res/err-p (hw/os-ui-hw-scanout-submit s1 1 (hw/HW-FC-ORDINARY) t 0 0 1000)) "ord while locked"))
+         ;; NEVER-UNLOCKED -> UNLOCKING-DISPLAY -> LOCKING (aborted unlock) -> LOCK frame preserves NEVER-UNLOCKED!
+         (sn1 (res/ok-val (hw/os-ui-hw-scanout-set-lock s1 (hw/HW-LOCK-UNLOCKING-DISPLAY))))
+         (sn2 (res/ok-val (hw/os-ui-hw-scanout-set-lock sn1 (hw/HW-LOCK-LOCKING))))
+         (sn3 (res/ok-val (hw/os-ui-hw-scanout-submit sn2 5 (hw/HW-FC-LOCK) t 0 0 1005)))
+         (sn4 (res/ok-val (hw/os-ui-hw-scanout-vblank sn3 1 11 101 5 1008)))
+         (_nv (chk (fx= (hw/uihwscanout-lock-state sn4) (hw/HW-LOCK-NEVER)) "LOCKING preserves NEVER when never unlocked"))
+         ;; Valid unlock: NEVER -> UNLOCKING-DISPLAY -> neutral frame -> EV-L latch -> UNLOCKED
+         (s2 (res/ok-val (hw/os-ui-hw-scanout-set-lock sn4 (hw/HW-LOCK-UNLOCKING-DISPLAY))))
+         (s3 (res/ok-val (hw/os-ui-hw-scanout-submit s2 10 (hw/HW-FC-NEUTRAL) t 0 0 1010)))
+         (s4 (res/ok-val (hw/os-ui-hw-scanout-vblank s3 1 12 102 10 1016)))
+         (_ul (chk (fx= (hw/uihwscanout-lock-state s4) (hw/HW-LOCK-UNLOCKED)) "neutral latch -> UNLOCKED"))
+         ;; Backwards vb_seq rejected; unchanged blank (same latch_serial & sub_id, advancing vb_seq) accepted!
+         (_bv (chk (res/err-p (hw/os-ui-hw-scanout-vblank s4 1 12 103 10 1020)) "non-increasing vb_seq rejected"))
+         (s4u (res/ok-val (hw/os-ui-hw-scanout-vblank s4 1 15 102 10 1032)))
+         (_ub (chk (and (fx= (hw/uihwscanout-vb-seq s4u) 15) (fx= (hw/uihwscanout-qstate s4u) (hw/HW-QSTATE-RUNNING)))
+                   "unchanged blank closes vb_seq gap"))
+         ;; Cannot retire currently displayed buffer 10 EVEN ACROSS producer replacement; can retire old buffer 5!
+         (_rd (chk (res/err-p (hw/os-ui-hw-scanout-retire-ack s4u 1 (hw/uihwscanout-authority-gen s4u) 10))
+                   "cannot retire currently displayed sub"))
+         (s4p (res/ok-val (hw/os-ui-hw-scanout-baseline s4u 7 2 1 20 200)))
+         (_rdp (chk (res/err-p (hw/os-ui-hw-scanout-retire-ack s4p 1 (hw/uihwscanout-authority-gen s4u) 10))
+                    "displayed sub 10 still protected across producer replacement"))
+         (s4r (res/ok-val (hw/os-ui-hw-scanout-retire-ack s4p 1 (hw/uihwscanout-authority-gen sn2) 5)))
+         (_ro (chk (res/err-p (hw/os-ui-hw-scanout-retire-ack s4r 1 (hw/uihwscanout-authority-gen sn2) 5))
+                   "old-producer retire ack succeeds once, rejects duplicate"))
+         ;; Pre-fence flip accounting + tick-driven unaccounted-reject deadline!
+         (s5 (res/ok-val (hw/os-ui-hw-scanout-submit s4u 11 (hw/HW-FC-ORDINARY) t 0 0 1040)))
+         (s5b (res/ok-val (hw/os-ui-hw-scanout-submit s5 12 (hw/HW-FC-ORDINARY) t 0 0 1042)))
+         (s6 (res/ok-val (hw/os-ui-hw-scanout-set-lock s5b (hw/HW-LOCK-LOCKING))))
+         (s7 (res/ok-val (hw/os-ui-hw-scanout-vblank s6 1 16 103 11 1050)))
+         (s8 (res/ok-val (hw/os-ui-hw-scanout-vblank s7 1 17 104 12 1060)))
+         (s8q (hw/os-ui-hw-scanout-tick s8 2100))
+         (_tq (chk (fx= (hw/uihwscanout-qstate s8q) (hw/HW-QSTATE-QUARANTINED)) "tick fires unaccounted-reject deadline"))
+         ;; Rolling >8 faults/sec triggers QUARANTINED
+         (sq (trigger-9-faults s4u 0 17 110))
+         (_qq (chk (fx= (hw/uihwscanout-qstate sq) (hw/HW-QSTATE-QUARANTINED)) ">8 rolling faults/s -> QUARANTINED"))
+         ;; Qualified hardware blanking requires blank-req-id + monotonic serial + (req_empty || hw_led)
+         (_bl0 (chk (res/err-p (hw/os-ui-hw-scanout-request-blank sq nil nil 55)) "panel-only blank refused"))
+         (sqbr (res/ok-val (hw/os-ui-hw-scanout-request-blank sq nil t 55)))
+         (_blm (chk (res/err-p (hw/os-ui-hw-scanout-blank sqbr 99 300)) "wrong blank req_id refused"))
+         (_bls (chk (res/err-p (hw/os-ui-hw-scanout-blank sqbr 55 50)) "backwards blank serial refused"))
+         (sqb (res/ok-val (hw/os-ui-hw-scanout-blank sqbr 55 300)))
+         (_bl1 (chk (and (hw/uihwscanout-blanked sqb) (hw/uihwscanout-takeover-complete sqb)) "bound blanking OK"))
+         ;; Emergency submit + latch publishes takeover_complete strictly after QUARANTINED
+         (sq1 (res/ok-val (hw/os-ui-hw-scanout-submit sq 50 (hw/HW-FC-EMERGENCY) t 0 0 3010)))
+         (sq2 (res/ok-val (hw/os-ui-hw-scanout-vblank sq1 1 (fx+ (hw/uihwscanout-vb-seq sq1) 1) 201 50 3020)))
+         (_tc (chk (hw/uihwscanout-takeover-complete sq2) "emergency latch publishes takeover_complete"))
+         ;; Init-authorized RECOVERING -> tick deadline expires -> QUARANTINED (+1 retry)!
+         (sr1 (res/ok-val (hw/os-ui-hw-scanout-begin-recovery sq2 7 2 (hw/uihwscanout-scanout-gen sq2)
+                            (hw/uihwscanout-fence-gen sq2) 701 0 3100)))
+         (sr1e (hw/os-ui-hw-scanout-tick sr1 4200))
+         (_re (chk (and (fx= (hw/uihwscanout-qstate sr1e) (hw/HW-QSTATE-QUARANTINED))
+                        (fx= (hw/uihwscanout-recovery-retries sr1e) 1)) "tick expires RECOVERING -> QUARANTINED retries=1"))
+         ;; Superseding lock fence during RECOVERING aborts to QUARANTINED (never wedges!)
+         (sr1em (res/ok-val (hw/os-ui-hw-scanout-submit sr1e 52 (hw/HW-FC-EMERGENCY) t 0 0 4210)))
+         (sr1tc (res/ok-val (hw/os-ui-hw-scanout-vblank sr1em 1 (fx+ (hw/uihwscanout-vb-seq sr1em) 1) 203 52 4220)))
+         (sr2 (res/ok-val (hw/os-ui-hw-scanout-begin-recovery sr1tc 7 3 (hw/uihwscanout-scanout-gen sr1tc)
+                            (hw/uihwscanout-fence-gen sr1tc) 702 0 4300)))
+         (sr2ab (res/ok-val (hw/os-ui-hw-scanout-set-lock sr2 (hw/HW-LOCK-LOCKING))))
+         (_ab (chk (and (fx= (hw/uihwscanout-qstate sr2ab) (hw/HW-QSTATE-QUARANTINED))
+                        (fx= (hw/uihwscanout-recovery-retries sr2ab) 2)) "lock fence aborts RECOVERING -> QUARANTINED"))
+         ;; 3rd recovery spends 3rd retry on entry; 2,000 ms of sustained frontiers_usable=t clears retry budget!
+         (sr3em (res/ok-val (hw/os-ui-hw-scanout-submit sr2ab 53 (hw/HW-FC-EMERGENCY) t 0 0 4400)))
+         (sr3tc (res/ok-val (hw/os-ui-hw-scanout-vblank sr3em 1 (fx+ (hw/uihwscanout-vb-seq sr3em) 1) 204 53 4410)))
+         (sr3 (res/ok-val (hw/os-ui-hw-scanout-begin-recovery sr3tc 7 4 (hw/uihwscanout-scanout-gen sr3tc)
+                            (hw/uihwscanout-fence-gen sr3tc) 703 0 4420)))
+         (sr3s (res/ok-val (hw/os-ui-hw-scanout-submit sr3 54 (hw/HW-FC-RECOVERY) t 703 0 4450)))
+         (sr3ok (res/ok-val (hw/os-ui-hw-scanout-vblank sr3s 1 (fx+ (hw/uihwscanout-vb-seq sr3s) 1) 205 54 4500)))
+         (_r3 (chk (and (fx= (hw/uihwscanout-qstate sr3ok) (hw/HW-QSTATE-RUNNING))
+                        (fx= (hw/uihwscanout-lock-state sr3ok) (hw/HW-LOCK-LOCKED))
+                        (fx= (hw/uihwscanout-recovery-retries sr3ok) 3)) "3rd recovery spent 3rd retry & locked"))
+         (sr3f1 (hw/os-ui-hw-scanout-tick-reset-terminal sr3ok 5000 t))
+         (_nf (chk (fx= (hw/uihwscanout-recovery-retries sr3f1) 3) "first frontiers=t tick starts 2s clock"))
+         (sr3f2 (hw/os-ui-hw-scanout-tick-reset-terminal sr3f1 7000 t))
+         (_wf (chk (fx= (hw/uihwscanout-recovery-retries sr3f2) 0) "retries clear after 2000ms sustained frontiers")))
+    (print "[PASS] Group 1 (P3): EV-L monotonic vb_seq, gap closure, rolling faults, ticks, blank-req & RECOVERING")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Group 2: P7 EV-L Input Sequencer, Watermark, Resync, Loss & Replay-Bound SAK
+;; ---------------------------------------------------------------------------
+
+;; Ingest a list of InputRecords emitted by real os_hal_inputd into UiHwInputBridge at time now-us.
+(def- ingest-all ((b hw/UiHwInputBridge) (rs (list inpd/InputRecord)) (now-us i64)) -> hw/UiHwInputBridge
+  (if (null rs) b
+    (let ((st (hw/os-ui-hw-input-ingest b (car rs) now-us)))
+      (if (not (hw/uihwinputstep-ok st))
+        (error (cat "ingest-all failed: " (hw/uihwinputstep-code st)))
+        (ingest-all (hw/uihwinputstep-bridge st) (cdr rs) now-us)))))
+
+;; Test Group 2: real os_hal_inputd EV-L sequencing, clock-skew watermark, recorded history, pre-loss refusal,
+;; seq_epoch reset clearing watermark & baseline_valid, timed one-shot SAK & reclamation-only HWM.
+(def- test-p7-inputd-evl () -> bool !io
+  (let* ((b0 (hw/os-ui-hw-input-set-lock (hw/os-ui-hw-input-new 7 t 1) (hw/HW-LOCK-UNLOCKED) 1000))
+         (d0 (hw/uihwinputbridge-inputd b0))
+         (ra1 (inpd/inputd-attach d0 1 (inpd/INPUT-CLASS-KBD) t 16 1 2000))
+         (_k1 (chk (inpd/inputdres-ok ra1) "attach boot kbd"))
+         ;; Pointer NEVER authorizes keyboard in real inputd-authorize
+         (ra-nb (inpd/inputd-attach (inpd/inputdres-state ra1) 3 (inpd/INPUT-CLASS-KBD) nil 16 1 2100))
+         (_pa (chk (not (inpd/inputdres-ok (inpd/inputd-authorize (inpd/inputdres-state ra-nb) 7 3 1 t nil nil 2200)))
+                   "pointer never authorizes keyboard"))
+         (b1 (ingest-all b0 (inpd/inputdres-records ra1) 2500))
+         ;; Submit valid baseline report at t=[3000, 3050]
+         (rep1 (inpd/make-inputreport 1 1 1 28 0 0 0 nil nil 3000 3050 t 0 (list 28) 0 3050))
+         (rs1 (inpd/inputd-submit-report (inpd/inputdres-state ra1) rep1 1 14 1 1 7))
+         (b2 (ingest-all b1 (inpd/inputdres-records rs1) 3100))
+         ;; Out-of-order in_seq AND arbitrary future watermark (> now_us + 2000 us) rejected!
+         (seq2 (hw/uihwinputbridge-expected-in-seq b2))
+         (fut-wm (inpd/make-inputrecord (inpd/REC-WATERMARK) 7 1 seq2 0 0 0 0 nil 0 0 0 0 0 nil 0 0 0 nil 0 nil 0 9999999 nil 0 0 1 0 0 0 nil))
+         (_fwm (chk (not (hw/uihwinputstep-ok (hw/os-ui-hw-input-ingest b2 fut-wm 3500))) "future watermark rejected"))
+         ;; Activation blocked before watermark
+         (_wm0 (chk (res/err-p (hw/os-ui-hw-input-commit-act b2 1 1 3000 3050 200 3100)) "commit blocked before wm"))
+         ;; Emit real <=10 ms watermark -> commit succeeds; lag > 100 ms rejected; locked state rejected!
+         (d2 (inpd/inputd-advance-usb-drain (inpd/inputdres-state rs1) 1 3500))
+         (rwm (inpd/inputd-emit-watermark d2 3500))
+         (b3 (ingest-all b2 (inpd/inputdres-records rwm) 3600))
+         (_wm1 (chk (res/ok-p (hw/os-ui-hw-input-commit-act b3 1 1 3000 3050 200 4000)) "commit OK after wm"))
+         (_lag (chk (res/err-p (hw/os-ui-hw-input-commit-act b3 1 1 3000 3050 200 200000)) "lag > 100ms rejected"))
+         ;; Recorded competing event inside quiet window [2800, 3050] rejects activation automatically!
+         (seq3 (hw/uihwinputbridge-expected-in-seq b3))
+         (comp-ev (inpd/make-inputrecord (inpd/REC-EVENT) 7 1 seq3 1 1 2850 2860 t 1 29 0 0 0 nil 0 0 0 nil 0 nil 0 0 nil 0 0 1 0 0 0 nil))
+         (b3c (hw/uihwinputstep-bridge (hw/os-ui-hw-input-ingest b3 comp-ev 3600)))
+         (_cmp (chk (res/err-p (hw/os-ui-hw-input-commit-act b3c 1 1 3000 3050 200 4000)) "recorded competing event rejects"))
+         ;; REC-LOSS at 3600 retires pre-loss activation PERMANENTLY even after fresh SNAP-RESYNC restores baseline!
+         (loss-rec (inpd/make-inputrecord (inpd/REC-LOSS) 7 1 seq3 1 1 3600 3600 t 0 0 0 0 0 nil 0 2 0 nil 0 nil 0 0 nil 0 0 1 0 0 0 nil))
+         (b4 (hw/uihwinputstep-bridge (hw/os-ui-hw-input-ingest b3 loss-rec 3650)))
+         (good-snap (inpd/make-inputrecord (inpd/REC-SNAPSHOT) 7 1 (fx+ seq3 1) 1 1 3700 3700 t 0 0 0 0 0 nil (inpd/SNAP-RESYNC) 2 6 t 0 nil 0 0 nil 0 0 1 0 0 0 nil))
+         (b5 (hw/uihwinputstep-bridge (hw/os-ui-hw-input-ingest b4 good-snap 3750)))
+         (_prel (chk (res/err-p (hw/os-ui-hw-input-commit-act b5 1 1 3000 3050 200 4000)) "pre-loss activation stays retired"))
+         ;; seq_epoch reset clears watermark_us = 0 and sets att_unknown from InvEntry.baseline_valid!
+         (b5d (hw/make-uihwinputbridge 7 (inpd/inputdres-state rwm) (hw/uihwinputbridge-seq-epoch b5)
+                (hw/uihwinputbridge-expected-in-seq b5) (hw/uihwinputbridge-watermark-us b5) (map)
+                (hw/uihwinputbridge-att-unknown b5) (hw/uihwinputbridge-att-auth b5)
+                (hw/uihwinputbridge-att-epochs b5) (map) (map) (hw/HW-LOCK-UNLOCKED) 2 1000 0 nil))
+         (b6 (res/ok-val (hw/os-ui-hw-input-seq-reset b5d 10 2 5000)))
+         (_srw (chk (and (fx= (hw/uihwinputbridge-seq-epoch b6) 2)
+                         (fx= (hw/uihwinputbridge-watermark-us b6) 0)
+                         (has (hw/uihwinputbridge-att-auth b6) "1:1")) "seq_epoch reset zeroes watermark & intersects auth"))
+         ;; Dual-copy SAK regressions:
+         (live-ag (get (hw/uihwinputbridge-att-auth b6) "1:1"))
+         ;; (a) Ordinary -> MENU; second matching copy -> ALREADY-CLAIMED (one-shot!)
+         (sk1 (hw/os-ui-hw-sak-handle b6 1 1 1 6000 live-ag 1 nil t))
+         (_s1 (chk (fx= (hw/uihwinputstep-sak-disp sk1) (hw/HW-SAK-MENU)) "SAK ordinary -> MENU"))
+         (sk1b (hw/os-ui-hw-sak-handle (hw/uihwinputstep-bridge sk1) 1 1 1 6000 live-ag 1 t t))
+         (_s1b (chk (fx= (hw/uihwinputstep-sak-disp sk1b) (hw/HW-SAK-ALREADY-CLAIMED)) "one-shot ALREADY-CLAIMED"))
+         ;; Pre-unlock activation (press_lo=900 <= last_lock_trans_us=1000) MUST be rejected!
+         (_preu (chk (res/err-p (hw/os-ui-hw-input-commit-act b3 1 1 900 950 50 4000)) "pre-unlock activation rejected"))
+         ;; Out-of-order sak_seq=10 then sak_seq=9 BOTH accepted before reclaim; reclaim advances HWM monotonically!
+         (sk10 (hw/os-ui-hw-sak-handle (hw/uihwinputstep-bridge sk1b) 1 1 10 7000 live-ag 1 nil t))
+         (sk9 (hw/os-ui-hw-sak-handle (hw/uihwinputstep-bridge sk10) 1 1 9 7100 live-ag 1 nil t))
+         (_sooo (chk (and (hw/uihwinputstep-ok sk10) (hw/uihwinputstep-ok sk9)) "out-of-order sak_seq accepted pre-reclaim"))
+         (br1 (hw/os-ui-hw-sak-reclaim (hw/uihwinputstep-bridge sk9) 1 1 10))
+         (br2 (hw/os-ui-hw-sak-reclaim br1 1 1 9))
+         (_hwm (chk (and (fx= (get (hw/uihwinputbridge-sak-hwm br2) "1:1") 10)
+                         (not (hw/uihwinputstep-ok (hw/os-ui-hw-sak-handle br2 1 1 10 7200 live-ag 1 t t))))
+                    "HWM monotonic (never rewinds 10->9) and rejects reclaimed seq"))
+         ;; (c) PENDING signal -> tampered auth_at_obs=0 second copy -> MISMATCHED; valid timeout -> LOCK!
+         (skp1 (hw/os-ui-hw-sak-handle br2 1 1 11 8000 live-ag 1 t t))
+         (skm (hw/os-ui-hw-sak-handle (hw/uihwinputstep-bridge skp1) 1 1 11 8000 live-ag 0 nil t))
+         (_smm (chk (fx= (hw/uihwinputstep-sak-disp skm) (hw/HW-SAK-MISMATCHED)) "tampered auth_at_obs=0 marks MISMATCHED"))
+         (skp2 (hw/os-ui-hw-sak-handle (hw/uihwinputstep-bridge skm) 1 1 12 9000 live-ag 1 t t))
+         (skto (hw/os-ui-hw-sak-timeout (hw/uihwinputstep-bridge skp2) 1 1 12 110000))
+         (_sto (chk (and (hw/uihwinputstep-ok skto) (fx= (hw/uihwinputstep-sak-disp skto) (hw/HW-SAK-LOCK)))
+                    "PENDING signal expires after 100ms -> LOCK"))
+         ;; (d) LOCKED -> SHOW-LOCK (terminal; cannot escalate to LOCK after unlock!)
+         (blk (hw/os-ui-hw-input-set-lock (hw/uihwinputstep-bridge skto) (hw/HW-LOCK-LOCKED) 120000))
+         (sklk (hw/os-ui-hw-sak-handle blk 1 1 13 125000 live-ag 1 nil t))
+         (_slk (chk (fx= (hw/uihwinputstep-sak-disp sklk) (hw/HW-SAK-SHOW-LOCK)) "LOCKED -> SHOW-LOCK"))
+         (bunl (hw/os-ui-hw-input-set-lock (hw/uihwinputstep-bridge sklk) (hw/HW-LOCK-UNLOCKED) 130000))
+         (skesc (hw/os-ui-hw-sak-handle bunl 1 1 13 135000 live-ag 1 t nil))
+         (_sesc (chk (fx= (hw/uihwinputstep-sak-disp skesc) (hw/HW-SAK-SHOW-LOCK)) "terminal SHOW-LOCK never escalates")))
+    (print "[PASS] Group 2 (P7): EV-L clock-skew wm, recorded history, pre-loss, seq_epoch reset & timed one-shot SAK")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Group 3: P6 AOSCP1 Seqlock Permits, Root 27, PowerLost, PowerState & Speaker
+;; ---------------------------------------------------------------------------
+
+;; Test Group 3: pre-write Root 27, fresh per-cut LED readback, boot-off gate, power-state revoke & speaker flush.
+(def- test-p6-sensor-speaker () -> bool !io
+  (let* (;; boot_off_observed = nil blocks POWER-ON until qualified OFF observed!
+         (bu (res/ok-val (hw/os-ui-hw-sensor-new 7 1 1 10 1 (sens/LED-SOFTWARE) (sens/SENSOR-FLAG-CAPTURE-CUT) 1 t nil)))
+         (_bu (chk (and (not (hw/uihwsensorstep-ok (hw/os-ui-hw-sensor-power-cmd bu t 1000)))
+                        (fx= (hw/uihwsensorbridge-cmd-frontier bu) 0)) "boot_off=nil blocks POWER-ON without advancing frontier"))
+         ;; Panel-only (LED-NONE): delivery-only (CaptureTicket.qualified = false!)
+         (bp (res/ok-val (hw/os-ui-hw-sensor-new 7 1 1 10 1 (sens/LED-NONE) (sens/SENSOR-FLAG-CAPTURE-CUT) 1 t t)))
+         (_do (chk (not (hw/uihwsensorbridge-physical-claim-ok bp)) "LED-NONE is delivery-only"))
+         ;; LED-SOFTWARE + SENSOR-FLAG-CAPTURE-CUT
+         (b0 (res/ok-val (hw/os-ui-hw-sensor-new 7 1 1 10 1 (sens/LED-SOFTWARE) (sens/SENSOR-FLAG-CAPTURE-CUT) 1 t t)))
+         ;; Failed renew-permit (led_rb=nil OR exp > now+250) MUST NOT write live permit into AOSCP1!
+         (bad-r1 (hw/os-ui-hw-sensor-renew-permit b0 1250 1000 t nil t))
+         (bad-r2 (hw/os-ui-hw-sensor-renew-permit b0 1500 1000 t t t))
+         (_nw (chk (and (not (hw/uihwsensorstep-ok bad-r1)) (not (hw/uihwsensorstep-ok bad-r2))
+                        (fx= (sens/sensorpermit-expires-ms (sens/sensorkernelstate-permit (hw/uihwsensorbridge-sensor (hw/uihwsensorstep-bridge bad-r1)))) 0))
+                   "failed renew never publishes live AOSCP1 permit"))
+         ;; Valid renew -> power on -> power-ack with verified incoming identity -> admit with fresh LED readback!
+         (ok-r (hw/os-ui-hw-sensor-renew-permit b0 1250 1000 t t t))
+         (pon (hw/os-ui-hw-sensor-power-cmd (hw/uihwsensorstep-bridge ok-r) t 1010))
+         ;; Wrong producer_inc on power-ack rejected!
+         (_wpa (chk (not (hw/uihwsensorstep-ok (hw/os-ui-hw-sensor-power-ack (hw/uihwsensorstep-bridge pon) 7 10 99 1 1 1 1 t)))
+                    "stale prod_inc power-ack rejected"))
+         (pack (hw/os-ui-hw-sensor-power-ack (hw/uihwsensorstep-bridge pon) 7 10 1 1 1 1 1 t))
+         (_pack (chk (hw/uihwsensorstep-ok pack) "valid power-on ack"))
+         ;; Fresh per-cut led_rb=nil fails immediately (non-sticky!); led_rb=t succeeds!
+         (_ns (chk (res/err-p (hw/os-ui-hw-sensor-admit-and-deliver (hw/uihwsensorstep-bridge pack) 1020 1 nil t))
+                   "non-sticky fresh LED readback=false fails immediately"))
+         (tk (hw/os-ui-hw-sensor-admit-and-deliver (hw/uihwsensorstep-bridge pack) 1020 1 t t))
+         (_tk (chk (and (res/ok-p tk) (sens/captureticket-qualified (res/ok-val tk))) "qualified capture & deliver OK"))
+         ;; Out-of-band power-state OFF revokes permit AND latches sticky power-unresolved blocking renewal/capture!
+         (ps-msg (sens/make-powerstatemsg 1 7 10 1 1 0 1 1 0))
+         (psr (hw/os-ui-hw-sensor-power-state (hw/uihwsensorstep-bridge pack) ps-msg))
+         (_ps (chk (and (hw/uihwsensorstep-ok psr) (hw/uihwsensorstep-needs-fresh-off psr)
+                        (not (hw/uihwsensorstep-ok (hw/os-ui-hw-sensor-renew-permit (hw/uihwsensorstep-bridge psr) 1280 1030 t t t)))
+                        (res/err-p (hw/os-ui-hw-sensor-admit-and-deliver (hw/uihwsensorstep-bridge psr) 1030 1 t t)))
+                   "power-state OFF revokes permit & blocks renewal/capture until fresh OFF"))
+         ;; Autonomous power-off-observed verifying incoming identity bumps power_epoch
+         (poff (hw/os-ui-hw-sensor-power-off-obs (hw/uihwsensorstep-bridge pack) 7 10 1 1 1 (sens/POWER-OFF-EXPIRED) 1250000))
+         (_pl (chk (and (hw/uihwsensorstep-ok poff)
+                        (fx= (sens/sensorkernelstate-power-epoch (hw/uihwsensorbridge-sensor (hw/uihwsensorstep-bridge poff))) 2))
+                   "autonomous power-off-observed bumps power_epoch"))
+         ;; Speaker flush requires armed monotonic cmd_id (replay of completed cmd_id=5 rejected!)
+         (sf0 (cdr (hw/os-ui-hw-speaker-flush-ack b0 1 1 5 t)))
+         (_s0 (chk (not (fx= (sens/speakerflushreply-state sf0) (sens/SPK-FLUSHED))) "unarmed speaker-flush refused"))
+         (bf1 (res/ok-val (hw/os-ui-hw-speaker-flush-begin b0 5)))
+         (sf1p (hw/os-ui-hw-speaker-flush-ack bf1 1 1 5 t))
+         (_s1 (chk (and (fx= (sens/speakerflushreply-state (cdr sf1p)) (sens/SPK-FLUSHED))
+                        (res/err-p (hw/os-ui-hw-speaker-flush-begin (car sf1p) 5)))
+                   "armed speaker-flush FLUSHED & replay cmd_id=5 rejected")))
+    (print "[PASS] Group 3 (P6): pre-write Root 27, fresh LED readback, boot-off gate, power-state revoke & speaker flush")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Group 4: Section 4.2 Full-Stack Lock Order, (qstate, claims) CAS, P8 & KS
+;; ---------------------------------------------------------------------------
+
+;; Test Group 4: full-stack lock DAG (no LifecycleLock bypass, no DomainProv->FocusRec), CAS, P8 & KS barrier.
+(def- test-lock-cas-p8 () -> bool !io
+  (let* ((l1 (res/ok-val (hw/os-ui-hw-lock-acquire nil (hw/LOCK-CONSENT-LEDGER) 0)))
+         (l2 (res/ok-val (hw/os-ui-hw-lock-acquire l1 (hw/LOCK-DISPLAY-COORD) 0)))
+         (l3 (res/ok-val (hw/os-ui-hw-lock-acquire l2 (hw/LOCK-FOCUS) 0)))
+         (l4 (res/ok-val (hw/os-ui-hw-lock-acquire l3 (hw/LOCK-SURFACE-BARRIER) 1)))
+         (l5 (res/ok-val (hw/os-ui-hw-lock-acquire l4 (hw/LOCK-SURFACE-BARRIER) 2)))
+         (l6 (res/ok-val (hw/os-ui-hw-lock-acquire l5 (hw/LOCK-MEDIA-SESSION) 10)))
+         (l7 (res/ok-val (hw/os-ui-hw-lock-acquire l6 (hw/LOCK-MEDIA-SESSION) 11)))
+         (l8 (res/ok-val (hw/os-ui-hw-lock-acquire l7 (hw/LOCK-SENSOR) 1)))
+         (l9 (res/ok-val (hw/os-ui-hw-lock-acquire l8 (hw/LOCK-FOCUS-REC) 0)))
+         (l10 (res/ok-val (hw/os-ui-hw-lock-acquire l9 (hw/LOCK-PERMIT) 0)))
+         ;; Strictly acyclic LifecycleLock regressions: outermost-only (never inside Scanout/DisplayCoord!)
+         (lc0 (res/ok-val (hw/os-ui-hw-lock-acquire nil (hw/LOCK-LIFECYCLE) 0)))
+         (_b0 (chk (res/err-p (hw/os-ui-hw-lock-acquire l1 (hw/LOCK-LIFECYCLE) 0)) "LifecycleLock refused inside ConsentLedger"))
+         (_b1 (chk (res/err-p (hw/os-ui-hw-lock-acquire l8 (hw/LOCK-LIFECYCLE) 0)) "LifecycleLock refused inside Sensor"))
+         (_b3 (chk (res/err-p (hw/os-ui-hw-lock-acquire lc0 (hw/LOCK-LIFECYCLE) 0)) "reentrant LifecycleLock refused"))
+         (_b4 (chk (res/err-p (hw/os-ui-hw-lock-acquire lc0 (hw/LOCK-PERMIT) 0)) "Lifecycle -> Permit refused"))
+         (lc-sc (res/ok-val (hw/os-ui-hw-lock-acquire lc0 (hw/LOCK-SCANOUT) 0)))
+         (_b2 (chk (res/err-p (hw/os-ui-hw-lock-acquire lc-sc (hw/LOCK-INPUT-RING) 0)) "rank-6 exclusion under LifecycleLock"))
+         (dp0 (res/ok-val (hw/os-ui-hw-lock-acquire nil (hw/LOCK-DOMAIN-PROV) 3)))
+         (_b5 (chk (res/err-p (hw/os-ui-hw-lock-acquire dp0 (hw/LOCK-FOCUS-REC) 0)) "DomainProv -> FocusRec refused"))
+         (_b6 (chk (res/err-p (hw/os-ui-hw-lock-acquire nil 999 0)) "invalid lock id 999 rejected"))
+         (_e1 (chk (res/err-p (hw/os-ui-hw-lock-acquire l10 (hw/LOCK-LIFECYCLE) 0)) "Permit -> Lifecycle refused"))
+         ;; Atomic (qstate, claims) CAS + election vs permit renewal race
+         (c1 (res/ok-val (hw/os-ui-hw-claim-enter (hw/os-ui-hw-claim-new))))
+         (ce (res/ok-val (hw/os-ui-hw-claim-elect c1)))
+         (_rn (chk (res/err-p (hw/os-ui-hw-claim-renew-permit ce 1 6000)) "stale rev-gen renewal loses to election"))
+         (cq (res/ok-val (hw/os-ui-hw-claim-finish-quarantine (res/ok-val (hw/os-ui-hw-claim-exit ce)))))
+         (_cq (chk (fx= (hw/uihwclaimword-qstate cq) (hw/HW-QSTATE-QUARANTINED)) "finisher sets QUARANTINED at claims=0"))
+         ;; P8 STABLE -> UPDATING -> STABLE requires UPDATING before publish!
+         (p0 (hw/os-ui-hw-p8-new 42))
+         (_pb (chk (res/err-p (hw/os-ui-hw-p8-publish p0 99)) "P8 publish outside UPDATING refused"))
+         (p1 (hw/os-ui-hw-p8-begin-update p0))
+         (_p1 (chk (not (hw/os-ui-hw-p8-burn-check p1 1 42)) "P8 UPDATING blocks burn"))
+         (p2 (res/ok-val (hw/os-ui-hw-p8-publish p1 99)))
+         (_p2 (chk (hw/os-ui-hw-p8-burn-check p2 2 99) "P8 STABLE v2 burn OK"))
+         ;; T3-HW keystore lock barrier
+         (kb0 (hw/os-ui-hw-ks-barrier-new 7 3 2 1))
+         (kb1 (res/ok-val (hw/os-ui-hw-ks-barrier-ack kb0 7 3 2 1)))
+         (_kdup (chk (res/err-p (hw/os-ui-hw-ks-barrier-ack kb1 7 3 2 1)) "dup keystore barrier ack rejected")))
+    (print "[PASS] Group 4 (LOCK/P8/KS): full-stack lock DAG, CAS election, strict P8 & T3-HW keystore barrier")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Group 5: MOD Transitive Import-Closure Isolation Audit
+;; ---------------------------------------------------------------------------
+
+;; Extract direct `(import <mod> ...)` module names from source text.
+(def- parse-imports ((src str)) -> (list str)
+  (parse-imp-lines (s/split-lines src) nil))
+
+;; Loop behind parse-imports.
+(def- parse-imp-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) acc
+    (let ((t0 (s/trim (car ls))))
+      (if (and (fx> (len t0) 8) (equal (sub t0 0 8) "(import "))
+        (let* ((rest (s/trim (sub t0 8 (len t0)))) (toks (s/split-ws rest))
+               (m0 (if (null toks) "" (s/replace-all (car toks) ")" ""))))
+          (parse-imp-lines (cdr ls) (if (fx> (len m0) 0) (cons m0 acc) acc)))
+        (parse-imp-lines (cdr ls) acc)))))
+
+;; Transitive import closure over lib/<mod>.aln (dots mapped to /).
+(def- closure-loop ((work (list str)) (seen (map str bool))) -> (map str bool) !fs-ro
+  (if (null work) seen
+    (let ((m (car work)))
+      (if (has seen m) (closure-loop (cdr work) seen)
+        (let* ((rel (cat "lib/" (s/replace-all m "." "/") ".aln")) (seen1 (put seen m t))
+               (imps (if (sh/file-p rel) (parse-imports (read-file rel)) nil)))
+          (closure-loop (append imps (cdr work)) seen1))))))
+
+;; Test Group 5: os_ui_hw excludes os_keystore_fixture/sim; T2 and T3-Wasm exclude os_ui_hw.
+(def- test-mod-isolation () -> bool (!io !fs-ro)
+  (let* ((hw-cl (closure-loop (parse-imports (read-file "lib/os_ui_hw.aln")) (map)))
+         (t2-cl (closure-loop (parse-imports (read-file "lib/os_ref_life.aln")) (map)))
+         (tw-cl (closure-loop (parse-imports (read-file "examples/alien_os/desktop/desktop_wasm.aln")) (map)))
+         (_c1 (chk (not (has hw-cl "os_keystore_fixture")) "os_ui_hw must NEVER import os_keystore_fixture"))
+         (_c2 (chk (not (has hw-cl "os_keystore_sim")) "os_ui_hw must NEVER import os_keystore_sim"))
+         (_c3 (chk (not (has t2-cl "os_ui_hw")) "T2 os_ref_life must NEVER import os_ui_hw"))
+         (_c4 (chk (not (has tw-cl "os_ui_hw")) "T3-Wasm desktop_wasm must NEVER import os_ui_hw")))
+    (print "[PASS] Group 5 (MOD): os_ui_hw excludes fixture/sim keystore; T2 and T3-Wasm exclude os_ui_hw")
+    t))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let ((ok (and (test-p3-scanout) (test-p7-inputd-evl) (test-p6-sensor-speaker)
+                 (test-lock-cas-p8) (test-mod-isolation))))
+    (if ok
+      (progn (print "[PASS] run_os_desktop_hw_test: all 5 P3, P7, P6, LOCK/P8/KS and MOD groups OK") 0)
+      (progn (print "[FAIL] run_os_desktop_hw_test") 1))))
