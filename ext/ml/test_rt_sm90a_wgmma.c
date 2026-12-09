@@ -860,6 +860,33 @@ static void test_cpu_jagged_attn_nan_lse(RtFfiState *st) {
     dl_buf(st, hlse, lse, sizeof(lse));
     CHECK(isnan(lse[0]));
 
+    /* Regression: all -Inf visible scores (e.g. bf16 -Inf query) must match GPU mask sentinel (out=0, lse=-Inf). */
+    for (int i = 0; i < 64; ++i) {
+        q[i] = 0u;
+        k[i] = 0u;
+        v[i] = 0x3f80u;
+        o[i] = 0x4110u; /* non-zero sentinel */
+    }
+    q[0] = 0xff80u; /* BF16 -Inf */
+    k[0] = 0x3f80u; /* BF16 +1.0 */
+    lse[0] = 1.0f;
+    uint64_t hq2 = up_buf(st, RT_FFI_BF16, q, 64);
+    uint64_t hk2 = up_buf(st, RT_FFI_BF16, k, 64);
+    uint64_t hv2 = up_buf(st, RT_FFI_BF16, v, 64);
+    uint64_t ho2 = up_buf(st, RT_FFI_BF16, o, 64);
+    uint64_t hlse2 = up_buf(st, RT_FFI_F32, lse, 1);
+    d.q_h = hq2; d.k_h = hk2; d.v_h = hv2; d.out_h = ho2; d.lse_h = hlse2;
+    CHECK(alien_ml_ffi_wgmma_jagged_attn_fwd(st, &d) == RT_FFI_OK);
+    dl_buf(st, ho2, o, sizeof(o));
+    dl_buf(st, hlse2, lse, sizeof(lse));
+    CHECK(isinf(lse[0]) && lse[0] < 0.0f);
+    for (int i = 0; i < 64; ++i) CHECK(bf16_to_f32(o[i]) == 0.0f);
+
+    CHECK(alien_ml_ffi_free(st, hq2) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, hk2) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, hv2) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, ho2) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, hlse2) == RT_FFI_OK);
     CHECK(alien_ml_ffi_free(st, hq) == RT_FFI_OK);
     CHECK(alien_ml_ffi_free(st, hk) == RT_FFI_OK);
     CHECK(alien_ml_ffi_free(st, hv) == RT_FFI_OK);
