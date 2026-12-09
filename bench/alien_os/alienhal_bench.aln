@@ -1082,6 +1082,85 @@
   (let ((p (string-find s old 0)))
     (if (fx< p 0) s (cat (sub s 0 p) nw (sub s (fx+ p (len old)) (len s))))))
 
+;; Scan backwards in s from index i while bytes are ASCII digits; return start index.
+(def- svg-scan-digits-back ((s str) (i i64)) -> i64
+  (if (fx<= i 0) 0
+    (let ((b (byte s (fx- i 1))))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (svg-scan-digits-back s (fx- i 1))
+        i))))
+
+;; Dynamically tamper the first Alien bar width attribute in s to a different valid integer width.
+(def- svg-mutate-first-alien-bar ((s str)) -> str
+  (let ((p-end (string-find s "\" height=\"9\" rx=\"4\" fill=\"#0969da\"" 0)))
+    (if (fx< p-end 0) s
+      (let* ((p-start (svg-scan-digits-back s p-end))
+             (old-w (sub s p-start p-end))
+             (new-w (if (equal old-w "6") "7" "6")))
+        (if (fx>= p-start p-end) s
+          (cat (sub s 0 p-start) new-w (sub s p-end (len s))))))))
+
+;; Verify JSON null/duplicate-key and SVG swap/bar-width/XML-root negative mutations on one valid artifact pair.
+(def- check-json-svg-neg-pair ((jraw str) (sraw str) (m (map str any))) -> bool
+  (let* ((ts (get m "targets_status"))
+         (t0-cur (jbool (json/json-true-p (get ts "t0_hal_text_le_24kib"))))
+         (jmut (str-replace-first
+                 (str-replace-first jraw (cat "\"t0_hal_text_le_24kib\":" t0-cur) "\"t0_hal_text_le_24kib\":null")
+                 "\"schema\":" (cat "\"decoy\":{\"t0_hal_text_le_24kib\":" t0-cur "},\"schema\":")))
+         (json-neg-ok (and (not (equal jmut jraw))
+                           (match (validate-results-json-str jmut) ((res/None) t) ((res/Some _) nil))))
+         (jdup (str-replace-first jraw "\"targets_status\":{"
+                 "\"targets_status\":{\"root5_native_lt_60ns\":null,"))
+         (json-dup-ok (and (not (equal jdup jraw))
+                           (match (validate-results-json-str jdup) ((res/None) t) ((res/Some _) nil))))
+         (nat (get m "alien_native_x64"))
+         (r5-a (cat "Alien: " (fmt2 (f64 (get (get nat "root5_ns") "p50"))) " ns"))
+         (r14-a (cat "Alien: " (fmt2 (f64 (get (get nat "root14_ns") "p50"))) " ns"))
+         (smut (str-replace-first (str-replace-first (str-replace-first sraw r5-a "__TMP_R5__") r14-a r5-a)
+                                  "__TMP_R5__" r14-a))
+         (svg-swap-ok (and (not (equal smut sraw)) (not (validate-svg-str smut nil m))))
+         (sbar (svg-mutate-first-alien-bar sraw))
+         (svg-bar-ok (and (not (equal sbar sraw)) (not (validate-svg-str sbar nil m))))
+         (strim (s/trim sraw))
+         (xml-mut (str-replace-first strim "</svg>" "</g></svg>"))
+         (xml-neg-ok (and (not (equal xml-mut strim)) (not (xml-well-formed-p xml-mut))))
+         (smulti (cat strim "<svg></svg>"))
+         (svg-multi-ok (and (not (equal smulti strim))
+                            (not (xml-well-formed-p smulti))
+                            (not (validate-svg-str smulti nil m)))))
+    (and json-neg-ok json-dup-ok svg-swap-ok svg-bar-ok xml-neg-ok svg-multi-ok)))
+
+;; Verify a synthetic valid 65 ns (root5_native_lt_60ns=false, shorter Alien bar) artifact pair passes all checks.
+(def- check-synthetic-65ns-fixture ((m (map str any))) -> bool
+  (let* ((nat (put (get m "alien_native_x64") "root5_ns" (map "p50" 65.0 "p99" 68.0)))
+         (c11 (put (get m "c11_o3_native") "root5_ns" (map "p50" 130.0 "p99" 135.0)))
+         (s2 (get (get m "alien_s_s2_leaf") "timepage_seqlock_ns"))
+         (s2-in (map "skipped" (json/json-true-p (get s2 "skipped"))
+                     "p50" (f64 (get s2 "p50")) "p99" (f64 (get s2 "p99"))))
+         (wm (get m "alien_wasm32"))
+         (wm-in (if (json/json-true-p (get wm "skipped")) (map "skipped" t)
+                  (put wm "skipped" nil)))
+         (ts (get m "targets_status"))
+         (tmap (map "root5_native_lt_60ns" nil
+                    "root14_native_lt_15ns" (json/json-true-p (get ts "root14_native_lt_15ns"))
+                    "root24_native_lt_15ns" (json/json-true-p (get ts "root24_native_lt_15ns"))
+                    "roots_wasm_lt_2us" (json/json-true-p (get ts "roots_wasm_lt_2us"))
+                    "timepage_s2_lt_25ns" (json/json-true-p (get ts "timepage_s2_lt_25ns"))
+                    "acpi_lt_50us" (json/json-true-p (get ts "acpi_lt_50us"))
+                    "nvme_le_1x_c" (json/json-true-p (get ts "nvme_le_1x_c"))
+                    "fdt_le_1x_c" (json/json-true-p (get ts "fdt_le_1x_c"))
+                    "t0_t1_zero_forbidden_bytes" (json/json-true-p (get ts "t0_t1_zero_forbidden_bytes"))
+                    "t0_hal_text_le_24kib" (json/json-true-p (get ts "t0_hal_text_le_24kib"))
+                    "t0_hal_data_le_8kib" (json/json-true-p (get ts "t0_hal_data_le_8kib"))))
+         (jsyn (emit-results-json (get m "c_compiler") (get m "dtb_bytes")
+                                  nat s2-in wm-in c11 (get m "footprint") tmap)))
+    (match (validate-results-json-str jsyn)
+      ((res/None) nil)
+      ((res/Some msyn)
+       (let ((ssyn (canonical-svg-from-json nil msyn)))
+         (and (validate-svg-str ssyn nil msyn)
+              (check-json-svg-neg-pair jsyn ssyn msyn)))))))
+
 ;; Run targeted negative regression checks for TimePage, NVMe high-PRP1, JSON/SVG/XML, and ACPI GAS alignment.
 (def- check-regressions ((m (map str any)) (tdir str) (cbin str) (dtb-path str) (tp-path str) (tbls (map str str)))
       -> bool (!fs-ro !fs !exec !io)
@@ -1101,31 +1180,11 @@
          ;; 2b. Flipping high PRP1 ONLY after CQ phase flip / wrap (step >= 64) must change 70-command digest
          (nv-wrap-prp-ok (not (fx= (nvme-qd1-batch-70 qual)
                                    (nvme-batch-flip-from qual (nvme/nvme-q-init 1 32) 0 70 64 0))))
-         ;; 3a. JSON null target + unrelated decoy object AND duplicate-key null bypass must be rejected
+         ;; 3. Dynamic JSON/SVG/XML negative checks on actual on-disk artifacts AND synthetic 65 ns / shorter-bar fixture
          (jraw (read-file "bench/alien_os/alienhal_results.json"))
-         (jmut (str-replace-first
-                 (str-replace-first jraw "\"t0_hal_text_le_24kib\":false" "\"t0_hal_text_le_24kib\":null")
-                 "\"schema\":" "\"decoy\":{\"t0_hal_text_le_24kib\":false},\"schema\":"))
-         (json-neg-ok (match (validate-results-json-str jmut) ((res/None) t) ((res/Some _) nil)))
-         (jdup (str-replace-first jraw "\"root5_native_lt_60ns\":true"
-                 "\"root5_native_lt_60ns\":true,\"root5_native_lt_60ns\":null"))
-         (json-dup-ok (match (validate-results-json-str jdup) ((res/None) t) ((res/Some _) nil)))
-         ;; 3b. Swapping Root 5 and Root 14 SVG values must be rejected
          (sraw (read-file "bench/alien_os/alienhal_bench_light.svg"))
-         (nat (get m "alien_native_x64"))
-         (r5-a (cat "Alien: " (fmt2 (f64 (get (get nat "root5_ns") "p50"))) " ns"))
-         (r14-a (cat "Alien: " (fmt2 (f64 (get (get nat "root14_ns") "p50"))) " ns"))
-         (smut (str-replace-first (str-replace-first (str-replace-first sraw r5-a "__TMP_R5__") r14-a r5-a)
-                                  "__TMP_R5__" r14-a))
-         (svg-swap-ok (not (validate-svg-str smut nil m)))
-         ;; 3c. Tampering Root 5 Alien bar width (346 -> 6) must be rejected by canonical SVG check
-         (sbar (str-replace-first sraw "y=\"128\" width=\"346\" height=\"9\" rx=\"4\" fill=\"#0969da\""
-                 "y=\"128\" width=\"6\" height=\"9\" rx=\"4\" fill=\"#0969da\""))
-         (svg-bar-ok (not (validate-svg-str sbar nil m)))
-         ;; 3d. Unbalanced XML tag AND trailing second <svg></svg> root must be rejected
-         (xml-neg-ok (not (xml-well-formed-p (str-replace-first (s/trim sraw) "</svg>" "</g></svg>"))))
-         (smulti (cat (s/trim sraw) "<svg></svg>"))
-         (svg-multi-ok (and (not (xml-well-formed-p smulti)) (not (validate-svg-str smulti nil m))))
+         (art-neg-ok (check-json-svg-neg-pair jraw sraw m))
+         (syn-65ns-ok (check-synthetic-65ns-fixture m))
          ;; 4. Unaligned HPET System Memory GAS (addr+1, access_size=4) must fail both Alien and C11
          (bad-gas (build-gas 0 64 0 4 4275044353))
          (bad-hpet (build-sdt "HPET" 1
@@ -1146,15 +1205,12 @@
                                                    "--timepage" tp-path "--parity") "")))
                         (and (fx= (at cr 0) 0)
                              (fx= (get (cdr (json/parse (s/trim (at cr 1)))) "acpi_cnt") -1))))))
-    (if (and tp-ok nv-prp-ok nv-wrap-prp-ok json-neg-ok json-dup-ok
-             svg-swap-ok svg-bar-ok xml-neg-ok svg-multi-ok alien-gas-neg c-gas-neg)
+    (if (and tp-ok nv-prp-ok nv-wrap-prp-ok art-neg-ok syn-65ns-ok alien-gas-neg c-gas-neg)
       t
       (progn
         (print-err (cat "[FAIL] regression self-check failed: tp=" (str tp-ok)
                         " nv_prp=" (str nv-prp-ok) " nv_wrap=" (str nv-wrap-prp-ok)
-                        " json_neg=" (str json-neg-ok) " json_dup=" (str json-dup-ok)
-                        " svg_swap=" (str svg-swap-ok) " svg_bar=" (str svg-bar-ok)
-                        " xml_neg=" (str xml-neg-ok) " svg_multi=" (str svg-multi-ok)
+                        " art_neg=" (str art-neg-ok) " syn_65ns=" (str syn-65ns-ok)
                         " gas_alien=" (str alien-gas-neg) " gas_c=" (str c-gas-neg)))
         nil))))
 
