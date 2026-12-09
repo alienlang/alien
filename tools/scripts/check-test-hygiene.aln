@@ -731,18 +731,33 @@
     (recipe-lines (cdr lines) (cat acc " " (car lines)))
     acc))
 
-;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed: its recipe must be exactly
-;; the pinned one, which ends with the unconditional runner invocation under `set -eu`.
+;; Count how many recipe-bearing definitions of target `name:` occur in Makefile lines.
+(def- recipe-def-count ((lines (list str)) (name str) (n i64)) -> i64
+  (cond
+    ((null lines) n)
+    ((and (s/starts-with (car lines) (cat name ":")) (not (equal (recipe-lines (cdr lines) "") "")))
+     (recipe-def-count (cdr lines) name (fx+ n 1)))
+    (t (recipe-def-count (cdr lines) name n))))
+
+;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed: it must appear with a
+;; recipe exactly once (preventing a later GNU Make override) and equal the pinned recipe under `set -eu`.
 (def- check-audio-rt-recipe ((lines (list str))) -> i64 !io
   (let ((want (cat " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
                    " \tcommand -v lean >/dev/null 2>&1 || { echo \"ERROR: lean not found in PATH\" >&2; exit 1; }; \\"
                    " \ttest -f bench/verify/audio_rt/AdspCertificates.lean; \\"
-                   " \tbuild/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean")))
-    (if (equal (recipe-of lines "verify-audio-rt") want)
-      0
-      (progn
-        (print-err "[FAIL] Makefile verify-audio-rt: the recipe must be exactly the pinned fail-closed runner recipe")
-        1))))
+                   " \ttest -f bench/verify/audio_rt/AdspHelpers.lean; \\"
+                   " \tbuild/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean"))
+        (cnt (recipe-def-count lines "verify-audio-rt" 0)))
+    (cond
+      ((not (fx= cnt 1))
+       (progn
+         (print-err (cat "[FAIL] Makefile verify-audio-rt: expected exactly 1 recipe definition, found " (str cnt)))
+         1))
+      ((equal (recipe-of lines "verify-audio-rt") want) 0)
+      (t
+       (progn
+         (print-err "[FAIL] Makefile verify-audio-rt: the recipe must be exactly the pinned fail-closed runner recipe")
+         1)))))
 
 ;; Check whether a single discovered `.lean` path is wired into its authoritative runner or Makefile target.
 (def- lean-path-wired-p ((rel str) (mk str) (rv str) (crypto-r str) (os-f str) (os-e str)) -> bool

@@ -558,9 +558,9 @@ function checkAuditRejections(tmp, bytes, mod) {
   expectAuditRejection(tmp, replaceBody(bytes, outId, selfCall(outId, 0)), /unaudited recursive edge: am_wasm_out_ptr/u);
   const lay = debugFunctionId(mod, 'lay_fill');
   expectAuditRejection(tmp, replaceBody(bytes, lay, selfCall(lay, functionArity(bytes, lay))), /changed linked recursion witness: lay_fill/u);
-  const children = debugFunctionId(mod, 'lay_fill_children');
-  expectAuditRejection(tmp, replaceBody(bytes, children, Buffer.of(0, 65, 0, 11)),
-    /changed linked recursion witness: lay_fill_children/u);
+  const r1 = debugFunctionId(mod, 'lay_round1_iw');
+  expectAuditRejection(tmp, replaceBody(bytes, r1, Buffer.of(0, 65, 0, 11)),
+    /changed linked recursion witness: lay_round1_iw/u);
   const [genId] = exportEntry(bytes, 'am_wasm_instance_gen');
   const cycle = replaceBody(replaceBody(bytes, outId, selfCall(genId, 0)), genId, selfCall(outId, 0));
   expectAuditRejection(tmp, cycle, /call cycle at am_wasm_(?:out_ptr|instance_gen)/u);
@@ -569,6 +569,12 @@ function checkAuditRejections(tmp, bytes, mod) {
   expectAuditRejection(tmp, replaceBody(bytes, outId, leak), /missing stack restore/u);
   const early = Buffer.concat([leak.subarray(0, -1), Buffer.of(12, 0, 32, 0, 65, 16, 106, 36, 0, 65, 1, 11)]);
   expectAuditRejection(tmp, replaceBody(bytes, outId, early), /stack restore bypassed by early exit/u);
+  // Explicit `return` (op 15) without restoring stack must still be rejected.
+  const earlyRet = Buffer.of(1, 1, 127, 35, 0, 65, 16, 107, 34, 0, 36, 0, 65, 1, 15, 11);
+  expectAuditRejection(tmp, replaceBody(bytes, outId, earlyRet), /stack restore bypassed by early exit/u);
+  // Restoring stack inside a block and falling through `end` (without `return`) must be rejected.
+  const fallThrough = Buffer.of(1, 1, 127, 35, 0, 65, 16, 107, 34, 0, 36, 0, 2, 64, 32, 0, 65, 16, 106, 36, 0, 11, 65, 1, 11);
+  expectAuditRejection(tmp, replaceBody(bytes, outId, fallThrough), /control or side effect after stack restore/u);
   const [step] = exportEntry(bytes, 'am_wasm_step');
   const [, indexAt, indexEnd] = exportEntry(bytes, 'am_wasm_commit');
   const [, start, end] = section(bytes, 7);
