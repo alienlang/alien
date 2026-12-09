@@ -751,6 +751,60 @@ static void test_review_regressions(void) {
                 n11, o11.settled, o11.value, am_anim_is_active(&eng, h11));
         exit(1);
     }
+
+    /* Wave 21C reg12: extreme overdamped spring (zeta overflows to +Inf with finite w0, gamma)
+     * must decay slowly along r1 = -k/c instead of snapping immediately to target on tick 1. */
+    am_anim_init(&eng);
+    AmSpringConfig extreme_od = {1.0e-300, 1.0e300, 1.0, 0.01, 0.01};
+    AmAnimHandle h12 = am_anim_spring_start(&eng, 120U, AM_ANIM_PROP_TRANSLATE_X_Q4, AM_ANIM_FMT_Q4,
+                                            0.0, 0.0, 1000.0, extreme_od);
+    if (!am_anim_handle_valid(h12)) { fprintf(stderr, "reg12 start\n"); exit(1); }
+    AmAnimOut o12 = {0};
+    uint32_t n12 = am_anim_tick(&eng, 16667U, &o12, 1U);
+    if (n12 != 1U || o12.settled != 0U || o12.value != 0 || !am_anim_is_active(&eng, h12)) {
+        fprintf(stderr, "reg12 extreme overdamped snapped n=%u settled=%u val=%d active=%d\n",
+                n12, o12.settled, o12.value, am_anim_is_active(&eng, h12));
+        exit(1);
+    }
+
+    /* Wave 21C reg13: per-slot generation counter prevents unrelated churn on other slots from
+     * wrapping slot 0's handle generation into ABA collision at the exact old 16-bit wrap point. */
+    am_anim_init(&eng);
+    AmSpringConfig std_sp = {180.0, 20.0, 1.0, 0.5, 0.5};
+    AmAnimHandle h0 = am_anim_spring_start(&eng, 130U, AM_ANIM_PROP_TRANSLATE_X_Q4, AM_ANIM_FMT_Q4,
+                                           0.0, 0.0, 100.0, std_sp);
+    AmAnimHandle h0_hold = am_anim_spring_start(&eng, 131U, AM_ANIM_PROP_TRANSLATE_X_Q4, AM_ANIM_FMT_Q4,
+                                                0.0, 0.0, 100.0, std_sp);
+    if (!am_anim_handle_valid(h0) || !am_anim_handle_valid(h0_hold)) { fprintf(stderr, "reg13 start\n"); exit(1); }
+    am_anim_cancel(&eng, h0);
+    /* Re-occupy slot 0 with h0_pin so slot 1 takes all churn, then release & reallocate slot 0
+     * right where the old global 16-bit counter wrapped back to h0.generation (1). */
+    AmAnimHandle h0_pin = am_anim_spring_start(&eng, 132U, AM_ANIM_PROP_TRANSLATE_X_Q4, AM_ANIM_FMT_Q4,
+                                               0.0, 0.0, 100.0, std_sp);
+    am_anim_cancel(&eng, h0_hold);
+    /* Old global counter consumed: h0(1), h0_hold(2), cancel h0(3), h0_pin(4), cancel h0_hold(5) -> next=6.
+     * 32,764 alloc+cancel cycles on slot 1 consume 65,528 -> next=65,534; allocating h1_stay on slot 1
+     * consumes 65,534 -> next=65,535; canceling h0_pin consumes 65,535 -> next wraps to 1 (== h0.generation)! */
+    for (uint32_t i = 0; i < 32764U; ++i) {
+        AmAnimHandle tmp = am_anim_spring_start(&eng, 200U + i, AM_ANIM_PROP_TRANSLATE_X_Q4, AM_ANIM_FMT_Q4,
+                                                0.0, 0.0, 50.0, std_sp);
+        if (tmp.slot != 1U) { fprintf(stderr, "reg13 expected slot 1 got %u\n", tmp.slot); exit(1); }
+        am_anim_cancel(&eng, tmp);
+    }
+    AmAnimHandle h1_stay = am_anim_spring_start(&eng, 89999U, AM_ANIM_PROP_TRANSLATE_X_Q4, AM_ANIM_FMT_Q4,
+                                                0.0, 0.0, 50.0, std_sp);
+    if (h1_stay.slot != 1U) { fprintf(stderr, "reg13 h1_stay expected slot 1 got %u\n", h1_stay.slot); exit(1); }
+    am_anim_cancel(&eng, h0_pin);
+    /* Reallocate slot 0 right at the exact old wrap point; h0 must stay stale! */
+    AmAnimHandle h0_reborn = am_anim_spring_start(&eng, 90000U, AM_ANIM_PROP_TRANSLATE_X_Q4, AM_ANIM_FMT_Q4,
+                                                  0.0, 0.0, 50.0, std_sp);
+    if (h0_reborn.slot != 0U || h0_reborn.generation == h0.generation || am_anim_is_active(&eng, h0)) {
+        fprintf(stderr, "reg13 per-slot ABA collision on slot 0 reborn_gen=%u h0_gen=%u\n",
+                h0_reborn.generation, h0.generation);
+        exit(1);
+    }
+    am_anim_cancel(&eng, h0_reborn);
+    am_anim_cancel(&eng, h1_stay);
 }
 
 int main(void) {
