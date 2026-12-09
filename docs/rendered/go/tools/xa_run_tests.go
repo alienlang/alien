@@ -3690,6 +3690,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 				envS,
 			},
 		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"o2-licm-loopsroa-soundness",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"o2licmsroa",
+				xrtAlnScript(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", nil),
+				envS,
+			},
+		),
 	}
 }
 

@@ -894,7 +894,7 @@ function xaAirOptLicmCandOp(ins, dsts, dty, op, cx, sel, prefixOk) {
       : null
   );
   const vlP = (
-    al_truthy((al_truthy(prefixOk) ? prefixOk : al_bool((!(al_truthy(al_vec_ref(cx, 11n)))))))
+    (!(al_truthy(al_vec_ref(cx, 11n))))
       ? (
         al_equal(op, "l.load")
           ? (al_equal(dty, "i64") ? xaAirOptLicmVecLenArgsP(args, al_vec_ref(cx, 3n)) : null)

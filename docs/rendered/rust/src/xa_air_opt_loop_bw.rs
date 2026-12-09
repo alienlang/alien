@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 232 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -394,6 +394,33 @@ pub fn xa_air_opt_bw_lroot_all(ns: Val, cx: Val, d: i64, stk: Val, r: Val) -> Va
     }
 }
 
+/// True when the facts of SSA value `vn` prove an immutable string, whose byte length at +6 never changes.
+pub fn xa_air_opt_bw_str_p(vn: Val, cx: Val) -> Val {
+    xa_air_opt_licm_str_kind_p(xa_air_opt_licm_facts_of(vn, cx[2]))
+}
+
+/// Length root (xa-air-opt-bw-lroot) of S when operand `n` is `(l.load (type i64) S (i 6))` and that root is a string
+/// proven by its facts (xa-air-opt-bw-str-p), so `n` is its byte length; else nil.
+pub fn xa_air_opt_bw_str_count(n: Val, cx: Val) -> Val {
+    let as_ = xa_air_opt_loop_def_args(n, cx);
+    let vr = if ((xa_air_opt_loop_def_op(n, cx) == "l.load") &&
+            (xa_list_len(as_) == 3) &&
+            pairp(nth(0, as_)) &&
+            al_eq(head(nth(0, as_)), sym("imm-type")) &&
+            ((nth(1, nth(0, as_))).to_string() == "i64") &&
+            al_truthy(&(xa_air_opt_licm_var_p(nth(1, as_)))) &&
+            (xa_air_opt_loop_imm(nth(2, as_)) == 6)) {
+        xa_air_opt_bw_lroot(nth(1, nth(1, as_)), cx, 0, None)
+    } else {
+        None
+    };
+    if (stringp(vr) && al_truthy(&(xa_air_opt_bw_str_p(vr, cx)))) {
+        vr
+    } else {
+        None
+    }
+}
+
 /// Length root (xa-air-opt-bw-lroot) of V when operand `n` is `(l.load (type i64) V (i 3))` and that root is a vector
 /// proven at block `b` (xa-air-opt-bw-vec-p), so `n` is its element count; else nil.
 pub fn xa_air_opt_bw_count(n: Val, b: i64, cx: Val) -> Val {
@@ -416,36 +443,47 @@ pub fn xa_air_opt_bw_count(n: Val, b: i64, cx: Val) -> Val {
     }
 }
 
-/// `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r for the element count of V, 't for that count
-/// shifted left by 3 (the bound of an 8-byte lane's tagged index). Nil for any other bound.
+/// `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
+/// that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 pub fn xa_air_opt_bw_bound(n: Val, b: i64, cx: Val) -> Val {
     let as_ = xa_air_opt_loop_def_args(n, cx);
     if ((xa_air_opt_loop_def_op(n, cx) == "l.shl") &&
         (xa_list_len(as_) == 2) &&
         (xa_air_opt_loop_imm(nth(1, as_)) == 3)) {
         let v = xa_air_opt_bw_count(nth(0, as_), b, cx);
-        if v.is_none() {
-            None
-        } else {
+        if (!v.is_none()) {
             cons(v, true)
+        } else {
+            let sv = xa_air_opt_bw_str_count(nth(0, as_), cx);
+            if sv.is_none() {
+                None
+            } else {
+                cons(sv, sym("ts"))
+            }
         }
     } else {
         let v = xa_air_opt_bw_count(n, b, cx);
-        if v.is_none() {
-            None
-        } else {
+        if (!v.is_none()) {
             cons(v, sym("r"))
+        } else {
+            let sv = xa_air_opt_bw_str_count(n, cx);
+            if sv.is_none() {
+                None
+            } else {
+                cons(sv, sym("rs"))
+            }
         }
     }
 }
 
-/// `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't bounds), 's
-/// an untagged `(l.sar root+k 3)`, 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
+/// `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't/'ts bounds),
+/// 's an untagged `(l.sar root+k 3)` (including `(l.add (l.sar W 3) d)` -> `root + (k + 8*d)` for |d| <= 131071),
+/// 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
 pub fn xa_air_opt_bw_form(a: Val, lk: Val, cx: Val) -> Val {
     let l = xa_air_opt_bw_lin(a, cx, 0, 0);
     if l.is_none() {
         None
-    } else if al_eq(lk, true) {
+    } else if (al_eq(lk, true) || al_eq(lk, sym("ts"))) {
         if head(l).is_none() {
             None
         } else {
@@ -459,16 +497,19 @@ pub fn xa_air_opt_bw_form(a: Val, lk: Val, cx: Val) -> Val {
         }
     } else {
         let r = vec![sym("var"), head(l)];
+        let d = tail(l);
         let as_ = xa_air_opt_loop_def_args(r, cx);
-        let w = if ((tail(l) == 0) &&
+        let w = if (numberp(d) &&
+                (d >= -131071) &&
+                (d <= 131071) &&
                 (xa_air_opt_loop_def_op(r, cx) == "l.sar") &&
                 (xa_list_len(as_) == 2) &&
                 (xa_air_opt_loop_imm(nth(1, as_)) == 3)) {
-            xa_air_opt_bw_lin(nth(0, as_), cx, 0, 0)
+            xa_air_opt_bw_lin(nth(0, as_), cx, al_wrap((d * 8)), 0)
         } else {
             None
         };
-        if ((!w.is_none()) && (!head(w).is_none())) {
+        if ((!w.is_none()) && (!head(w).is_none()) && (tail(w) >= -1048576) && (tail(w) <= 1048576)) {
             vec![sym("s"), head(w), tail(w)]
         } else {
             vec![sym("p"), head(l), tail(l)]
@@ -693,13 +734,17 @@ pub fn xa_air_opt_bw_root_avail_p(r: Val, h: i64, cx: Val) -> Val {
 }
 
 /// True when a guard at the end of head block `h` can evaluate member site `s`: its root is available there (or it
-/// has none), and so is its bound, or else its vector, proven a vector there too, whose count the guard then reads.
+/// has none), and so is its bound, or else its vector/string, proven there too, whose count the guard then reads.
 pub fn xa_air_opt_bw_elig_p(s: Val, h: i64, cx: Val) -> Val {
     if al_truthy(&((if (nth(7, s)).is_none() { true } else { xa_air_opt_bw_root_avail_p(nth(7, s), h, cx) }))) {
         al_or(
             xa_air_opt_bw_avail_p(nth(9, s), h, cx),
             || if al_truthy(&(xa_air_opt_bw_avail_p(nth(4, s), h, cx))) {
-                xa_air_opt_bw_vec_p(nth(4, s), h, cx)
+                if (al_eq(nth(5, s), sym("rs")) || al_eq(nth(5, s), sym("ts"))) {
+                    xa_air_opt_bw_str_p(nth(4, s), cx)
+                } else {
+                    xa_air_opt_bw_vec_p(nth(4, s), h, cx)
+                }
             } else {
                 None
             }
@@ -1765,20 +1810,22 @@ pub fn xa_air_opt_bw_g_add(root: Val, k: Val, gname: Val, acc: Val) -> Val {
 }
 
 /// `(insts . operand)` of site `s`'s bound at head `h`: its own bound when available there, else the count word of its
-/// vector (shifted left by 3 for a 't bound) emitted as `gname` and `gname`s.
+/// vector (+3) or string (+6) (shifted left by 3 for a 't/'ts bound) emitted as `gname` and `gname`s.
 pub fn xa_air_opt_bw_g_bound(s: Val, h: i64, cx: Val, gname: Val, acc: Val) -> Val {
     if al_truthy(&(xa_air_opt_bw_avail_p(nth(9, s), h, cx))) {
         cons(acc, vec![sym("var"), nth(9, s)])
     } else {
+        let lk = nth(5, s);
+        let off = (if (al_eq(lk, sym("rs")) || al_eq(lk, sym("ts"))) { 6 } else { 3 });
         let ld = xa_air_mk_inst(
             vec![vec![gname, "i64"]],
             "l.load",
-            vec![vec![sym("imm-type"), "i64"], vec![sym("var"), nth(4, s)], vec![sym("imm-i"), 3]],
+            vec![vec![sym("imm-type"), "i64"], vec![sym("var"), nth(4, s)], vec![sym("imm-i"), off]],
             None,
             None,
             None
         );
-        if al_eq(nth(5, s), true) {
+        if (al_eq(lk, true) || al_eq(lk, sym("ts"))) {
             cons(
                 cons(
                     xa_air_mk_inst(
@@ -3316,11 +3363,36 @@ fn xa_air_opt_su_no_abn_insts_p(insts: Vec<Val>, i: i64, n: i64) -> Val {
     }
 }
 
+/// O(nb) zero-alloc precheck: true iff some non-entry block matches the minimal `xa-air-opt-su-match` header shape
+/// (1 plain `i64` param, 1 instruction, `loop-header` attr, `br` terminator). Avoids `blks-pri` on 99% of functions.
+// local
+fn xa_air_opt_su_has_cand_p(blocks: Vec<Val>, b: i64, nb: i64) -> Val {
+    if (b >= nb) {
+        None
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let ps = xa_air_blk_params(blk);
+        if (pairp(ps) &&
+            tail(ps).is_none() &&
+            (xa_air_blk_insts(blk).len() == 1) &&
+            al_truthy(&(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "loop-header"))) &&
+            al_truthy(&({
+                let ty = xa_air_v_param_type(head(ps));
+                ((if stringp(ty) { ty } else { ty.to_string() }) == "i64")
+            }))) {
+            true
+        } else {
+            xa_air_opt_su_has_cand_p(blocks, al_wrap((b + 1)), nb)
+        }
+    }
+}
+
 /// Unrolls small counted early-exit scan loops (2x or 4x with exact tail) in AIR-L function `fn`.
 pub fn xa_air_opt_l_unroll_scan_fn(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     if ((nb < 5) ||
+        (!(al_truthy(&(xa_air_opt_su_has_cand_p(blocks, 1, nb))))) ||
         al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb))) ||
         (!(al_truthy(&(xa_air_opt_su_no_abn_blks_p(blocks, 0, nb)))))) {
         fn_

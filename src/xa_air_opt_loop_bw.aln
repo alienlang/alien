@@ -254,6 +254,21 @@
     (let ((x (xa-air-opt-bw-lroot (car ns) cx d stk)))
       (if (or (null r) (equal x r)) (xa-air-opt-bw-lroot-all (cdr ns) cx d stk x) nil))))
 
+;; True when the facts of SSA value `vn` prove an immutable string, whose byte length at +6 never changes.
+(def xa-air-opt-bw-str-p (vn cx)
+  (xa-air-opt-licm-str-kind-p (xa-air-opt-licm-facts-of vn (vec-ref cx 2))))
+
+;; Length root (xa-air-opt-bw-lroot) of S when operand `n` is `(l.load (type i64) S (i 6))` and that root is a string
+;; proven by its facts (xa-air-opt-bw-str-p), so `n` is its byte length; else nil.
+(def xa-air-opt-bw-str-count (n cx)
+  (let* ((as (xa-air-opt-loop-def-args n cx))
+         (vr (if (and (equal (xa-air-opt-loop-def-op n cx) "l.load") (fx= (xa-list-len as) 3)
+                      (pairp (nth 0 as)) (eq (car (nth 0 as)) 'imm-type) (equal (str (nth 1 (nth 0 as))) "i64")
+                      (xa-air-opt-licm-var-p (nth 1 as)) (equal (xa-air-opt-loop-imm (nth 2 as)) 6))
+               (xa-air-opt-bw-lroot (nth 1 (nth 1 as)) cx 0 nil)
+               nil)))
+    (if (and (stringp vr) (xa-air-opt-bw-str-p vr cx)) vr nil)))
+
 ;; Length root (xa-air-opt-bw-lroot) of V when operand `n` is `(l.load (type i64) V (i 3))` and that root is a vector
 ;; proven at block `b` (xa-air-opt-bw-vec-p), so `n` is its element count; else nil.
 (def xa-air-opt-bw-count (n (b i64) cx)
@@ -265,31 +280,42 @@
                nil)))
     (if (and (stringp vr) (xa-air-opt-bw-vec-p vr b cx)) vr nil)))
 
-;; `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r for the element count of V, 't for that count
-;; shifted left by 3 (the bound of an 8-byte lane's tagged index). Nil for any other bound.
+;; `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
+;; that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 (def xa-air-opt-bw-bound (n (b i64) cx)
   (let ((as (xa-air-opt-loop-def-args n cx)))
     (if (and (equal (xa-air-opt-loop-def-op n cx) "l.shl") (fx= (xa-list-len as) 2)
              (equal (xa-air-opt-loop-imm (nth 1 as)) 3))
-      (let ((v (xa-air-opt-bw-count (nth 0 as) b cx))) (if (null v) nil (cons v 't)))
-      (let ((v (xa-air-opt-bw-count n b cx))) (if (null v) nil (cons v 'r))))))
+      (let ((v (xa-air-opt-bw-count (nth 0 as) b cx)))
+        (if (not (null v))
+          (cons v 't)
+          (let ((sv (xa-air-opt-bw-str-count (nth 0 as) cx))) (if (null sv) nil (cons sv 'ts)))))
+      (let ((v (xa-air-opt-bw-count n b cx)))
+        (if (not (null v))
+          (cons v 'r)
+          (let ((sv (xa-air-opt-bw-str-count n cx))) (if (null sv) nil (cons sv 'rs))))))))
 
-;; `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't bounds), 's
-;; an untagged `(l.sar root+k 3)`, 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
+;; `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't/'ts bounds),
+;; 's an untagged `(l.sar root+k 3)` (including `(l.add (l.sar W 3) d)` -> `root + (k + 8*d)` for |d| <= 131071),
+;; 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
 (def xa-air-opt-bw-form (a lk cx)
   (let ((l (xa-air-opt-bw-lin a cx 0 0)))
     (cond
       ((null l) nil)
-      ((eq lk 't) (if (null (car l)) nil (list 't (car l) (cdr l))))
+      ((or (eq lk 't) (eq lk 'ts)) (if (null (car l)) nil (list 't (car l) (cdr l))))
       ((null (car l)) (if (and (>= (cdr l) 0) (< (cdr l) 2147483648)) (list 'c nil (cdr l)) nil))
       (t
        (let* ((r (list 'var (car l)))
+              (d (cdr l))
               (as (xa-air-opt-loop-def-args r cx))
-              (w (if (and (equal (cdr l) 0) (equal (xa-air-opt-loop-def-op r cx) "l.sar") (fx= (xa-list-len as) 2)
+              (w (if (and (numberp d) (>= d -131071) (<= d 131071)
+                          (equal (xa-air-opt-loop-def-op r cx) "l.sar") (fx= (xa-list-len as) 2)
                           (equal (xa-air-opt-loop-imm (nth 1 as)) 3))
-                   (xa-air-opt-bw-lin (nth 0 as) cx 0 0)
+                   (xa-air-opt-bw-lin (nth 0 as) cx (fx* d 8) 0)
                    nil)))
-         (if (and (not (null w)) (not (null (car w)))) (list 's (car w) (cdr w)) (list 'p (car l) (cdr l))))))))
+         (if (and (not (null w)) (not (null (car w))) (>= (cdr w) -1048576) (<= (cdr w) 1048576))
+           (list 's (car w) (cdr w))
+           (list 'p (car l) (cdr l))))))))
 
 ;; Bounds-check site of block `b`: its `br` tests `(l.ult A L)` defined in `b`, with a cold false arm and a non-cold
 ;; true arm, L a bound of xa-air-opt-bw-bound and A an index of xa-air-opt-bw-form. Returns
@@ -421,11 +447,14 @@
   (xa-air-opt-bw-avail-p (if (pairp r) (nth 1 r) r) h cx))
 
 ;; True when a guard at the end of head block `h` can evaluate member site `s`: its root is available there (or it
-;; has none), and so is its bound, or else its vector, proven a vector there too, whose count the guard then reads.
+;; has none), and so is its bound, or else its vector/string, proven there too, whose count the guard then reads.
 (def xa-air-opt-bw-elig-p (s (h i64) cx)
   (and (or (null (nth 7 s)) (xa-air-opt-bw-root-avail-p (nth 7 s) h cx))
        (or (xa-air-opt-bw-avail-p (nth 9 s) h cx)
-           (and (xa-air-opt-bw-avail-p (nth 4 s) h cx) (xa-air-opt-bw-vec-p (nth 4 s) h cx)))))
+           (and (xa-air-opt-bw-avail-p (nth 4 s) h cx)
+                (if (or (eq (nth 5 s) 'rs) (eq (nth 5 s) 'ts))
+                  (xa-air-opt-bw-str-p (nth 4 s) cx)
+                  (xa-air-opt-bw-vec-p (nth 4 s) h cx))))))
 
 ;; Groups of the eligible sites `ss` as `(key . members)` in first-seen key order, members in spine order.
 (def xa-air-opt-bw-groups (ss (h i64) cx gm keys)
@@ -1044,13 +1073,15 @@
       (cons (cons (xa-air-mk-inst (list (list gname "i64")) "l.add" (list r (list 'imm-i k)) nil nil nil) acc1) (list 'var gname)))))
 
 ;; `(insts . operand)` of site `s`'s bound at head `h`: its own bound when available there, else the count word of its
-;; vector (shifted left by 3 for a 't bound) emitted as `gname` and `gname`s.
+;; vector (+3) or string (+6) (shifted left by 3 for a 't/'ts bound) emitted as `gname` and `gname`s.
 (def xa-air-opt-bw-g-bound (s (h i64) cx gname acc)
   (if (xa-air-opt-bw-avail-p (nth 9 s) h cx)
     (cons acc (list 'var (nth 9 s)))
-    (let ((ld (xa-air-mk-inst (list (list gname "i64")) "l.load"
-                (list (list 'imm-type "i64") (list 'var (nth 4 s)) (list 'imm-i 3)) nil nil nil)))
-      (if (eq (nth 5 s) 't)
+    (let* ((lk (nth 5 s))
+           (off (if (or (eq lk 'rs) (eq lk 'ts)) 6 3))
+           (ld (xa-air-mk-inst (list (list gname "i64")) "l.load"
+                 (list (list 'imm-type "i64") (list 'var (nth 4 s)) (list 'imm-i off)) nil nil nil)))
+      (if (or (eq lk 't) (eq lk 'ts))
         (cons (cons (xa-air-mk-inst (list (list (cat gname "s") "i64")) "l.shl" (list (list 'var gname) (list 'imm-i 3)) nil nil nil)
                 (cons ld acc))
           (list 'var (cat gname "s")))
@@ -1928,11 +1959,26 @@
         nil
         (xa-air-opt-su-no-abn-insts-p insts (fx+ i 1) n)))))
 
+;; O(nb) zero-alloc precheck: true iff some non-entry block matches the minimal `xa-air-opt-su-match` header shape
+;; (1 plain `i64` param, 1 instruction, `loop-header` attr, `br` terminator). Avoids `blks-pri` on 99% of functions.
+(def- xa-air-opt-su-has-cand-p ((blocks vec) (b i64) (nb i64))
+  (if (fx>= b nb)
+    nil
+    (let* ((blk (vec-ref blocks b))
+           (ps (xa-air-blk-params blk)))
+      (if (and (pairp ps) (null (cdr ps)) (fx= (vec-len (xa-air-blk-insts blk)) 1)
+               (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "loop-header")
+               (let ((ty (xa-air-v-param-type (car ps))))
+                 (equal (if (stringp ty) ty (str ty)) "i64")))
+        t
+        (xa-air-opt-su-has-cand-p blocks (fx+ b 1) nb)))))
+
 ;; Unrolls small counted early-exit scan loops (2x or 4x with exact tail) in AIR-L function `fn`.
 (def xa-air-opt-l-unroll-scan-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks)))
-    (if (or (fx< nb 5) (xa-air-opt-has-handler-p blocks 0 nb) (not (xa-air-opt-su-no-abn-blks-p blocks 0 nb)))
+    (if (or (fx< nb 5) (not (xa-air-opt-su-has-cand-p blocks 1 nb))
+            (xa-air-opt-has-handler-p blocks 0 nb) (not (xa-air-opt-su-no-abn-blks-p blocks 0 nb)))
       fn
       (let* ((blkidx (xa-air-fn-blkidx fn))
              (pri (xa-air-opt-blks-pri blocks blkidx))

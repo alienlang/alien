@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 229 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 232 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -379,6 +379,30 @@ def xa_air_opt_bw_lroot_all(ns, cx, d: int, stk, r):
         else:
             return None
 
+# True when the facts of SSA value `vn` prove an immutable string, whose byte length at +6 never changes.
+def xa_air_opt_bw_str_p(vn, cx):
+    return xa_air_opt_licm_str_kind_p(xa_air_opt_licm_facts_of(vn, cx[2]))
+
+# Length root (xa-air-opt-bw-lroot) of S when operand `n` is `(l.load (type i64) S (i 6))` and that root is a string
+# proven by its facts (xa-air-opt-bw-str-p), so `n` is its byte length; else nil.
+def xa_air_opt_bw_str_count(n, cx):
+    as_ = xa_air_opt_loop_def_args(n, cx)
+    vr = (
+        xa_air_opt_bw_lroot(nth(1, nth(1, as_)), cx, 0, None)
+        if (al_equal(xa_air_opt_loop_def_op(n, cx), "l.load") and
+            al_num_eq(xa_list_len(as_), 3) and
+            pairp(nth(0, as_)) and
+            al_eq(head(nth(0, as_)), sym("imm-type")) and
+            al_equal(str(nth(1, nth(0, as_))), "i64") and
+            al_truthy(xa_air_opt_licm_var_p(nth(1, as_))) and
+            al_equal(xa_air_opt_loop_imm(nth(2, as_)), 6))
+        else None
+    )
+    if (stringp(vr) and al_truthy(xa_air_opt_bw_str_p(vr, cx))):
+        return vr
+    else:
+        return None
+
 # Length root (xa-air-opt-bw-lroot) of V when operand `n` is `(l.load (type i64) V (i 3))` and that root is a vector
 # proven at block `b` (xa-air-opt-bw-vec-p), so `n` is its element count; else nil.
 def xa_air_opt_bw_count(n, b: int, cx):
@@ -399,32 +423,41 @@ def xa_air_opt_bw_count(n, b: int, cx):
     else:
         return None
 
-# `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r for the element count of V, 't for that count
-# shifted left by 3 (the bound of an 8-byte lane's tagged index). Nil for any other bound.
+# `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
+# that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 def xa_air_opt_bw_bound(n, b: int, cx):
     as_ = xa_air_opt_loop_def_args(n, cx)
     if (al_equal(xa_air_opt_loop_def_op(n, cx), "l.shl") and
         al_num_eq(xa_list_len(as_), 2) and
         al_equal(xa_air_opt_loop_imm(nth(1, as_)), 3)):
         v = xa_air_opt_bw_count(nth(0, as_), b, cx)
-        if (v is None):
-            return None
-        else:
+        if (not (v is None)):
             return cons(v, True)
+        else:
+            sv = xa_air_opt_bw_str_count(nth(0, as_), cx)
+            if (sv is None):
+                return None
+            else:
+                return cons(sv, sym("ts"))
     else:
         v = xa_air_opt_bw_count(n, b, cx)
-        if (v is None):
-            return None
-        else:
+        if (not (v is None)):
             return cons(v, sym("r"))
+        else:
+            sv = xa_air_opt_bw_str_count(n, cx)
+            if (sv is None):
+                return None
+            else:
+                return cons(sv, sym("rs"))
 
-# `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't bounds), 's
-# an untagged `(l.sar root+k 3)`, 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
+# `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't/'ts bounds),
+# 's an untagged `(l.sar root+k 3)` (including `(l.add (l.sar W 3) d)` -> `root + (k + 8*d)` for |d| <= 131071),
+# 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
 def xa_air_opt_bw_form(a, lk, cx):
     l = xa_air_opt_bw_lin(a, cx, 0, 0)
     if (l is None):
         return None
-    elif al_eq(lk, True):
+    elif (al_eq(lk, True) or al_eq(lk, sym("ts"))):
         if (head(l) is None):
             return None
         else:
@@ -436,16 +469,22 @@ def xa_air_opt_bw_form(a, lk, cx):
             return None
     else:
         r = [sym("var"), head(l)]
+        d = tail(l)
         as_ = xa_air_opt_loop_def_args(r, cx)
         w = (
-            xa_air_opt_bw_lin(nth(0, as_), cx, 0, 0)
-            if (al_equal(tail(l), 0) and
+            xa_air_opt_bw_lin(nth(0, as_), cx, al_wrap((d * 8)), 0)
+            if (numberp(d) and
+                (d >= -131071) and
+                (d <= 131071) and
                 al_equal(xa_air_opt_loop_def_op(r, cx), "l.sar") and
                 al_num_eq(xa_list_len(as_), 2) and
                 al_equal(xa_air_opt_loop_imm(nth(1, as_)), 3))
             else None
         )
-        if ((not (w is None)) and (not (head(w) is None))):
+        if ((not (w is None)) and
+            (not (head(w) is None)) and
+            (tail(w) >= -1048576) and
+            (tail(w) <= 1048576)):
             return [sym("s"), head(w), tail(w)]
         else:
             return [sym("p"), head(l), tail(l)]
@@ -644,13 +683,17 @@ def xa_air_opt_bw_root_avail_p(r, h: int, cx):
     return xa_air_opt_bw_avail_p((nth(1, r) if pairp(r) else r), h, cx)
 
 # True when a guard at the end of head block `h` can evaluate member site `s`: its root is available there (or it
-# has none), and so is its bound, or else its vector, proven a vector there too, whose count the guard then reads.
+# has none), and so is its bound, or else its vector/string, proven there too, whose count the guard then reads.
 def xa_air_opt_bw_elig_p(s, h: int, cx):
     return (
         al_or(
             xa_air_opt_bw_avail_p(nth(9, s), h, cx),
             lambda: (
-                xa_air_opt_bw_vec_p(nth(4, s), h, cx)
+                (
+                    xa_air_opt_bw_str_p(nth(4, s), cx)
+                    if (al_eq(nth(5, s), sym("rs")) or al_eq(nth(5, s), sym("ts")))
+                    else xa_air_opt_bw_vec_p(nth(4, s), h, cx)
+                )
                 if al_truthy(xa_air_opt_bw_avail_p(nth(4, s), h, cx))
                 else None
             )
@@ -1563,20 +1606,22 @@ def xa_air_opt_bw_g_add(root, k, gname, acc):
         )
 
 # `(insts . operand)` of site `s`'s bound at head `h`: its own bound when available there, else the count word of its
-# vector (shifted left by 3 for a 't bound) emitted as `gname` and `gname`s.
+# vector (+3) or string (+6) (shifted left by 3 for a 't/'ts bound) emitted as `gname` and `gname`s.
 def xa_air_opt_bw_g_bound(s, h: int, cx, gname, acc):
     if al_truthy(xa_air_opt_bw_avail_p(nth(9, s), h, cx)):
         return cons(acc, [sym("var"), nth(9, s)])
     else:
+        lk = nth(5, s)
+        off = (6 if (al_eq(lk, sym("rs")) or al_eq(lk, sym("ts"))) else 3)
         ld = xa_air_mk_inst(
             [[gname, "i64"]],
             "l.load",
-            [[sym("imm-type"), "i64"], [sym("var"), nth(4, s)], [sym("imm-i"), 3]],
+            [[sym("imm-type"), "i64"], [sym("var"), nth(4, s)], [sym("imm-i"), off]],
             None,
             None,
             None
         )
-        if al_eq(nth(5, s), True):
+        if (al_eq(lk, True) or al_eq(lk, sym("ts"))):
             return cons(
                 cons(
                     xa_air_mk_inst(
@@ -2979,11 +3024,30 @@ def xa_air_opt_su_no_abn_insts_p(insts: list[Any], i: int, n: int):
         else:
             return xa_air_opt_su_no_abn_insts_p(insts, al_wrap((i + 1)), n)
 
+# O(nb) zero-alloc precheck: true iff some non-entry block matches the minimal `xa-air-opt-su-match` header shape
+# (1 plain `i64` param, 1 instruction, `loop-header` attr, `br` terminator). Avoids `blks-pri` on 99% of functions.
+# local
+def xa_air_opt_su_has_cand_p(blocks: list[Any], b: int, nb: int):
+    if (b >= nb):
+        return None
+    else:
+        blk = al_vec_ref(blocks, b)
+        ps = xa_air_blk_params(blk)
+        if (pairp(ps) and
+            (tail(ps) is None) and
+            al_num_eq(al_len(xa_air_blk_insts(blk)), 1) and
+            al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "loop-header")) and
+            al_truthy((lambda ty: al_equal((ty if stringp(ty) else str(ty)), "i64"))(xa_air_v_param_type(head(ps))))):
+            return True
+        else:
+            return xa_air_opt_su_has_cand_p(blocks, al_wrap((b + 1)), nb)
+
 # Unrolls small counted early-exit scan loops (2x or 4x with exact tail) in AIR-L function `fn`.
 def xa_air_opt_l_unroll_scan_fn(fn):
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
     if ((nb < 5) or
+        (not al_truthy(xa_air_opt_su_has_cand_p(blocks, 1, nb))) or
         al_truthy(xa_air_opt_has_handler_p(blocks, 0, nb)) or
         (not al_truthy(xa_air_opt_su_no_abn_blks_p(blocks, 0, nb)))):
         return fn

@@ -1917,7 +1917,9 @@
     (xrt-mk-job 'temp-cmd "u8-vec-blit-2d" ""
       (vec repo need-cd "u8blit2d" (xrt-aln-script repo "tests/compiler/u8_vec_blit_2d_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "bytes-find-html-special" ""
-      (vec repo need-cd "htmlspc" (xrt-aln-script repo "tests/compiler/bytes_find_html_special_test.aln" nil) env-s))))
+      (vec repo need-cd "htmlspc" (xrt-aln-script repo "tests/compiler/bytes_find_html_special_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "o2-licm-loopsroa-soundness" ""
+      (vec repo need-cd "o2licmsroa" (xrt-aln-script repo "tests/multi_target/o2_licm_loopsroa_soundness_test.aln" nil) env-s))))
 
 ;; Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
 ;; deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.

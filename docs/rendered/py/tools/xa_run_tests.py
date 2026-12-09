@@ -2736,6 +2736,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             "htmlspc",
             xrt_aln_script(repo, "tests/compiler/bytes_find_html_special_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
+            repo,
+            need_cd,
+            "o2licmsroa",
+            xrt_aln_script(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", None),
+            env_s
         ])
     ]
 

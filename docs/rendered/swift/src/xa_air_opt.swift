@@ -3973,7 +3973,10 @@ private func xaAirOptLDpSrngShift(_ old: Any?, _ delta: Any?) -> Any? {
 
 /// Updates `srng` for one `i64`-producing instruction (`l.add`/`l.sub`/`l.and`/`l.zext`/`l.shl`/`l.shr`/`l.ctz`/`l.clz`/`l.popcnt`).
 func xaAirOptLDpSrngInst(_ d0: Any?, _ op: Any?, _ args: Any?, _ valtbl: Any?, _ srng: Any?) -> Any? {
-    if (op == "l.ctz" || op == "l.clz" || op == "l.popcnt") {
+    let c2 = ((Int64(op.count) >= 5 && charCodeAt(op, 0) == 108 && charCodeAt(op, 1) == 46) ? charCodeAt(op, 2) : 0)
+    if !(c2 == 97 || c2 == 115 || c2 == 122 || c2 == 99 || c2 == 112) {
+        return srng
+    } else if (op == "l.ctz" || op == "l.clz" || op == "l.popcnt") {
         return srng.merging([d0: (0, 64)]) { _, new in new }
     } else if !(pairp(args) && pairp(args.1)) {
         return srng
@@ -4312,15 +4315,19 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
         let dsts = xaAirInstDsts(ins)
         let one = (pairp(dsts) && dsts.1 == nil)
         let d0 = (one != nil ? xaAirVDstName(dsts.0) : nil)
-        let dty = (one != nil ? String(xaAirVDstType(dsts.0)) : "")
-        let op = String(xaAirInstOp(ins))
+        let dty0 = (one != nil ? xaAirVDstType(dsts.0) : "")
+        let dty = (stringp(dty0) ? dty0 : String(dty0))
+        let op0 = xaAirInstOp(ins)
+        let op = (stringp(op0) ? op0 : String(op0))
         let args = xaAirInstArgs(ins)
         let attrs = xaAirInstAttrs(ins)
         let facts = xaAirInstFacts(ins)
-        let keepPtr = xaAirOptLDpNoncallNogcP(op, attrs)
+        let hasPtr = Int64(ptrM.count) > 0
+        let hasAdd = Int64(addM.count) > 0
+        let keepPtr = ((hasPtr != nil || hasAdd != nil) ? xaAirOptLDpNoncallNogcP(op, attrs) : true)
         let keepAdd = (keepPtr != nil || (noTcP != nil && xaAirOptLDpNogcCallP(op, attrs) != nil))
-        let ptrM0 = (keepPtr != nil ? ptrM : [:])
-        let addM0 = (keepAdd != nil ? addM : [:])
+        let ptrM0 = ((!(hasPtr != nil) || keepPtr != nil) ? ptrM : [:])
+        let addM0 = ((!(hasAdd != nil) || keepAdd != nil) ? addM : [:])
         let srng1 = ((one != nil && dty == "i64") ? xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) : srng)
         let keepAcc = ({
             if chg != nil {
@@ -4452,140 +4459,133 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                 keepAcc,
                 subChg
             )
-        } else if (one != nil &&
-            (op == "l.ugt" || op == "l.ule") &&
-            pairp(args) &&
-            pairp(args.1) &&
-            xaAirVOpTag(args.0) == "var" &&
-            xaAirVOpTag(nth(1, args)) == "imm-i" &&
-            ({
-                let u = ubnd[xaAirVOpArg1(args.0)]
-                let m = xaAirVOpArg1(nth(1, args))
-                return (u != nil && numberp(m) && !f64p(m) && m >= u)
-            }())) {
-            let truth = op == "l.ule"
-            let nins = xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), attrs, truth)
-            return xaAirOptLDpInsts(
-                insts,
-                i + 1,
-                n,
-                [
-                    lsubst,
-                    ubnd,
-                    zext32,
-                    add1,
-                    ptrM0,
-                    addM0,
-                    cmpM.merging([d0: ("const", truth)]) { _, new in new },
-                    srng
-                ],
-                gsubst,
-                valtbl,
-                noTcP,
-                (nins, (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil))),
-                true
-            )
-        } else if (one != nil &&
-            dty == "b1" &&
-            attrs == nil &&
-            xaAirOptLCmpOpP(op) != nil &&
-            pairp(args) &&
-            pairp(args.1) &&
-            xaAirOptLDpI64OpP(args.0, valtbl) != nil &&
-            xaAirOptLDpI64OpP(nth(1, args), valtbl) != nil &&
-            (xaAirOptLDpEvalSrngCmp(op, args.0, nth(1, args), srng)) != nil) {
-            let truth = xaAirOptLDpEvalSrngCmp(op, args.0, nth(1, args), srng) == "true"
-            let nins = xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), attrs, truth)
-            return xaAirOptLDpInsts(
-                insts,
-                i + 1,
-                n,
-                [
-                    lsubst,
-                    ubnd,
-                    zext32,
-                    add1,
-                    ptrM0,
-                    addM0,
-                    cmpM.merging([d0: ("const", truth)]) { _, new in new },
-                    srng
-                ],
-                gsubst,
-                valtbl,
-                noTcP,
-                (nins, (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil))),
-                true
-            )
-        } else if (one != nil &&
-            (op == "l.ge" || op == "l.lt") &&
-            attrs == nil &&
-            pairp(args) &&
-            pairp(args.1) &&
-            xaAirVOpTag(nth(1, args)) == "var" &&
-            (add1.index(forKey: xaAirVOpArg1(nth(1, args))) != nil)) {
-            let yv = add1[xaAirVOpArg1(nth(1, args))]
-            let nop = (op == "l.ge" ? "l.gt" : "l.le")
-            let nins = xaAirMkInst(dsts, nop, [args.0, ["var", yv]], facts, xaAirInstSrc(ins), attrs)
-            return xaAirOptLDpInsts(
-                insts,
-                i + 1,
-                n,
-                [
-                    lsubst,
-                    ubnd,
-                    zext32,
-                    add1,
-                    ptrM0,
-                    addM0,
-                    cmpM.merging([d0: [nop, args.0, ["var", yv]]]) { _, new in new },
-                    srng
-                ],
-                gsubst,
-                valtbl,
-                noTcP,
-                (nins, (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil))),
-                true
-            )
-        } else if (one != nil &&
-            dty == "b1" &&
-            attrs == nil &&
-            xaAirOptLCmpOpP(op) != nil &&
-            pairp(args) &&
-            pairp(args.1) &&
-            xaAirOptLDpI64OpP(args.0, valtbl) != nil &&
-            xaAirOptLDpI64OpP(nth(1, args), valtbl) != nil) {
-            return xaAirOptLDpInsts(
-                insts,
-                i + 1,
-                n,
-                [
-                    lsubst,
-                    ubnd,
-                    zext32,
-                    add1,
-                    ptrM0,
-                    addM0,
-                    cmpM.merging([d0: [op, args.0, nth(1, args)]]) { _, new in new },
-                    srng
-                ],
-                gsubst,
-                valtbl,
-                noTcP,
-                keepAcc,
-                subChg
-            )
+        } else if (one != nil && dty == "b1" && pairp(args) && pairp(args.1)) {
+            let a0 = args.0
+            let a1 = nth(1, args)
+            let ubHit = (Int64(ubnd.count) > 0 &&
+                (op == "l.ugt" || op == "l.ule") &&
+                xaAirVOpTag(a0) == "var" &&
+                xaAirVOpTag(a1) == "imm-i" &&
+                ({
+                    let u = ubnd[xaAirVOpArg1(a0)]
+                    let m = xaAirVOpArg1(a1)
+                    return (u != nil && numberp(m) && !f64p(m) && m >= u)
+                }()))
+            let i64Cmp = (!(ubHit != nil) &&
+                attrs == nil &&
+                xaAirOptLCmpOpP(op) != nil &&
+                xaAirOptLDpI64OpP(a0, valtbl) != nil &&
+                xaAirOptLDpI64OpP(a1, valtbl) != nil)
+            let sev = ({
+                if (i64Cmp != nil &&
+                    (Int64(srng.count) > 0 || (xaAirVOpTag(a0) == "imm-i" && xaAirVOpTag(a1) == "imm-i"))) {
+                    return xaAirOptLDpEvalSrngCmp(op, a0, a1, srng)
+                } else {
+                    return nil
+                }
+            }())
+            if ubHit != nil {
+                let truth = op == "l.ule"
+                let nins = xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), attrs, truth)
+                return xaAirOptLDpInsts(
+                    insts,
+                    i + 1,
+                    n,
+                    [
+                        lsubst,
+                        ubnd,
+                        zext32,
+                        add1,
+                        ptrM0,
+                        addM0,
+                        cmpM.merging([d0: ("const", truth)]) { _, new in new },
+                        srng
+                    ],
+                    gsubst,
+                    valtbl,
+                    noTcP,
+                    (nins, (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil))),
+                    true
+                )
+            } else if sev != nil {
+                let truth = sev == "true"
+                let nins = xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), attrs, truth)
+                return xaAirOptLDpInsts(
+                    insts,
+                    i + 1,
+                    n,
+                    [
+                        lsubst,
+                        ubnd,
+                        zext32,
+                        add1,
+                        ptrM0,
+                        addM0,
+                        cmpM.merging([d0: ("const", truth)]) { _, new in new },
+                        srng
+                    ],
+                    gsubst,
+                    valtbl,
+                    noTcP,
+                    (nins, (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil))),
+                    true
+                )
+            } else if (Int64(add1.count) > 0 &&
+                (op == "l.ge" || op == "l.lt") &&
+                attrs == nil &&
+                xaAirVOpTag(a1) == "var" &&
+                (add1.index(forKey: xaAirVOpArg1(a1)) != nil)) {
+                let yv = add1[xaAirVOpArg1(a1)]
+                let nop = (op == "l.ge" ? "l.gt" : "l.le")
+                let nins = xaAirMkInst(dsts, nop, [a0, ["var", yv]], facts, xaAirInstSrc(ins), attrs)
+                return xaAirOptLDpInsts(
+                    insts,
+                    i + 1,
+                    n,
+                    [
+                        lsubst,
+                        ubnd,
+                        zext32,
+                        add1,
+                        ptrM0,
+                        addM0,
+                        cmpM.merging([d0: [nop, a0, ["var", yv]]]) { _, new in new },
+                        srng
+                    ],
+                    gsubst,
+                    valtbl,
+                    noTcP,
+                    (nins, (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil))),
+                    true
+                )
+            } else if i64Cmp != nil {
+                return xaAirOptLDpInsts(
+                    insts,
+                    i + 1,
+                    n,
+                    [
+                        lsubst,
+                        ubnd,
+                        zext32,
+                        add1,
+                        ptrM0,
+                        addM0,
+                        cmpM.merging([d0: [op, a0, a1]]) { _, new in new },
+                        srng
+                    ],
+                    gsubst,
+                    valtbl,
+                    noTcP,
+                    keepAcc,
+                    subChg
+                )
+            } else {
+                let st1 = ((ptrM0 == ptrM && addM0 == addM && srng1 == srng) ? st : [lsubst, ubnd, zext32, add1, ptrM0, addM0, cmpM, srng1])
+                return xaAirOptLDpInsts(insts, i + 1, n, st1, gsubst, valtbl, noTcP, keepAcc, subChg)
+            }
         } else {
-            return xaAirOptLDpInsts(
-                insts,
-                i + 1,
-                n,
-                [lsubst, ubnd, zext32, add1, ptrM0, addM0, cmpM, srng1],
-                gsubst,
-                valtbl,
-                noTcP,
-                keepAcc,
-                subChg
-            )
+            let st1 = ((ptrM0 == ptrM && addM0 == addM && srng1 == srng) ? st : [lsubst, ubnd, zext32, add1, ptrM0, addM0, cmpM, srng1])
+            return xaAirOptLDpInsts(insts, i + 1, n, st1, gsubst, valtbl, noTcP, keepAcc, subChg)
         }
     }
 }
@@ -4780,12 +4780,16 @@ func xaAirOptLDpRpo(_ rpo: Any?, _ cfg: Any?, _ inM: Any?, _ exitM: Any?, _ gsub
     }
 }
 
-/// AIR-L dominating predicated value propagation, signed/unsigned interval folding, `ge/lt (add y 1)`
-/// simplification, and pure `l.ptr.add` / `l.add` / `l.sub` CSE. Returns `fn` unchanged when nothing rewrites.
+/// AIR-L dominating predicated value propagation, signed/unsigned interval folding, and pure CSE (`-O2`/`no-tc`/`noguard`).
 func xaAirOptLDomPropFn(_ fn: Any?) -> Any? {
+    let attrs = xaAirFnAttrs(fn)
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
-    if nb == 0 {
+    if (nb == 0 ||
+        (nb == 1 && Int64(xaAirBlkInsts(blocks[0]).count) < 2) ||
+        !(xaAirVHasAttrP(attrs, "loop-opt") != nil ||
+            xaAirVHasAttrP(attrs, "no-tc") != nil ||
+            xaAirVHasAttrP(attrs, "noguard") != nil)) {
         return fn
     } else {
         let blkidx = xaAirFnBlkidx(fn)
@@ -4797,7 +4801,7 @@ func xaAirOptLDomPropFn(_ fn: Any?) -> Any? {
         let idom = nth(2, pri)
         let rpoPos = xaAirOptBuildRpoNum(rpo, 0, [:])
         let predCnt = xaAirOptLDpPredCounts(blocks, 0, nb, blkidx, [:])
-        let noTcP = xaAirVHasAttrP(xaAirFnAttrs(fn), "no-tc")
+        let noTcP = xaAirVHasAttrP(attrs, "no-tc")
         let nogcNotcP = (noTcP != nil && xaAirOptLDpFnNogcP(blocks, 0, nb) != nil)
         let cfg = [blocks, blkidx, predCnt, predsM, idom, valtbl, rpoPos, hasHnd, noTcP, nogcNotcP]
         let res = xaAirOptLDpRpo(rpo, cfg, [:], [:], [:], [:], nil)

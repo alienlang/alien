@@ -5455,8 +5455,11 @@ xa_air_opt_h_known_clo_local(Funcs) ->
 xa_air_opt_h_inline_m4b_fns(Funcs, DataKinds) ->
     xa_air_w13b_promote_mod(
         xa_air_ipa_ret_sroa(
-            xa_air_opt_h_inline_local_fns(
-                xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(Funcs), DataKinds), DataKinds),
+            xa_air_opt_h_inline_leaf_loops_fns(
+                xa_air_opt_h_inline_local_fns(
+                    xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(Funcs), DataKinds), DataKinds),
+                    DataKinds
+                ),
                 DataKinds
             ),
             DataKinds
@@ -5475,8 +5478,11 @@ xa_air_opt_h_inline_mod(Hmod) ->
             DataKinds = al_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(Hmod), #{}), 'keep-frames', true),
             Nfuns = xa_air_w13b_promote_mod(
                 xa_air_ipa_ret_sroa(
-                    xa_air_opt_h_inline_local_fns(
-                        xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(Funcs, DataKinds), DataKinds),
+                    xa_air_opt_h_inline_leaf_loops_fns(
+                        xa_air_opt_h_inline_local_fns(
+                            xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(Funcs, DataKinds), DataKinds),
+                            DataKinds
+                        ),
                         DataKinds
                     ),
                     DataKinds

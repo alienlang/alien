@@ -3557,6 +3557,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
                 xrt_aln_script(Repo, "tests/compiler/bytes_find_html_special_test.aln", nil),
                 EnvS
             ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "o2-licm-loopsroa-soundness",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "o2licmsroa",
+                xrt_aln_script(Repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", nil),
+                EnvS
+            ])
         )
     ].
 

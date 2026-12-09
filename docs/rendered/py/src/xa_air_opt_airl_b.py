@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 208 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 205 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2857,133 +2857,6 @@ def xa_air_opt_l_sc_compact_loop(blocks, b, nb, rpo_num, blks_m, merged_m, absor
     else:
         return xa_air_opt_l_sc_compact_loop(blocks, al_wrap((b + 1)), nb, rpo_num, blks_m, merged_m, absorbed, next_id, acc, blkidx, id_map)
 
-# Recognizes a plain scalar instruction whose only destination is the requested SSA name.
-# local
-def xa_air_opt_l_guard_def_p(ins, name, op, ty):
-    ds = xa_air_inst_dsts(ins)
-    return (
-        pairp(ds) and
-        (
-            al_bool((tail(ds) is None)) and
-            (
-                al_equal(xa_air_v_dst_name(head(ds)), name) and
-                (
-                    al_equal(xa_air_v_dst_type(head(ds)), ty) and
-                    (
-                        al_equal(xa_air_inst_op(ins), op) and
-                        (al_bool((xa_air_inst_facts(ins) is None)) and al_bool((xa_air_inst_attrs(ins) is None)))
-                    )
-                )
-            )
-        )
-    )
-
-# Visits a nil-first list loop as pair-first instead. Only the two pure tag-test instructions move;
-# an exact nil test still distinguishes the normal loop exit from the original improper-list error.
-# local
-def xa_air_opt_l_pair_first(blocks, blkidx, in_cnt, valtbl):
-    p = al_at(blocks, 0)
-    pi = xa_air_blk_insts(p)
-    pn = al_len(pi)
-    pt = xa_air_blk_term(p)
-    if ((pn >= 2) and
-        al_equal(xa_air_term_op(pt), "br") and
-        (xa_air_term_attrs(pt) is None) and
-        al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(p), "loop-header"))):
-        pa = xa_air_term_args(pt)
-        nil_test = al_at(pi, al_wrap((pn - 1)))
-        n = (
-            xa_air_opt_l_kgf_var_imm(xa_air_inst_args(nil_test))
-            if (al_eq(xa_air_v_op_tag(head(pa)), sym("var")) and
-                al_truthy(xa_air_opt_l_guard_def_p(nil_test, xa_air_v_op_arg1(head(pa)), "l.eq", "b1")))
-            else None
-        )
-        second = nth(2, pa)
-        sid = (
-            blkidx.get(xa_air_v_op_arg1(second))
-            if (pairp(n) and al_equal(tail(n), 7) and (xa_air_v_op_arg2(second) is None))
-            else None
-        )
-        if ((not (sid is None)) and (sid > 0) and al_equal(in_cnt.get(sid), 1)):
-            s = al_at(blocks, sid)
-            si = xa_air_blk_insts(s)
-            st = xa_air_blk_term(s)
-            if ((al_num_eq(al_len(si), 2) or al_num_eq(al_len(si), 3)) and
-                (xa_air_blk_params(s) is None) and
-                (xa_air_blk_attrs(s) is None) and
-                al_equal(xa_air_term_op(st), "br") and
-                (xa_air_term_attrs(st) is None)):
-                return xa_air_opt_l_pair_first_rewrite(p, pi, pn, pa, n, s, si, st, blocks, blkidx, valtbl, nil_test)
-            else:
-                return None
-        else:
-            return None
-    else:
-        return None
-
-# Hoist `word & 7 == 1` past `word == 7`, moving the original nil comparison
-# only when its old terminator is the sole user.
-# local
-def xa_air_opt_l_pair_first_rewrite(p, pi, pn, pa, n, s, si, st, blocks, blkidx, valtbl, nil_test):
-    sn = al_len(si)
-    ma = al_at(si, al_wrap((sn - 2)))
-    te = al_at(si, al_wrap((sn - 1)))
-    sa = xa_air_term_args(st)
-    m = xa_air_opt_l_kgf_var_imm(xa_air_inst_args(ma))
-    c = xa_air_opt_l_kgf_var_imm(xa_air_inst_args(te))
-    err = nth(2, sa)
-    err_id = blkidx.get(xa_air_v_op_arg1(err))
-    if (pairp(m) and
-        al_equal(tail(m), 7) and
-        pairp(c) and
-        al_equal(tail(c), 1) and
-        al_truthy((
-            al_equal(head(m), head(n))
-            if al_num_eq(sn, 2)
-            else (
-                lambda v, pv:
-                    (
-                        (
-                            al_equal(xa_air_inst_args(v), xa_air_inst_args(pv))
-                            if al_truthy(xa_air_opt_l_guard_def_p(pv, head(n), "l.val.bits", "i64"))
-                            else None
-                        )
-                        if al_truthy(xa_air_opt_l_guard_def_p(v, head(m), "l.val.bits", "i64"))
-                        else None
-                    )
-            )(al_at(si, 0), al_at(pi, al_wrap((pn - 2))))
-        )) and
-        al_equal(xa_air_v_val_type(head(n), valtbl), "i64") and
-        al_truthy(xa_air_opt_l_guard_def_p(ma, head(c), "l.and", "i64")) and
-        al_eq(xa_air_v_op_tag(head(sa)), sym("var")) and
-        al_truthy(xa_air_opt_l_guard_def_p(te, xa_air_v_op_arg1(head(sa)), "l.eq", "b1")) and
-        (not (err_id is None)) and
-        (err_id > 0) and
-        al_truthy((
-            lambda b:
-                (
-                    al_bool(al_num_eq(al_len(xa_air_blk_insts(b)), 0)) and
-                    (
-                        al_equal(xa_air_term_op(xa_air_blk_term(b)), "trap") and
-                        al_equal(xa_air_term_args(xa_air_blk_term(b)), [[sym("imm-sym"), "pair"]])
-                    )
-                )
-        )(al_at(blocks, err_id))) and
-        al_truthy((
-            lambda name:
-                al_equal((xa_air_opt_l_fd_count_want(blocks, 0, al_len(blocks), map_put({}, name, True), {})).get(name), 1)
-        )(xa_air_v_op_arg1(head(pa))))):
-        src = xa_air_term_src(st)
-        si1 = [nil_test]
-        pi1 = xa_air_list_to_vec(reverse(xa_air_opt_vec_to_rev_list(si, 0, sn, xa_air_opt_vec_to_rev_list(pi, 0, al_wrap((pn - 1)), None))))
-        pt1 = xa_air_mk_term("br", [head(sa), nth(1, sa), nth(2, pa)], src, None)
-        st1 = xa_air_mk_term("br", [head(pa), nth(1, pa), err], src, None)
-        p1 = xa_air_mk_blk(0, xa_air_blk_name(p), xa_air_blk_params(p), pi1, pt1, xa_air_blk_attrs(p))
-        s1 = xa_air_mk_blk(xa_air_blk_id(s), xa_air_blk_name(s), None, si1, st1, ["cold"])
-        return map_put(map_put({}, 0, p1), xa_air_blk_id(s), s1)
-    else:
-        return None
-
 # Runs AIR-L trivial/loop-invariant block-parameter elimination, single-predecessor jump block merging,
 # and unreachable-block compaction; returns (blocks blkidx changed rpo-pair).
 def xa_air_opt_l_simp_cfg_core(blocks, orig_blocks, blkidx, valtbl, rr_opt, has_hnd, has_hcase):
@@ -3824,7 +3697,7 @@ def xa_air_opt_l_kind_guard_fold(fn):
 # in-place FBIP updates (xa-air-opt-pwf-fn, final CFG); W13-C first drops stale peer facts (xa-air-wproof-peer-drop)
 # and last revalidates (or demotes) `wproof` sites on the result.
 def xa_air_opt_l_fn(fn0):
-    f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0)))))
+    f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0))))))
     f1 = xa_air_opt_licm_fn(f0)
     caps1 = xa_air_fn_caps(f1)
     f2 = (

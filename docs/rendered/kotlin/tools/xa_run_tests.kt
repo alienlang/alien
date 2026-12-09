@@ -3539,6 +3539,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
                 xrtAlnScript(repo, "tests/compiler/bytes_find_html_special_test.aln", null),
                 envS
             )
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "o2-licm-loopsroa-soundness",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "o2licmsroa",
+                xrtAlnScript(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", null),
+                envS
+            )
         )
     )
 }

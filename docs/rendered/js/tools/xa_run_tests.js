@@ -3039,6 +3039,13 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       "htmlspc",
       xrtAlnScript(repo, "tests/compiler/bytes_find_html_special_test.aln", null),
       envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
+      repo,
+      needCd,
+      "o2licmsroa",
+      xrtAlnScript(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", null),
+      envS
     ])
   ];
 }

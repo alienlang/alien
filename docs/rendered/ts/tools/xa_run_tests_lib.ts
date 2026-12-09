@@ -430,6 +430,7 @@ export namespace xa_run_tests_lib {
       "tests/multi_target/wasm32_serial_par_r6_test.aln",
       "tests/multi_target/r2_r3_crc32_adler32_test.aln",
       "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln",
+      "tests/multi_target/o2_licm_loopsroa_soundness_test.aln",
       "tests/tooling_harness_check.aln",
       "tests/t2_cli_flags.aln",
       "tests/act2_oom_check.aln",
