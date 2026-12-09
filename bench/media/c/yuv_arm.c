@@ -165,6 +165,9 @@ static int dump_nv21_mode(const char *rgb_path, const char *nv21_out, const char
   printf("nv21_sha256=%s rgba_sha256=%s nv21_rgba_c_sha256=%s\n", h_nv, h_rg, h_cv);
   free(nv);
   free(conv);
+  free(fr.rgba);
+  free(fr.y);
+  free(fr.vu);
   return 0;
 }
 

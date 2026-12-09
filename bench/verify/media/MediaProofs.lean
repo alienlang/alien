@@ -1333,6 +1333,112 @@ theorem p4_check_dims_code_ok_iff (w h ch depth max_w max_h max_px max_bytes : I
                   · intro _; omega
                 · intro _; trivial
 
+/-- Independent 7-way ordered decision tree specifying `check-dims-code` exact error precedence (-1..-7). -/
+def checkDimsSpec (w h ch depth max_w max_h max_px max_bytes : Int) : Int :=
+  let cw := if max_w < 1048576 then max_w else 1048576
+  let chl := if max_h < 1048576 then max_h else 1048576
+  let cpx := if max_px < 1073741824 then max_px else 1073741824
+  let cb := if max_bytes < 8589934592 then max_bytes else 8589934592
+  if w ≤ 0 ∨ h ≤ 0 then -1
+  else if ch < 1 ∨ ch > 4 then -2
+  else if depth ≠ 8 ∧ depth ≠ 16 then -3
+  else if w > cw then -4
+  else if h > chl then -5
+  else if w * h > cpx then -6
+  else if w * h * (ch * (depth / 8)) > cb then -7
+  else w * h * (ch * (depth / 8))
+
+/-- P4 exact 7-way error precedence: `check-dims-code` equals the independent ordered decision tree
+`checkDimsSpec` on every 61-bit input, freezing exact error codes `-1..-7` and accepted byte count. -/
+theorem p4_check_dims_code_exact (w h ch depth max_w max_h max_px max_bytes : Int)
+    (hw1 : -1152921504606846976 ≤ w) (hw2 : w < 1152921504606846976)
+    (hh1 : -1152921504606846976 ≤ h) (hh2 : h < 1152921504606846976)
+    (hc1 : -1152921504606846976 ≤ ch) (hc2 : ch < 1152921504606846976)
+    (hd1 : -1152921504606846976 ≤ depth) (hd2 : depth < 1152921504606846976)
+    (hmw1 : -1152921504606846976 ≤ max_w) (hmw2 : max_w < 1152921504606846976)
+    (hmh1 : -1152921504606846976 ≤ max_h) (hmh2 : max_h < 1152921504606846976)
+    (hmp1 : -1152921504606846976 ≤ max_px) (hmp2 : max_px < 1152921504606846976)
+    (hmb1 : -1152921504606846976 ≤ max_bytes) (hmb2 : max_bytes < 1152921504606846976) :
+    media_geom_check_dims_code_typed w h ch depth max_w max_h max_px max_bytes =
+      checkDimsSpec w h ch depth max_w max_h max_px max_bytes := by
+  unfold media_geom_check_dims_code_typed checkDimsSpec
+  simp only [media_geom_max_dim_cap_typed, media_geom_max_px_cap_typed, media_geom_max_byte_cap_typed,
+    min2_eq max_w 1048576 hmw1 hmw2 (by decide) (by decide),
+    min2_eq max_h 1048576 hmh1 hmh2 (by decide) (by decide),
+    min2_eq max_px 1073741824 hmp1 hmp2 (by decide) (by decide),
+    min2_eq max_bytes 8589934592 hmb1 hmb2 (by decide) (by decide)]
+  have hcw1 : -1152921504606846976 ≤ (if max_w < 1048576 then max_w else 1048576) := by split <;> omega
+  have hcw2 : (if max_w < 1048576 then max_w else 1048576) ≤ 1048576 := by split <;> omega
+  have hchl1 : -1152921504606846976 ≤ (if max_h < 1048576 then max_h else 1048576) := by split <;> omega
+  have hchl2 : (if max_h < 1048576 then max_h else 1048576) ≤ 1048576 := by split <;> omega
+  have hcpx1 : -1152921504606846976 ≤ (if max_px < 1073741824 then max_px else 1073741824) := by split <;> omega
+  have hcpx2 : (if max_px < 1073741824 then max_px else 1073741824) ≤ 1073741824 := by split <;> omega
+  have hcb1 : -1152921504606846976 ≤ (if max_bytes < 8589934592 then max_bytes else 8589934592) := by split <;> omega
+  have hcb2 : (if max_bytes < 8589934592 then max_bytes else 8589934592) ≤ 8589934592 := by split <;> omega
+  revert hcw1 hcw2 hchl1 hchl2 hcpx1 hcpx2 hcb1 hcb2
+  generalize (if max_w < 1048576 then max_w else 1048576) = cw'
+  generalize (if max_h < 1048576 then max_h else 1048576) = chl'
+  generalize (if max_px < 1073741824 then max_px else 1073741824) = cpx'
+  generalize (if max_bytes < 8589934592 then max_bytes else 8589934592) = cb'
+  intro hcw1 hcw2 hchl1 hchl2 hcpx1 hcpx2 hcb1 hcb2
+  simp only [wrap_id w hw1 hw2, wrap_id h hh1 hh2, wrap_id ch hc1 hc2, wrap_id depth hd1 hd2,
+      wrap_id cw' hcw1 (by omega), wrap_id chl' hchl1 (by omega),
+      wrap_c 0, wrap_c 1, wrap_c 4, wrap_c 8, wrap_c 16]
+  by_cases h1 : w ≤ 0 ∨ h ≤ 0
+  · have hb : (decide (w ≤ 0) || decide (h ≤ 0)) = true := by rcases h1 with h1 | h1 <;> simp [h1]
+    simp only [h1, hb, dite_true, ite_true]
+  · have hb : (decide (w ≤ 0) || decide (h ≤ 0)) = false := by
+      have : ¬(w ≤ 0) ∧ ¬(h ≤ 0) := by omega
+      simp [this.1, this.2]
+    simp only [h1, hb, Bool.false_eq_true, dite_false, ite_false]
+    by_cases h2 : ch < 1 ∨ ch > 4
+    · have hb2 : (decide (ch < 1) || decide (ch > 4)) = true := by rcases h2 with h2 | h2 <;> simp [h2]
+      simp only [h2, hb2, dite_true, ite_true]
+    · have hb2 : (decide (ch < 1) || decide (ch > 4)) = false := by
+        have : ¬(ch < 1) ∧ ¬(ch > 4) := by omega
+        simp [this.1, this.2]
+      simp only [h2, hb2, Bool.false_eq_true, dite_false, ite_false]
+      by_cases h3 : depth ≠ 8 ∧ depth ≠ 16
+      · have hb3 : ((!decide (depth = 8)) && (!decide (depth = 16))) = true := by simp [h3.1, h3.2]
+        rw [hb3]; simp only [dite_true]; split
+        · rfl
+        · contradiction
+      · have hd816 : depth = 8 ∨ depth = 16 := by omega
+        have hb3 : ((!decide (depth = 8)) && (!decide (depth = 16))) = false := by
+          rcases hd816 with h8 | h16
+          · simp [h8]
+          · simp [h16]
+        rw [hb3]; simp only [Bool.false_eq_true, dite_false, h3, ite_false]
+        by_cases h4 : w > cw'
+        · simp only [h4, dite_true, ite_true]
+        · simp only [h4, dite_false, ite_false]
+          by_cases h5 : h > chl'
+          · simp only [h5, dite_true, ite_true]
+          · simp only [h5, dite_false, ite_false]
+            have hpx_lo : 1 ≤ w * h := by
+              have := mul_le_prod (by decide : (0 : Int) ≤ 1) (by omega : 1 ≤ w) (by decide) (by omega : 1 ≤ h)
+              omega
+            have hpx_hi : w * h ≤ 1048576 * 1048576 :=
+              mul_le_prod (by omega) (by omega) (by omega) (by omega)
+            simp only [mul_id w h hw1 hw2 hh1 hh2 (by omega) (by omega),
+                wrap_id (w * h) (by omega) (by omega), wrap_id cpx' hcpx1 (by omega)]
+            by_cases h6 : w * h > cpx'
+            · simp only [h6, dite_true, ite_true]
+            · simp only [h6, dite_false, ite_false]
+              have hsh : aFxShrInt depth 3 = depth / 8 := shr3_id depth (by omega) (by omega)
+              have hbpp_lo : 1 ≤ ch * (depth / 8) := by rcases hd816 with rfl | rfl <;> omega
+              have hbpp_hi : ch * (depth / 8) ≤ 8 := by rcases hd816 with rfl | rfl <;> omega
+              have htot_lo : 1 ≤ w * h * (ch * (depth / 8)) := by
+                have := mul_le_prod (by decide : (0 : Int) ≤ 1) hpx_lo (by decide) hbpp_lo
+                omega
+              have htot_hi : w * h * (ch * (depth / 8)) ≤ 1073741824 * 8 :=
+                mul_le_prod (by omega) (by omega) (by omega) hbpp_hi
+              simp only [hsh,
+                  mul_id ch (depth / 8) hc1 hc2 (by omega) (by omega) (by omega) (by omega),
+                  mul_id (w * h) (ch * (depth / 8)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+                  wrap_id (w * h * (ch * (depth / 8))) (by omega) (by omega), wrap_id cb' hcb1 (by omega)]
+              by_cases h7 : w * h * (ch * (depth / 8)) > cb' <;> simp only [h7, dite_true, dite_false, ite_true, ite_false]
+
 /-- P4 `check-dims-bytes`: returns exact byte count `>= 0` when valid, or `-1` on any rejection. -/
 theorem p4_check_dims_bytes_spec (w h ch depth max_w max_h max_px max_bytes : Int)
     (hw1 : -1152921504606846976 ≤ w) (hw2 : w < 1152921504606846976)
@@ -2146,64 +2252,571 @@ theorem p8_lut_identity_exact (v n : Int)
   have hhi_f := mul_lt_cancel_pos (by omega : 0 < 510 * (n - 1)) h510_hi
   omega
 
-/-- P8 unclipped affine accuracy: for any affine function `F` whose values stay in `[0, 255]` over
-the whole cube (represented by exact Q8 vertex values `q0..q3` rounded without clipping to integer
-lattice entries `c0..c3` with `|2 * c_k - 2 * q_k| <= 1`), tetrahedral interpolation with any
-non-negative weights summing to `256` reproduces the exact tetrahedral affine value within `1`. -/
-theorem p8_lut_affine_within_one (w0 w1 w2 w3 c0 c1 c2 c3 q0 q1 q2 q3 : Int)
-    (hw0 : 0 ≤ w0) (hw1 : 0 ≤ w1) (hw2 : 0 ≤ w2) (hw3 : 0 ≤ w3) (hsum : w0 + w1 + w2 + w3 = 256)
+/-- 6-tetrahedra vertex-1 axis offsets (dr1, dg1, db1) matching `lib/media_lut.aln`. -/
+def tetCorner1R (fr fg fb : Int) : Int := if fr ≥ fg then (if fr ≥ fb then 1 else 0) else 0
+def tetCorner1G (fr fg fb : Int) : Int := if fr ≥ fg then 0 else (if fg ≥ fb then 1 else 0)
+def tetCorner1B (fr fg fb : Int) : Int := if fr ≥ fg then (if fr ≥ fb then 0 else 1) else (if fg ≥ fb then 0 else 1)
+
+/-- 6-tetrahedra vertex-2 axis offsets (dr2, dg2, db2) matching `lib/media_lut.aln`. -/
+def tetCorner2R (fr fg fb : Int) : Int := if fr ≥ fg then 1 else (if fr ≥ fb then 1 else 0)
+def tetCorner2G (fr fg fb : Int) : Int := if fr ≥ fg then (if fg ≥ fb then 1 else 0) else 1
+def tetCorner2B (fr fg fb : Int) : Int := if fr ≥ fg then (if fg ≥ fb then 0 else 1) else (if fr ≥ fb then 0 else 1)
+
+/-- P8 3D tetrahedral axis weight identity: across all 6 `(fr, fg, fb)` orderings, the summed
+tetrahedral weight of corners stepping each axis equals that axis's exact fraction `fr`, `fg`, `fb`. -/
+theorem p8_lut_tet_axis_weights (fr fg fb : Int)
+    (hr0 : 0 ≤ fr) (hr1 : fr ≤ 256) (hg0 : 0 ≤ fg) (hg1 : fg ≤ 256) (hb0 : 0 ≤ fb) (hb1 : fb ≤ 256) :
+    let w1 := media_geom_lut_tet_w1_typed fr fg fb
+    let w2 := media_geom_lut_tet_w2_typed fr fg fb
+    let w3 := media_geom_lut_tet_w3_typed fr fg fb
+    w1 * tetCorner1R fr fg fb + w2 * tetCorner2R fr fg fb + w3 = fr ∧
+    w1 * tetCorner1G fr fg fb + w2 * tetCorner2G fr fg fb + w3 = fg ∧
+    w1 * tetCorner1B fr fg fb + w2 * tetCorner2B fr fg fb + w3 = fb := by
+  dsimp only
+  unfold media_geom_lut_tet_w1_typed media_geom_lut_tet_w2_typed media_geom_lut_tet_w3_typed
+    tetCorner1R tetCorner1G tetCorner1B tetCorner2R tetCorner2G tetCorner2B
+  have h1 : -1152921504606846976 ≤ (if fg > fb then fg else fb) ∧ (if fg > fb then fg else fb) < 1152921504606846976 := by
+    split <;> omega
+  have h2 : -1152921504606846976 ≤ (if fg < fb then fg else fb) ∧ (if fg < fb then fg else fb) < 1152921504606846976 := by
+    split <;> omega
+  rw [max2_eq fg fb (by omega) (by omega) (by omega) (by omega),
+      min2_eq fg fb (by omega) (by omega) (by omega) (by omega),
+      max2_eq fr _ (by omega) (by omega) h1.1 h1.2,
+      min2_eq fr _ (by omega) (by omega) h2.1 h2.2]
+  dsimp only
+  have hhi_b : 0 ≤ (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) ∧
+      (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) ≤ 256 := by
+    split <;> try split <;> omega
+  have hlo_b : 0 ≤ (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) ∧
+      (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) ≤ 256 := by
+    split <;> try split <;> omega
+  have hhi_def :
+      ((fr ≥ fg ∧ fg ≥ fb → (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = fr ∧
+                            (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = fb) ∧
+       (fr ≥ fg ∧ ¬(fg ≥ fb) ∧ fr ≥ fb → (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = fr ∧
+                                          (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = fg) ∧
+       (fr ≥ fg ∧ ¬(fr ≥ fb) → (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = fb ∧
+                               (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = fg) ∧
+       (¬(fr ≥ fg) ∧ fr ≥ fb → (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = fg ∧
+                               (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = fb) ∧
+       (¬(fr ≥ fg) ∧ ¬(fr ≥ fb) ∧ fg ≥ fb → (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = fg ∧
+                                             (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = fr) ∧
+       (¬(fr ≥ fg) ∧ ¬(fg ≥ fb) → (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = fb ∧
+                                  (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = fr)) := by
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> intro hc <;> constructor <;> (split <;> try split <;> omega)
+  revert hhi_b hlo_b hhi_def
+  generalize (if fr > (if fg > fb then fg else fb) then fr else if fg > fb then fg else fb) = hi
+  generalize (if fr < (if fg < fb then fg else fb) then fr else if fg < fb then fg else fb) = lo
+  intro hhi_b hlo_b hhi_def
+  rw [add_id fr fg (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (fr + fg) fb (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id hi lo (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      sub_id (fr + fg + fb) (hi + lo) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      sub_id hi (fr + fg + fb - (hi + lo)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      sub_id (fr + fg + fb - (hi + lo)) lo (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+  by_cases hrg : fr ≥ fg <;> by_cases hgb : fg ≥ fb <;> by_cases hrb : fr ≥ fb <;>
+    simp only [hrg, hgb, hrb, ite_true, ite_false] <;> omega
+
+/-- P8 full 3D tetrahedral identity exactness: for any `(r, g, b)` in `[0, 255]^3` and any grid
+size `2 <= n <= 65`, full 4-corner 3D tetrahedral interpolation of an identity lattice using
+`lut-tet-w0..w3` and the 6-tetrahedra corner selector returns `r` (and by symmetry `g`, `b`) identically. -/
+theorem p8_lut_identity_3d_exact (r g b n : Int)
+    (hr0 : 0 ≤ r) (hr1 : r ≤ 255) (hg0 : 0 ≤ g) (hg1 : g ≤ 255) (hb0 : 0 ≤ b) (hb1 : b ≤ 255)
+    (hn0 : 2 ≤ n) (hn1 : n ≤ 65) :
+    let pr := media_geom_lut_pos_typed r n; let ir := media_geom_lut_idx_typed pr n; let fr := media_geom_lut_frac_typed pr ir
+    let pg := media_geom_lut_pos_typed g n; let ig := media_geom_lut_idx_typed pg n; let fg := media_geom_lut_frac_typed pg ig
+    let pb := media_geom_lut_pos_typed b n; let ib := media_geom_lut_idx_typed pb n; let fb := media_geom_lut_frac_typed pb ib
+    let w0 := media_geom_lut_tet_w0_typed fr fg fb
+    let w1 := media_geom_lut_tet_w1_typed fr fg fb
+    let w2 := media_geom_lut_tet_w2_typed fr fg fb
+    let w3 := media_geom_lut_tet_w3_typed fr fg fb
+    let c0 := lutIdentityEntry ir n
+    let c1 := lutIdentityEntry (ir + tetCorner1R fr fg fb) n
+    let c2 := lutIdentityEntry (ir + tetCorner2R fr fg fb) n
+    let c3 := lutIdentityEntry (ir + 1) n
+    media_geom_lut_tet_interp_typed w0 c0 w1 c1 w2 c2 w3 c3 = r := by
+  dsimp only
+  have hpr := p8_lut_pos_idx_frac_bounds r n hr0 hr1 hn0 hn1
+  have hpg := p8_lut_pos_idx_frac_bounds g n hg0 hg1 hn0 hn1
+  have hpb := p8_lut_pos_idx_frac_bounds b n hb0 hb1 hn0 hn1
+  dsimp only at hpr hpg hpb
+  have hws := p8_lut_tet_weights_sum (media_geom_lut_frac_typed (media_geom_lut_pos_typed r n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed r n) n))
+    (media_geom_lut_frac_typed (media_geom_lut_pos_typed g n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed g n) n))
+    (media_geom_lut_frac_typed (media_geom_lut_pos_typed b n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed b n) n))
+    hpr.2.2.2.1 hpr.2.2.2.2.1 hpg.2.2.2.1 hpg.2.2.2.2.1 hpb.2.2.2.1 hpb.2.2.2.2.1
+  have hax := p8_lut_tet_axis_weights (media_geom_lut_frac_typed (media_geom_lut_pos_typed r n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed r n) n))
+    (media_geom_lut_frac_typed (media_geom_lut_pos_typed g n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed g n) n))
+    (media_geom_lut_frac_typed (media_geom_lut_pos_typed b n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed b n) n))
+    hpr.2.2.2.1 hpr.2.2.2.2.1 hpg.2.2.2.1 hpg.2.2.2.2.1 hpb.2.2.2.1 hpb.2.2.2.2.1
+  have hid := p8_lut_identity_exact r n hr0 hr1 hn0 hn1
+  dsimp only at hws hax hid
+  revert hpr hws hax hid
+  generalize media_geom_lut_pos_typed r n = pr
+  intro hpr hws hax hid
+  revert hpr hws hax hid
+  generalize media_geom_lut_idx_typed pr n = ir
+  intro hpr hws hax hid
+  revert hpr hws hax hid
+  generalize media_geom_lut_frac_typed pr ir = fr
+  intro hpr hws hax hid
+  revert hws hax
+  generalize media_geom_lut_frac_typed (media_geom_lut_pos_typed g n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed g n) n) = fg
+  generalize media_geom_lut_frac_typed (media_geom_lut_pos_typed b n) (media_geom_lut_idx_typed (media_geom_lut_pos_typed b n) n) = fb
+  intro hws hax
+  have hc0_b : 0 ≤ lutIdentityEntry ir n ∧ lutIdentityEntry ir n ≤ 65280 := by
+    unfold lutIdentityEntry
+    have hq := Int.mul_ediv_add_emod (ir * 65280 + (n - 1) / 2) (n - 1)
+    have hm0 : 0 ≤ (ir * 65280 + (n - 1) / 2) % (n - 1) := Int.emod_nonneg _ (by omega)
+    have htop : ir * 65280 ≤ (n - 1) * 65280 := Int.mul_le_mul_of_nonneg_right (by omega) (by decide)
+    refine ⟨Int.ediv_nonneg (by omega) (by omega), ?_⟩
+    have hmul : (n - 1) * ((ir * 65280 + (n - 1) / 2) / (n - 1)) < (n - 1) * 65281 := by
+      have hc : (n - 1) * 65281 = 65281 * (n - 1) := Int.mul_comm _ _; omega
+    have := mul_lt_cancel_pos (by omega : 0 < n - 1) hmul; omega
+  have hc1_b : 0 ≤ lutIdentityEntry (ir + 1) n ∧ lutIdentityEntry (ir + 1) n ≤ 65280 := by
+    unfold lutIdentityEntry
+    have hq := Int.mul_ediv_add_emod ((ir + 1) * 65280 + (n - 1) / 2) (n - 1)
+    have hm0 : 0 ≤ ((ir + 1) * 65280 + (n - 1) / 2) % (n - 1) := Int.emod_nonneg _ (by omega)
+    have htop : (ir + 1) * 65280 ≤ (n - 1) * 65280 := Int.mul_le_mul_of_nonneg_right (by omega) (by decide)
+    refine ⟨Int.ediv_nonneg (by omega) (by omega), ?_⟩
+    have hmul : (n - 1) * (((ir + 1) * 65280 + (n - 1) / 2) / (n - 1)) < (n - 1) * 65281 := by
+      have hc : (n - 1) * 65281 = 65281 * (n - 1) := Int.mul_comm _ _; omega
+    have := mul_lt_cancel_pos (by omega : 0 < n - 1) hmul; omega
+  have hd1 : tetCorner1R fr fg fb = 0 ∨ tetCorner1R fr fg fb = 1 := by
+    unfold tetCorner1R; by_cases h1 : fr ≥ fg <;> by_cases h2 : fr ≥ fb <;> simp [h1, h2]
+  have hd2 : tetCorner2R fr fg fb = 0 ∨ tetCorner2R fr fg fb = 1 := by
+    unfold tetCorner2R; by_cases h1 : fr ≥ fg <;> by_cases h2 : fr ≥ fb <;> simp [h1, h2]
+  -- Evaluate both sides to pure Int sums and show they are algebraically identical!
+  have hsum_eq :
+      media_geom_lut_tet_w0_typed fr fg fb * lutIdentityEntry ir n +
+      media_geom_lut_tet_w1_typed fr fg fb * lutIdentityEntry (ir + tetCorner1R fr fg fb) n +
+      (media_geom_lut_tet_w2_typed fr fg fb * lutIdentityEntry (ir + tetCorner2R fr fg fb) n +
+       media_geom_lut_tet_w3_typed fr fg fb * lutIdentityEntry (ir + 1) n) =
+      (256 - fr) * lutIdentityEntry ir n + fr * lutIdentityEntry (ir + 1) n := by
+    rcases hd1 with h1 | h1 <;> rcases hd2 with h2 | h2 <;> rw [h1, h2] at hax ⊢ <;>
+      simp only [Int.add_zero, Int.mul_zero, Int.mul_one] at hax ⊢
+    · have ha : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w1_typed fr fg fb + media_geom_lut_tet_w2_typed fr fg fb) * lutIdentityEntry ir n = (256 - fr) * lutIdentityEntry ir n := by
+        congr 1; omega
+      have hb : media_geom_lut_tet_w3_typed fr fg fb * lutIdentityEntry (ir + 1) n = fr * lutIdentityEntry (ir + 1) n := by
+        congr 1; omega
+      simp only [Int.add_mul] at ha; omega
+    · have ha : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w1_typed fr fg fb) * lutIdentityEntry ir n = (256 - fr) * lutIdentityEntry ir n := by
+        congr 1; omega
+      have hb : (media_geom_lut_tet_w2_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * lutIdentityEntry (ir + 1) n = fr * lutIdentityEntry (ir + 1) n := by
+        congr 1; omega
+      simp only [Int.add_mul] at ha hb; omega
+    · have ha : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w2_typed fr fg fb) * lutIdentityEntry ir n = (256 - fr) * lutIdentityEntry ir n := by
+        congr 1; omega
+      have hb : (media_geom_lut_tet_w1_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * lutIdentityEntry (ir + 1) n = fr * lutIdentityEntry (ir + 1) n := by
+        congr 1; omega
+      simp only [Int.add_mul] at ha hb; omega
+    · have ha : media_geom_lut_tet_w0_typed fr fg fb * lutIdentityEntry ir n = (256 - fr) * lutIdentityEntry ir n := by
+        congr 1; omega
+      have hb : (media_geom_lut_tet_w1_typed fr fg fb + media_geom_lut_tet_w2_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * lutIdentityEntry (ir + 1) n = fr * lutIdentityEntry (ir + 1) n := by
+        congr 1; omega
+      simp only [Int.add_mul] at hb; omega
+  have hc1_v : 0 ≤ lutIdentityEntry (ir + tetCorner1R fr fg fb) n ∧ lutIdentityEntry (ir + tetCorner1R fr fg fb) n ≤ 65280 := by
+    rcases hd1 with h1 | h1
+    · rw [h1, Int.add_zero]; exact hc0_b
+    · rw [h1]; exact hc1_b
+  have hc2_v : 0 ≤ lutIdentityEntry (ir + tetCorner2R fr fg fb) n ∧ lutIdentityEntry (ir + tetCorner2R fr fg fb) n ≤ 65280 := by
+    rcases hd2 with h2 | h2
+    · rw [h2, Int.add_zero]; exact hc0_b
+    · rw [h2]; exact hc1_b
+  have hm0 : 0 ≤ media_geom_lut_tet_w0_typed fr fg fb * lutIdentityEntry ir n ∧
+             media_geom_lut_tet_w0_typed fr fg fb * lutIdentityEntry ir n ≤ media_geom_lut_tet_w0_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.1 hc0_b.1, Int.mul_le_mul_of_nonneg_left hc0_b.2 hws.1⟩
+  have hm1 : 0 ≤ media_geom_lut_tet_w1_typed fr fg fb * lutIdentityEntry (ir + tetCorner1R fr fg fb) n ∧
+             media_geom_lut_tet_w1_typed fr fg fb * lutIdentityEntry (ir + tetCorner1R fr fg fb) n ≤ media_geom_lut_tet_w1_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.2.1 hc1_v.1, Int.mul_le_mul_of_nonneg_left hc1_v.2 hws.2.1⟩
+  have hm2 : 0 ≤ media_geom_lut_tet_w2_typed fr fg fb * lutIdentityEntry (ir + tetCorner2R fr fg fb) n ∧
+             media_geom_lut_tet_w2_typed fr fg fb * lutIdentityEntry (ir + tetCorner2R fr fg fb) n ≤ media_geom_lut_tet_w2_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.2.2.1 hc2_v.1, Int.mul_le_mul_of_nonneg_left hc2_v.2 hws.2.2.1⟩
+  have hm3 : 0 ≤ media_geom_lut_tet_w3_typed fr fg fb * lutIdentityEntry (ir + 1) n ∧
+             media_geom_lut_tet_w3_typed fr fg fb * lutIdentityEntry (ir + 1) n ≤ media_geom_lut_tet_w3_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.2.2.2.1 hc1_b.1, Int.mul_le_mul_of_nonneg_left hc1_b.2 hws.2.2.2.1⟩
+  unfold media_geom_lut_tet_interp_typed at hid ⊢
+  rw [mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (media_geom_lut_tet_w0_typed fr fg fb * lutIdentityEntry ir n) _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (media_geom_lut_tet_w2_typed fr fg fb * lutIdentityEntry (ir + tetCorner2R fr fg fb) n) _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (media_geom_lut_tet_w0_typed fr fg fb * lutIdentityEntry ir n + media_geom_lut_tet_w1_typed fr fg fb * lutIdentityEntry (ir + tetCorner1R fr fg fb) n) _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      hsum_eq]
+  have hf0 : 0 ≤ (256 - fr) * lutIdentityEntry ir n ∧ (256 - fr) * lutIdentityEntry ir n ≤ (256 - fr) * 65280 :=
+    ⟨Int.mul_nonneg (by omega) hc0_b.1, Int.mul_le_mul_of_nonneg_left hc0_b.2 (by omega)⟩
+  have hf1 : 0 ≤ fr * lutIdentityEntry (ir + 1) n ∧ fr * lutIdentityEntry (ir + 1) n ≤ fr * 65280 :=
+    ⟨Int.mul_nonneg (by omega) hc1_b.1, Int.mul_le_mul_of_nonneg_left hc1_b.2 (by omega)⟩
+  rw [mul_id (256 - fr) (lutIdentityEntry ir n) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id fr (lutIdentityEntry (ir + 1) n) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id 0 0 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide),
+      show aFxAddInt (0 * 0) (0 * 0) = 0 by decide,
+      add_id ((256 - fr) * lutIdentityEntry ir n) (fr * lutIdentityEntry (ir + 1) n) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id _ 0 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega), Int.add_zero] at hid
+  exact hid
+
+/-- Exact rational Q8 numerator of an affine function `F(r,g,b) = (ar*r + ag*g + ab*b + a0) / D`
+evaluated at grid corner `(ir, ig, ib)` of an `n`-point cube (common denominator `D * (n - 1)`):
+`256 * (ar * 255 * ir + ag * 255 * ig + ab * 255 * ib + a0 * (n - 1))`. -/
+def affineCornerQ8Num (ar ag ab a0 n ir ig ib : Int) : Int :=
+  256 * (ar * (255 * ir) + ag * (255 * ig) + ab * (255 * ib) + a0 * (n - 1))
+
+/-- P8 unclipped 3D affine accuracy (true rational common denominator `D > 0`, true `±0.5` Q8
+lattice rounding, full 6-tetrahedra corner selection, and full lattice-position quantization):
+for ANY affine function `F(r,g,b) = (ar*r + ag*g + ab*b + a0) / D` bounded in `[0, 255]` on the
+cube (`|ar| + |ag| + |ab| ≤ D`) whose lattice entries `c0..c3` are rounded to nearest Q8 integer
+without clipping (`-Dn ≤ 2 * (Dn * c_k - Q_k) ≤ Dn` where `Dn = D * (n - 1)`), 3D tetrahedral
+interpolation at `(r, g, b)` reproduces `F(r, g, b)` strictly within `1`! -/
+theorem p8_lut_affine_within_one (ar ag ab a0 D r g b n c0 c1 c2 c3 : Int)
+    (hD : 0 < D) (hlip : Int.natAbs ar + Int.natAbs ag + Int.natAbs ab ≤ D)
+    (hr0 : 0 ≤ r) (hr1 : r ≤ 255) (hg0 : 0 ≤ g) (hg1 : g ≤ 255) (hb0 : 0 ≤ b) (hb1 : b ≤ 255)
+    (hn0 : 2 ≤ n) (hn1 : n ≤ 65)
     (hc0 : 0 ≤ c0 ∧ c0 ≤ 65280) (hc1 : 0 ≤ c1 ∧ c1 ≤ 65280)
     (hc2 : 0 ≤ c2 ∧ c2 ≤ 65280) (hc3 : 0 ≤ c3 ∧ c3 ≤ 65280)
-    (he0 : -1 ≤ 2 * (c0 - q0) ∧ 2 * (c0 - q0) ≤ 1)
-    (he1 : -1 ≤ 2 * (c1 - q1) ∧ 2 * (c1 - q1) ≤ 1)
-    (he2 : -1 ≤ 2 * (c2 - q2) ∧ 2 * (c2 - q2) ≤ 1)
-    (he3 : -1 ≤ 2 * (c3 - q3) ∧ 2 * (c3 - q3) ≤ 1) :
+    (he0 : let pr := media_geom_lut_pos_typed r n; let ir := media_geom_lut_idx_typed pr n
+           let pg := media_geom_lut_pos_typed g n; let ig := media_geom_lut_idx_typed pg n
+           let pb := media_geom_lut_pos_typed b n; let ib := media_geom_lut_idx_typed pb n
+           let dn := D * (n - 1)
+           (-dn ≤ 2 * (dn * c0 - affineCornerQ8Num ar ag ab a0 n ir ig ib) ∧
+            2 * (dn * c0 - affineCornerQ8Num ar ag ab a0 n ir ig ib) ≤ dn))
+    (he1 : let pr := media_geom_lut_pos_typed r n; let ir := media_geom_lut_idx_typed pr n; let fr := media_geom_lut_frac_typed pr ir
+           let pg := media_geom_lut_pos_typed g n; let ig := media_geom_lut_idx_typed pg n; let fg := media_geom_lut_frac_typed pg ig
+           let pb := media_geom_lut_pos_typed b n; let ib := media_geom_lut_idx_typed pb n; let fb := media_geom_lut_frac_typed pb ib
+           let dn := D * (n - 1)
+           let q1 := affineCornerQ8Num ar ag ab a0 n (ir + tetCorner1R fr fg fb) (ig + tetCorner1G fr fg fb) (ib + tetCorner1B fr fg fb)
+           (-dn ≤ 2 * (dn * c1 - q1) ∧ 2 * (dn * c1 - q1) ≤ dn))
+    (he2 : let pr := media_geom_lut_pos_typed r n; let ir := media_geom_lut_idx_typed pr n; let fr := media_geom_lut_frac_typed pr ir
+           let pg := media_geom_lut_pos_typed g n; let ig := media_geom_lut_idx_typed pg n; let fg := media_geom_lut_frac_typed pg ig
+           let pb := media_geom_lut_pos_typed b n; let ib := media_geom_lut_idx_typed pb n; let fb := media_geom_lut_frac_typed pb ib
+           let dn := D * (n - 1)
+           let q2 := affineCornerQ8Num ar ag ab a0 n (ir + tetCorner2R fr fg fb) (ig + tetCorner2G fr fg fb) (ib + tetCorner2B fr fg fb)
+           (-dn ≤ 2 * (dn * c2 - q2) ∧ 2 * (dn * c2 - q2) ≤ dn))
+    (he3 : let pr := media_geom_lut_pos_typed r n; let ir := media_geom_lut_idx_typed pr n
+           let pg := media_geom_lut_pos_typed g n; let ig := media_geom_lut_idx_typed pg n
+           let pb := media_geom_lut_pos_typed b n; let ib := media_geom_lut_idx_typed pb n
+           let dn := D * (n - 1)
+           let q3 := affineCornerQ8Num ar ag ab a0 n (ir + 1) (ig + 1) (ib + 1)
+           (-dn ≤ 2 * (dn * c3 - q3) ∧ 2 * (dn * c3 - q3) ≤ dn)) :
+    let pr := media_geom_lut_pos_typed r n; let ir := media_geom_lut_idx_typed pr n; let fr := media_geom_lut_frac_typed pr ir
+    let pg := media_geom_lut_pos_typed g n; let ig := media_geom_lut_idx_typed pg n; let fg := media_geom_lut_frac_typed pg ig
+    let pb := media_geom_lut_pos_typed b n; let ib := media_geom_lut_idx_typed pb n; let fb := media_geom_lut_frac_typed pb ib
+    let w0 := media_geom_lut_tet_w0_typed fr fg fb
+    let w1 := media_geom_lut_tet_w1_typed fr fg fb
+    let w2 := media_geom_lut_tet_w2_typed fr fg fb
+    let w3 := media_geom_lut_tet_w3_typed fr fg fb
     let out := media_geom_lut_tet_interp_typed w0 c0 w1 c1 w2 c2 w3 c3
-    let exact_q16 := w0 * q0 + w1 * q1 + w2 * q2 + w3 * q3
-    0 ≤ out ∧ out ≤ 255 ∧ -65536 ≤ out * 65536 - exact_q16 ∧ out * 65536 - exact_q16 ≤ 65536 := by
+    let fnum := ar * r + ag * g + ab * b + a0
+    (0 ≤ out ∧ out ≤ 255 ∧ -D ≤ D * out - fnum ∧ D * out - fnum ≤ D) := by
   dsimp only
+  dsimp only at he0 he1 he2 he3
+  have hpr := p8_lut_pos_idx_frac_bounds r n hr0 hr1 hn0 hn1
+  have hpg := p8_lut_pos_idx_frac_bounds g n hg0 hg1 hn0 hn1
+  have hpb := p8_lut_pos_idx_frac_bounds b n hb0 hb1 hn0 hn1
+  dsimp only at hpr hpg hpb
+  have hws := p8_lut_tet_weights_sum _ _ _ hpr.2.2.2.1 hpr.2.2.2.2.1 hpg.2.2.2.1 hpg.2.2.2.2.1 hpb.2.2.2.1 hpb.2.2.2.2.1
+  have hax := p8_lut_tet_axis_weights _ _ _ hpr.2.2.2.1 hpr.2.2.2.2.1 hpg.2.2.2.1 hpg.2.2.2.2.1 hpb.2.2.2.1 hpb.2.2.2.2.1
+  dsimp only at hws hax
+  revert he0 he1 he2 he3 hpr hpg hpb hws hax
+  generalize media_geom_lut_pos_typed r n = pr
+  generalize media_geom_lut_pos_typed g n = pg
+  generalize media_geom_lut_pos_typed b n = pb
+  intro he0 he1 he2 he3 hpr hpg hpb hws hax
+  revert he0 he1 he2 he3 hpr hpg hpb hws hax
+  generalize media_geom_lut_idx_typed pr n = ir
+  generalize media_geom_lut_idx_typed pg n = ig
+  generalize media_geom_lut_idx_typed pb n = ib
+  intro he0 he1 he2 he3 hpr hpg hpb hws hax
+  revert he0 he1 he2 he3 hpr hpg hpb hws hax
+  generalize media_geom_lut_frac_typed pr ir = fr
+  generalize media_geom_lut_frac_typed pg ig = fg
+  generalize media_geom_lut_frac_typed pb ib = fb
+  intro he0 he1 he2 he3 hpr hpg hpb hws hax
+  -- Evaluate media_geom_lut_tet_interp_typed cleanly with zero wrap
   unfold media_geom_lut_tet_interp_typed
-  have hm0 : 0 ≤ w0 * c0 ∧ w0 * c0 ≤ w0 * 65280 := ⟨Int.mul_nonneg hw0 hc0.1, Int.mul_le_mul_of_nonneg_left hc0.2 hw0⟩
-  have hm1 : 0 ≤ w1 * c1 ∧ w1 * c1 ≤ w1 * 65280 := ⟨Int.mul_nonneg hw1 hc1.1, Int.mul_le_mul_of_nonneg_left hc1.2 hw1⟩
-  have hm2 : 0 ≤ w2 * c2 ∧ w2 * c2 ≤ w2 * 65280 := ⟨Int.mul_nonneg hw2 hc2.1, Int.mul_le_mul_of_nonneg_left hc2.2 hw2⟩
-  have hm3 : 0 ≤ w3 * c3 ∧ w3 * c3 ≤ w3 * 65280 := ⟨Int.mul_nonneg hw3 hc3.1, Int.mul_le_mul_of_nonneg_left hc3.2 hw3⟩
-  rw [mul_id w0 c0 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
-      mul_id w1 c1 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
-      mul_id w2 c2 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
-      mul_id w3 c3 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
-      add_id (w0 * c0) (w1 * c1) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
-      add_id (w2 * c2) (w3 * c3) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
-      add_id (w0 * c0 + w1 * c1) (w2 * c2 + w3 * c3) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+  have hm0 : 0 ≤ media_geom_lut_tet_w0_typed fr fg fb * c0 ∧ media_geom_lut_tet_w0_typed fr fg fb * c0 ≤ media_geom_lut_tet_w0_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.1 hc0.1, Int.mul_le_mul_of_nonneg_left hc0.2 hws.1⟩
+  have hm1 : 0 ≤ media_geom_lut_tet_w1_typed fr fg fb * c1 ∧ media_geom_lut_tet_w1_typed fr fg fb * c1 ≤ media_geom_lut_tet_w1_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.2.1 hc1.1, Int.mul_le_mul_of_nonneg_left hc1.2 hws.2.1⟩
+  have hm2 : 0 ≤ media_geom_lut_tet_w2_typed fr fg fb * c2 ∧ media_geom_lut_tet_w2_typed fr fg fb * c2 ≤ media_geom_lut_tet_w2_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.2.2.1 hc2.1, Int.mul_le_mul_of_nonneg_left hc2.2 hws.2.2.1⟩
+  have hm3 : 0 ≤ media_geom_lut_tet_w3_typed fr fg fb * c3 ∧ media_geom_lut_tet_w3_typed fr fg fb * c3 ≤ media_geom_lut_tet_w3_typed fr fg fb * 65280 :=
+    ⟨Int.mul_nonneg hws.2.2.2.1 hc3.1, Int.mul_le_mul_of_nonneg_left hc3.2 hws.2.2.2.1⟩
+  rw [mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (media_geom_lut_tet_w0_typed fr fg fb * c0) _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (media_geom_lut_tet_w2_typed fr fg fb * c2) _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id (media_geom_lut_tet_w0_typed fr fg fb * c0 + media_geom_lut_tet_w1_typed fr fg fb * c1)
+             (media_geom_lut_tet_w2_typed fr fg fb * c2 + media_geom_lut_tet_w3_typed fr fg fb * c3)
+             (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
       add_id _ 32768 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
       shr_id _ 16 65536 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)]
-  have hd0 : -w0 ≤ w0 * (2 * (c0 - q0)) ∧ w0 * (2 * (c0 - q0)) ≤ w0 := by
-    have h1 := Int.mul_le_mul_of_nonneg_left he0.1 hw0
-    have h2 := Int.mul_le_mul_of_nonneg_left he0.2 hw0
+  -- Step 1: exact tetrahedral affine identity: sum w_k * Q_k = 256 * (ar*255*pr + ag*255*pg + ab*255*pb + a0*(n-1)*256)
+  have hdn0 : 0 < D * (n - 1) := Int.mul_pos hD (by omega)
+  have htet_exact :
+      media_geom_lut_tet_w0_typed fr fg fb * affineCornerQ8Num ar ag ab a0 n ir ig ib +
+      media_geom_lut_tet_w1_typed fr fg fb * affineCornerQ8Num ar ag ab a0 n (ir + tetCorner1R fr fg fb) (ig + tetCorner1G fr fg fb) (ib + tetCorner1B fr fg fb) +
+      media_geom_lut_tet_w2_typed fr fg fb * affineCornerQ8Num ar ag ab a0 n (ir + tetCorner2R fr fg fb) (ig + tetCorner2G fr fg fb) (ib + tetCorner2B fr fg fb) +
+      media_geom_lut_tet_w3_typed fr fg fb * affineCornerQ8Num ar ag ab a0 n (ir + 1) (ig + 1) (ib + 1) =
+      256 * (ar * (255 * pr) + ag * (255 * pg) + ab * (255 * pb) + 256 * (a0 * (n - 1))) := by
+    unfold affineCornerQ8Num
+    have hwr : media_geom_lut_tet_w0_typed fr fg fb * ir +
+        media_geom_lut_tet_w1_typed fr fg fb * (ir + tetCorner1R fr fg fb) +
+        media_geom_lut_tet_w2_typed fr fg fb * (ir + tetCorner2R fr fg fb) +
+        media_geom_lut_tet_w3_typed fr fg fb * (ir + 1) = pr := by
+      have : ir * 256 + fr = pr := hpr.2.2.2.2.2.1
+      rw [Int.mul_add, Int.mul_add, Int.mul_add, Int.mul_one]
+      have hs : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w1_typed fr fg fb +
+                 media_geom_lut_tet_w2_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * ir = 256 * ir := by
+        rw [hws.2.2.2.2]
+      rw [Int.add_mul, Int.add_mul, Int.add_mul] at hs
+      have hc : 256 * ir = ir * 256 := Int.mul_comm _ _
+      omega
+    have hwg : media_geom_lut_tet_w0_typed fr fg fb * ig +
+        media_geom_lut_tet_w1_typed fr fg fb * (ig + tetCorner1G fr fg fb) +
+        media_geom_lut_tet_w2_typed fr fg fb * (ig + tetCorner2G fr fg fb) +
+        media_geom_lut_tet_w3_typed fr fg fb * (ig + 1) = pg := by
+      have : ig * 256 + fg = pg := hpg.2.2.2.2.2.1
+      rw [Int.mul_add, Int.mul_add, Int.mul_add, Int.mul_one]
+      have hs : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w1_typed fr fg fb +
+                 media_geom_lut_tet_w2_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * ig = 256 * ig := by
+        rw [hws.2.2.2.2]
+      rw [Int.add_mul, Int.add_mul, Int.add_mul] at hs
+      have hc : 256 * ig = ig * 256 := Int.mul_comm _ _
+      omega
+    have hwb : media_geom_lut_tet_w0_typed fr fg fb * ib +
+        media_geom_lut_tet_w1_typed fr fg fb * (ib + tetCorner1B fr fg fb) +
+        media_geom_lut_tet_w2_typed fr fg fb * (ib + tetCorner2B fr fg fb) +
+        media_geom_lut_tet_w3_typed fr fg fb * (ib + 1) = pb := by
+      have : ib * 256 + fb = pb := hpb.2.2.2.2.2.1
+      rw [Int.mul_add, Int.mul_add, Int.mul_add, Int.mul_one]
+      have hs : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w1_typed fr fg fb +
+                 media_geom_lut_tet_w2_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * ib = 256 * ib := by
+        rw [hws.2.2.2.2]
+      rw [Int.add_mul, Int.add_mul, Int.add_mul] at hs
+      have hc : 256 * ib = ib * 256 := Int.mul_comm _ _
+      omega
+    have ha0s : (media_geom_lut_tet_w0_typed fr fg fb + media_geom_lut_tet_w1_typed fr fg fb +
+        media_geom_lut_tet_w2_typed fr fg fb + media_geom_lut_tet_w3_typed fr fg fb) * (a0 * (n - 1)) =
+        256 * (a0 * (n - 1)) := by rw [hws.2.2.2.2]
+    rw [Int.add_mul, Int.add_mul, Int.add_mul] at ha0s
+    have hr_fac : ar * (255 * pr) = media_geom_lut_tet_w0_typed fr fg fb * (ar * (255 * ir)) +
+        media_geom_lut_tet_w1_typed fr fg fb * (ar * (255 * (ir + tetCorner1R fr fg fb))) +
+        media_geom_lut_tet_w2_typed fr fg fb * (ar * (255 * (ir + tetCorner2R fr fg fb))) +
+        media_geom_lut_tet_w3_typed fr fg fb * (ar * (255 * (ir + 1))) := by
+      rw [← hwr, Int.mul_add 255, Int.mul_add 255, Int.mul_add 255,
+          Int.mul_add ar, Int.mul_add ar, Int.mul_add ar]
+      have e0 : ar * (255 * (media_geom_lut_tet_w0_typed fr fg fb * ir)) = media_geom_lut_tet_w0_typed fr fg fb * (ar * (255 * ir)) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ar]
+      have e1 : ar * (255 * (media_geom_lut_tet_w1_typed fr fg fb * (ir + tetCorner1R fr fg fb))) = media_geom_lut_tet_w1_typed fr fg fb * (ar * (255 * (ir + tetCorner1R fr fg fb))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ar]
+      have e2 : ar * (255 * (media_geom_lut_tet_w2_typed fr fg fb * (ir + tetCorner2R fr fg fb))) = media_geom_lut_tet_w2_typed fr fg fb * (ar * (255 * (ir + tetCorner2R fr fg fb))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ar]
+      have e3 : ar * (255 * (media_geom_lut_tet_w3_typed fr fg fb * (ir + 1))) = media_geom_lut_tet_w3_typed fr fg fb * (ar * (255 * (ir + 1))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ar]
+      rw [e0, e1, e2, e3]
+    have hg_fac : ag * (255 * pg) = media_geom_lut_tet_w0_typed fr fg fb * (ag * (255 * ig)) +
+        media_geom_lut_tet_w1_typed fr fg fb * (ag * (255 * (ig + tetCorner1G fr fg fb))) +
+        media_geom_lut_tet_w2_typed fr fg fb * (ag * (255 * (ig + tetCorner2G fr fg fb))) +
+        media_geom_lut_tet_w3_typed fr fg fb * (ag * (255 * (ig + 1))) := by
+      rw [← hwg, Int.mul_add 255, Int.mul_add 255, Int.mul_add 255,
+          Int.mul_add ag, Int.mul_add ag, Int.mul_add ag]
+      have e0 : ag * (255 * (media_geom_lut_tet_w0_typed fr fg fb * ig)) = media_geom_lut_tet_w0_typed fr fg fb * (ag * (255 * ig)) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ag]
+      have e1 : ag * (255 * (media_geom_lut_tet_w1_typed fr fg fb * (ig + tetCorner1G fr fg fb))) = media_geom_lut_tet_w1_typed fr fg fb * (ag * (255 * (ig + tetCorner1G fr fg fb))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ag]
+      have e2 : ag * (255 * (media_geom_lut_tet_w2_typed fr fg fb * (ig + tetCorner2G fr fg fb))) = media_geom_lut_tet_w2_typed fr fg fb * (ag * (255 * (ig + tetCorner2G fr fg fb))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ag]
+      have e3 : ag * (255 * (media_geom_lut_tet_w3_typed fr fg fb * (ig + 1))) = media_geom_lut_tet_w3_typed fr fg fb * (ag * (255 * (ig + 1))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ag]
+      rw [e0, e1, e2, e3]
+    have hb_fac : ab * (255 * pb) = media_geom_lut_tet_w0_typed fr fg fb * (ab * (255 * ib)) +
+        media_geom_lut_tet_w1_typed fr fg fb * (ab * (255 * (ib + tetCorner1B fr fg fb))) +
+        media_geom_lut_tet_w2_typed fr fg fb * (ab * (255 * (ib + tetCorner2B fr fg fb))) +
+        media_geom_lut_tet_w3_typed fr fg fb * (ab * (255 * (ib + 1))) := by
+      rw [← hwb, Int.mul_add 255, Int.mul_add 255, Int.mul_add 255,
+          Int.mul_add ab, Int.mul_add ab, Int.mul_add ab]
+      have e0 : ab * (255 * (media_geom_lut_tet_w0_typed fr fg fb * ib)) = media_geom_lut_tet_w0_typed fr fg fb * (ab * (255 * ib)) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ab]
+      have e1 : ab * (255 * (media_geom_lut_tet_w1_typed fr fg fb * (ib + tetCorner1B fr fg fb))) = media_geom_lut_tet_w1_typed fr fg fb * (ab * (255 * (ib + tetCorner1B fr fg fb))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ab]
+      have e2 : ab * (255 * (media_geom_lut_tet_w2_typed fr fg fb * (ib + tetCorner2B fr fg fb))) = media_geom_lut_tet_w2_typed fr fg fb * (ab * (255 * (ib + tetCorner2B fr fg fb))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ab]
+      have e3 : ab * (255 * (media_geom_lut_tet_w3_typed fr fg fb * (ib + 1))) = media_geom_lut_tet_w3_typed fr fg fb * (ab * (255 * (ib + 1))) := by
+        rw [Int.mul_left_comm 255, Int.mul_left_comm ab]
+      rw [e0, e1, e2, e3]
+    rw [hr_fac, hg_fac, hb_fac, ← ha0s]
+    simp only [Int.mul_add, Int.add_mul]
+    have t0 : ∀ x, media_geom_lut_tet_w0_typed fr fg fb * (256 * x) = 256 * (media_geom_lut_tet_w0_typed fr fg fb * x) :=
+      fun x => Int.mul_left_comm _ 256 x
+    have t1 : ∀ x, media_geom_lut_tet_w1_typed fr fg fb * (256 * x) = 256 * (media_geom_lut_tet_w1_typed fr fg fb * x) :=
+      fun x => Int.mul_left_comm _ 256 x
+    have t2 : ∀ x, media_geom_lut_tet_w2_typed fr fg fb * (256 * x) = 256 * (media_geom_lut_tet_w2_typed fr fg fb * x) :=
+      fun x => Int.mul_left_comm _ 256 x
+    have t3 : ∀ x, media_geom_lut_tet_w3_typed fr fg fb * (256 * x) = 256 * (media_geom_lut_tet_w3_typed fr fg fb * x) :=
+      fun x => Int.mul_left_comm _ 256 x
+    simp only [t0, t1, t2, t3]
     omega
-  have hd1 : -w1 ≤ w1 * (2 * (c1 - q1)) ∧ w1 * (2 * (c1 - q1)) ≤ w1 := by
-    have h1 := Int.mul_le_mul_of_nonneg_left he1.1 hw1
-    have h2 := Int.mul_le_mul_of_nonneg_left he1.2 hw1
+  -- Step 2: vertex rounding error |2*(dn * S - Q_tet)| <= 256 * dn
+  have hvr_err :
+      -(256 * (D * (n - 1))) ≤
+        2 * (D * (n - 1) * (media_geom_lut_tet_w0_typed fr fg fb * c0 + media_geom_lut_tet_w1_typed fr fg fb * c1 +
+          (media_geom_lut_tet_w2_typed fr fg fb * c2 + media_geom_lut_tet_w3_typed fr fg fb * c3)) -
+          256 * (ar * (255 * pr) + ag * (255 * pg) + ab * (255 * pb) + 256 * (a0 * (n - 1)))) ∧
+      2 * (D * (n - 1) * (media_geom_lut_tet_w0_typed fr fg fb * c0 + media_geom_lut_tet_w1_typed fr fg fb * c1 +
+          (media_geom_lut_tet_w2_typed fr fg fb * c2 + media_geom_lut_tet_w3_typed fr fg fb * c3)) -
+          256 * (ar * (255 * pr) + ag * (255 * pg) + ab * (255 * pb) + 256 * (a0 * (n - 1)))) ≤
+        256 * (D * (n - 1)) := by
+    rw [← htet_exact]
+    have d0l := Int.mul_le_mul_of_nonneg_left he0.1 hws.1
+    have d0h := Int.mul_le_mul_of_nonneg_left he0.2 hws.1
+    have d1l := Int.mul_le_mul_of_nonneg_left he1.1 hws.2.1
+    have d1h := Int.mul_le_mul_of_nonneg_left he1.2 hws.2.1
+    have d2l := Int.mul_le_mul_of_nonneg_left he2.1 hws.2.2.1
+    have d2h := Int.mul_le_mul_of_nonneg_left he2.2 hws.2.2.1
+    have d3l := Int.mul_le_mul_of_nonneg_left he3.1 hws.2.2.2.1
+    have d3h := Int.mul_le_mul_of_nonneg_left he3.2 hws.2.2.2.1
+    have hsum_lo : media_geom_lut_tet_w0_typed fr fg fb * -(D * (n - 1)) +
+        media_geom_lut_tet_w1_typed fr fg fb * -(D * (n - 1)) +
+        media_geom_lut_tet_w2_typed fr fg fb * -(D * (n - 1)) +
+        media_geom_lut_tet_w3_typed fr fg fb * -(D * (n - 1)) = -(256 * (D * (n - 1))) := by
+      rw [← Int.add_mul, ← Int.add_mul, ← Int.add_mul, hws.2.2.2.2, Int.mul_neg]
+    have hsum_hi : media_geom_lut_tet_w0_typed fr fg fb * (D * (n - 1)) +
+        media_geom_lut_tet_w1_typed fr fg fb * (D * (n - 1)) +
+        media_geom_lut_tet_w2_typed fr fg fb * (D * (n - 1)) +
+        media_geom_lut_tet_w3_typed fr fg fb * (D * (n - 1)) = 256 * (D * (n - 1)) := by
+      rw [← Int.add_mul, ← Int.add_mul, ← Int.add_mul, hws.2.2.2.2]
+    have e0 : ∀ w c q, w * (2 * (D * (n - 1) * c - q)) = 2 * (D * (n - 1) * (w * c) - w * q) := by
+      intro w c q
+      rw [Int.mul_left_comm w 2, Int.mul_sub w, Int.mul_left_comm w (D * (n - 1)) c]
+    rw [e0] at d0l d0h d1l d1h d2l d2h d3l d3h
+    simp only [Int.mul_add]
     omega
-  have hd2 : -w2 ≤ w2 * (2 * (c2 - q2)) ∧ w2 * (2 * (c2 - q2)) ≤ w2 := by
-    have h1 := Int.mul_le_mul_of_nonneg_left he2.1 hw2
-    have h2 := Int.mul_le_mul_of_nonneg_left he2.2 hw2
+  -- Step 3: position quantization error |255*p_axis - v_axis*(n-1)*256| <= 127 on each axis
+  have hperr : ∀ v p : Int, p = (v * (n - 1) * 256 + 127) / 255 →
+      -127 ≤ 255 * p - v * (n - 1) * 256 ∧ 255 * p - v * (n - 1) * 256 ≤ 127 := by
+    intro v p hp; rw [hp]
+    have hq := Int.mul_ediv_add_emod (v * (n - 1) * 256 + 127) 255
+    have hm0 : 0 ≤ (v * (n - 1) * 256 + 127) % 255 := Int.emod_nonneg _ (by decide)
+    have hm1 : (v * (n - 1) * 256 + 127) % 255 < 255 := Int.emod_lt_of_pos _ (by decide)
     omega
-  have hd3 : -w3 ≤ w3 * (2 * (c3 - q3)) ∧ w3 * (2 * (c3 - q3)) ≤ w3 := by
-    have h1 := Int.mul_le_mul_of_nonneg_left he3.1 hw3
-    have h2 := Int.mul_le_mul_of_nonneg_left he3.2 hw3
+  have herr_r := hperr r pr hpr.1
+  have herr_g := hperr g pg hpg.1
+  have herr_b := hperr b pb hpb.1
+  have habs_mul : ∀ a x : Int, -127 ≤ x → x ≤ 127 →
+      -127 * (Int.natAbs a : Int) ≤ a * x ∧ a * x ≤ 127 * (Int.natAbs a : Int) := by
+    intro a x hx0 hx1
+    by_cases ha : 0 ≤ a
+    · have haeq : (Int.natAbs a : Int) = a := Int.natAbs_of_nonneg ha
+      rw [haeq]
+      have h1 := Int.mul_le_mul_of_nonneg_left hx0 ha
+      have h2 := Int.mul_le_mul_of_nonneg_left hx1 ha
+      have c1 : a * (-127) = -127 * a := Int.mul_comm _ _
+      have c2 : a * 127 = 127 * a := Int.mul_comm _ _
+      omega
+    · have haeq : (Int.natAbs a : Int) = -a := by omega
+      rw [haeq]
+      have h1 := Int.mul_le_mul_of_nonneg_left hx0 (by omega : 0 ≤ -a)
+      have h2 := Int.mul_le_mul_of_nonneg_left hx1 (by omega : 0 ≤ -a)
+      have c1 : (-a) * (-127) = 127 * a := by rw [Int.neg_mul, Int.mul_neg, Int.neg_neg, Int.mul_comm]
+      have c2 : (-a) * 127 = -(127 * a) := by rw [Int.neg_mul, Int.mul_comm]
+      have c3 : (-a) * x = -(a * x) := Int.neg_mul a x
+      omega
+  have hpr_b := habs_mul ar (255 * pr - r * (n - 1) * 256) herr_r.1 herr_r.2
+  have hpg_b := habs_mul ag (255 * pg - g * (n - 1) * 256) herr_g.1 herr_g.2
+  have hpb_b := habs_mul ab (255 * pb - b * (n - 1) * 256) herr_b.1 herr_b.2
+  have hpos_diff :
+      256 * (ar * (255 * pr) + ag * (255 * pg) + ab * (255 * pb) + 256 * (a0 * (n - 1))) -
+      65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0)) =
+      256 * (ar * (255 * pr - r * (n - 1) * 256) + ag * (255 * pg - g * (n - 1) * 256) +
+             ab * (255 * pb - b * (n - 1) * 256)) := by
+    have e1 : ar * (255 * pr - r * (n - 1) * 256) = ar * (255 * pr) - 256 * ((n - 1) * (ar * r)) := by
+      rw [Int.mul_sub]
+      have : ar * (r * (n - 1) * 256) = 256 * ((n - 1) * (ar * r)) := by
+        rw [Int.mul_comm (r * (n - 1)) 256, Int.mul_left_comm ar 256, Int.mul_comm r (n - 1), Int.mul_left_comm ar (n - 1)]
+      rw [this]
+    have e2 : ag * (255 * pg - g * (n - 1) * 256) = ag * (255 * pg) - 256 * ((n - 1) * (ag * g)) := by
+      rw [Int.mul_sub]
+      have : ag * (g * (n - 1) * 256) = 256 * ((n - 1) * (ag * g)) := by
+        rw [Int.mul_comm (g * (n - 1)) 256, Int.mul_left_comm ag 256, Int.mul_comm g (n - 1), Int.mul_left_comm ag (n - 1)]
+      rw [this]
+    have e3 : ab * (255 * pb - b * (n - 1) * 256) = ab * (255 * pb) - 256 * ((n - 1) * (ab * b)) := by
+      rw [Int.mul_sub]
+      have : ab * (b * (n - 1) * 256) = 256 * ((n - 1) * (ab * b)) := by
+        rw [Int.mul_comm (b * (n - 1)) 256, Int.mul_left_comm ab 256, Int.mul_comm b (n - 1), Int.mul_left_comm ab (n - 1)]
+      rw [this]
+    have e4 : 65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0)) =
+        256 * (256 * ((n - 1) * (ar * r)) + 256 * ((n - 1) * (ag * g)) +
+               256 * ((n - 1) * (ab * b)) + 256 * (a0 * (n - 1))) := by
+      simp only [Int.mul_add]
+      have ha0 : (n - 1) * a0 = a0 * (n - 1) := Int.mul_comm _ _
+      rw [ha0]; omega
+    rw [e1, e2, e3, e4]; omega
+  -- Combine vertex error (<= 256*dn), position error (<= 2*256*127*D <= 65024*dn), and >>16 rounding (<= 65536*dn):
+  have hD_le_dn : D ≤ D * (n - 1) := by
+    have := Int.mul_le_mul_of_nonneg_left (by omega : 1 ≤ n - 1) (by omega : 0 ≤ D)
     omega
-  have heq_s : 2 * (w0 * c0 + w1 * c1 + (w2 * c2 + w3 * c3) - (w0 * q0 + w1 * q1 + w2 * q2 + w3 * q3)) =
-      w0 * (2 * (c0 - q0)) + w1 * (2 * (c1 - q1)) + w2 * (2 * (c2 - q2)) + w3 * (2 * (c3 - q3)) := by
-    have e0 : w0 * (2 * (c0 - q0)) = 2 * (w0 * c0 - w0 * q0) := by
-      rw [Int.mul_left_comm, Int.mul_sub]
-    have e1 : w1 * (2 * (c1 - q1)) = 2 * (w1 * c1 - w1 * q1) := by
-      rw [Int.mul_left_comm, Int.mul_sub]
-    have e2 : w2 * (2 * (c2 - q2)) = 2 * (w2 * c2 - w2 * q2) := by
-      rw [Int.mul_left_comm, Int.mul_sub]
-    have e3 : w3 * (2 * (c3 - q3)) = 2 * (w3 * c3 - w3 * q3) := by
-      rw [Int.mul_left_comm, Int.mul_sub]
-    rw [e0, e1, e2, e3]; omega
-  omega
+  have hpos_b : -(256 * 127 * D) ≤
+      256 * (ar * (255 * pr) + ag * (255 * pg) + ab * (255 * pb) + 256 * (a0 * (n - 1))) -
+      65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0)) ∧
+      256 * (ar * (255 * pr) + ag * (255 * pg) + ab * (255 * pb) + 256 * (a0 * (n - 1))) -
+      65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0)) ≤ 256 * 127 * D := by
+    rw [hpos_diff]; omega
+  have hS_b : 0 ≤ media_geom_lut_tet_w0_typed fr fg fb * c0 + media_geom_lut_tet_w1_typed fr fg fb * c1 +
+      (media_geom_lut_tet_w2_typed fr fg fb * c2 + media_geom_lut_tet_w3_typed fr fg fb * c3) ∧
+      media_geom_lut_tet_w0_typed fr fg fb * c0 + media_geom_lut_tet_w1_typed fr fg fb * c1 +
+      (media_geom_lut_tet_w2_typed fr fg fb * c2 + media_geom_lut_tet_w3_typed fr fg fb * c3) ≤ 256 * 65280 := by omega
+  revert hS_b hvr_err
+  generalize media_geom_lut_tet_w0_typed fr fg fb * c0 + media_geom_lut_tet_w1_typed fr fg fb * c1 +
+      (media_geom_lut_tet_w2_typed fr fg fb * c2 + media_geom_lut_tet_w3_typed fr fg fb * c3) = S
+  intro hS_b hvr_err
+  have hS_diff : -(65280 * (D * (n - 1))) ≤
+      2 * (D * (n - 1) * S - 65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0))) ∧
+      2 * (D * (n - 1) * S - 65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0))) ≤
+      65280 * (D * (n - 1)) := by
+    have h1 := hvr_err.1; have h2 := hvr_err.2
+    have h3 := hpos_b.1; have h4 := hpos_b.2
+    omega
+  have hq := Int.mul_ediv_add_emod (S + 32768) 65536
+  have hmq0 : 0 ≤ (S + 32768) % 65536 := Int.emod_nonneg _ (by decide)
+  have hmq1 : (S + 32768) % 65536 < 65536 := Int.emod_lt_of_pos _ (by decide)
+  have hround_lo : D * (n - 1) * S - 32768 * (D * (n - 1)) < D * (n - 1) * (65536 * ((S + 32768) / 65536)) := by
+    have h1 : D * (n - 1) * (S - 32768) < D * (n - 1) * (65536 * ((S + 32768) / 65536)) :=
+      Int.mul_lt_mul_of_pos_left (by omega) hdn0
+    have h2 : D * (n - 1) * (S - 32768) = D * (n - 1) * S - 32768 * (D * (n - 1)) := by
+      rw [Int.mul_sub, Int.mul_comm (D * (n - 1)) 32768]
+    omega
+  have hround_hi : D * (n - 1) * (65536 * ((S + 32768) / 65536)) ≤ D * (n - 1) * S + 32768 * (D * (n - 1)) := by
+    have h1 : D * (n - 1) * (65536 * ((S + 32768) / 65536)) ≤ D * (n - 1) * (S + 32768) :=
+      Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
+    have h2 : D * (n - 1) * (S + 32768) = D * (n - 1) * S + 32768 * (D * (n - 1)) := by
+      rw [Int.mul_add, Int.mul_comm (D * (n - 1)) 32768]
+    omega
+  have hscale_eq : (65536 * (n - 1)) * (D * ((S + 32768) / 65536) - (ar * r + ag * g + ab * b + a0)) =
+      D * (n - 1) * (65536 * ((S + 32768) / 65536)) - 65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0)) := by
+    rw [Int.mul_sub]
+    have ea : (65536 * (n - 1)) * (D * ((S + 32768) / 65536)) = D * (n - 1) * (65536 * ((S + 32768) / 65536)) := by
+      rw [Int.mul_comm 65536 (n - 1), Int.mul_assoc (n - 1) 65536, Int.mul_left_comm 65536 D,
+          ← Int.mul_assoc (n - 1) D, Int.mul_comm (n - 1) D]
+    have eb : (65536 * (n - 1)) * (ar * r + ag * g + ab * b + a0) = 65536 * ((n - 1) * (ar * r + ag * g + ab * b + a0)) :=
+      Int.mul_assoc 65536 (n - 1) _
+    rw [ea, eb]
+  have htot_lo : (65536 * (n - 1)) * (-D) ≤ (65536 * (n - 1)) * (D * ((S + 32768) / 65536) - (ar * r + ag * g + ab * b + a0)) := by
+    have hlhs : (65536 * (n - 1)) * (-D) = -(65536 * (D * (n - 1))) := by
+      rw [Int.mul_neg, Int.mul_assoc 65536 (n - 1) D, Int.mul_comm (n - 1) D]
+    rw [hlhs, hscale_eq]
+    have h1 := hS_diff.1
+    omega
+  have htot_hi : (65536 * (n - 1)) * (D * ((S + 32768) / 65536) - (ar * r + ag * g + ab * b + a0)) ≤ (65536 * (n - 1)) * D := by
+    have hrhs : (65536 * (n - 1)) * D = 65536 * (D * (n - 1)) := by
+      rw [Int.mul_assoc 65536 (n - 1) D, Int.mul_comm (n - 1) D]
+    rw [hrhs, hscale_eq]
+    have h2 := hS_diff.2
+    omega
+  refine ⟨by omega, by omega,
+          mul_le_cancel_pos (by omega : 0 < 65536 * (n - 1)) htot_lo,
+          mul_le_cancel_pos (by omega : 0 < 65536 * (n - 1)) htot_hi⟩
 
 /-- P8 / Section 3 premultiply exactness: `premul-u8` equals `(c * a + 127) / 255` with
 `0 <= premul <= a <= 255`, exact `0` at `a = 0`, and exact `c` at `a = 255`. -/
@@ -2594,6 +3207,80 @@ theorem p5_area_accum_bounds (sum_v sum_h n_src : Int)
     omega
   exact ⟨h1, h2, h3, h4⟩
 
+/-- P5 area tap count bound: each output coordinate `d` uses at most `ceil(n_src / n_dst) + 1` taps,
+matching the `i64-vec` tap table allocation in `lib/media_resize.aln`. -/
+theorem p5_area_tap_count_bound (d n_src n_dst : Int)
+    (hs0 : 1 ≤ n_src) (hs1 : n_src ≤ 1048576) (hd0 : 1 ≤ n_dst) (hd1 : n_dst ≤ 1048576)
+    (hi0 : 0 ≤ d) (hi1 : d < n_dst) :
+    media_geom_area_tap_end_typed d n_src n_dst - media_geom_area_tap_start_typed d n_src n_dst + 1 ≤
+      (n_src + n_dst - 1) / n_dst + 1 := by
+  unfold media_geom_area_tap_start_typed media_geom_area_tap_end_typed
+  simp only [wrap_id n_src (by omega) (by omega), wrap_id n_dst (by omega) (by omega),
+      wrap_id d (by omega) (by omega), wrap_c 0, wrap_c 1]
+  by_cases hs1_eq : n_src ≤ 1
+  · have ht1 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d ≤ 0))) = true := by simp [hs1_eq]
+    have ht2 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d < 0))) = true := by simp [hs1_eq]
+    simp only [ht1, ht2, dite_true]
+    have : 0 ≤ (n_src + n_dst - 1) / n_dst := Int.ediv_nonneg (by omega) (by omega)
+    omega
+  · have hfl2 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d < 0))) = false := by
+      have : ¬(n_src ≤ 1) ∧ ¬(n_dst ≤ 0) ∧ ¬(d < 0) := by omega
+      simp [this.1, this.2.1, this.2.2]
+    simp only [hfl2, Bool.false_eq_true, dite_false]
+    have hd1_eq : aFxAddInt d 1 = d + 1 := add_id d 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+    have hd1s_lo : 1 ≤ (d + 1) * n_src := by
+      have := mul_le_prod (by decide : (0 : Int) ≤ 1) (by omega : 1 ≤ d + 1) (by decide) hs0; omega
+    have hd1s_hi : (d + 1) * n_src ≤ 1048576 * 1048576 := mul_le_prod (by omega) (by omega) (by omega) hs1
+    have hd1s : aFxMulInt (d + 1) n_src = (d + 1) * n_src := mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have he_num : aFxSubInt ((d + 1) * n_src) 1 = (d + 1) * n_src - 1 := sub_id _ 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+    have he_div : aFxDivInt ((d + 1) * n_src - 1) n_dst = ((d + 1) * n_src - 1) / n_dst := div_id _ n_dst (by omega) (by omega) hd0 (by omega)
+    have hev0 : 0 ≤ ((d + 1) * n_src - 1) / n_dst := Int.ediv_nonneg (by omega) (by omega)
+    have hev_lt : ((d + 1) * n_src - 1) / n_dst < n_src := by
+      have hq := Int.mul_ediv_add_emod ((d + 1) * n_src - 1) n_dst
+      have hm0 : 0 ≤ ((d + 1) * n_src - 1) % n_dst := Int.emod_nonneg _ (by omega)
+      have htop : (d + 1) * n_src ≤ n_dst * n_src := Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+      exact mul_lt_cancel_pos (by omega : 0 < n_dst) (by omega)
+    simp only [hd1_eq, hd1s, he_num, he_div,
+        wrap_id (((d + 1) * n_src - 1) / n_dst) (by omega) (by omega),
+        show ¬(((d + 1) * n_src - 1) / n_dst ≥ n_src) by omega, dite_false]
+    have hqe := Int.mul_ediv_add_emod ((d + 1) * n_src - 1) n_dst
+    have hme0 : 0 ≤ ((d + 1) * n_src - 1) % n_dst := Int.emod_nonneg _ (by omega)
+    have hqc := Int.mul_ediv_add_emod (n_src + n_dst - 1) n_dst
+    have hmc1 : (n_src + n_dst - 1) % n_dst < n_dst := Int.emod_lt_of_pos _ (by omega)
+    have hexp : (d + 1) * n_src = d * n_src + n_src := by rw [Int.add_mul]; omega
+    by_cases hd_z : d ≤ 0
+    · have ht1 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d ≤ 0))) = true := by simp [hd_z]
+      simp only [ht1, dite_true]
+      have hdz : d = 0 := by omega
+      subst hdz
+      have hmul : n_dst * (((0 + 1) * n_src - 1) / n_dst) ≤ n_dst * ((n_src + n_dst - 1) / n_dst) := by omega
+      have := mul_le_cancel_pos (by omega : 0 < n_dst) hmul
+      omega
+    · have hfl1 : (((decide (n_src ≤ 1) || decide (n_dst ≤ 0)) || decide (d ≤ 0))) = false := by
+        have : ¬(n_src ≤ 1) ∧ ¬(n_dst ≤ 0) ∧ ¬(d ≤ 0) := by omega
+        simp [this.1, this.2.1, this.2.2]
+      simp only [hfl1, Bool.false_eq_true, dite_false]
+      have hds_lo : 0 ≤ d * n_src := Int.mul_nonneg hi0 (by omega)
+      have hds_hi : d * n_src ≤ 1048576 * 1048576 := mul_le_prod hi0 (by omega) (by omega) hs1
+      have hds : aFxMulInt d n_src = d * n_src := mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+      have hs_div : aFxDivInt (d * n_src) n_dst = (d * n_src) / n_dst := div_id _ n_dst hds_lo (by omega) hd0 (by omega)
+      have hsv0 : 0 ≤ (d * n_src) / n_dst := Int.ediv_nonneg hds_lo (by omega)
+      have hsv_lt : (d * n_src) / n_dst < n_src := by
+        have hqs := Int.mul_ediv_add_emod (d * n_src) n_dst
+        have hms0 : 0 ≤ (d * n_src) % n_dst := Int.emod_nonneg _ (by omega)
+        have htop : d * n_src < n_dst * n_src := Int.mul_lt_mul_of_pos_right hi1 (by omega)
+        exact mul_lt_cancel_pos (by omega : 0 < n_dst) (by omega)
+      simp only [hds, hs_div,
+          wrap_id ((d * n_src) / n_dst) (by omega) (by omega),
+          show ¬((d * n_src) / n_dst ≥ n_src) by omega, dite_false]
+      have hqs := Int.mul_ediv_add_emod (d * n_src) n_dst
+      have hms1 : (d * n_src) % n_dst < n_dst := Int.emod_lt_of_pos _ (by omega)
+      have hmul : n_dst * (((d + 1) * n_src - 1) / n_dst - (d * n_src) / n_dst) <
+          n_dst * ((n_src + n_dst - 1) / n_dst + 1) := by
+        rw [Int.mul_sub, Int.mul_add, Int.mul_one]; omega
+      have := mul_lt_cancel_pos (by omega : 0 < n_dst) hmul
+      omega
+
 -- ===========================================================================
 -- Axiom audits (100% of public theorems; Init-only, 0 sorry, 0 custom axioms)
 -- ===========================================================================
@@ -2615,6 +3302,7 @@ theorem p5_area_accum_bounds (sum_v sum_h n_src : Int)
 #print axioms p3_paeth_row0_sub
 #print axioms p3_paeth_col0_up
 #print axioms p4_check_dims_code_ok_iff
+#print axioms p4_check_dims_code_exact
 #print axioms p4_check_dims_bytes_spec
 #print axioms p4_check_frame_dims_ok_iff
 #print axioms p5_bilinear_taps_and_weights
@@ -2622,6 +3310,7 @@ theorem p5_area_accum_bounds (sum_v sum_h n_src : Int)
 #print axioms p5_area_taps_and_overlap_bounds
 #print axioms p5_area_overlap_sum
 #print axioms p5_area_accum_bounds
+#print axioms p5_area_tap_count_bound
 #print axioms p6_plane_row_in_bounds
 #print axioms p6_plane_row_span_eq
 #print axioms p6_spans_disjoint_sound
@@ -2631,7 +3320,9 @@ theorem p5_area_accum_bounds (sum_v sum_h n_src : Int)
 #print axioms p7_yuv_ref_b_within_one
 #print axioms p8_lut_pos_idx_frac_bounds
 #print axioms p8_lut_tet_weights_sum
+#print axioms p8_lut_tet_axis_weights
 #print axioms p8_lut_identity_exact
+#print axioms p8_lut_identity_3d_exact
 #print axioms p8_lut_affine_within_one
 #print axioms p8_premul_u8_exact
 
