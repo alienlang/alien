@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_fuzz.aln -- Deterministic 6,000,000-trial hostile & differential fuzz gate:
+;;; tests/browser/test_browser_fuzz.aln -- Deterministic 6,500,000-trial hostile & differential fuzz gate:
 ;;;   - 250,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, html5, js_vm)
 ;;;   - 50,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
 ;;;   - 100,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
@@ -25,6 +25,9 @@
 ;;;     dim overflow boundaries, javascript:/file:/data: form URL scheme-lock, multi-tab slot OOB, and differential HTML/CSS/URL!
 ;;;   - 500,000 V10 trials: Zstd bomb/window/seq ratios, AOSN1 zone/metadata/SSRF, AOSD1 tab sub-surface c_in_mask/quarantine,
 ;;;     Audio PCM rate/channel/frame bounds, PDF page/byte caps, localStorage origin/quota, plus hostile Zstd/WAV/PDF byte fuzzing!
+;;;   - 500,000 V11 trials: CSS var() self/mutual cycles & nested calc() bombs, degenerate CSS Grid repeat(999999,1fr) &
+;;;     table huge colspan/rowspan bombs, hostile/corrupt JPEG & FLAC magic payloads, malformed/truncated ADML v1 WAL frames,
+;;;     plus differential verification of sec-wal-budget-ok, sec-css-var-depth-ok, sec-timer-queue-ok, and sec-fetch-cap-ok!
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
 
 (import result :as res)
@@ -46,6 +49,8 @@
 (import browser.net_cache :as nc)
 (import browser.pdf_view :as pv)
 (import browser.web_v10 :as w10)
+(import browser.web_media :as wm)
+(import db_mobile.log :as adml)
 (import browser.csp :as csp)
 (import browser.a11y :as a11y)
 (import browser.reader :as rdr)
@@ -1351,6 +1356,136 @@
         (fuzz-v10-loop (fx+ i 1) n r2 pol lims)
         (cons (fx+ 5500000 (fx+ i 1)) r2)))))
 
+;; Arm 0 of Phase 16: sec-css-var-depth-ok differential + CSS var() self/mutual-cycle & nested calc() fuzzing.
+(def- fuzz-v11-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((depth (fx- (fxmod r1 24) 2))
+         (max-d (fx- (fxmod (fxshr r1 5) 24) 2))
+         (vis (fxand r2 1))
+         (res (vs/sec-css-var-depth-ok depth max-d vis))
+         (exp (if (and (fx= vis 0) (fx>= max-d 0) (fx<= max-d 16)
+                       (fx>= depth 0) (fx<= depth max-d))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-css-var-depth-ok 0 16 1) 0)
+                       (fx= (vs/sec-css-var-depth-ok 17 16 0) 0)
+                       (fx= (vs/sec-css-var-depth-ok 16 16 0) 1)))
+         (css-ok (if (fx= (fxmod i 2000) 0)
+                   (let* ((raw-css (cond
+                                     ((fx= (fxand r1 3) 0) ":root{--a:var(--a)}p{padding:var(--a,8px);margin:calc(calc(10px + 20px) + var(--a,4px))}")
+                                     ((fx= (fxand r1 3) 1) ":root{--a:var(--b);--b:var(--a)}div{width:calc(var(--a,100px) + calc(10px * 2))}")
+                                     (t ":root{--x:calc(10px + var(--y,4px));--y:calc(var(--x,2px) + 8px)}.k{font-size:calc(calc(calc(12px + 2px) + 2px) + 1px)}")))
+                          (mcss (mutate-str raw-css r2))
+                          (sh (css/css-parse-stylesheet-forgiving mcss 640 nil lims))
+                          (pg (we/web-load-page "https://v11-var.alien.dev/"
+                                (cat "<!doctype html><html><head><style>" mcss "</style></head><body><div class=\"k\"><p>var-fuzz</p></div></body></html>")
+                                640 360 nil nil nil nil nil nil nil lims)))
+                     (and (fx>= (len sh) 0) (fx>= (len (we/webpage-boxes pg)) 0)))
+                   t)))
+    (and (fx= res exp) edge-ok css-ok)))
+
+;; Arm 1 of Phase 16: sec-timer-queue-ok differential + degenerate CSS Grid & table colspan/rowspan bombs.
+(def- fuzz-v11-arm1 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((pend (fx- (fxmod r1 40) 2))
+         (max-p (fx- (fxmod (fxshr r1 5) 40) 2))
+         (delay (fx- (fxmod r2 70000) 500))
+         (fuel (fx- (fxmod (fxshr r2 4) 1000) 100))
+         (res (vs/sec-timer-queue-ok pend max-p delay fuel))
+         (exp (if (and (fx>= max-p 1) (fx<= max-p 32) (fx>= pend 0) (fx< pend max-p)
+                       (fx>= delay 0) (fx<= delay 60000) (fx> fuel 0))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-timer-queue-ok 32 32 10 100) 0)
+                       (fx= (vs/sec-timer-queue-ok 0 32 10 0) 0)
+                       (fx= (vs/sec-timer-queue-ok 0 32 60001 100) 0)
+                       (fx= (vs/sec-timer-queue-ok 31 32 60000 1) 1)))
+         (bomb-ok (if (fx= (fxmod i 2000) 1)
+                    (let* ((g1 (css/css-grid-template (mutate-str "repeat(999999, 1fr)" r1)))
+                           (h (cat "<!doctype html><html><head><style>.g{display:grid;grid-template-columns:repeat(999999, 1fr)}</style></head><body>"
+                                   "<div class=\"g\"><div>A</div><div>B</div></div>"
+                                   "<table><tr><td colspan=\"999999\" rowspan=\"999999\">X</td><td colspan=\"-5\">Y</td></tr>"
+                                   "<tr><td rowspan=\"500000\">Z</td></tr></table></body></html>"))
+                           (pg (we/web-load-page "https://v11-bomb.alien.dev/" (mutate-str h r2) 640 360 nil nil nil nil nil nil nil lims)))
+                      (and (fx>= (car g1) 0) (fx<= (car g1) 256) (fx>= (len (we/webpage-boxes pg)) 0)))
+                    t)))
+    (and (fx= res exp) edge-ok bomb-ok)))
+
+;; Arm 2 of Phase 16: sec-fetch-cap-ok differential + hostile/corrupt JPEG & FLAC magic payload fuzzing.
+(def- fuzz-v11-arm2 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((sch (fx- (fxmod r1 7) 1))
+         (zone (fx- (fxmod (fxshr r1 3) 6) 1))
+         (is-get (fxand r2 1))
+         (cors-ok (fxand (fxshr r2 1) 1))
+         (res (vs/sec-fetch-cap-ok sch zone is-get cors-ok))
+         (exp (if (and (fx= sch 1) (fx= zone 1) (fx= is-get 1) (fx= cors-ok 1)) 1 0))
+         (edge-ok (and (fx= (vs/sec-fetch-cap-ok 2 1 1 1) 0)
+                       (fx= (vs/sec-fetch-cap-ok 1 0 1 1) 0)
+                       (fx= (vs/sec-fetch-cap-ok 1 1 0 1) 0)
+                       (fx= (vs/sec-fetch-cap-ok 1 1 1 0) 0)
+                       (fx= (vs/sec-fetch-cap-ok 1 1 1 1) 1)))
+         (media-ok (if (fx= (fxmod i 2000) 2)
+                     (let* ((seed-jpg (cat (bytes-byte 255) (bytes-byte 216) (bytes-byte 255) (bytes-byte 224)
+                                           (bytes-byte 0) (bytes-byte 16) "JFIF" (bytes-byte 0)
+                                           (bytes-byte 1) (bytes-byte 1) (bytes-byte 0)
+                                           (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 1)
+                                           (bytes-byte 0) (bytes-byte 0)
+                                           (bytes-byte 255) (bytes-byte 192) (bytes-byte 0) (bytes-byte 11)
+                                           (bytes-byte 8) (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 1)
+                                           (bytes-byte 1) (bytes-byte 1) (bytes-byte 17) (bytes-byte 0)
+                                           (bytes-byte 255) (bytes-byte 217)))
+                            (seed-flac (cat "fLaC" (bytes-byte 128) (bytes-byte 0) (bytes-byte 0) (bytes-byte 34)
+                                            "\x10\x00\x10\x00\x00\x00\x00\x00\x00\x00\x0a\xc4\x42\xf0\x00\x00\x00\x00"
+                                            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))
+                            (jpg-ok (match (wm/web-decode-image-entry (mutate-str seed-jpg r1) 4096 lims)
+                                      ((res/Err _) t)
+                                      ((res/Ok bm) (and (fx<= (pt/bitmapasset-w bm) 4096) (fx<= (pt/bitmapasset-h bm) 4096)))))
+                            (flac-m (mutate-str seed-flac r2))
+                            (flac-ok (and (fx> (len (w10/web-decode-audio-wav-json flac-m)) 0)
+                                          (match (w10/web-decode-audio-wav-pcm flac-m)
+                                            ((res/Err _) t)
+                                            ((res/Ok _) t)))))
+                       (and jpg-ok flac-ok))
+                     t)))
+    (and (fx= res exp) edge-ok media-ok)))
+
+;; Arm 3 of Phase 16: sec-wal-budget-ok differential + malformed/truncated/oversized ADML v1 WAL fuzzing.
+(def- fuzz-v11-arm3 ((i i64) (r1 i64) (r2 i64) (seed-wal str)) -> bool
+  (let* ((wb (fx- (fxmod r1 2500000) 500))
+         (mw (fx- (fxmod (fxshr r1 4) 2500000) 500))
+         (fc (fx- (fxmod r2 5000) 100))
+         (mf (fx- (fxmod (fxshr r2 5) 5000) 100))
+         (res (vs/sec-wal-budget-ok wb fc mw mf))
+         (exp (if (and (fx>= mw 0) (fx<= mw 2097152) (fx>= wb 0) (fx<= wb mw)
+                       (fx>= mf 0) (fx<= mf 4096) (fx>= fc 0) (fx<= fc mf))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-wal-budget-ok 0 0 2097152 4096) 1)
+                       (fx= (vs/sec-wal-budget-ok 2097152 4096 2097152 4096) 1)
+                       (fx= (vs/sec-wal-budget-ok 2097153 4096 2097152 4096) 0)
+                       (fx= (vs/sec-wal-budget-ok 2097152 4097 2097152 4096) 0)))
+         (wal-ok (if (fx= (fxmod i 2000) 3)
+                   (let* ((m (mutate-str seed-wal r1))
+                          (h-ok (match (adml/adml-header-decode m) ((res/Ok _) t) ((res/Err _) t)))
+                          (s-ok (match (adml/adml-scan m 1 "12345678" 1 0 1 -1 nil 4096)
+                                  ((res/Err _) t)
+                                  ((res/Ok sc) (fx<= (len (adml/scan-frames sc)) 4096)))))
+                     (and h-ok s-ok))
+                   t)))
+    (and (fx= res exp) edge-ok wal-ok)))
+
+;; Phase 16: 500,000 V11 hostile & differential trials covering CSS var()/calc() bombs, Grid/table bombs, JPEG/FLAC, and ADML WAL.
+(def fuzz-v11-loop ((i i64) (n i64) (rng i64) (seed-wal str) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-v11-arm0 i r1 r2 lims))
+               ((fx= arm 1) (fuzz-v11-arm1 i r1 r2 lims))
+               ((fx= arm 2) (fuzz-v11-arm2 i r1 r2 lims))
+               (t (fuzz-v11-arm3 i r1 r2 seed-wal)))))
+      (if ok
+        (fuzz-v11-loop (fx+ i 1) n r2 seed-wal lims)
+        (cons (fx+ 6000000 (fx+ i 1)) r2)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -1396,6 +1531,10 @@
          (seed-ts (match (tb/touch-bridge-new seed-doc lims) ((res/Ok ts) ts) ((res/Err e) (error e))))
          (r0 (js/js-realm-new (map "out" (js/make-jsdomnode "out" "p" "" (map) nil))))
          (rw0 (jc/js-install-builtins (js/js-realm-new-web (map))))
+         (seed-wal-hdr (match (adml/adml-header-encode 1 "12345678" 1) ((res/Ok b) b) ((res/Err _) "")))
+         (seed-wal-fr (match (adml/adml-frame-encode "12345678" (adml/ADML-OP-WRITE) 1 "k=v;origin=https://alien.dev")
+                        ((res/Ok b) b) ((res/Err _) "")))
+         (seed-wal (cat seed-wal-hdr seed-wal-fr))
          (p1 (fuzz-hostile-loop 0 250000 seed seed-aml seed-bin seed-url seed-bipc seed-css seed-html seed-js lims pol r0))
          (p2 (if (= (car p1) 0) (fuzz-diff-amlb-loop 0 50000 (cdr p1) orig apol lims) p1))
          (p3 (if (= (car p2) 0) (fuzz-diff-vm-loop 0 100000 (cdr p2) lims) p2))
@@ -1410,11 +1549,12 @@
          (p12 (if (= (car p11) 0) (fuzz-v81-w2-loop 0 1000000 (cdr p11) seed-v2 rw0 lims) p11))
          (p13 (if (= (car p12) 0) (fuzz-v81-w3-loop 0 500000 (cdr p12) lims) p12))
          (p14 (if (= (car p13) 0) (fuzz-v9-loop 0 500000 (cdr p13) su-a pol lims) p13))
-         (p15 (if (= (car p14) 0) (fuzz-v10-loop 0 500000 (cdr p14) pol lims) p14)))
-    (if (= (car p15) 0)
+         (p15 (if (= (car p14) 0) (fuzz-v10-loop 0 500000 (cdr p14) pol lims) p14))
+         (p16 (if (= (car p15) 0) (fuzz-v11-loop 0 500000 (cdr p15) seed-wal lims) p15)))
+    (if (= (car p16) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 6000000/6000000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10, seed="
+        (print (cat "[PASS] test_browser_fuzz: 6500000/6500000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p15)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p16)) " (seed=" (str seed) ")")))))
