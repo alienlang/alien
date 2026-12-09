@@ -3233,107 +3233,127 @@ def xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fa
 
 # Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 def xa_be_x64_compile_fn_legalized(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, ipra_m):
-    fn0_name = xa_air_fn_name(air_l_fn0)
-    nhr_tag = (head(nhr_ctx) if pairp(nhr_ctx) else nhr_ctx)
-    nhr_tgt = (tail(nhr_ctx) if pairp(nhr_ctx) else None)
-    is_nhr = (
-        (
+    if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "x64-hw-leaf")) and
+        ((td is None) or (not al_truthy(xa_tgt_windows_p(td))))):
+        return xa_x64_compile_media_leaf(xa_air_fn_name(air_l_fn0), cmod)
+    elif (al_equal(xa_air_fn_name(air_l_fn0), "rt_sha1_blocks_shani") and
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "hw-sha1")) and
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "noguard")) and
+        ((td is None) or (not al_truthy(xa_tgt_windows_p(td))))):
+        bl = xa_be_x64_reserve_blk_lbls(2, cmod)
+        return xa_air_ok(
+            [
+                xa_be_x64_sha1_hw_ir(
+                    xa_be_x64_fn_lbl("rt_sha1_blocks_shani", fn_lbl_map),
+                    head(bl),
+                    al_wrap((head(bl) + 1))
+                ),
+                tail(bl),
+                [0, 0, 0, sym("fast"), ([None, 0, True, 0] if al_truthy(check_p) else None)]
+            ]
+        )
+    else:
+        fn0_name = xa_air_fn_name(air_l_fn0)
+        nhr_tag = (head(nhr_ctx) if pairp(nhr_ctx) else nhr_ctx)
+        nhr_tgt = (tail(nhr_ctx) if pairp(nhr_ctx) else None)
+        is_nhr = (
             (
-                (xa_be_x64_fn_local_nhr_p(air_l_fn0) if al_eq(nhr_tag, sym("local")) else (None if (nhr_tag is None) else al_bool((fn0_name in nhr_tag))))
-                if al_equal(xa_air_ra_tgt_name(target0), "x86-64")
+                (
+                    (xa_be_x64_fn_local_nhr_p(air_l_fn0) if al_eq(nhr_tag, sym("local")) else (None if (nhr_tag is None) else al_bool((fn0_name in nhr_tag))))
+                    if al_equal(xa_air_ra_tgt_name(target0), "x86-64")
+                    else None
+                )
+                if (not al_truthy(xa_cmod_sandbox_p(cmod)))
                 else None
             )
-            if (not al_truthy(xa_cmod_sandbox_p(cmod)))
+            if (not al_truthy(fast_ra_p))
             else None
         )
-        if (not al_truthy(fast_ra_p))
-        else None
-    )
-    target = (
-        (xa_air_ra_target_x64_for_nhr(target0) if (nhr_tgt is None) else nhr_tgt)
-        if al_truthy(is_nhr)
-        else target0
-    )
-    eff_nogc = (nogc_fns if (not al_truthy(is_nhr)) else (map_put({}, fn0_name, True) if (nogc_fns is None) else (nogc_fns if (fn0_name in nogc_fns) else map_put(nogc_fns, fn0_name, True))))
-    rm = xa_be_x64_ra_remat_ipra(air_l_fn0, fast_ra_p, check_p, target, eff_nogc, ipra_m)
-    air_l_fn = nth(0, rm)
-    mir_res = nth(1, rm)
-    mfn = nth(0, mir_res)
-    vmap = nth(1, mir_res)
-    vrep_m = nth(2, mir_res)
-    bmap = nth(3, mir_res)
-    clo_self_vids = nth(4, mir_res)
-    ra_res = nth(2, rm)
-    ra_chk = (xa_air_ra_check_result(mfn, target, ra_res) if al_truthy(check_p) else [True, None])
-    if (nth(0, ra_chk) is None):
-        return xa_air_err(("Post-RA check failed in " + (xa_air_fn_name(air_l_fn) + (": " + xa_be_x64_join_errs(nth(1, ra_chk))))))
-    else:
-        fname = xa_air_fn_name(air_l_fn)
-        fn_lbl = xa_be_x64_fn_lbl(fname, fn_lbl_map)
-        fattrs = xa_air_fn_attrs(air_l_fn)
-        noguard_p = xa_air_v_has_attr_p(fattrs, "noguard")
-        entry_aliases = xa_be_x64_fn_entry_aliases(fattrs, None)
-        blks = xa_air_fn_blocks(air_l_fn)
-        nblks = xa_air_v_nblks(blks)
-        bl_res = xa_be_x64_reserve_blk_lbls(nblks, cmod)
-        blk_lbl_map = head(bl_res)
-        cmod1 = tail(bl_res)
-        loc_map = xa_air_ra_res_loc_map(ra_res)
-        use_cnt_m = xa_be_x64_count_fn_uses(blks, nblks, vmap, al_len(xa_air_ra_mfn_vregs(mfn)))
-        bjoin_m = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(blks, 0, nblks, use_cnt_m, {}))
-        emit_ord = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(ra_res), blks, bjoin_m, None, None)
-        fr0 = xa_be_x64_fr_with_scratch(
-            xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("try-frameless")),
-            target
+        target = (
+            (xa_air_ra_target_x64_for_nhr(target0) if (nhr_tgt is None) else nhr_tgt)
+            if al_truthy(is_nhr)
+            else target0
         )
-        res0 = xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr0, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td)
-        need_retry = (xa_be_x64_ir_uses_neg_rbp_p(head(res0)) if al_truthy(xa_be_x64_fr_frameless_p(fr0)) else None)
-        fr = (
-            xa_be_x64_fr_with_scratch(
-                xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("force-frame")),
+        eff_nogc = (nogc_fns if (not al_truthy(is_nhr)) else (map_put({}, fn0_name, True) if (nogc_fns is None) else (nogc_fns if (fn0_name in nogc_fns) else map_put(nogc_fns, fn0_name, True))))
+        rm = xa_be_x64_ra_remat_ipra(air_l_fn0, fast_ra_p, check_p, target, eff_nogc, ipra_m)
+        air_l_fn = nth(0, rm)
+        mir_res = nth(1, rm)
+        mfn = nth(0, mir_res)
+        vmap = nth(1, mir_res)
+        vrep_m = nth(2, mir_res)
+        bmap = nth(3, mir_res)
+        clo_self_vids = nth(4, mir_res)
+        ra_res = nth(2, rm)
+        ra_chk = (xa_air_ra_check_result(mfn, target, ra_res) if al_truthy(check_p) else [True, None])
+        if (nth(0, ra_chk) is None):
+            return xa_air_err(("Post-RA check failed in " + (xa_air_fn_name(air_l_fn) + (": " + xa_be_x64_join_errs(nth(1, ra_chk))))))
+        else:
+            fname = xa_air_fn_name(air_l_fn)
+            fn_lbl = xa_be_x64_fn_lbl(fname, fn_lbl_map)
+            fattrs = xa_air_fn_attrs(air_l_fn)
+            noguard_p = xa_air_v_has_attr_p(fattrs, "noguard")
+            entry_aliases = xa_be_x64_fn_entry_aliases(fattrs, None)
+            blks = xa_air_fn_blocks(air_l_fn)
+            nblks = xa_air_v_nblks(blks)
+            bl_res = xa_be_x64_reserve_blk_lbls(nblks, cmod)
+            blk_lbl_map = head(bl_res)
+            cmod1 = tail(bl_res)
+            loc_map = xa_air_ra_res_loc_map(ra_res)
+            use_cnt_m = xa_be_x64_count_fn_uses(blks, nblks, vmap, al_len(xa_air_ra_mfn_vregs(mfn)))
+            bjoin_m = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(blks, 0, nblks, use_cnt_m, {}))
+            emit_ord = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(ra_res), blks, bjoin_m, None, None)
+            fr0 = xa_be_x64_fr_with_scratch(
+                xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("try-frameless")),
                 target
             )
-            if al_truthy(need_retry)
-            else fr0
-        )
-        res1 = (
-            xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td)
-            if al_truthy(need_retry)
-            else res0
-        )
-        ir_list = head(res1)
-        new_cmod = tail(res1)
-        n_vregs = al_len(xa_air_ra_mfn_vregs(mfn))
-        n_gc_slots = xa_be_x64_fr_n_tot(fr)
-        tot_bytes = xa_be_x64_fr_tot_bytes(fr)
-        pushi0 = xa_be_x64_ir_first_pushi(ir_list)
-        n_gc_min = (
-            xa_list_len(xa_be_x64_fr_saved_roots(fr))
-            if (numberp(pushi0) and (pushi0 < n_gc_slots) and al_truthy(xa_cmod_o2_p(cmod1)))
-            else n_gc_slots
-        )
-        min_guard = (0 if al_truthy(xa_be_x64_fr_frameless_p(fr)) else al_wrap((tot_bytes + 16)))
-        chk = (
-            xa_be_x64_check_ir_full(ir_list, xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard)
-            if al_truthy(check_p)
-            else cons(True, None)
-        )
-        if (head(chk) is None):
-            return xa_air_err(("Post-emission IR check failed in " + (fname + (": " + xa_be_x64_join_errs(tail(chk))))))
-        else:
-            return xa_air_ok(
-                [
-                    ir_list,
-                    new_cmod,
-                    [
-                        n_vregs,
-                        n_gc_slots,
-                        tot_bytes,
-                        xa_air_ra_res_mode(ra_res),
-                        ([xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard] if al_truthy(check_p) else None)
-                    ]
-                ]
+            res0 = xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr0, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td)
+            need_retry = (xa_be_x64_ir_uses_neg_rbp_p(head(res0)) if al_truthy(xa_be_x64_fr_frameless_p(fr0)) else None)
+            fr = (
+                xa_be_x64_fr_with_scratch(
+                    xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("force-frame")),
+                    target
+                )
+                if al_truthy(need_retry)
+                else fr0
             )
+            res1 = (
+                xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td)
+                if al_truthy(need_retry)
+                else res0
+            )
+            ir_list = head(res1)
+            new_cmod = tail(res1)
+            n_vregs = al_len(xa_air_ra_mfn_vregs(mfn))
+            n_gc_slots = xa_be_x64_fr_n_tot(fr)
+            tot_bytes = xa_be_x64_fr_tot_bytes(fr)
+            pushi0 = xa_be_x64_ir_first_pushi(ir_list)
+            n_gc_min = (
+                xa_list_len(xa_be_x64_fr_saved_roots(fr))
+                if (numberp(pushi0) and (pushi0 < n_gc_slots) and al_truthy(xa_cmod_o2_p(cmod1)))
+                else n_gc_slots
+            )
+            min_guard = (0 if al_truthy(xa_be_x64_fr_frameless_p(fr)) else al_wrap((tot_bytes + 16)))
+            chk = (
+                xa_be_x64_check_ir_full(ir_list, xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard)
+                if al_truthy(check_p)
+                else cons(True, None)
+            )
+            if (head(chk) is None):
+                return xa_air_err(("Post-emission IR check failed in " + (fname + (": " + xa_be_x64_join_errs(tail(chk))))))
+            else:
+                return xa_air_ok(
+                    [
+                        ir_list,
+                        new_cmod,
+                        [
+                            n_vregs,
+                            n_gc_slots,
+                            tot_bytes,
+                            xa_air_ra_res_mode(ra_res),
+                            ([xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard] if al_truthy(check_p) else None)
+                        ]
+                    ]
+                )
 
 # Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
 # the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).

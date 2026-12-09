@@ -129,25 +129,38 @@ func xaAirRtAddTrampLbls(_ m: Any?) -> Any? {
     let __th_16 = xaSbPut("rt_aead_aes128_gcm_hw", ["rt_aead_aes128_gcm_hw", nil, 1], __th_15)
     let __th_17 = xaSbPut("rt_aead_aes256_gcm_hw", ["rt_aead_aes256_gcm_hw", nil, 1], __th_16)
     let __th_18 = xaSbPut("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", nil, 1], __th_17)
-    let __th_19 = xaSbPut("rt_sha512_hw_probe", ["rt_sha512_hw_probe", nil, 1], __th_18)
-    let __th_20 = xaSbPut("rt_sha512_blocks_hw", ["rt_sha512_blocks_hw", nil, 4], __th_19)
-    let __th_21 = xaSbPut("rt_pqc_hw_probe", ["rt_pqc_hw_probe", nil, 1], __th_20)
-    let __th_22 = xaSbPut("rt_keccak4x_hw", ["rt_keccak4x_hw", nil, 2], __th_21)
-    let __th_23 = xaSbPut("rt_keccak1x_hw", ["rt_keccak1x_hw", nil, 2], __th_22)
-    let __th_24 = xaSbPut("rt_pqmul_avx2", ["rt_pqmul_avx2", nil, 6], __th_23)
-    let __th_25 = xaSbPut("rt_ntt_avx2", ["rt_ntt_avx2", nil, 4], __th_24)
-    let __th_26 = xaSbPut("rt_ecc_hw_probe", ["rt_ecc_hw_probe", nil, 1], __th_25)
-    let __th_27 = xaSbPut("rt_fe25519_mul_hw", ["rt_fe25519_mul_hw", nil, 3], __th_26)
-    let __th_28 = xaSbPut("rt_fe25519_sq_hw", ["rt_fe25519_sq_hw", nil, 3], __th_27)
-    let __th_29 = xaSbPut("rt_p256_mont_mul_hw", ["rt_p256_mont_mul_hw", nil, 3], __th_28)
-    let __th_30 = xaSbPut("rt_p256_mont_sq_hw", ["rt_p256_mont_sq_hw", nil, 3], __th_29)
-    let __th_31 = xaSbPut("rt_fe25519_add_hw", ["rt_fe25519_add_hw", nil, 3], __th_30)
-    let __th_32 = xaSbPut("rt_fe25519_sub_hw", ["rt_fe25519_sub_hw", nil, 3], __th_31)
-    let __th_33 = xaSbPut("rt_p256_add_hw", ["rt_p256_add_hw", nil, 3], __th_32)
-    let __th_34 = xaSbPut("rt_p256_sub_hw", ["rt_p256_sub_hw", nil, 3], __th_33)
-    let __th_35 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", nil, 1], __th_34)
-    let __th_36 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", nil, 5], __th_35)
-    return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", nil, 5], __th_36)
+    let __th_19 = xaSbPut("rt_aead_chacha20_avx512", ["rt_aead_chacha20_avx512", nil, 1], __th_18)
+    let __th_20 = xaSbPut("rt_aead_aes256_gcm_siv_hw", ["rt_aead_aes256_gcm_siv_hw", nil, 1], __th_19)
+    let __th_21 = xaSbPut("rt_sha512_hw_probe", ["rt_sha512_hw_probe", nil, 1], __th_20)
+    let __th_22 = xaSbPut("rt_sha512_blocks_hw", ["rt_sha512_blocks_hw", nil, 4], __th_21)
+    let __th_23 = xaSbPut("rt_sha512_blocks_avx512", ["rt_sha512_blocks_avx512", nil, 4], __th_22)
+    let __th_24 = xaSbPut("rt_pqc_hw_probe", ["rt_pqc_hw_probe", nil, 1], __th_23)
+    let __th_25 = xaSbPut("rt_keccak4x_hw", ["rt_keccak4x_hw", nil, 2], __th_24)
+    let __th_26 = xaSbPut("rt_keccak1x_hw", ["rt_keccak1x_hw", nil, 2], __th_25)
+    let __th_27 = xaSbPut("rt_pqmul_avx2", ["rt_pqmul_avx2", nil, 6], __th_26)
+    let __th_28 = xaSbPut("rt_ntt_avx2", ["rt_ntt_avx2", nil, 4], __th_27)
+    let __th_29 = xaSbPut("rt_ecc_hw_probe", ["rt_ecc_hw_probe", nil, 1], __th_28)
+    let __th_30 = xaSbPut("rt_fe25519_mul_hw", ["rt_fe25519_mul_hw", nil, 3], __th_29)
+    let __th_31 = xaSbPut("rt_fe25519_sq_hw", ["rt_fe25519_sq_hw", nil, 3], __th_30)
+    let __th_32 = xaSbPut("rt_p256_mont_mul_hw", ["rt_p256_mont_mul_hw", nil, 3], __th_31)
+    let __th_33 = xaSbPut("rt_p256_mont_sq_hw", ["rt_p256_mont_sq_hw", nil, 3], __th_32)
+    let __th_34 = xaSbPut("rt_fe25519_add_hw", ["rt_fe25519_add_hw", nil, 3], __th_33)
+    let __th_35 = xaSbPut("rt_fe25519_sub_hw", ["rt_fe25519_sub_hw", nil, 3], __th_34)
+    let __th_36 = xaSbPut("rt_p256_add_hw", ["rt_p256_add_hw", nil, 3], __th_35)
+    let __th_37 = xaSbPut("rt_p256_sub_hw", ["rt_p256_sub_hw", nil, 3], __th_36)
+    let __th_38 = xaSbPut("rt_p256_dbl_hw", ["rt_p256_dbl_hw", nil, 2], __th_37)
+    let __th_39 = xaSbPut("rt_p256_madd_hw", ["rt_p256_madd_hw", nil, 4], __th_38)
+    let __th_40 = xaSbPut("rt_fe25519_ed_dbl_hw", ["rt_fe25519_ed_dbl_hw", nil, 3], __th_39)
+    let __th_41 = xaSbPut("rt_fe25519_ed_add_hw", ["rt_fe25519_ed_add_hw", nil, 4], __th_40)
+    let __th_42 = xaSbPut("rt_ecc_lookup_hw", ["rt_ecc_lookup_hw", nil, 5], __th_41)
+    let __th_43 = xaSbPut("rt_modexp_hw_probe", ["rt_modexp_hw_probe", nil, 1], __th_42)
+    let __th_44 = xaSbPut("rt_mont_mul_hw", ["rt_mont_mul_hw", nil, 6], __th_43)
+    let __th_45 = xaSbPut("rt_mont_sqr_hw", ["rt_mont_sqr_hw", nil, 6], __th_44)
+    let __th_46 = xaSbPut("rt_mont_gather_hw", ["rt_mont_gather_hw", nil, 4], __th_45)
+    let __th_47 = xaSbPut("rt_mont_rmodn_hw", ["rt_mont_rmodn_hw", nil, 4], __th_46)
+    let __th_48 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", nil, 1], __th_47)
+    let __th_49 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", nil, 5], __th_48)
+    return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", nil, 5], __th_49)
 }
 
 /// True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -192,6 +205,7 @@ func xaAirRtFullMergedFormsFor(_ target: Any?) -> Any? {
             xaAirRtW1nRoutines(),
             xaAirRtW1dRoutines(),
             xaAirRtW1dAeadNonx64Stubs(),
+            xaAirRtW1dModexpNonx64Stubs(),
             xaAirRtW1sRoutines(),
             xaAirRtW1fRoutines(),
             xaAirRtW1uRoutines(),
@@ -210,9 +224,9 @@ func xaAirRtFullMergedFormsFor(_ target: Any?) -> Any? {
             if xaAirRtTargetX64SysvP(target) != nil {
                 return f0
             } else if xaAirRtTargetA64HwAeadP(target) != nil {
-                return xaAppendFast(f0, xaAirRtW1dAeadA64Stubs())
+                return xaAppendFast(xaAppendFast(f0, xaAirRtW1dAeadA64Stubs()), xaAirRtW1dModexpNonx64Stubs())
             } else {
-                return xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs())
+                return xaAppendFast(xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs()), xaAirRtW1dModexpNonx64Stubs())
             }
         }())
         if xaAirRtTargetX64SysvBmi2P(target) != nil {
@@ -623,6 +637,10 @@ private func xaAirRtBcloTableB(_ m1: Any?) -> Any? {
             ["fd_pwrite_u8_slice", 5, "rt_b_fd_pwrite_u8"],
             ["crc32c_u8_vec", 4],
             ["crc32c_str", 4],
+            ["crc32_ieee_u8_vec", 4],
+            ["crc32_ieee_str", 4],
+            ["adler32_update", 4],
+            ["adler32_combine", 3],
             ["fd_fsync_dir", 1],
             ["fd_flock", 2],
             ["fd_mmap_ro", 3],
@@ -713,8 +731,11 @@ private func xaAirRtBcloTableB(_ m1: Any?) -> Any? {
             ["bytes_sha384", 1],
             ["bytes_sha1", 1],
             ["bytes_hmac_sha1", 2],
+            ["bytes_hmac_sha256_init", 1],
+            ["bytes_hmac_sha256_mac", 2],
             ["bytes_blake2b", 3],
             ["bytes_blake2b_param", 5],
+            ["bytes_modexp_ct", 3],
             ["bytes_keccak_f1600", 1],
             ["bytes_keccak_absorb", 3],
             ["bytes_keccak_sponge", 4],
@@ -2261,8 +2282,11 @@ func xaAirRtJitSymsFrom(_ lmap: Any?) -> Any? {
         "rt_aead_aes128_gcm_hw",
         "rt_aead_aes256_gcm_hw",
         "rt_aead_chacha20_avx2",
+        "rt_aead_chacha20_avx512",
+        "rt_aead_aes256_gcm_siv_hw",
         "rt_sha512_hw_probe",
         "rt_sha512_blocks_hw",
+        "rt_sha512_blocks_avx512",
         "rt_pqc_hw_probe",
         "rt_keccak4x_hw",
         "rt_keccak1x_hw",
@@ -2277,6 +2301,16 @@ func xaAirRtJitSymsFrom(_ lmap: Any?) -> Any? {
         "rt_fe25519_sub_hw",
         "rt_p256_add_hw",
         "rt_p256_sub_hw",
+        "rt_p256_dbl_hw",
+        "rt_p256_madd_hw",
+        "rt_fe25519_ed_dbl_hw",
+        "rt_fe25519_ed_add_hw",
+        "rt_ecc_lookup_hw",
+        "rt_modexp_hw_probe",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
