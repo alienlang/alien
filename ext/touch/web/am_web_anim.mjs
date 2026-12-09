@@ -101,6 +101,10 @@ export class AlienWebPhysics {
   }
 }
 
+/* The staging buffer, out struct and AMBS gate live in the Wasm instance, so the re-entrancy
+ * guard is per instance: two transports over one instance must not interleave either. */
+const AMBS_BUSY = new WeakSet();
+
 /* Wave 13B: Opt-in universal monotonic AMBS v2 chunk + gated direct AMBP transport. */
 export class AlienWebAmbsTransport {
   constructor(wasmInstance, applyBufferFn) {
@@ -127,38 +131,50 @@ export class AlienWebAmbsTransport {
   }
 
   applyDirectGated(ambpBytes) {
-    const len = this._stage(ambpBytes);
-    if (len < 0) return -1;
-    const rc = this._e.am_wasm_ambs_admit_direct(len);
-    if (rc !== 0) return rc;
-    const o = this._readOut();
+    if (AMBS_BUSY.has(this._e)) return -21;
+    AMBS_BUSY.add(this._e);
     try {
-      const ok = this._apply(ambpBytes);
-      if (ok !== true && ok !== 0) return -1;
-    } catch {
-      return -1;
+      const len = this._stage(ambpBytes);
+      if (len < 0) return -1;
+      const rc = this._e.am_wasm_ambs_admit_direct(len);
+      if (rc !== 0) return rc;
+      const o = this._readOut();
+      try {
+        const ok = this._apply(ambpBytes);
+        if (ok !== true && ok !== 0) return -1;
+      } catch {
+        return -1;
+      }
+      return this._e.am_wasm_ambs_commit_direct(o.meta0, o.meta1);
+    } finally {
+      AMBS_BUSY.delete(this._e);
     }
-    return this._e.am_wasm_ambs_commit_direct(o.meta0, o.meta1);
   }
 
   applyChunk(chunkBytes) {
-    const len = this._stage(chunkBytes);
-    if (len < 0) return -1;
-    const rc = this._e.am_wasm_ambs_feed(len);
-    if (rc !== 0) return rc;
-    const o = this._readOut();
-    const bp = new Uint8Array(this._e.memory.buffer, o.ptr, o.len).slice();
+    if (AMBS_BUSY.has(this._e)) return -21;
+    AMBS_BUSY.add(this._e);
     try {
-      const ok = this._apply(bp);
-      if (ok !== true && ok !== 0) {
+      const len = this._stage(chunkBytes);
+      if (len < 0) return -1;
+      const rc = this._e.am_wasm_ambs_feed(len);
+      if (rc !== 0) return rc;
+      const o = this._readOut();
+      const bp = new Uint8Array(this._e.memory.buffer, o.ptr, o.len).slice();
+      try {
+        const ok = this._apply(bp);
+        if (ok !== true && ok !== 0) {
+          this._e.am_wasm_ambs_abort();
+          return -1;
+        }
+      } catch {
         this._e.am_wasm_ambs_abort();
         return -1;
       }
-    } catch {
-      this._e.am_wasm_ambs_abort();
-      return -1;
+      return this._e.am_wasm_ambs_commit(o.meta0, o.meta1);
+    } finally {
+      AMBS_BUSY.delete(this._e);
     }
-    return this._e.am_wasm_ambs_commit(o.meta0, o.meta1);
   }
 }
 
