@@ -1473,6 +1473,17 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 et.setSingleLine(true);
                 et.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
                 et.setImeOptions(EditorInfo.IME_ACTION_DONE);
+                et.setFilters(new android.text.InputFilter[] {
+                    new android.text.InputFilter() {
+                        @Override
+                        public CharSequence filter(CharSequence source, int start, int end,
+                                                   android.text.Spanned dest, int dstart, int dend) {
+                            return AmProtocol.utf8EditExceeds(dest, dstart, dend, source, start, end,
+                                    AmProtocol.AM_STR_MAX_BYTES)
+                                ? dest.subSequence(dstart, dend) : null;
+                        }
+                    }
+                });
                 final TextFieldState st = new TextFieldState();
                 tfRef = st;
                 et.addTextChangedListener(new TextWatcher() {
@@ -1572,6 +1583,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 v = obtainLayoutGroup();
                 break;
             }
+        }
+        if (nodes.get(id) != null) {
+            destroyView(id);
         }
         if (v.getId() == View.NO_ID) v.setId(View.generateViewId());
         NodeRecord rec = obtainRecord(v, kind);
@@ -3411,6 +3425,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
             if (!nodes.isSlotOccupied(i)) continue;
             long nid = nodes.keyAt(i);
             NodeRecord rec = nodes.valueAt(i);
+            if (rec.kind == AmProtocol.VIEW_NATIVE) {
+                destroyNativeHostedView(rec);
+            }
             if (rec.kind == AmProtocol.VIEW_IMAGE) {
                 cancelAndUnpinNodeImage(nid, rec);
             }
