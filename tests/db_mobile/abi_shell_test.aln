@@ -1,0 +1,234 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/abi_shell_test.aln -- Live ABI test harness for AlienDB Mobile Wave 2A FFI shells:
+;;; (1) Compiles profile_core.aln, profile_search.aln, and profile_full.aln to freestanding wasm32 modules
+;;;     (--wasm-strip --wasm-no-eh --wasm-compact --strict-c-abi) and drives the full section 5.4 ABI live in Node
+;;;     (zero imports, open/exec/short-read/read/close, out-of-i61 2^62 / -2^62 -> -4, null ptr -> -2, ResponsePending
+;;;     -> -6, Idle -> -5, post-read poison latch -> -7, double-close -> -1, plus end-to-end ADMQ OP-STATS/OP-NEW-ID).
+;;; (2) Compiles profile_core_native.aln to an x86-64 Linux --lib object, links it with a strict C11 stub host queue
+;;;     (-std=c11 -Wall -Wextra -Werror), and verifies adm_serve_loop live across open, exec, short-read, read,
+;;;     out-of-i61 64-bit host values (INT64_MAX, INT64_MIN, 2^62, -2^62 -> ADM-ABI-ERR-RANGE without trapping),
+;;;     close, and clean shutdown (prints [SKIP] when cc or node is unavailable).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Locate Alien checkout root containing lib/db_mobile/profile_core.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_core.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Build the Node.js live Wasm32 ABI verification script.
+(def- node-wasm-driver-src () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const dir = process.argv[2];\n"
+    "function crc32c(buf) {\n"
+    "  let crc = 0xffffffff >>> 0;\n"
+    "  for (let i = 0; i < buf.length; i++) {\n"
+    "    crc ^= buf[i];\n"
+    "    for (let j = 0; j < 8; j++) crc = (crc & 1) ? ((crc >>> 1) ^ 0x82f63b78) >>> 0 : (crc >>> 1);\n"
+    "  }\n"
+    "  return (crc ^ 0xffffffff) >>> 0;\n"
+    "}\n"
+    "function encAdmq(op, bodyBytes) {\n"
+    "  const total = 16 + bodyBytes.length + 4;\n"
+    "  const out = Buffer.alloc(total);\n"
+    "  out.write('ADMQ', 0, 4, 'ascii');\n"
+    "  out.writeUInt32LE(1, 4);\n"
+    "  out.writeUInt32LE(total, 8);\n"
+    "  out.writeUInt32LE(op, 12);\n"
+    "  bodyBytes.copy(out, 16);\n"
+    "  out.writeUInt32LE(crc32c(out.subarray(0, total - 4)), total - 4);\n"
+    "  return out;\n"
+    "}\n"
+    "const reqStats = encAdmq(7, Buffer.from([0]));\n"
+    "const reqPf = encAdmq(66, Buffer.from([0]));\n"
+    "for (const [prof, wantLvl] of [['core', 1], ['search', 2], ['full', 3]]) {\n"
+    "  const bytes = fs.readFileSync(`${dir}/profile_${prof}.wasm`);\n"
+    "  const mod = new WebAssembly.Module(bytes);\n"
+    "  if (WebAssembly.Module.imports(mod).length !== 0) throw new Error(`${prof}: non-zero imports`);\n"
+    "  const inst = new WebAssembly.Instance(mod, {});\n"
+    "  const e = inst.exports;\n"
+    "  if (e.alien_lib_init) e.alien_lib_init();\n"
+    "  if (Number(e.adm_profile_level()) !== wantLvl) throw new Error(`${prof}: bad level`);\n"
+    "  const h = e.adm_open();\n"
+    "  if (h !== 1n) throw new Error(`${prof}: open=${h}`);\n"
+    "  if (e.adm_read_response(h, 0, 0n) !== -5n) throw new Error(`${prof}: idle read`);\n"
+    "  if (e.adm_exec(1n << 62n, 0, 21n) !== -4n) throw new Error(`${prof}: oob handle`);\n"
+    "  if (e.adm_exec(h, 0, -(1n << 62n)) !== -4n) throw new Error(`${prof}: oob len`);\n"
+    "  if (e.adm_exec(h, 0, 21n) !== -2n) throw new Error(`${prof}: null ptr`);\n"
+    "  const reqPtr = Number(e.alien_wasm_alloc(256)) >>> 0;\n"
+    "  const respPtr = Number(e.alien_wasm_alloc(1024)) >>> 0;\n"
+    "  new Uint8Array(e.memory.buffer, reqPtr, reqStats.length).set(reqStats);\n"
+    "  const rlen = e.adm_exec(h, reqPtr, BigInt(reqStats.length));\n"
+    "  if (rlen < 21n) throw new Error(`${prof}: stats rlen=${rlen}`);\n"
+    "  if (e.adm_exec(h, reqPtr, BigInt(reqStats.length)) !== -6n) throw new Error(`${prof}: pending exec`);\n"
+    "  if (e.adm_read_response(h, respPtr, 4n) !== -rlen) throw new Error(`${prof}: short read`);\n"
+    "  if (e.adm_read_response(h, respPtr, 1024n) !== rlen) throw new Error(`${prof}: full read`);\n"
+    "  const resp = Buffer.from(new Uint8Array(e.memory.buffer, respPtr, Number(rlen)));\n"
+    "  if (resp.toString('ascii', 0, 4) !== 'ADMR' || resp.readUInt32LE(12) !== 0) throw new Error(`${prof}: bad ADMR`);\n"
+    "  // Poison via OP-PERSIST-FAILED: delivers final ADMR once, then handle latches Poisoned (-7).\n"
+    "  new Uint8Array(e.memory.buffer, reqPtr, reqPf.length).set(reqPf);\n"
+    "  const plen = e.adm_exec(h, reqPtr, BigInt(reqPf.length));\n"
+    "  if (plen < 21n) throw new Error(`${prof}: pf len=${plen}`);\n"
+    "  if (e.adm_read_response(h, respPtr, 1024n) !== plen) throw new Error(`${prof}: pf read`);\n"
+    "  if (e.adm_exec(h, reqPtr, BigInt(reqStats.length)) !== -7n) throw new Error(`${prof}: post-poison exec`);\n"
+    "  if (e.adm_read_response(h, respPtr, 1024n) !== -7n) throw new Error(`${prof}: post-poison read`);\n"
+    "  if (e.adm_close(h) !== 0n) throw new Error(`${prof}: close`);\n"
+    "  if (e.adm_close(h) !== -1n) throw new Error(`${prof}: double close`);\n"
+    "  e.alien_wasm_free(reqPtr); e.alien_wasm_free(respPtr);\n"
+    "}\n"
+    "console.log('[PASS] wasm32 live ABI shells (core/search/full)');\n"))
+
+;; Build the strict C11 host stub testing profile_core_native.aln adm_serve_loop live.
+(def- c-native-driver-src () -> str
+  (cat
+    "#define _POSIX_C_SOURCE 200809L\n"
+    "#include <stdint.h>\n"
+    "#include <stdio.h>\n"
+    "#include <string.h>\n"
+    "#include <pthread.h>\n"
+    "extern int32_t alien_lib_init(void);\n"
+    "extern int32_t alien_lib_thread_detach(void);\n"
+    "extern int32_t alien_lib_shutdown(void);\n"
+    "extern const char *alien_last_error(void);\n"
+    "extern int64_t adm_profile_level(void);\n"
+    "extern int64_t adm_serve_loop(void *ctx);\n"
+    "typedef struct {\n"
+    "  pthread_mutex_t mu; pthread_cond_t cv_req; pthread_cond_t cv_rep;\n"
+    "  int has_req; int has_rep; int shutdown;\n"
+    "  int64_t op; int64_t h; void *ptr; int64_t len; int64_t rc;\n"
+    "  uint8_t scratch[24];\n"
+    "} HostCtx;\n"
+    "static void put_le64(uint8_t *p, int64_t v) { uint64_t u=(uint64_t)v; for (int i=0;i<8;i++) p[i]=(uint8_t)(u>>(i*8)); }\n"
+    "int32_t adm_host_wait_cmd(void *vctx, void *out24) {\n"
+    "  HostCtx *c = (HostCtx *)vctx;\n"
+    "  pthread_mutex_lock(&c->mu);\n"
+    "  while (!c->has_req) pthread_cond_wait(&c->cv_req, &c->mu);\n"
+    "  if (c->shutdown) { c->has_req = 0; pthread_mutex_unlock(&c->mu); return 0; }\n"
+    "  uint8_t *b = (uint8_t *)out24;\n"
+    "  put_le64(b + 0, c->op); put_le64(b + 8, c->h); put_le64(b + 16, c->len);\n"
+    "  c->has_req = 0; pthread_mutex_unlock(&c->mu); return 1;\n"
+    "}\n"
+    "void *adm_host_cmd_ptr(void *vctx) { return ((HostCtx *)vctx)->ptr; }\n"
+    "void *adm_host_cmd_scratch(void *vctx) { return ((HostCtx *)vctx)->scratch; }\n"
+    "int32_t adm_host_post_reply(void *vctx, int64_t rc) {\n"
+    "  HostCtx *c = (HostCtx *)vctx;\n"
+    "  pthread_mutex_lock(&c->mu); c->rc = rc; c->has_rep = 1;\n"
+    "  pthread_cond_signal(&c->cv_rep); pthread_mutex_unlock(&c->mu); return 0;\n"
+    "}\n"
+    "static int64_t call_cmd(HostCtx *c, int64_t op, int64_t h, void *ptr, int64_t len, int shut) {\n"
+    "  pthread_mutex_lock(&c->mu);\n"
+    "  c->op = op; c->h = h; c->ptr = ptr; c->len = len; c->shutdown = shut; c->has_rep = 0; c->has_req = 1;\n"
+    "  pthread_cond_signal(&c->cv_req);\n"
+    "  while (!c->has_rep) pthread_cond_wait(&c->cv_rep, &c->mu);\n"
+    "  int64_t r = c->rc; pthread_mutex_unlock(&c->mu); return r;\n"
+    "}\n"
+    "static uint32_t crc32c(const uint8_t *p, size_t n) {\n"
+    "  uint32_t crc = 0xffffffffu;\n"
+    "  for (size_t i = 0; i < n; i++) { crc ^= p[i]; for (int j = 0; j < 8; j++) crc = (crc & 1u) ? ((crc >> 1) ^ 0x82f63b78u) : (crc >> 1); }\n"
+    "  return crc ^ 0xffffffffu;\n"
+    "}\n"
+    "static void put_le32(uint8_t *p, uint32_t v) { for (int i=0;i<4;i++) p[i]=(uint8_t)(v>>(i*8)); }\n"
+    "static void *db_thread(void *arg) {\n"
+    "  int64_t r = adm_serve_loop(arg); alien_lib_thread_detach(); return (void *)(intptr_t)r;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) { fprintf(stderr, \"init fail\\n\"); return 1; }\n"
+    "  if (adm_profile_level() != 1) { fprintf(stderr, \"bad lvl\\n\"); return 1; }\n"
+    "  HostCtx ctx; memset(&ctx, 0, sizeof(ctx));\n"
+    "  pthread_mutex_init(&ctx.mu, NULL); pthread_cond_init(&ctx.cv_req, NULL); pthread_cond_init(&ctx.cv_rep, NULL);\n"
+    "  pthread_t th; if (pthread_create(&th, NULL, db_thread, &ctx) != 0) return 1;\n"
+    "  int64_t h = call_cmd(&ctx, 1, 0, NULL, 0, 0);\n"
+    "  if (h != 1) { fprintf(stderr, \"open=%lld\\n\", (long long)h); return 1; }\n"
+    "  /* Out-of-i61 64-bit values MUST yield -4 (ADM-ABI-ERR-RANGE) without trapping the loop! */\n"
+    "  if (call_cmd(&ctx, 2, INT64_MAX, NULL, 21, 0) != -4) { fprintf(stderr, \"oob1\\n\"); return 1; }\n"
+    "  if (call_cmd(&ctx, 2, h, NULL, INT64_MIN, 0) != -4) { fprintf(stderr, \"oob2\\n\"); return 1; }\n"
+    "  if (call_cmd(&ctx, INT64_MAX, h, NULL, 0, 0) != -4) { fprintf(stderr, \"oob3\\n\"); return 1; }\n"
+    "  uint8_t req[21]; memcpy(req, \"ADMQ\", 4); put_le32(req+4, 1); put_le32(req+8, 21); put_le32(req+12, 7); req[16]=0;\n"
+    "  put_le32(req+17, crc32c(req, 17));\n"
+    "  int64_t rlen = call_cmd(&ctx, 2, h, req, 21, 0);\n"
+    "  if (rlen < 21) { fprintf(stderr, \"exec=%lld\\n\", (long long)rlen); return 1; }\n"
+    "  uint8_t resp[256];\n"
+    "  if (call_cmd(&ctx, 3, h, resp, 4, 0) != -rlen) { fprintf(stderr, \"short\\n\"); return 1; }\n"
+    "  if (call_cmd(&ctx, 3, h, resp, 256, 0) != rlen) { fprintf(stderr, \"read\\n\"); return 1; }\n"
+    "  if (memcmp(resp, \"ADMR\", 4) != 0) { fprintf(stderr, \"admr\\n\"); return 1; }\n"
+    "  if (call_cmd(&ctx, 4, h, NULL, 0, 0) != 0) { fprintf(stderr, \"close\\n\"); return 1; }\n"
+    "  if (call_cmd(&ctx, 0, 0, NULL, 0, 1) != 0) { fprintf(stderr, \"shut\\n\"); return 1; }\n"
+    "  void *ret = NULL; pthread_join(th, &ret);\n"
+    "  alien_lib_thread_detach();\n"
+    "  if (alien_lib_shutdown() != 0) { fprintf(stderr, \"shutdown fail\\n\"); return 1; }\n"
+    "  printf(\"[PASS] native serve-loop ABI shell\\n\"); return 0;\n"
+    "}\n"))
+
+;; Compile and run the live Wasm32 profile ABI tests under Node (returns 0 on PASS or SKIP, 1 on FAIL).
+(def- run-wasm-abi-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((node (sh/sys-which "node")))
+    (if (or (null node) (equal (sh/getenv "DB_MOBILE_NO_WASM") "1"))
+      (progn (print "[SKIP] abi_shell_test wasm32: node unavailable or DB_MOBILE_NO_WASM=1") 0)
+      (let* ((alien-bin (sh/path-join root "build/alien"))
+             (lib-dir (sh/path-join root "lib"))
+             (r1 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib"
+                                    "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
+                                    "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_core.aln")
+                                    "--out-obj" (sh/path-join wd "profile_core.wasm")) ""))
+             (r2 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib"
+                                    "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
+                                    "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_search.aln")
+                                    "--out-obj" (sh/path-join wd "profile_search.wasm")) ""))
+             (r3 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib"
+                                    "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
+                                    "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_full.aln")
+                                    "--out-obj" (sh/path-join wd "profile_full.wasm")) "")))
+        (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)))
+          (progn (print-err (cat "[FAIL] wasm32 profile compile: " (cat (at r1 2) (cat (at r2 2) (at r3 2))))) 1)
+          (let* ((js (sh/path-join wd "driver.mjs"))
+                 (_ (sh/write-atomic js (node-wasm-driver-src) nil))
+                 (rr (sh/exec-cmd (list node js wd) "")))
+            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] wasm32 live ABI shells"))
+              (progn (print (s/rstrip-nl (at rr 1))) 0)
+              (progn (print-err (cat "[FAIL] wasm32 live ABI: " (cat (at rr 1) (at rr 2)))) 1))))))))
+
+;; Compile and run the live native serve-loop C11 stub test (returns 0 on PASS or SKIP, 1 on FAIL).
+(def- run-native-abi-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/sys-which "cc"))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (if (or (null cc) (not (equal arch "x86_64")))
+      (progn (print "[SKIP] abi_shell_test native serve-loop: cc or x86_64 host unavailable") 0)
+      (let* ((alien-bin (sh/path-join root "build/alien"))
+             (lib-dir (sh/path-join root "lib"))
+             (obj (sh/path-join wd "profile_core_native.o"))
+             (csrc (sh/path-join wd "host_stub.c"))
+             (exe (sh/path-join wd "host_stub"))
+             (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
+                                     "--lib" "--lib-dir" lib-dir
+                                     "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
+                                     "--out-obj" obj) "")))
+        (if (not (fx= (at rc1 0) 0))
+          (progn (print-err (cat "[FAIL] native profile_core_native compile: " (at rc1 2))) 1)
+          (progn
+            (sh/write-atomic csrc (c-native-driver-src) nil)
+            (let ((rc2 (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                                          csrc obj "-pthread" "-lm" "-o" exe) "")))
+              (if (not (fx= (at rc2 0) 0))
+                (progn (print-err (cat "[FAIL] native stub link: " (at rc2 2))) 1)
+                (let ((rr (sh/exec-cmd (list exe) "")))
+                  (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] native serve-loop"))
+                    (progn (print (s/rstrip-nl (at rr 1))) 0)
+                    (progn (print-err (cat "[FAIL] native serve-loop run: " (cat (at rr 1) (at rr 2)))) 1)))))))))))
+
+;; CLI entrypoint: run both live Wasm32 and native serve-loop ABI tests and clean temp dir.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+    (if (null root)
+      (progn (print-err "[FAIL] abi_shell_test: run from Alien checkout") (print 1) 1)
+      (let* ((wd (sh/mktemp-dir "dbm-abi"))
+             (r1 (run-wasm-abi-check root wd))
+             (r2 (if (fx= r1 0) (run-native-abi-check root wd) r1)))
+        (sh/rm-rf wd)
+        (print r2)
+        r2))))

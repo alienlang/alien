@@ -15,7 +15,7 @@
     engine-open-phase engine-rebuild-fence-lsn engine-rebuild-fence-pending engine-published-lsn
     engine-durable-frontier engine-cut-lsn engine-cut-schema-fp engine-cut-schema-version engine-next-lsn
     engine-manifest-gen engine-selected-slot engine-last-ckpt-id engine-last-log-seq engine-pending-pub
-    engine-pub-snap engine-dur-snap engine-storage-ledger engine-stage-state engine-heap-ledger
+    engine-pub-snap engine-dur-snap engine-staged-head-snap engine-storage-ledger engine-stage-state engine-heap-ledger
     engine-active-log-seq engine-listed-logs engine-listed-segs engine-log-sizes
     CreateResult createresult-engine createresult-genesis-bytes createresult-log1-header createresult-manifest-bytes
     StageResult stageresult-engine stageresult-lsn stageresult-frame-bytes stageresult-flush-before-publish
@@ -25,8 +25,9 @@
     rotatestartresult-target-slot rotatestartresult-manifest-gen rotatestartresult-manifest-bytes
     ManifestPubResult manifestpubresult-engine manifestpubresult-obsolete-files
     ManifestFailResult manifestfailresult-engine manifestfailresult-obsolete-files
-    snap-ckpt-est eng-create eng-open-for-recovery eng-finish-open-phase
-    eng-get-row eng-table-row-count eng-stage-write eng-on-append-ok eng-on-flush-ok eng-on-io-fail
+    snap-ckpt-est eng-create eng-open-for-recovery eng-finish-open-phase eng-set-rebuild-fence
+    eng-get-row eng-get-staged-row eng-table-row-count eng-stage-write eng-stage-custom-frame
+    eng-on-append-ok eng-on-flush-ok eng-on-io-fail
     eng-rotate-start eng-ckpt-start eng-ckpt-seg-written eng-ckpt-abandon eng-on-manifest-published
     eng-on-manifest-failed eng-on-abandoned-step-done eng-on-obsolete-deleted
     eng-migrate-add-nullable-col eng-load-row-segment eng-apply-replay-frame eng-apply-replay-frame-checked)
@@ -543,6 +544,30 @@
           (let ((rs (tablesnap-rows (get tbls tid))))
             (res/Ok (if (has rs pk) (get rs pk) nil)))))))
 
+  ;; Read one row from the newest STAGED snapshot of eng in O(1) (for duplicate-key / update validation).
+  (def eng-get-staged-row ((eng Engine) (tid i64) (pk i64)) -> (res/Result (? dbt/DbRow) EngErr)
+    (if (engine-poisoned eng)
+      (res/Err (EngPoisoned))
+      (let ((tbls (dbsnap-tables (engine-staged-head-snap eng))))
+        (if (not (has tbls tid))
+          (res/Err (EngNotFound))
+          (let ((rs (tablesnap-rows (get tbls tid))))
+            (res/Ok (if (has rs pk) (get rs pk) nil)))))))
+
+  ;; Latch the rebuild/log-limit checkpoint fence so writes wait until a checkpoint clears it (section 6.8 step 4).
+  (def eng-set-rebuild-fence ((eng Engine)) -> Engine
+    (let ((flsn (if (fx> (engine-published-lsn eng) 0) (engine-published-lsn eng) 1)))
+      (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng) (engine-replica-id eng)
+                   (engine-read-only eng) (engine-poisoned eng) (engine-open-phase eng) flsn
+                   (engine-published-lsn eng) (engine-durable-frontier eng) (engine-cut-lsn eng)
+                   (engine-cut-schema-fp eng) (engine-cut-schema-version eng) (engine-next-lsn eng)
+                   (engine-manifest-gen eng) (engine-selected-slot eng) (engine-last-ckpt-id eng)
+                   (engine-last-log-seq eng) (engine-pending-pub eng) (engine-pub-snap eng) (engine-dur-snap eng)
+                   (engine-staged-head-snap eng) (engine-staged eng) (engine-pub-unflushed eng)
+                   (engine-active-log-seq eng) (engine-active-log-salt eng) (engine-listed-logs eng)
+                   (engine-listed-segs eng) (engine-log-sizes eng) (engine-storage-ledger eng)
+                   (engine-stage-state eng) (engine-heap-ledger eng))))
+
   ;; Return the published row count of table tid (fails with EngPoisoned on a poisoned handle, section 6.4).
   (def eng-table-row-count ((eng Engine) (tid i64)) -> (res/Result i64 EngErr)
     (if (engine-poisoned eng)
@@ -633,6 +658,76 @@
   (def- pub-rotate-pending-p ((pp PendingPub)) -> bool
     (match pp ((PubRotate _ _ _ _ _ _ _ _) t) (_ nil)))
 
+  ;; Shared frame-staging core enforcing staging/normal-window, heap, and storage-reserve admission.
+  (def- stage-frame-core ((eng Engine) (op i64) (next-snap DbSnap) (rep-bytes i64) (pay str)
+                           (force-flush bool) (free-bytes i64)) -> (res/Result StageResult EngErr)
+    (let ((lsn (engine-next-lsn eng)))
+      (match (lg/adml-frame-encode (engine-active-log-salt eng) op lsn pay)
+        ((res/Err _) (res/Err (EngFrameTooLarge)))
+        ((res/Ok frame-b)
+         (let* ((fbytes (len frame-b))
+                (res-ckpt (snap-ckpt-est next-snap))
+                (mode (engine-dur-mode eng)))
+           (if (fx< res-ckpt 0)
+             (res/Err (EngAdmitCapacityExceeded))
+             (let ((st-gate
+                    (if (fx= mode (sg/DUR-MODE-NORMAL))
+                      (match (ad/admit-normal-frame (engine-stage-state eng) fbytes)
+                        ((res/Err e) (res/Err (map-admit-err e)))
+                        ((res/Ok nd)
+                         (let* ((fbp (or force-flush (ad/normaldecision-flush-before-publish nd)))
+                                (ns0 (ad/normaldecision-next-state nd))
+                                (ns1 (if force-flush
+                                       (ad/make-stagestate (ad/stagestate-staged-txns ns0)
+                                                           (ad/stagestate-staged-bytes ns0)
+                                                           (ad/stagestate-unflushed-txns ns0)
+                                                           (ad/stagestate-unflushed-bytes ns0) t)
+                                       ns0)))
+                           (res/Ok (cons fbp ns1)))))
+                      (match (ad/admit-stage-txn (engine-stage-state eng) fbytes)
+                        ((res/Err e) (res/Err (map-admit-err e)))
+                        ((res/Ok ss1)
+                         (let ((ss2 (if (fx= mode (sg/DUR-MODE-FULL))
+                                      (ad/make-stagestate (ad/stagestate-staged-txns ss1)
+                                                          (ad/stagestate-staged-bytes ss1)
+                                                          (fx+ (ad/stagestate-unflushed-txns ss1) 1)
+                                                          (fx+ (ad/stagestate-unflushed-bytes ss1) fbytes) t)
+                                      ss1)))
+                           (res/Ok (cons (or (fx= mode (sg/DUR-MODE-FULL))
+                                             (and force-flush (not (fx= mode (sg/DUR-MODE-NONE))))) ss2))))))))
+               (match st-gate
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pr-st)
+                  (let* ((fbp (car pr-st))
+                         (ss-next (cdr pr-st))
+                         (ent (make-stagedentry lsn next-snap fbytes nil fbp res-ckpt rep-bytes nil))
+                         (stq (append-staged (engine-staged eng) ent nil))
+                         (open-pk (if (fx> res-ckpt (len pay)) res-ckpt (len pay))))
+                    (match (check-and-build-heap (engine-heap-ledger eng) next-snap
+                                                 (engine-pub-unflushed eng) stq (engine-pending-pub eng) open-pk)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok hl1)
+                       (match (ad/admit-frame-storage (engine-storage-ledger eng) free-bytes fbytes res-ckpt)
+                         ((res/Err e) (res/Err (map-admit-err e)))
+                         ((res/Ok _)
+                          (match (ad/ledger-stage-frame (engine-storage-ledger eng) fbytes res-ckpt)
+                            ((res/Err e) (res/Err (map-admit-err e)))
+                            ((res/Ok sl1)
+                             (let ((eng1 (make-engine mode (engine-dur-class eng) (engine-heap-budget eng)
+                                                      (engine-replica-id eng) nil nil nil 0
+                                                      (engine-published-lsn eng) (engine-durable-frontier eng)
+                                                      (engine-cut-lsn eng) (engine-cut-schema-fp eng)
+                                                      (engine-cut-schema-version eng) (fx+ lsn 1)
+                                                      (engine-manifest-gen eng) (engine-selected-slot eng)
+                                                      (engine-last-ckpt-id eng) (engine-last-log-seq eng)
+                                                      (engine-pending-pub eng) (engine-pub-snap eng)
+                                                      (engine-dur-snap eng) next-snap stq
+                                                      (engine-pub-unflushed eng) (engine-active-log-seq eng)
+                                                      (engine-active-log-salt eng) (engine-listed-logs eng)
+                                                      (engine-listed-segs eng) (engine-log-sizes eng)
+                                                      sl1 ss-next hl1)))
+                               (res/Ok (make-stageresult eng1 lsn frame-b fbp)))))))))))))))))))
+
   ;; Stage one write transaction (sections 5.5, 6.4, 6.11): enforces batch size 1..MAX-WRITE-BATCH-ROWS, checks
   ;; staging/normal-window + exact live+retained heap + storage-reserve admission, and queues commit without publishing.
   (def eng-stage-write ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64)) -> (res/Result StageResult EngErr)
@@ -648,74 +743,29 @@
          (match (apply-ops-loop (engine-staged-head-snap eng) ops 0)
            ((res/Err e) (res/Err e))
            ((res/Ok pr-op)
-            (let ((next-snap (car pr-op)) (rep-bytes (cdr pr-op)))
-              (match (cd/admw-encode ops)
-                ((res/Err e) (res/Err (map-codec-err e)))
-                ((res/Ok pay)
-                 (let ((lsn (engine-next-lsn eng)))
-                   (match (lg/adml-frame-encode (engine-active-log-salt eng) (lg/ADML-OP-WRITE) lsn pay)
-                     ((res/Err _) (res/Err (EngFrameTooLarge)))
-                     ((res/Ok frame-b)
-                      (let* ((fbytes (len frame-b))
-                             (res-ckpt (snap-ckpt-est next-snap))
-                             (mode (engine-dur-mode eng)))
-                        (if (fx< res-ckpt 0)
-                          (res/Err (EngAdmitCapacityExceeded))
-                          (let ((st-gate
-                                 (if (fx= mode (sg/DUR-MODE-NORMAL))
-                                   (match (ad/admit-normal-frame (engine-stage-state eng) fbytes)
-                                     ((res/Err e) (res/Err (map-admit-err e)))
-                                     ((res/Ok nd) (res/Ok (cons (ad/normaldecision-flush-before-publish nd)
-                                                                (ad/normaldecision-next-state nd)))))
-                                   (match (ad/admit-stage-txn (engine-stage-state eng) fbytes)
-                                     ((res/Err e) (res/Err (map-admit-err e)))
-                                     ((res/Ok ss1)
-                                      (let ((ss2 (if (fx= mode (sg/DUR-MODE-FULL))
-                                                   (ad/make-stagestate (ad/stagestate-staged-txns ss1)
-                                                                       (ad/stagestate-staged-bytes ss1)
-                                                                       (fx+ (ad/stagestate-unflushed-txns ss1) 1)
-                                                                       (fx+ (ad/stagestate-unflushed-bytes ss1) fbytes)
-                                                                       t)
-                                                   ss1)))
-                                        (res/Ok (cons (fx= mode (sg/DUR-MODE-FULL)) ss2))))))))
-                            (match st-gate
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok pr-st)
-                               (let* ((fbp (car pr-st))
-                                      (ss-next (cdr pr-st))
-                                      (ent (make-stagedentry lsn next-snap fbytes nil fbp res-ckpt rep-bytes nil))
-                                      (stq (append-staged (engine-staged eng) ent nil))
-                                      ;; Openability peak (section 6.11): covers both future replay buffer (len pay)
-                                      ;; AND mandatory full checkpoint encoding (res-ckpt) under recorded budget.
-                                      (open-pk (if (fx> res-ckpt (len pay)) res-ckpt (len pay))))
-                                 (match (check-and-build-heap (engine-heap-ledger eng) next-snap
-                                                              (engine-pub-unflushed eng) stq
-                                                              (engine-pending-pub eng) open-pk)
-                                   ((res/Err e) (res/Err e))
-                                   ((res/Ok hl1)
-                                    (match (ad/admit-frame-storage (engine-storage-ledger eng) free-bytes
-                                                                   fbytes res-ckpt)
-                                      ((res/Err e) (res/Err (map-admit-err e)))
-                                      ((res/Ok _)
-                                       (match (ad/ledger-stage-frame (engine-storage-ledger eng) fbytes res-ckpt)
-                                         ((res/Err e) (res/Err (map-admit-err e)))
-                                         ((res/Ok sl1)
-                                          (let ((eng1 (make-engine mode (engine-dur-class eng)
-                                                                   (engine-heap-budget eng) (engine-replica-id eng)
-                                                                   nil nil nil 0 (engine-published-lsn eng)
-                                                                   (engine-durable-frontier eng) (engine-cut-lsn eng)
-                                                                   (engine-cut-schema-fp eng)
-                                                                   (engine-cut-schema-version eng)
-                                                                   (fx+ lsn 1) (engine-manifest-gen eng)
-                                                                   (engine-selected-slot eng) (engine-last-ckpt-id eng)
-                                                                   (engine-last-log-seq eng) (engine-pending-pub eng)
-                                                                   (engine-pub-snap eng) (engine-dur-snap eng)
-                                                                   next-snap stq (engine-pub-unflushed eng)
-                                                                   (engine-active-log-seq eng)
-                                                                   (engine-active-log-salt eng)
-                                                                   (engine-listed-logs eng) (engine-listed-segs eng)
-                                                                   (engine-log-sizes eng) sl1 ss-next hl1)))
-                                            (res/Ok (make-stageresult eng1 lsn frame-b fbp)))))))))))))))))))))))))))
+            (match (cd/admw-encode ops)
+              ((res/Err e) (res/Err (map-codec-err e)))
+              ((res/Ok pay)
+               (stage-frame-core eng (lg/ADML-OP-WRITE) (car pr-op) (cdr pr-op) pay nil free-bytes)))))))))
+
+  ;; Stage one custom ADML transaction (ADML-OP-SYNC-MERGE, ADML-OP-GROUP, ADML-OP-CHECKPOINT-MARKER) with optional
+  ;; DbSnap WriteOps and optional force-flush (e.g. durable group binding per section 9.2).
+  (def eng-stage-custom-frame ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool)
+                               (free-bytes i64)) -> (res/Result StageResult EngErr)
+    (cond
+      ((engine-poisoned eng) (res/Err (EngPoisoned)))
+      ((engine-read-only eng) (res/Err (EngReadOnly)))
+      ((or (engine-open-phase eng) (pub-rotate-pending-p (engine-pending-pub eng))) (res/Err (EngInvalidState)))
+      ((engine-rebuild-fence-pending eng) (res/Err (EngRebuildFenceRequired)))
+      ((or (not (or (fx= op (lg/ADML-OP-SYNC-MERGE)) (fx= op (lg/ADML-OP-GROUP))
+                    (fx= op (lg/ADML-OP-CHECKPOINT-MARKER))))
+           (fx> (len ops) (val/MAX-WRITE-BATCH-ROWS)) (fx< free-bytes 0))
+       (res/Err (EngBadArg)))
+      ((fx>= (engine-next-lsn eng) (dbt/DB-U60-MAX)) (res/Err (EngAdmitCapacityExceeded)))
+      (t
+       (match (apply-ops-loop (engine-staged-head-snap eng) ops 0)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr-op) (stage-frame-core eng op (car pr-op) (cdr pr-op) pay force-flush free-bytes))))))
 
   ;; Prepend rev in reverse onto tail (100% tail-recursive).
   (def- rev-append-staged ((rev (list StagedEntry)) (tail (list StagedEntry))) -> (list StagedEntry)
@@ -1735,12 +1785,42 @@
                                          saw-tgt rebuilt))))
                  (t (res/Err (EngSchemaErr)))))))))))
 
-  ;; Apply one consecutive ADML frame (`ADML-OP-WRITE` or `ADML-OP-MIGRATE`) during recovery replay (`open-phase = t`,
-  ;; requires exact `lsn == engine-next-lsn` and `lsn < DB-U60-MAX`), enforcing heap budget + storage max-recoverable.
-  ;; Advances `durable-frontier` and `dur-snap` ONLY when `confirm-durable` is true (section 6.8: a non-mutating
-  ;; read-only open confirms nothing above the selected manifest's recorded durable frontier).
-  (def eng-apply-replay-frame-checked ((eng Engine) (op i64) (lsn i64) (payload str) (confirm-durable bool))
+  ;; Shared replay helper for write ops (ADML-OP-WRITE, ADML-OP-SYNC-MERGE, ADML-OP-GROUP, ADML-OP-CHECKPOINT-MARKER).
+  (def- replay-ops-frame ((eng Engine) (ops (list cd/WriteOp)) (lsn i64) (pay-len i64) (confirm-durable bool))
       -> (res/Result Engine EngErr)
+    (match (apply-ops-loop (engine-pub-snap eng) ops 0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let* ((s1 (car pr)) (rep (cdr pr)) (est (snap-ckpt-est s1))
+              (peak (cd/add-u60 rep pay-len))
+              (df1 (if confirm-durable lsn (engine-durable-frontier eng)))
+              (ds1 (if confirm-durable s1 (engine-dur-snap eng)))
+              (ret-ds (if confirm-durable
+                        0
+                        (cd/add-u60 (len (dbsnap-schema-bytes ds1)) (dbsnap-total-live-bytes ds1)))))
+         (if (or (fx< est 0) (fx< peak 0) (fx< ret-ds 0))
+           (res/Err (EngAdmitCapacityExceeded))
+           (match (check-and-build-heap-ret (engine-heap-ledger eng) s1 nil nil (PubNone) ret-ds peak)
+             ((res/Err e) (res/Err e))
+             ((res/Ok hl1)
+              (let ((sl-r (if confirm-durable
+                            (ad/ledger-advance-durable-frontier (engine-storage-ledger eng) est)
+                            (res/Ok (engine-storage-ledger eng)))))
+                (match sl-r
+                  ((res/Err e) (res/Err (map-admit-err e)))
+                  ((res/Ok sl1)
+                   (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
+                                        (engine-replica-id eng) (engine-read-only eng) nil t
+                                        (engine-rebuild-fence-lsn eng) lsn df1 (engine-cut-lsn eng)
+                                        (engine-cut-schema-fp eng) (engine-cut-schema-version eng) (fx+ lsn 1)
+                                        (engine-manifest-gen eng) (engine-selected-slot eng)
+                                        (engine-last-ckpt-id eng) (engine-last-log-seq eng) (PubNone) s1 ds1 s1
+                                        nil nil (engine-active-log-seq eng) (engine-active-log-salt eng)
+                                        (engine-listed-logs eng) (engine-listed-segs eng) (engine-log-sizes eng)
+                                        sl1 (engine-stage-state eng) hl1))))))))))))
+
+  ;; Apply one consecutive ADML frame (WRITE, MIGRATE, SYNC-MERGE, GROUP, CHECKPOINT-MARKER) during recovery replay.
+  (def eng-apply-replay-frame-checked ((eng Engine) (op i64) (lsn i64) (payload str) (confirm-durable bool)) -> (res/Result Engine EngErr)
     (cond
       ((engine-poisoned eng) (res/Err (EngPoisoned)))
       ((and (not confirm-durable) (not (engine-read-only eng))) (res/Err (EngBadArg)))
@@ -1753,37 +1833,24 @@
       ((fx= op (lg/ADML-OP-WRITE))
        (match (cd/admw-decode payload)
          ((res/Err e) (res/Err (map-codec-err e)))
-         ((res/Ok ops)
-          (match (apply-ops-loop (engine-pub-snap eng) ops 0)
-            ((res/Err e) (res/Err e))
-            ((res/Ok pr)
-             (let* ((s1 (car pr)) (rep (cdr pr)) (est (snap-ckpt-est s1))
-                    (peak (cd/add-u60 rep (len payload)))
-                    (df1 (if confirm-durable lsn (engine-durable-frontier eng)))
-                    (ds1 (if confirm-durable s1 (engine-dur-snap eng)))
-                    (ret-ds (if confirm-durable
-                              0
-                              (cd/add-u60 (len (dbsnap-schema-bytes ds1)) (dbsnap-total-live-bytes ds1)))))
-               (if (or (fx< est 0) (fx< peak 0) (fx< ret-ds 0))
-                 (res/Err (EngAdmitCapacityExceeded))
-                 (match (check-and-build-heap-ret (engine-heap-ledger eng) s1 nil nil (PubNone) ret-ds peak)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok hl1)
-                    (let ((sl-r (if confirm-durable
-                                  (ad/ledger-advance-durable-frontier (engine-storage-ledger eng) est)
-                                  (res/Ok (engine-storage-ledger eng)))))
-                      (match sl-r
-                        ((res/Err e) (res/Err (map-admit-err e)))
-                        ((res/Ok sl1)
-                         (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
-                                              (engine-replica-id eng) (engine-read-only eng) nil t
-                                              (engine-rebuild-fence-lsn eng) lsn df1 (engine-cut-lsn eng)
-                                              (engine-cut-schema-fp eng) (engine-cut-schema-version eng) (fx+ lsn 1)
-                                              (engine-manifest-gen eng) (engine-selected-slot eng)
-                                              (engine-last-ckpt-id eng) (engine-last-log-seq eng) (PubNone) s1 ds1 s1
-                                              nil nil (engine-active-log-seq eng) (engine-active-log-salt eng)
-                                              (engine-listed-logs eng) (engine-listed-segs eng) (engine-log-sizes eng)
-                                              sl1 (engine-stage-state eng) hl1))))))))))))))
+         ((res/Ok ops) (replay-ops-frame eng ops lsn (len payload) confirm-durable))))
+      ((fx= op (lg/ADML-OP-SYNC-MERGE))
+       (let ((plen (len payload)))
+         (if (or (fx< plen 24) (not (string-eq-at payload 0 "ADSM")) (not (fx= (bytes-u32-at payload 4) 1)))
+           (res/Err (EngBadPayload))
+           (let ((al (bytes-u32-at payload 16))
+                 (cl (bytes-u32-at payload 20)))
+             (cond
+               ((not (fx= (fx+ 24 (fx+ al cl)) plen))
+                (res/Err (EngBadPayload)))
+               ((fx= al 0)
+                (replay-ops-frame eng nil lsn plen confirm-durable))
+               (t
+                (match (cd/admw-decode (sub payload 24 (fx+ 24 al)))
+                  ((res/Err e) (res/Err (map-codec-err e)))
+                  ((res/Ok ops) (replay-ops-frame eng ops lsn plen confirm-durable)))))))))
+      ((or (fx= op (lg/ADML-OP-GROUP)) (fx= op (lg/ADML-OP-CHECKPOINT-MARKER)))
+       (replay-ops-frame eng nil lsn (len payload) confirm-durable))
       ((fx= op (lg/ADML-OP-MIGRATE))
        (match (cd/admm-decode payload)
          ((res/Err e) (res/Err (map-codec-err e)))
