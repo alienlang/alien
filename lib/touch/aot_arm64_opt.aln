@@ -104,7 +104,7 @@
             ((equal op "<=") (fe/MEBool (<= a b)))
             ((equal op ">") (fe/MEBool (> a b)))
             ((equal op ">=") (fe/MEBool (>= a b)))
-            ((equal op "=") (fe/MEBool (= a b)))
+            ;; Preserve "=" runtime 1-unit work charge matching AMBC VM & C11 AOT.
             ((equal op "bit-and") (fe/MEInt (fxand a b)))
             ((equal op "bit-or") (fe/MEInt (fxor a b)))
             ((equal op "bit-xor") (fe/MEInt (fxxor a b)))
