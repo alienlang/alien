@@ -140,7 +140,7 @@ static int validate_merges(const uint8_t *sec, uint64_t tok_off, uint64_t merge_
             return ampk_set_err(e, AMPK_ERR_FORMAT, "merge references special token");
         }
         uint32_t ll = ampk_le32(tl + 4u), rl = ampk_le32(tr + 4u), dl = ampk_le32(td + 4u);
-        if (dl != ll + rl) return ampk_set_err(e, AMPK_ERR_FORMAT, "merge length mismatch");
+        if (ll == 0u || rl == 0u || dl != ll + rl) return ampk_set_err(e, AMPK_ERR_FORMAT, "merge length mismatch");
         const uint8_t *bl = blob + ampk_le32(tl), *br = blob + ampk_le32(tr), *bd = blob + ampk_le32(td);
         for (uint32_t j = 0; j < ll; j++) if (bd[j] != bl[j]) return ampk_set_err(e, AMPK_ERR_FORMAT, "merge concat mismatch");
         for (uint32_t j = 0; j < rl; j++) if (bd[ll + j] != br[j]) return ampk_set_err(e, AMPK_ERR_FORMAT, "merge concat mismatch");
