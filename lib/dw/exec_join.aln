@@ -1134,11 +1134,12 @@
           nil
           (q6-check-all-sorted offs o-ts (fx+ u 1) ucap)))))
 
-  ;; Check O(stripes) whether all stripes have non-null monotonic timestamp zone maps & in-bounds uids!
+  ;; Check O(stripes) whether all stripes have non-null monotonic fixnum timestamp zone maps & in-bounds uids!
+  ;; Returns (tuple ok min-ts max-ts) so caller can use compact i32 relative timestamps when span <= 2^31-1!
   (def- q6-stripes-streamable ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (ts-c i64) (uid-c i64)
-                               (ucap i64) (has-prev bool) (prev-mx i64)) -> bool
+                               (ucap i64) (has-prev bool) (first-mn i64) (prev-mx i64)) -> (tuple bool i64 i64)
     (if (fx>= si ns)
-      t
+      (vec has-prev first-mn prev-mx)
       (let* ((st (pvec-ref stripes si))
              (zms (c/dwstripe-zones st))
              (zt (pvec-ref zms ts-c))
@@ -1148,30 +1149,72 @@
            (match zu
              ((c/IntZone umn umx unn unl _)
               (if (and (fx> tnn 0) (fx= tnl 0) (fx> unn 0) (fx= unl 0)
-                       (fx>= umn 0) (fx< umx ucap) (or (not has-prev) (>= tmn prev-mx)))
-                (q6-stripes-streamable stripes (fx+ si 1) ns ts-c uid-c ucap t tmx)
-                nil))
-             (_ nil)))
-          (_ nil)))))
+                       (fixnump tmn) (fixnump tmx) (fx> tmn -1152921504606846975)
+                       (fx>= umn 0) (fx< umx ucap) (or (not has-prev) (fx>= tmn prev-mx)))
+                (q6-stripes-streamable stripes (fx+ si 1) ns ts-c uid-c ucap t (if has-prev first-mn tmn) tmx)
+                (vec nil 0 0)))
+             (_ (vec nil 0 0))))
+          (_ (vec nil 0 0))))))
 
-  ;; Check chunk-level non-null physical types for streaming merge-ASOF (fast O(chunks) metadata check!).
-  (def- q6-events-chunks-nn ((chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                             (ts-c i64) (uid-c i64) (amt-c i64) (prc-c i64) (qty-c i64)) -> bool
+  ;; Pre-extracted non-null column vectors for zero-match streaming ASOF join.
+  (struct Q6StreamCols
+    (l-uids (pvec i64-vec))
+    (l-tss (pvec i64-vec))
+    (l-nrs (pvec i64))
+    (e-tss (pvec i64-vec))
+    (e-uids (pvec i64-vec))
+    (e-amts (pvec f64-vec))
+    (e-prcs (pvec f64-vec))
+    (e-qtys (pvec i32-vec))
+    (e-nrs (pvec i64))
+    (lnc i64)
+    (enc i64)
+    (ucap i64)
+    (base-ts i64))
+
+  ;; Per-chunk pair context (allocated only on chunk transitions, <= 540 times per 1M rows) so inner loops stay <= 9 params!
+  (struct Q6ChunkCtx
+    (sc Q6StreamCols)
+    (lci i64)
+    (ln i64)
+    (lbase i64)
+    (luid i64-vec)
+    (lts i64-vec)
+    (eci i64)
+    (en i64)
+    (ets i64-vec)
+    (euid i64-vec)
+    (eamt f64-vec)
+    (eprc f64-vec)
+    (eqty i32-vec)
+    (ucap i64)
+    (base-ts i64))
+
+  ;; Extract non-null event column vectors in one O(chunks) pass; returns nil if any chunk is nullable/wrong-type.
+  (def- q6-extract-ev-cols ((chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                            (ts-c i64) (uid-c i64) (amt-c i64) (prc-c i64) (qty-c i64)
+                            (tss (pvec i64-vec)) (uids (pvec i64-vec)) (amts (pvec f64-vec))
+                            (prcs (pvec f64-vec)) (qtys (pvec i32-vec)) (nrs (pvec i64)))
+                            -> (? (tuple (pvec i64-vec) (pvec i64-vec) (pvec f64-vec) (pvec f64-vec) (pvec i32-vec) (pvec i64)))
     (if (fx>= ci nc)
-      t
-      (let ((cols (c/dwchunk-cols (pvec-ref chs ci))))
+      (vec tss uids amts prcs qtys nrs)
+      (let* ((ch (pvec-ref chs ci))
+             (nr (c/dwchunk-rows ch))
+             (cols (c/dwchunk-cols ch)))
         (match (pvec-ref cols ts-c)
-          ((c/ChunkI64 _ tbm)
+          ((c/ChunkI64 td tbm)
            (match (pvec-ref cols uid-c)
-             ((c/ChunkI64 _ ubm)
+             ((c/ChunkI64 ud ubm)
               (match (pvec-ref cols amt-c)
-                ((c/ChunkF64 _ abm)
+                ((c/ChunkF64 ad abm)
                  (match (pvec-ref cols prc-c)
-                   ((c/ChunkF64 _ pbm)
+                   ((c/ChunkF64 pd pbm)
                     (match (pvec-ref cols qty-c)
-                      ((c/ChunkI32 _ qbm)
+                      ((c/ChunkI32 qd qbm)
                        (if (and (null tbm) (null ubm) (null abm) (null pbm) (null qbm))
-                         (q6-events-chunks-nn chs (fx+ ci 1) nc ts-c uid-c amt-c prc-c qty-c)
+                         (q6-extract-ev-cols chs (fx+ ci 1) nc ts-c uid-c amt-c prc-c qty-c
+                                             (pvec-push tss td) (pvec-push uids ud) (pvec-push amts ad)
+                                             (pvec-push prcs pd) (pvec-push qtys qd) (pvec-push nrs nr))
                          nil))
                       (_ nil)))
                    (_ nil)))
@@ -1179,132 +1222,187 @@
              (_ nil)))
           (_ nil)))))
 
-  ;; Check label chunk-level non-null physical types for streaming merge-ASOF.
-  (def- q6-labels-chunks-nn ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (l-uid i64) (l-ts i64)) -> bool
+  ;; Extract non-null label column vectors in one O(chunks) pass; returns nil if nullable, wrong type, or nr >= 16777216.
+  (def- q6-extract-lb-cols ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (l-uid i64) (l-ts i64)
+                            (uids (pvec i64-vec)) (tss (pvec i64-vec)) (nrs (pvec i64)))
+                            -> (? (tuple (pvec i64-vec) (pvec i64-vec) (pvec i64)))
     (if (fx>= ci nc)
-      t
-      (let ((cols (c/dwchunk-cols (pvec-ref chs ci))))
-        (match (pvec-ref cols l-uid)
-          ((c/ChunkI64 _ ubm)
-           (match (pvec-ref cols l-ts)
-             ((c/ChunkI64 _ tbm)
-              (if (and (null ubm) (null tbm))
-                (q6-labels-chunks-nn chs (fx+ ci 1) nc l-uid l-ts)
-                nil))
-             (_ nil)))
-          (_ nil)))))
+      (vec uids tss nrs)
+      (let* ((ch (pvec-ref chs ci))
+             (nr (c/dwchunk-rows ch))
+             (cols (c/dwchunk-cols ch)))
+        (if (fx>= nr 16777216)
+          nil
+          (match (pvec-ref cols l-uid)
+            ((c/ChunkI64 ud ubm)
+             (match (pvec-ref cols l-ts)
+               ((c/ChunkI64 td tbm)
+                (if (and (null ubm) (null tbm))
+                  (q6-extract-lb-cols chs (fx+ ci 1) nc l-uid l-ts
+                                      (pvec-push uids ud) (pvec-push tss td) (pvec-push nrs nr))
+                  nil))
+               (_ nil)))
+            (_ nil))))))
+
+  ;; Construct Q6ChunkCtx for label chunk lci and event chunk eci (eci == enc when events exhausted).
+  (def- q6-make-cctx ((sc Q6StreamCols) (lci i64) (lbase i64) (eci i64)) -> Q6ChunkCtx
+    (let ((has-e (fx< eci (q6streamcols-enc sc))))
+      (make-q6chunkctx sc lci (pvec-ref (q6streamcols-l-nrs sc) lci) lbase
+                       (pvec-ref (q6streamcols-l-uids sc) lci) (pvec-ref (q6streamcols-l-tss sc) lci)
+                       eci (if has-e (pvec-ref (q6streamcols-e-nrs sc) eci) 0)
+                       (if has-e (pvec-ref (q6streamcols-e-tss sc) eci) (i64-vec-make 0 0))
+                       (if has-e (pvec-ref (q6streamcols-e-uids sc) eci) (i64-vec-make 0 0))
+                       (if has-e (pvec-ref (q6streamcols-e-amts sc) eci) (s/dw-make-f64-vec 0 0.0))
+                       (if has-e (pvec-ref (q6streamcols-e-prcs sc) eci) (s/dw-make-f64-vec 0 0.0))
+                       (if has-e (pvec-ref (q6streamcols-e-qtys sc) eci) (i32-vec-make 0 0))
+                       (q6streamcols-ucap sc)
+                       (q6streamcols-base-ts sc))))
 
   ;; Verify remaining trailing events after last label still have monotonic ts & uid in [0, ucap).
-  (def- q6-stream-drain-ev ((echs (pvec c/DwChunk)) (eci i64) (enc i64) (ei i64) (en i64)
-                            (ets i64-vec) (euid i64-vec) (ts-c i64) (uid-c i64) (ucap i64)
-                            (has-ev bool) (prev-et i64)) -> i64
+  (def- q6-stream-drain-ev ((sc Q6StreamCols) (eci i64) (enc i64) (ei i64) (en i64)
+                            (ets i64-vec) (euid i64-vec) (prev-et i64)) -> i64
     (cond
       ((fx< ei en)
        (let ((et (i64-vec-ref ets ei))
-             (eu (i64-vec-ref euid ei)))
+             (eu (i64-vec-ref euid ei))
+             (ucap (q6streamcols-ucap sc)))
          (cond
            ((or (fx< eu 0) (fx>= eu ucap)) -1)
-           ((and has-ev (< et prev-et)) -2)
-           (t (q6-stream-drain-ev echs eci enc (fx+ ei 1) en ets euid ts-c uid-c ucap t et)))))
+           ((fx< et prev-et) -2)
+           (t (q6-stream-drain-ev sc eci enc (fx+ ei 1) en ets euid et)))))
       ((fx>= (fx+ eci 1) enc) 1)
       (t
-       (let* ((ch (pvec-ref echs (fx+ eci 1)))
-              (cols (c/dwchunk-cols ch))
-              (ets2 (match (pvec-ref cols ts-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-              (euid2 (match (pvec-ref cols uid-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
-         (q6-stream-drain-ev echs (fx+ eci 1) enc 0 (c/dwchunk-rows ch) ets2 euid2 ts-c uid-c ucap has-ev prev-et)))))
+       (let ((n-eci (fx+ eci 1)))
+         (q6-stream-drain-ev sc n-eci enc 0 (pvec-ref (q6streamcols-e-nrs sc) n-eci)
+                             (pvec-ref (q6streamcols-e-tss sc) n-eci)
+                             (pvec-ref (q6streamcols-e-uids sc) n-eci) prev-et)))))
 
-  ;; Single-pass streaming merge-ASOF inner step: advances event cursor while ev.ts <= label.ts updating
-  ;; compact per-user last_seen[u] in O(1), then emits label features directly into flat [N, 4] f32-vec!
-  ;; Returns (vec out matched status): status 1 = OK, -1 = uid OOB Err, -2 = unsorted -> fallback to CSR!
-  (def- q6-stream-merge ((lchs (pvec c/DwChunk)) (lci i64) (lnc i64) (li i64) (ln i64)
-                         (luid i64-vec) (lts i64-vec) (l-uid-c i64) (l-ts-c i64) (has-l bool) (prev-lt i64)
-                         (echs (pvec c/DwChunk)) (eci i64) (enc i64) (ei i64) (en i64)
-                         (ets i64-vec) (euid i64-vec) (eamt f64-vec) (eprc f64-vec) (eqty i32-vec)
-                         (e-ts-c i64) (e-uid-c i64) (e-amt-c i64) (e-prc-c i64) (e-qty-c i64)
-                         (has-e bool) (prev-et i64) (ucap i64) (g-row i64) (matched i64)
-                         (last-ts !i64-vec) (last-amt !f32-vec) (last-prc !f32-vec) (last-qty !f32-vec)
-                         (seen !u8-vec) (out !f32-vec)) -> (tuple f32-vec i64 i64)
-    (cond
-      ((fx>= li ln)
-       (if (fx>= (fx+ lci 1) lnc)
-         (let ((st (q6-stream-drain-ev echs eci enc ei en ets euid e-ts-c e-uid-c ucap has-e prev-et)))
-           (vec out matched st))
-         (let* ((lch (pvec-ref lchs (fx+ lci 1)))
-                (lcols (c/dwchunk-cols lch))
-                (lu2 (match (pvec-ref lcols l-uid-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-                (lt2 (match (pvec-ref lcols l-ts-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
-           (q6-stream-merge lchs (fx+ lci 1) lnc 0 (c/dwchunk-rows lch) lu2 lt2 l-uid-c l-ts-c has-l prev-lt
-                            echs eci enc ei en ets euid eamt eprc eqty e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
-                            has-e prev-et ucap g-row matched last-ts last-amt last-prc last-qty seen out))))
-      (t
-       (let ((lt (i64-vec-ref lts li))
-             (lu (i64-vec-ref luid li)))
-         (cond
-           ((or (fx< lu 0) (fx>= lu ucap)) (vec out matched -1))
-           ((and has-l (< lt prev-lt)) (vec out matched -2))
-           ((fx>= ei en)
-            (cond
-              ((fx< (fx+ eci 1) enc)
-               (let* ((ech (pvec-ref echs (fx+ eci 1)))
-                      (ecols (c/dwchunk-cols ech))
-                      (ets2 (match (pvec-ref ecols e-ts-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-                      (euid2 (match (pvec-ref ecols e-uid-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-                      (eamt2 (match (pvec-ref ecols e-amt-c) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
-                      (eprc2 (match (pvec-ref ecols e-prc-c) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
-                      (eqty2 (match (pvec-ref ecols e-qty-c) ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0)))))
-                 (q6-stream-merge lchs lci lnc li ln luid lts l-uid-c l-ts-c has-l prev-lt
-                                  echs (fx+ eci 1) enc 0 (c/dwchunk-rows ech) ets2 euid2 eamt2 eprc2 eqty2
-                                  e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
-                                  has-e prev-et ucap g-row matched last-ts last-amt last-prc last-qty seen out)))
-              ;; Events exhausted: emit label from last_seen[lu]!
-              ((fx= (u8-vec-ref seen lu) 1)
-               (let* ((base (fxshl g-row 2))
-                      ((o1 !f32-vec) (f32-vec-set out base (f32-vec-ref last-amt lu)))
-                      ((o2 !f32-vec) (f32-vec-set o1 (fx+ base 1) (f32-vec-ref last-prc lu)))
-                      ((o3 !f32-vec) (f32-vec-set o2 (fx+ base 2) (f32-vec-ref last-qty lu)))
-                      ((o4 !f32-vec) (f32-vec-set o3 (fx+ base 3) (f64* (f64 (- lt (i64-vec-ref last-ts lu))) 1e-6))))
-                 (q6-stream-merge lchs lci lnc (fx+ li 1) ln luid lts l-uid-c l-ts-c t lt
-                                  echs eci enc ei en ets euid eamt eprc eqty e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
-                                  has-e prev-et ucap (fx+ g-row 1) (fx+ matched 1)
-                                  last-ts last-amt last-prc last-qty seen o4)))
-              (t
-               (q6-stream-merge lchs lci lnc (fx+ li 1) ln luid lts l-uid-c l-ts-c t lt
-                                echs eci enc ei en ets euid eamt eprc eqty e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
-                                has-e prev-et ucap (fx+ g-row 1) matched
-                                last-ts last-amt last-prc last-qty seen out))))
-           (t
-            (let ((et (i64-vec-ref ets ei)))
-              (cond
-                ((and has-e (< et prev-et)) (vec out matched -2))
-                ((<= et lt)
-                 (let ((eu (i64-vec-ref euid ei)))
-                   (if (or (fx< eu 0) (fx>= eu ucap))
-                     (vec out matched -1)
-                     (let* (((lt1 !i64-vec) (i64-vec-set last-ts eu et))
-                            ((la1 !f32-vec) (f32-vec-set last-amt eu (f64-vec-ref eamt ei)))
-                            ((lp1 !f32-vec) (f32-vec-set last-prc eu (f64-vec-ref eprc ei)))
-                            ((lq1 !f32-vec) (f32-vec-set last-qty eu (f64 (i32-vec-ref eqty ei))))
-                            ((sn1 !u8-vec) (u8-vec-set seen eu 1)))
-                       (q6-stream-merge lchs lci lnc li ln luid lts l-uid-c l-ts-c has-l prev-lt
-                                        echs eci enc (fx+ ei 1) en ets euid eamt eprc eqty
-                                        e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
-                                        t et ucap g-row matched lt1 la1 lp1 lq1 sn1 out)))))
-                (t
-                 (if (fx= (u8-vec-ref seen lu) 1)
-                   (let* ((base (fxshl g-row 2))
-                          ((o1 !f32-vec) (f32-vec-set out base (f32-vec-ref last-amt lu)))
-                          ((o2 !f32-vec) (f32-vec-set o1 (fx+ base 1) (f32-vec-ref last-prc lu)))
-                          ((o3 !f32-vec) (f32-vec-set o2 (fx+ base 2) (f32-vec-ref last-qty lu)))
-                          ((o4 !f32-vec) (f32-vec-set o3 (fx+ base 3) (f64* (f64 (- lt (i64-vec-ref last-ts lu))) 1e-6))))
-                     (q6-stream-merge lchs lci lnc (fx+ li 1) ln luid lts l-uid-c l-ts-c t lt
-                                      echs eci enc ei en ets euid eamt eprc eqty e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
-                                      has-e prev-et ucap (fx+ g-row 1) (fx+ matched 1)
-                                      last-ts last-amt last-prc last-qty seen o4))
-                   (q6-stream-merge lchs lci lnc (fx+ li 1) ln luid lts l-uid-c l-ts-c t lt
-                                    echs eci enc ei en ets euid eamt eprc eqty e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
-                                    has-e prev-et ucap (fx+ g-row 1) matched
-                                    last-ts last-amt last-prc last-qty seen out)))))))))))
+  ;; Tight 8-param event-advance loop (compact i32 relative ts + 3-wide f32 = 800 KiB, 100% L2-resident on 1 MiB L2!).
+  (def- q6-ev-loop32 ((ctx Q6ChunkCtx) (lt i64) (ei i64) (prev-et i64) (lm i64)
+                      (last-ts !i32-vec) (last-feat !f32-vec) (out !f32-vec)) -> (tuple f32-vec i64 i64)
+    (if (fx>= ei (q6chunkctx-en ctx))
+      (let* ((sc (q6chunkctx-sc ctx))
+             (n-eci (fx+ (q6chunkctx-eci ctx) 1)))
+        (if (fx< n-eci (q6streamcols-enc sc))
+          (q6-ev-loop32 (q6-make-cctx sc (q6chunkctx-lci ctx) (q6chunkctx-lbase ctx) n-eci)
+                        lt 0 prev-et lm last-ts last-feat out)
+          (q6-lb-emit32 (q6-make-cctx sc (q6chunkctx-lci ctx) (q6chunkctx-lbase ctx) (q6streamcols-enc sc))
+                        lt 0 prev-et lm last-ts last-feat out)))
+      (let ((et (i64-vec-ref (q6chunkctx-ets ctx) ei)))
+        (cond
+          ((fx< et prev-et) (vec out (fxshr lm 24) -2))
+          ((fx<= et lt)
+           (let* ((eu (i64-vec-ref (q6chunkctx-euid ctx) ei))
+                  (fb (fx+ eu (fxshl eu 1)))
+                  ((lt1 !i32-vec) (i32-vec-set last-ts eu (fx- et (q6chunkctx-base-ts ctx))))
+                  ((lf1 !f32-vec) (f32-vec-set last-feat fb (f64-vec-ref (q6chunkctx-eamt ctx) ei)))
+                  ((lf2 !f32-vec) (f32-vec-set lf1 (fx+ fb 1) (f64-vec-ref (q6chunkctx-eprc ctx) ei)))
+                  ((lf3 !f32-vec) (f32-vec-set lf2 (fx+ fb 2) (f64 (i32-vec-ref (q6chunkctx-eqty ctx) ei)))))
+             (q6-ev-loop32 ctx lt (fx+ ei 1) et lm lt1 lf3 out)))
+          (t (q6-lb-emit32 ctx lt ei prev-et lm last-ts last-feat out))))))
+
+  ;; Emit label li from L2-resident compact (i32 last-ts, 3-wide last-feat), then step to next label!
+  (def- q6-lb-emit32 ((ctx Q6ChunkCtx) (lt i64) (ei i64) (prev-et i64) (lm i64)
+                      (last-ts !i32-vec) (last-feat !f32-vec) (out !f32-vec)) -> (tuple f32-vec i64 i64)
+    (let* ((li (fxand lm 16777215))
+           (matched (fxshr lm 24))
+           (lu (i64-vec-ref (q6chunkctx-luid ctx) li))
+           (rts-u (i32-vec-ref last-ts lu)))
+      (if (fx>= rts-u 0)
+        (let* ((ob (fxshl (fx+ (q6chunkctx-lbase ctx) li) 2))
+               (fb (fx+ lu (fxshl lu 1)))
+               ((o1 !f32-vec) (f32-vec-set out ob (f32-vec-ref last-feat fb)))
+               ((o2 !f32-vec) (f32-vec-set o1 (fx+ ob 1) (f32-vec-ref last-feat (fx+ fb 1))))
+               ((o3 !f32-vec) (f32-vec-set o2 (fx+ ob 2) (f32-vec-ref last-feat (fx+ fb 2))))
+               ((o4 !f32-vec) (f32-vec-set o3 (fx+ ob 3)
+                                           (f64* (f64 (fx- lt (fx+ (q6chunkctx-base-ts ctx) rts-u))) 1e-6))))
+          (q6-lb-step32 ctx (fx+ li 1) lt ei prev-et (fx+ matched 1) last-ts last-feat o4))
+        (q6-lb-step32 ctx (fx+ li 1) lt ei prev-et matched last-ts last-feat out))))
+
+  ;; Label outer step for compact i32-ts streaming path.
+  (def- q6-lb-step32 ((ctx Q6ChunkCtx) (li i64) (prev-lt i64) (ei i64) (prev-et i64) (matched i64)
+                      (last-ts !i32-vec) (last-feat !f32-vec) (out !f32-vec)) -> (tuple f32-vec i64 i64)
+    (if (fx>= li (q6chunkctx-ln ctx))
+      (let* ((sc (q6chunkctx-sc ctx))
+             (n-lci (fx+ (q6chunkctx-lci ctx) 1)))
+        (if (fx>= n-lci (q6streamcols-lnc sc))
+          (let ((st (if (fx< (q6chunkctx-eci ctx) (q6streamcols-enc sc))
+                      (q6-stream-drain-ev sc (q6chunkctx-eci ctx) (q6streamcols-enc sc)
+                                          ei (q6chunkctx-en ctx) (q6chunkctx-ets ctx) (q6chunkctx-euid ctx) prev-et)
+                      1)))
+            (vec out matched st))
+          (q6-lb-step32 (q6-make-cctx sc n-lci (fx+ (q6chunkctx-lbase ctx) (q6chunkctx-ln ctx)) (q6chunkctx-eci ctx))
+                        0 prev-lt ei prev-et matched last-ts last-feat out)))
+      (let ((lt (i64-vec-ref (q6chunkctx-lts ctx) li))
+            (lm (fxor (fxshl matched 24) li)))
+        (cond
+          ((fx< lt prev-lt) (vec out matched -2))
+          ((fx< (q6chunkctx-eci ctx) (q6streamcols-enc (q6chunkctx-sc ctx)))
+           (q6-ev-loop32 ctx lt ei prev-et lm last-ts last-feat out))
+          (t (q6-lb-emit32 ctx lt ei prev-et lm last-ts last-feat out))))))
+
+  ;; Tight 8-param event-advance loop for wide 64-bit timestamps (span > 2^31-1).
+  (def- q6-ev-loop ((ctx Q6ChunkCtx) (lt i64) (ei i64) (prev-et i64) (lm i64)
+                    (last-ts !i64-vec) (last-feat !f32-vec) (out !f32-vec)) -> (tuple f32-vec i64 i64)
+    (if (fx>= ei (q6chunkctx-en ctx))
+      (let* ((sc (q6chunkctx-sc ctx))
+             (n-eci (fx+ (q6chunkctx-eci ctx) 1)))
+        (if (fx< n-eci (q6streamcols-enc sc))
+          (q6-ev-loop (q6-make-cctx sc (q6chunkctx-lci ctx) (q6chunkctx-lbase ctx) n-eci)
+                      lt 0 prev-et lm last-ts last-feat out)
+          (q6-lb-emit (q6-make-cctx sc (q6chunkctx-lci ctx) (q6chunkctx-lbase ctx) (q6streamcols-enc sc))
+                      lt 0 prev-et lm last-ts last-feat out)))
+      (let ((et (i64-vec-ref (q6chunkctx-ets ctx) ei)))
+        (cond
+          ((fx< et prev-et) (vec out (fxshr lm 24) -2))
+          ((fx<= et lt)
+           (let* ((eu (i64-vec-ref (q6chunkctx-euid ctx) ei))
+                  (fb (fx+ eu (fxshl eu 1)))
+                  ((lt1 !i64-vec) (i64-vec-set last-ts eu et))
+                  ((lf1 !f32-vec) (f32-vec-set last-feat fb (f64-vec-ref (q6chunkctx-eamt ctx) ei)))
+                  ((lf2 !f32-vec) (f32-vec-set lf1 (fx+ fb 1) (f64-vec-ref (q6chunkctx-eprc ctx) ei)))
+                  ((lf3 !f32-vec) (f32-vec-set lf2 (fx+ fb 2) (f64 (i32-vec-ref (q6chunkctx-eqty ctx) ei)))))
+             (q6-ev-loop ctx lt (fx+ ei 1) et lm lt1 lf3 out)))
+          (t (q6-lb-emit ctx lt ei prev-et lm last-ts last-feat out))))))
+
+  ;; Emit label li from L2-resident (last-ts, 3-wide last-feat), then advance to next label!
+  (def- q6-lb-emit ((ctx Q6ChunkCtx) (lt i64) (ei i64) (prev-et i64) (lm i64)
+                    (last-ts !i64-vec) (last-feat !f32-vec) (out !f32-vec)) -> (tuple f32-vec i64 i64)
+    (let* ((li (fxand lm 16777215))
+           (matched (fxshr lm 24))
+           (lu (i64-vec-ref (q6chunkctx-luid ctx) li))
+           (ets-u (i64-vec-ref last-ts lu)))
+      (if (fx> ets-u -1152921504606846975)
+        (let* ((ob (fxshl (fx+ (q6chunkctx-lbase ctx) li) 2))
+               (fb (fx+ lu (fxshl lu 1)))
+               ((o1 !f32-vec) (f32-vec-set out ob (f32-vec-ref last-feat fb)))
+               ((o2 !f32-vec) (f32-vec-set o1 (fx+ ob 1) (f32-vec-ref last-feat (fx+ fb 1))))
+               ((o3 !f32-vec) (f32-vec-set o2 (fx+ ob 2) (f32-vec-ref last-feat (fx+ fb 2))))
+               ((o4 !f32-vec) (f32-vec-set o3 (fx+ ob 3) (f64* (f64 (fx- lt ets-u)) 1e-6))))
+          (q6-lb-step ctx (fx+ li 1) lt ei prev-et (fx+ matched 1) last-ts last-feat o4))
+        (q6-lb-step ctx (fx+ li 1) lt ei prev-et matched last-ts last-feat out))))
+
+  ;; Label outer step: validates next label lt once per label, then dispatches to q6-ev-loop or q6-lb-emit!
+  (def- q6-lb-step ((ctx Q6ChunkCtx) (li i64) (prev-lt i64) (ei i64) (prev-et i64) (matched i64)
+                    (last-ts !i64-vec) (last-feat !f32-vec) (out !f32-vec)) -> (tuple f32-vec i64 i64)
+    (if (fx>= li (q6chunkctx-ln ctx))
+      (let* ((sc (q6chunkctx-sc ctx))
+             (n-lci (fx+ (q6chunkctx-lci ctx) 1)))
+        (if (fx>= n-lci (q6streamcols-lnc sc))
+          (let ((st (if (fx< (q6chunkctx-eci ctx) (q6streamcols-enc sc))
+                      (q6-stream-drain-ev sc (q6chunkctx-eci ctx) (q6streamcols-enc sc)
+                                          ei (q6chunkctx-en ctx) (q6chunkctx-ets ctx) (q6chunkctx-euid ctx) prev-et)
+                      1)))
+            (vec out matched st))
+          (q6-lb-step (q6-make-cctx sc n-lci (fx+ (q6chunkctx-lbase ctx) (q6chunkctx-ln ctx)) (q6chunkctx-eci ctx))
+                      0 prev-lt ei prev-et matched last-ts last-feat out)))
+      (let ((lt (i64-vec-ref (q6chunkctx-lts ctx) li))
+            (lm (fxor (fxshl matched 24) li)))
+        (cond
+          ((fx< lt prev-lt) (vec out matched -2))
+          ((fx< (q6chunkctx-eci ctx) (q6streamcols-enc (q6chunkctx-sc ctx)))
+           (q6-ev-loop ctx lt ei prev-et lm last-ts last-feat out))
+          (t (q6-lb-emit ctx lt ei prev-et lm last-ts last-feat out))))))
 
   ;; Exact validated CSR binary-search path for Q6 (handles NULLs, unsorted labels & per-user ts check!).
   (def- q6-exec-csr-fallback ((labels c/DwTable) (echs (pvec c/DwChunk)) (lchs (pvec c/DwChunk))
@@ -1348,20 +1446,37 @@
              (echs (flatten-stripe-chunks est 0 (pvec-len est) (pvec-empty)))
              (lchs (flatten-stripe-chunks lst 0 (pvec-len lst) (pvec-empty)))
              (tot-l (c/dwtable-total-rows labels)))
-        (if (and (fx> tot-l 0) (fx> (pvec-len lchs) 0)
-                 (q6-stripes-streamable est 0 (pvec-len est) e-ts e-uid user-cap nil 0)
-                 (q6-stripes-streamable lst 0 (pvec-len lst) l-ts l-uid user-cap nil 0)
-                 (q6-events-chunks-nn echs 0 (pvec-len echs) e-ts e-uid e-amt e-prc e-qty)
-                 (q6-labels-chunks-nn lchs 0 (pvec-len lchs) l-uid l-ts))
-          (let ((r (q6-stream-merge lchs -1 (pvec-len lchs) 0 0 (i64-vec-make 0 0) (i64-vec-make 0 0) l-uid l-ts nil 0
-                                    echs -1 (pvec-len echs) 0 0 (i64-vec-make 0 0) (i64-vec-make 0 0)
-                                    (s/dw-make-f64-vec 0 0.0) (s/dw-make-f64-vec 0 0.0) (i32-vec-make 0 0)
-                                    e-ts e-uid e-amt e-prc e-qty nil 0 user-cap 0 0
-                                    (i64-vec-make user-cap 0) (f32-vec-make user-cap 0.0)
-                                    (f32-vec-make user-cap 0.0) (f32-vec-make user-cap 0.0)
-                                    (u8-vec-make user-cap 0) (f32-vec-make (fxshl tot-l 2) 0.0))))
-            (cond
-              ((fx= (vec-ref r 2) 1) (res/Ok (cons (vec-ref r 0) (vec-ref r 1))))
-              ((fx= (vec-ref r 2) -1) (res/Err (s/DwErrInvalidArg "Q6 user_id out of [0, user_cap) range")))
-              (t (q6-exec-csr-fallback labels echs lchs l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap))))
-          (q6-exec-csr-fallback labels echs lchs l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap))))))
+        (let ((es (if (and (fx> tot-l 0) (fx> (pvec-len lchs) 0) (fx> (pvec-len echs) 0))
+                    (q6-stripes-streamable est 0 (pvec-len est) e-ts e-uid user-cap nil 0 0)
+                    (vec nil 0 0)))
+              (ls (if (and (fx> tot-l 0) (fx> (pvec-len lchs) 0) (fx> (pvec-len echs) 0))
+                    (q6-stripes-streamable lst 0 (pvec-len lst) l-ts l-uid user-cap nil 0 0)
+                    (vec nil 0 0))))
+          (if (and (vec-ref es 0) (vec-ref ls 0))
+            (let ((ec (q6-extract-ev-cols echs 0 (pvec-len echs) e-ts e-uid e-amt e-prc e-qty
+                                          (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty)))
+                  (lc (q6-extract-lb-cols lchs 0 (pvec-len lchs) l-uid l-ts (pvec-empty) (pvec-empty) (pvec-empty))))
+              (if (and (not (null ec)) (not (null lc)))
+                (let* ((e-mn (vec-ref es 1))
+                       (e-mx (vec-ref es 2))
+                       (sc (make-q6streamcols (vec-ref lc 0) (vec-ref lc 1) (vec-ref lc 2)
+                                              (vec-ref ec 0) (vec-ref ec 1) (vec-ref ec 2)
+                                              (vec-ref ec 3) (vec-ref ec 4) (vec-ref ec 5)
+                                              (pvec-len lchs) (pvec-len echs) user-cap e-mn))
+                       (cctx0 (q6-make-cctx sc 0 0 0))
+                       (feat-sz (fx+ user-cap (fxshl user-cap 1)))
+                       (r (if (<= (- e-mx e-mn) 2147483647)
+                            (q6-lb-step32 cctx0 0 -1152921504606846975 0 -1152921504606846975 0
+                                          (i32-vec-make user-cap -1)
+                                          (f32-vec-make feat-sz 0.0)
+                                          (f32-vec-make (fxshl tot-l 2) 0.0))
+                            (q6-lb-step cctx0 0 -1152921504606846975 0 -1152921504606846975 0
+                                        (i64-vec-make user-cap -1152921504606846975)
+                                        (f32-vec-make feat-sz 0.0)
+                                        (f32-vec-make (fxshl tot-l 2) 0.0)))))
+                  (cond
+                    ((fx= (vec-ref r 2) 1) (res/Ok (cons (vec-ref r 0) (vec-ref r 1))))
+                    ((fx= (vec-ref r 2) -1) (res/Err (s/DwErrInvalidArg "Q6 user_id out of [0, user_cap) range")))
+                    (t (q6-exec-csr-fallback labels echs lchs l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap))))
+                (q6-exec-csr-fallback labels echs lchs l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap)))
+            (q6-exec-csr-fallback labels echs lchs l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap)))))))
