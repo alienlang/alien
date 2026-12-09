@@ -1,0 +1,66 @@
+#!/usr/bin/env alien-run
+;;; ext/db_mobile/web/build_wasm.aln -- Build shipped wasm32 profile binaries for AlienDB Mobile Web SDK
+;;; Compiles profile_core.wasm, profile_search.wasm, and profile_full.wasm using the shipped Web flags:
+;;;   --target wasm32 --strict-types --strict-c-abi -O1 --lib --wasm-strip --wasm-no-eh --wasm-compact --wasm-min-pages 16
+;;; Usage: ./ext/db_mobile/web/build_wasm.aln [--out-dir DIR]
+
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
+
+;; Declare CLI flags for the Web Wasm32 builder.
+(def- build-options ()
+  (list (list "out-dir" 'str "-o" "" "Output directory for profile_{core,search,full}.wasm")
+        (list "help" 'flag "-h" nil "Show usage")))
+
+;; Locate Alien checkout root containing lib/db_mobile/profile_core.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_core.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Compile one AlienDB Mobile profile module to a freestanding wasm32 binary.
+(def- build-one-profile ((root str) (out-dir str) (prof str)) -> i64 (!io !exec !try)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (src (sh/path-join root (cat "lib/db_mobile/profile_" prof ".aln")))
+         (dst (sh/path-join out-dir (cat "profile_" prof ".wasm")))
+         (argv (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib" "--wasm-strip"
+                     "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16" "--lib-dir" lib-dir "--file" src
+                     "--out-obj" dst))
+         (r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (print (cat "[OK] built " dst)) 0)
+      (progn (print-err (cat "[FAIL] compile profile_" prof ": " (cat (at r 1) (at r 2)))) 1))))
+
+;; Build all three shipped Web profiles (core, search, full) sequentially.
+(def- build-all-profiles ((root str) (out-dir str) (profs (list str))) -> i64 (!io !exec !try)
+  (if (null profs)
+    0
+    (let ((rc (build-one-profile root out-dir (car profs))))
+      (if (fx= rc 0) (build-all-profiles root out-dir (cdr profs)) rc))))
+
+;; CLI entrypoint: resolve repository root, create output directory, and compile all three wasm32 profiles.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (specs (build-options))
+         (parsed (cli/parse-args args specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cdr parsed)) 2)
+      (let* ((opts (cdr parsed))
+             (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+        (cond
+          ((get opts "help")
+           (print (cli/format-usage "build_wasm.aln" "Build AlienDB Mobile Web wasm32 profiles" specs)) 0)
+          ((null root)
+           (print-err "[FAIL] build_wasm.aln: run from the Alien checkout") 1)
+          (t
+           (let* ((raw-out (get opts "out-dir"))
+                  (out-dir (if (or (null raw-out) (equal raw-out ""))
+                             (sh/path-join root "ext/db_mobile/web/dist")
+                             raw-out)))
+             (sh/mkdir-p out-dir)
+             (build-all-profiles root out-dir (list "core" "search" "full")))))))))
