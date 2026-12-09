@@ -8,13 +8,26 @@ Current numbers, charts, and summaries live in **[Benchmarks & Charts](../docs/b
 
 ## Workloads
 
-| # | Workload | Input | Exact output line |
-|---|---|---|---|
-| 1 | `parse-audit` | the assembled compiler `src/xa_compiler_all.aln` | `AUDIT defuns=<D> forms=<F> nodes=<N> issues=<I>` |
-| 2 | `eval-symbolic` | [`workload_eval.aln`](workload_eval.aln) (50k-deep TCO, closures, persistent maps) | `EVAL <sexp>` |
-| 3 | `parallel-batch` | frozen 18-file corpus ([`corpus.tar.gz`](corpus.tar.gz), [`corpus.sha256`](corpus.sha256)) extracted to `build/bench_corpus/`, repeated 4 times (72 jobs) on 4 OS-level workers | `PAR files=72 defuns=<D> forms=<F> nodes=<N>` |
-| 4 | `live-codegen` | 20 generated functions x 50,000 iterations | `CODEGEN n=20 checksum=<C>` |
-| 5 | Lean 4 verifiability | `mini_alien.*` sources plus the [`verify/`](verify/) proof suites | theorem counts, hypotheses, static hazards |
+- **1:**
+  - **Workload:** `parse-audit`
+  - **Input:** the assembled compiler `src/xa_compiler_all.aln`
+  - **Exact output line:** `AUDIT defuns=<D> forms=<F> nodes=<N> issues=<I>`
+- **2:**
+  - **Workload:** `eval-symbolic`
+  - **Input:** [`workload_eval.aln`](workload_eval.aln) (50k-deep TCO, closures, persistent maps)
+  - **Exact output line:** `EVAL <sexp>`
+- **3:**
+  - **Workload:** `parallel-batch`
+  - **Input:** frozen 18-file corpus ([`corpus.tar.gz`](corpus.tar.gz), [`corpus.sha256`](corpus.sha256)) extracted to `build/bench_corpus/`, repeated 4 times (72 jobs) on 4 OS-level workers
+  - **Exact output line:** `PAR files=72 defuns=<D> forms=<F> nodes=<N>`
+- **4:**
+  - **Workload:** `live-codegen`
+  - **Input:** 20 generated functions x 50,000 iterations
+  - **Exact output line:** `CODEGEN n=20 checksum=<C>`
+- **5:**
+  - **Workload:** Lean 4 verifiability
+  - **Input:** `mini_alien.*` sources plus the [`verify/`](verify/) proof suites
+  - **Exact output line:** theorem counts, hypotheses, static hazards
 
 ## Execution Arms & Fairness
 

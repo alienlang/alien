@@ -15,13 +15,26 @@ Reproducible head-to-head full-stack MVC benchmark comparing **AlienMVC (`mvc`, 
 
 Every arm seeds **50 `Post` rows** (every 5th title contains adversarial `<script>alert(1)</script> & "quote"` markup, plus a private `internal-note` field `secret-internal-<i>` that MUST never be rendered or serialized) and **100 `Comment` rows** (2 per post with `<b>ok</b>` markup). Every arm runs `W=4` workers behind one loopback port (`ALIEN_ACR_WORKERS=4` with 4 acceptors + 4 delta-replicated readers, `GOMAXPROCS=4`, 4 `SO_REUSEPORT` `worker_threads` for Bun and Node.js, or 4 asyncio worker processes sharing one listening socket and SQLite WAL database for Python).
 
-| Workload | Request | Work per request | Response Body Size (B/req) |
-| --- | --- | --- | --- |
-| **M1: SSR Index** | `GET /` (with session cookie) | Authenticate session cookie, mint a fresh 64-byte BREACH-masked CSRF token, query 50 posts + preload 100 comments, render auto-escaped HTML5 page with CSRF form and security headers (`nosniff`, `X-Frame-Options: DENY`, `Cache-Control: private, no-store`). | `20,201 B` (Go `20,081 B` due to Go `html/template` `&#34;` vs `&quot;` / attribute formatting) |
-| **M2: JSON REST API** | `GET /api/v1/posts` (with Bearer JWT) | Verify HS256 Bearer JWT (`iss`, `aud`, `sub`, `exp`; zero cookies touched), fetch 50 posts, serialize public fields only (`id`, `title`, `body`, `author-id`, `created-at`; omitting `internal-note`). | `7,134 B` (Go `8,134 B` because Go `encoding/json` HTML-escapes `<`, `>`, `&` as `\u003c`, `\u003e`, `\u0026`) |
-| **M3: Form POST Create** | `POST /posts` (valid form) | Authenticate session cookie, enforce 3-check `Origin` + `Sec-Fetch-Site: same-origin`, verify 64-byte BREACH-masked CSRF token, decode form with `u-` key normalization, permit `title`/`body` only, validate length bounds, commit new `Post` to DB, return `303 See Other` (`Location: /posts/<id>`). | `0 B` (all 6 arms) |
-| **M4: Validation Error (`422`)** | `POST /posts` (empty `title`, XSS in `body`) | Execute the exact same session, Origin/Fetch-Metadata, CSRF, form decode, and validation pipeline; skip DB write; return `422 Unprocessable Entity` re-rendering the escaped HTML form with inline `.field-error` messages and escaped user input. | `678 B` on AlienMVC (two inline error paragraphs: required + length); `625 B` on the other 5 arms |
-| **HTML Microbenchmark** | Pure-Alien in-process (`mvc_html_micro.aln`) | Compare compiled-plan `defview` M1 (50 posts + 100 comments), `SafeHtmlBuilder` (100-row adversarial table), deferred `TablePage` (`html-render-table-page-safe`), and `HtmlNode` tree (`html-render-safe`), median of 5 rounds x 2,000 iterations. | `19,780 B` (`defview` M1), `11,990-12,020 B` (100-row tables) |
+- **M1: SSR Index:**
+  - **Request:** `GET /` (with session cookie)
+  - **Work per request:** Authenticate session cookie, mint a fresh 64-byte BREACH-masked CSRF token, query 50 posts + preload 100 comments, render auto-escaped HTML5 page with CSRF form and security headers (`nosniff`, `X-Frame-Options: DENY`, `Cache-Control: private, no-store`).
+  - **Response Body Size (B/req):** `20,201 B` (Go `20,081 B` due to Go `html/template` `&#34;` vs `&quot;` / attribute formatting)
+- **M2: JSON REST API:**
+  - **Request:** `GET /api/v1/posts` (with Bearer JWT)
+  - **Work per request:** Verify HS256 Bearer JWT (`iss`, `aud`, `sub`, `exp`; zero cookies touched), fetch 50 posts, serialize public fields only (`id`, `title`, `body`, `author-id`, `created-at`; omitting `internal-note`).
+  - **Response Body Size (B/req):** `7,134 B` (Go `8,134 B` because Go `encoding/json` HTML-escapes `<`, `>`, `&` as `\u003c`, `\u003e`, `\u0026`)
+- **M3: Form POST Create:**
+  - **Request:** `POST /posts` (valid form)
+  - **Work per request:** Authenticate session cookie, enforce 3-check `Origin` + `Sec-Fetch-Site: same-origin`, verify 64-byte BREACH-masked CSRF token, decode form with `u-` key normalization, permit `title`/`body` only, validate length bounds, commit new `Post` to DB, return `303 See Other` (`Location: /posts/<id>`).
+  - **Response Body Size (B/req):** `0 B` (all 6 arms)
+- **M4: Validation Error (`422`):**
+  - **Request:** `POST /posts` (empty `title`, XSS in `body`)
+  - **Work per request:** Execute the exact same session, Origin/Fetch-Metadata, CSRF, form decode, and validation pipeline; skip DB write; return `422 Unprocessable Entity` re-rendering the escaped HTML form with inline `.field-error` messages and escaped user input.
+  - **Response Body Size (B/req):** `678 B` on AlienMVC (two inline error paragraphs: required + length); `625 B` on the other 5 arms
+- **HTML Microbenchmark:**
+  - **Request:** Pure-Alien in-process (`mvc_html_micro.aln`)
+  - **Work per request:** Compare compiled-plan `defview` M1 (50 posts + 100 comments), `SafeHtmlBuilder` (100-row adversarial table), deferred `TablePage` (`html-render-table-page-safe`), and `HtmlNode` tree (`html-render-safe`), median of 5 rounds x 2,000 iterations.
+  - **Response Body Size (B/req):** `19,780 B` (`defview` M1), `11,990-12,020 B` (100-row tables)
 
 ### Conformance Verification (Runs Before Any Timing)
 
@@ -42,48 +55,129 @@ Measured with `SERVER_CPUS=97,94,91,89 CLIENT_CPUS=88,78,76,75,73,71,70,69 RUNS=
 
 ### Throughput: Median and Min-Max Range (req/s, higher is better)
 
-| Workload | AlienMVC (`mvc`) | Raw AlienWeb (`web`) | AlienMVC / Raw | Go 1.27.3 | Bun 1.3.11 | Node.js v24 | Python 3.9 + SQLite |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **M1: SSR Index** (50 posts + 100 comments) | **58,107** (56.3k-60.1k) | 10,297 (9.4k-10.8k) | **5.64x** | 4,994 (4.7k-5.2k) | 34,051 (29.8k-34.1k) | 19,449 (18.1k-20.0k) | 11,484 (11.1k-12.1k) |
-| **M2: JSON REST API** (`GET /api/v1/posts`) | **168,911** (148.4k-180.1k) | 37,100 (35.6k-38.9k) | **4.55x** | 65,746 (63.4k-68.7k) | 130,063 (115.6k-139.7k) | 57,875 (56.4k-59.5k) | 26,609 (24.0k-28.0k) |
-| **M3: Form POST Create** (CSRF + DB commit) | **169,490** (150.0k-173.8k) | 48,039 (44.2k-52.8k) | **3.53x** | 146,262 (123.0k-155.2k) | 30,071 (24.7k-31.4k) | 23,246 (20.1k-24.6k) | 14,798 (13.7k-16.1k) |
-| **M4: Validation Error `422`** (SSR re-render) | 270,828 (260.6k-272.4k) | **277,164** (264.1k-279.0k) | 0.98x | 102,203 (94.9k-105.7k) | 107,717 (93.5k-111.8k) | 31,336 (29.5k-31.7k) | 33,646 (33.2k-35.5k) |
+- ****M1: SSR Index** (50 posts + 100 comments):**
+  - **AlienMVC (`mvc`):** **58,107** (56.3k-60.1k)
+  - **Raw AlienWeb (`web`):** 10,297 (9.4k-10.8k)
+  - **AlienMVC / Raw:** **5.64x**
+  - **Go 1.27.3:** 4,994 (4.7k-5.2k)
+  - **Bun 1.3.11:** 34,051 (29.8k-34.1k)
+  - **Node.js v24:** 19,449 (18.1k-20.0k)
+  - **Python 3.9 + SQLite:** 11,484 (11.1k-12.1k)
+- ****M2: JSON REST API** (`GET /api/v1/posts`):**
+  - **AlienMVC (`mvc`):** **168,911** (148.4k-180.1k)
+  - **Raw AlienWeb (`web`):** 37,100 (35.6k-38.9k)
+  - **AlienMVC / Raw:** **4.55x**
+  - **Go 1.27.3:** 65,746 (63.4k-68.7k)
+  - **Bun 1.3.11:** 130,063 (115.6k-139.7k)
+  - **Node.js v24:** 57,875 (56.4k-59.5k)
+  - **Python 3.9 + SQLite:** 26,609 (24.0k-28.0k)
+- ****M3: Form POST Create** (CSRF + DB commit):**
+  - **AlienMVC (`mvc`):** **169,490** (150.0k-173.8k)
+  - **Raw AlienWeb (`web`):** 48,039 (44.2k-52.8k)
+  - **AlienMVC / Raw:** **3.53x**
+  - **Go 1.27.3:** 146,262 (123.0k-155.2k)
+  - **Bun 1.3.11:** 30,071 (24.7k-31.4k)
+  - **Node.js v24:** 23,246 (20.1k-24.6k)
+  - **Python 3.9 + SQLite:** 14,798 (13.7k-16.1k)
+- ****M4: Validation Error `422`** (SSR re-render):**
+  - **AlienMVC (`mvc`):** 270,828 (260.6k-272.4k)
+  - **Raw AlienWeb (`web`):** **277,164** (264.1k-279.0k)
+  - **AlienMVC / Raw:** 0.98x
+  - **Go 1.27.3:** 102,203 (94.9k-105.7k)
+  - **Bun 1.3.11:** 107,717 (93.5k-111.8k)
+  - **Node.js v24:** 31,336 (29.5k-31.7k)
+  - **Python 3.9 + SQLite:** 33,646 (33.2k-35.5k)
 
 **HTTP/1.1 keep-alive verification**: **All 6 stacks recorded `0` reconnects** across all 120 timed samples (`0 / 6,602,377` AlienMVC requests across M1-M4, enabled by the injective `(slot, seq * 65536 + k)` 40-bit nonce encoding raising `MAX-CONN-REQS` to `65535`). All 5 rotated rounds ran cleanly under quiet host load (`23.65 -> 18.24`), avoiding the heavy-load contention dips seen on busier windows while reporting exact `[min-max]` spreads transparently.
 
 ### Latency (`p50` / `p99` us, lower is better) & Peak RSS (`VmHWM`, MB across ALL workloads)
 
-| Workload | AlienMVC (`p50` / `p99`, RSS) | Raw AlienWeb (`p50` / `p99`, RSS) | Go 1.27 (`p50` / `p99`, RSS) | Bun 1.3 (`p50` / `p99`, RSS) | Node v24 (`p50` / `p99`, RSS) | Python 3.9 (`p50` / `p99`, RSS) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **M1** | **530** / **927** (`40.0 MB`) | 3,023 / 6,698 (`45.5 MB`) | 5,132 / 24,650 (**`17.5 MB`**) | 675 / 7,717 (`163.7 MB`) | 1,466 / 5,409 (`214.6 MB`) | 2,714 / 6,384 (`98.6 MB`*) |
-| **M2** | 180 / **397** (`31.0 MB`) | 827 / 2,103 (`36.5 MB`) | 329 / 1,942 (**`17.5 MB`**) | **178** / 1,433 (`144.7 MB`) | 450 / 2,092 (`207.2 MB`) | 1,001 / 3,376 (`97.8 MB`*) |
-| **M3** | **145** / **433** (`453.9 MB`) | 614 / 1,157 (`506.7 MB`) | 167 / 928 (`183.0 MB`) | 402 / 9,764 (`328.4 MB`) | 1,152 / 4,562 (`325.6 MB`) | 1,559 / 9,947 (**`98.2 MB`**\*) |
-| **M4** | 114 / 276 (`22.0 MB`) | **111** / **255** (**`15.5 MB`**) | 230 / 1,296 (`17.5 MB`) | 186 / 3,263 (`148.0 MB`) | 873 / 3,644 (`175.4 MB`) | 892 / 1,999 (`98.2 MB`*) |
+- **M1:**
+  - **AlienMVC (`p50` / `p99`, RSS):** **530** / **927** (`40.0 MB`)
+  - **Raw AlienWeb (`p50` / `p99`, RSS):** 3,023 / 6,698 (`45.5 MB`)
+  - **Go 1.27 (`p50` / `p99`, RSS):** 5,132 / 24,650 (**`17.5 MB`**)
+  - **Bun 1.3 (`p50` / `p99`, RSS):** 675 / 7,717 (`163.7 MB`)
+  - **Node v24 (`p50` / `p99`, RSS):** 1,466 / 5,409 (`214.6 MB`)
+  - **Python 3.9 (`p50` / `p99`, RSS):** 2,714 / 6,384 (`98.6 MB`*)
+- **M2:**
+  - **AlienMVC (`p50` / `p99`, RSS):** 180 / **397** (`31.0 MB`)
+  - **Raw AlienWeb (`p50` / `p99`, RSS):** 827 / 2,103 (`36.5 MB`)
+  - **Go 1.27 (`p50` / `p99`, RSS):** 329 / 1,942 (**`17.5 MB`**)
+  - **Bun 1.3 (`p50` / `p99`, RSS):** **178** / 1,433 (`144.7 MB`)
+  - **Node v24 (`p50` / `p99`, RSS):** 450 / 2,092 (`207.2 MB`)
+  - **Python 3.9 (`p50` / `p99`, RSS):** 1,001 / 3,376 (`97.8 MB`*)
+- **M3:**
+  - **AlienMVC (`p50` / `p99`, RSS):** **145** / **433** (`453.9 MB`)
+  - **Raw AlienWeb (`p50` / `p99`, RSS):** 614 / 1,157 (`506.7 MB`)
+  - **Go 1.27 (`p50` / `p99`, RSS):** 167 / 928 (`183.0 MB`)
+  - **Bun 1.3 (`p50` / `p99`, RSS):** 402 / 9,764 (`328.4 MB`)
+  - **Node v24 (`p50` / `p99`, RSS):** 1,152 / 4,562 (`325.6 MB`)
+  - **Python 3.9 (`p50` / `p99`, RSS):** 1,559 / 9,947 (**`98.2 MB`**\*)
+- **M4:**
+  - **AlienMVC (`p50` / `p99`, RSS):** 114 / 276 (`22.0 MB`)
+  - **Raw AlienWeb (`p50` / `p99`, RSS):** **111** / **255** (**`15.5 MB`**)
+  - **Go 1.27 (`p50` / `p99`, RSS):** 230 / 1,296 (`17.5 MB`)
+  - **Bun 1.3 (`p50` / `p99`, RSS):** 186 / 3,263 (`148.0 MB`)
+  - **Node v24 (`p50` / `p99`, RSS):** 873 / 3,644 (`175.4 MB`)
+  - **Python 3.9 (`p50` / `p99`, RSS):** 892 / 1,999 (`98.2 MB`*)
 
 `*` Python runs 4 pre-forked processes; summed `VmHWM` across the process group is an upper bound on unique memory due to shared copy-on-write pages. AlienMVC, Raw AlienWeb, Go, Bun, and Node.js run as a single OS process each, where `VmHWM` is exact. On all read/validation workloads (M1, M2, M4), **AlienMVC** stays at **`22.0-40.0 MB`** peak RSS (**4.1x-6.7x below Bun**, **5.4x-8.0x below Node.js**, and **2.5x-4.5x below Python**) while achieving the **#1 lowest `p99` latency of all 6 arms on M1, M2, and M3, and #1 among all non-Raw stacks on M4**: M1 (`927 us`, sub-millisecond, 8.3x lower than Bun and 26.6x lower than Go), M2 (`397 us`, 3.6x lower than Bun and 4.9x lower than Go), M3 (`433 us`, 2.14x lower than Go), and M4 (`276 us`, 4.7x lower than Go and 11.8x lower than Bun). On M3, AlienMVC commits ~339,000 full MVCC rows per 2-second sample (`453.9 MB`, lower than Raw AlienWeb's `506.7 MB` at 3.5x higher write throughput; Go uses a single non-MVCC `RWMutex` slice at `183.0 MB`).
 
 ### Matched Feature-Parity App LOC & Cold Compile Time
 
-| Implementation | App LOC (`wc -l`) | Ratio vs. `mvc_alien.aln` | Cold Compile (`results.json`) |
-| --- | ---: | ---: | ---: |
-| **Bench: `mvc_alien.aln`** (full AlienMVC M1-M4 + 50/100 seeder) | **211** | **1.0x (base)** | 21,529 ms (`--acr -O2`) |
-| **Bench: `mvc_python.py`** (asyncio + SQLite WAL) | 393 | 1.9x larger | n/a (interpreted) |
-| **Bench: `mvc_bun.mjs` + `mvc_js_core.mjs`** | 396 | 1.9x larger | n/a (JIT) |
-| **Bench: `mvc_node.mjs` + `mvc_js_core.mjs`** | 396 | 1.9x larger | n/a (JIT) |
-| **Bench: `mvc_go.go`** (Go `net/http` + `html/template`) | 509 | **2.4x larger** | 749 ms (`go build`) |
-| **Bench: `mvc_raw_alienweb.aln`** (manual `web` + `db`) | 530 | **2.5x larger** | 8,747 ms (`--acr -O2`) |
-| *Reference example: `examples/mvc/alienmvc_board.aln`* (board + CSRF/JWT/migrations/SSE + self-test) | 195 | *(different feature subset than `alienweb_fullstack.aln` 1,036 LOC, which adds binary RPC/WebSocket/Wasm hosting)* | 23,112 ms (`--acr -O2`) |
+- ****Bench: `mvc_alien.aln`** (full AlienMVC M1-M4 + 50/100 seeder):**
+  - **App LOC (`wc -l`):** **211**
+  - **Ratio vs. `mvc_alien.aln`:** **1.0x (base)**
+  - **Cold Compile (`results.json`):** 21,529 ms (`--acr -O2`)
+- ****Bench: `mvc_python.py`** (asyncio + SQLite WAL):**
+  - **App LOC (`wc -l`):** 393
+  - **Ratio vs. `mvc_alien.aln`:** 1.9x larger
+  - **Cold Compile (`results.json`):** n/a (interpreted)
+- **Bench: `mvc_bun.mjs` + `mvc_js_core.mjs`:**
+  - **App LOC (`wc -l`):** 396
+  - **Ratio vs. `mvc_alien.aln`:** 1.9x larger
+  - **Cold Compile (`results.json`):** n/a (JIT)
+- **Bench: `mvc_node.mjs` + `mvc_js_core.mjs`:**
+  - **App LOC (`wc -l`):** 396
+  - **Ratio vs. `mvc_alien.aln`:** 1.9x larger
+  - **Cold Compile (`results.json`):** n/a (JIT)
+- ****Bench: `mvc_go.go`** (Go `net/http` + `html/template`):**
+  - **App LOC (`wc -l`):** 509
+  - **Ratio vs. `mvc_alien.aln`:** **2.4x larger**
+  - **Cold Compile (`results.json`):** 749 ms (`go build`)
+- ****Bench: `mvc_raw_alienweb.aln`** (manual `web` + `db`):**
+  - **App LOC (`wc -l`):** 530
+  - **Ratio vs. `mvc_alien.aln`:** **2.5x larger**
+  - **Cold Compile (`results.json`):** 8,747 ms (`--acr -O2`)
+- ***Reference example: `examples/mvc/alienmvc_board.aln`* (board + CSRF/JWT/migrations/SSE + self-test):**
+  - **App LOC (`wc -l`):** 195
+  - **Ratio vs. `mvc_alien.aln`:** *(different feature subset than `alienweb_fullstack.aln` 1,036 LOC, which adds binary RPC/WebSocket/Wasm hosting)*
+  - **Cold Compile (`results.json`):** 23,112 ms (`--acr -O2`)
 
 ### `SafeHtmlBuilder` Microbenchmark (`mvc_html_micro.aln`)
 
 Single-core (pinned to `SERVER_CPUS`), median (and min-max) of 5 rounds x 2,000 iterations (`--acr --strict-types -O2`):
 
-| Renderer | Output Size | Median Latency (min-max) | Median Throughput | Relative to Deferred `TablePage` |
-| --- | ---: | ---: | ---: | ---: |
-| **`deferred TablePage`** (`html-render-table-page-safe`, 100 rows) | 12,020 B | **13.7 us/page** (13.1-24.0) | **73,078 pages/s** | 1.00x |
-| **`defview` M1 Board** (`html-dx-render-flat` + SIMD `bytes-find-html-special`, 50 posts + 100 comments) | 19,780 B | **26.7 us/page** (26.5-35.9) | **37,478 pages/s** | -- |
-| **`HtmlNode` tree** (`html-render-safe`, 100 rows) | 11,990 B | 43.3 us/page (42.5-44.8) | 23,072 pages/s | 0.32x |
-| **`SafeHtmlBuilder`** (imperative 100-row adversarial table) | 12,005 B | 69.1 us/page (62.0-85.8) | 14,463 pages/s | 0.20x |
+- ****`deferred TablePage`** (`html-render-table-page-safe`, 100 rows):**
+  - **Output Size:** 12,020 B
+  - **Median Latency (min-max):** **13.7 us/page** (13.1-24.0)
+  - **Median Throughput:** **73,078 pages/s**
+  - **Relative to Deferred `TablePage`:** 1.00x
+- ****`defview` M1 Board** (`html-dx-render-flat` + SIMD `bytes-find-html-special`, 50 posts + 100 comments):**
+  - **Output Size:** 19,780 B
+  - **Median Latency (min-max):** **26.7 us/page** (26.5-35.9)
+  - **Median Throughput:** **37,478 pages/s**
+  - **Relative to Deferred `TablePage`:** --
+- ****`HtmlNode` tree** (`html-render-safe`, 100 rows):**
+  - **Output Size:** 11,990 B
+  - **Median Latency (min-max):** 43.3 us/page (42.5-44.8)
+  - **Median Throughput:** 23,072 pages/s
+  - **Relative to Deferred `TablePage`:** 0.32x
+- ****`SafeHtmlBuilder`** (imperative 100-row adversarial table):**
+  - **Output Size:** 12,005 B
+  - **Median Latency (min-max):** 69.1 us/page (62.0-85.8)
+  - **Median Throughput:** 14,463 pages/s
+  - **Relative to Deferred `TablePage`:** 0.20x
 
 ## Analysis: Stacked Optimization Gains & Remaining Ceilings
 
