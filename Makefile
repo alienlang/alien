@@ -1349,7 +1349,8 @@ verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln
+	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_integration_test.aln
 
 # Verify the AlienOS desktop decision kernel (Track osh-1): runtime witnesses, the AOSD1 golden vector and the
 # Lean 4 gate over OsUiAccessExtracted/Safety/Obligations (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 4.5).
@@ -1450,6 +1451,7 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_integration_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/alienhal_bench.aln --check
 
 # Run the full AlienOS HW-HAL Section 10 benchmark suite (native x86-64 -O2, Typed Alien-S S2 seqlock
