@@ -2431,11 +2431,13 @@
 
 ;; Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
 (def xa-x64-media-leaf-ir (fname)
-  (cond
-    ((equal fname "rt_media_hw_probe") (xa-rt-media-probe-x64-ir))
-    ((equal fname "rt_crc32_ieee_hw") (xa-rt-crc32-ieee-x64-ir))
-    ((equal fname "rt_adler32_hw") (xa-rt-adler32-x64-ir))
-    (t (error (cat "xa-x64-media-leaf-ir: unknown x64-hw-leaf " fname)))))
+  (let ((r4 (xa-x64-r4-media-leaf-ir fname)))
+    (cond
+      ((not (null r4)) r4)
+      ((equal fname "rt_media_hw_probe") (xa-rt-media-probe-x64-ir))
+      ((equal fname "rt_crc32_ieee_hw") (xa-rt-crc32-ieee-x64-ir))
+      ((equal fname "rt_adler32_hw") (xa-rt-adler32-x64-ir))
+      (t (error (cat "xa-x64-media-leaf-ir: unknown x64-hw-leaf " fname))))))
 
 ;; Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks.
 (def- xa-md-rebase-lbls (ir base acc)
@@ -2453,7 +2455,7 @@
 
 ;; Compile one `x64-hw-leaf` media routine, reserving 16 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 (def xa-x64-compile-media-leaf (fname cmod)
-  (let* ((bl (xa-be-x64-reserve-blk-lbls 16 cmod))
+  (let* ((bl (xa-be-x64-reserve-blk-lbls 32 cmod))
          (base (car bl))
          (cmod2 (cdr bl))
          (ir (xa-md-rebase-lbls (xa-x64-media-leaf-ir fname) base nil)))

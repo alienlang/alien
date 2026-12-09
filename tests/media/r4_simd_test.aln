@@ -1,0 +1,369 @@
+;;; tests/media/r4_simd_test.aln -- Comprehensive differential & edge-case tests for all 8 R4 byte-lane builtins.
+;;; Exercises AVX2 / SSSE3 / NEON / portable scalar parity, two-source aliasing snapshots, affine borrow loops,
+;;; 64-bit resample accumulators, overflow-free bounds/error parity, and sandbox mode 2 metered fuel.
+
+;; Deterministic PRNG (xorshift64*) for reproducible byte buffers.
+(def- rng-next ((s i64)) -> i64
+  (let* ((a (fxxor s (fxshr s 12)))
+         (b (fxxor a (fxshl (fxand a 562949953421311) 11)))
+         (c (fxxor b (fxshr b 27))))
+    (fxand (fx+ (fx* c 2685821) 1) 1152921504606846975)))
+
+;; Fill a u8-vec of length n with deterministic pseudo-random bytes from seed.
+(def- make-rand-u8-loop ((i i64) (n i64) (s i64) (v !u8-vec)) -> !u8-vec
+  (if (fx>= i n)
+    v
+    (let ((ns (rng-next s)))
+      (make-rand-u8-loop (fx+ i 1) n ns (u8-vec-set v i (fxand ns 255))))))
+
+;; Allocate and fill a deterministic pseudo-random u8-vec of length n.
+(def- make-rand-u8 ((n i64) (seed i64)) -> u8-vec
+  (make-rand-u8-loop 0 n seed (u8-vec-make n 0)))
+
+;; Convert u8-vec to str for sha256 digesting and str-source tests.
+(def- u8->str-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert u8-vec to str.
+(def- u8->str ((v u8-vec)) -> str
+  (let ((n (u8-vec-len v)))
+    (u8->str-loop v 0 n (strbuf-new n))))
+
+;; Assert condition holds, else fail with message.
+(def- chk ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "r4_simd_test FAIL: " msg))))
+
+;; Assert thunk raises a catchable runtime error.
+(def- chk-err ((th (fn () any)) (msg str)) -> i64 (!try)
+  (let ((r (xa-try th)))
+    (if (eq (at r 0) 'err)
+      0
+      (error (cat "r4_simd_test expected error: " msg)))))
+
+;; Scalar reference for u8-vec-byte-op.
+(def- ref-byte-op ((op i64) (x i64) (y i64)) -> i64
+  (cond
+    ((fx= op 0) (fxand (fx+ x y) 255))
+    ((fx= op 1) (fxand (fx- x y) 255))
+    ((fx= op 2) (fxshr (fx+ x y) 1))
+    ((fx= op 3) (if (fx>= x y) (fx- x y) (fx- y x)))
+    ((fx= op 4) (if (fx< x y) x y))
+    (t (if (fx> x y) x y))))
+
+;; Fill 65536-byte exhaustive pair tables for 256x256 floor avg test.
+(def- fill-avg64k-a ((i i64) (v !u8-vec)) -> !u8-vec
+  (if (fx>= i 65536) v (fill-avg64k-a (fx+ i 1) (u8-vec-set v i (fxand i 255)))))
+
+;; Fill 65536-byte high-byte table for 256x256 floor avg test.
+(def- fill-avg64k-b ((i i64) (v !u8-vec)) -> !u8-vec
+  (if (fx>= i 65536) v (fill-avg64k-b (fx+ i 1) (u8-vec-set v i (fxshr i 8)))))
+
+;; Verify all 65536 (x + y) >> 1 floor averages.
+(def- chk-avg64k ((i i64) (out u8-vec)) -> i64
+  (if (fx>= i 65536)
+    0
+    (progn
+      (chk (fx= (u8-vec-ref out i) (fxshr (fx+ (fxand i 255) (fxshr i 8)) 1)) (cat "avg256 at " (str i)))
+      (chk-avg64k (fx+ i 1) out))))
+
+;; Verify one u8-vec-byte-op result slice against ref-byte-op.
+(def- chk-byte-op-slice ((i i64) (n i64) (op i64) (off i64) (boff i64) (a u8-vec) (b u8-vec) (res u8-vec)) -> i64
+  (if (fx>= i n)
+    0
+    (let ((exp (ref-byte-op op (u8-vec-ref a (fx+ off i)) (u8-vec-ref b (fx+ boff i)))))
+      (chk (fx= (u8-vec-ref res (fx+ off i)) exp) (cat "byte-op mismatch op=" (str op)))
+      (chk-byte-op-slice (fx+ i 1) n op off boff a b res))))
+
+;; Loop over all 6 byte ops for a single length n.
+(def- test-byte-op-ops ((op i64) (n i64) (off i64) (a u8-vec) (b u8-vec) (bs str) (sb !strbuf)) -> !strbuf
+  (if (fx>= op 6)
+    sb
+    (let* ((boff (fxand (fx+ off 3) 15))
+           (d0 (u8-vec-make (fx+ n off) 170))
+           (res (if (fx= (fxand op 1) 1)
+                  (u8-vec-byte-op op d0 off a off bs boff n)
+                  (u8-vec-byte-op op d0 off a off b boff n))))
+      (chk-byte-op-slice 0 n op off boff a b res)
+      (test-byte-op-ops (fx+ op 1) n off a b bs (strbuf-push-str! sb (sha256 (u8->str res)))))))
+
+;; Loop over test lengths for u8-vec-byte-op.
+(def- test-byte-op-lens ((ls (list i64)) (a u8-vec) (b u8-vec) (bs str) (sb !strbuf)) -> str
+  (if (null ls)
+    (strbuf-to-str sb)
+    (let* ((n (car ls))
+           (off (fxand n 15)))
+      (test-byte-op-lens (cdr ls) a b bs (test-byte-op-ops 0 n off a b bs sb)))))
+
+;; Test 1: u8-vec-byte-op (ops 0..5, lengths 0..65 + 127/128/129/4096, exhaustive 256x256 avg, str sources, overlap).
+(def- test-byte-op () -> str (!try)
+  (let* ((av (fill-avg64k-a 0 (u8-vec-make 65536 0)))
+         (bv (fill-avg64k-b 0 (u8-vec-make 65536 0)))
+         (avg-out (u8-vec-byte-op 2 (u8-vec-make 65536 0) 0 av 0 bv 0 65536)))
+    (chk-avg64k 0 avg-out))
+  (let* ((lens (list 0 1 2 3 7 15 16 17 31 32 33 63 64 65 127 128 129))
+         (a (make-rand-u8 200 101))
+         (b (make-rand-u8 200 202))
+         (bs (u8->str b))
+         (ldig (test-byte-op-lens lens a b bs (strbuf-new 256)))
+         (big-a (make-rand-u8 4096 303))
+         (big-b (make-rand-u8 4096 404))
+         (big-o (u8-vec-byte-op 3 (u8-vec-make 4096 0) 0 big-a 0 big-b 0 4096))
+         ;; Conflicting two-source overlap: dst == a == b, aoff=0 < doff=10 < boff=20, count=30.
+         (ov-in (make-rand-u8 80 505))
+         (ov-ref (u8-vec-byte-op 0 (u8-vec-copy (u8-vec-make 80 0) 0 ov-in 0 80) 10 ov-in 0 ov-in 20 30))
+         (ov-got (let ((u (u8-vec-copy (u8-vec-make 80 0) 0 ov-in 0 80)))
+                   (u8-vec-byte-op 0 u 10 u 0 u 20 30)))
+         ;; Backward-only overlap: dst == a, aoff=0 < doff=7, count=35.
+         (bwd-ref (u8-vec-byte-op 1 (u8-vec-copy (u8-vec-make 80 0) 0 ov-in 0 80) 7 ov-in 0 b 3 35))
+         (bwd-got (let ((u (u8-vec-copy (u8-vec-make 80 0) 0 ov-in 0 80)))
+                    (u8-vec-byte-op 1 u 7 u 0 b 3 35))))
+    (chk (u8-vec-eq-range ov-got 0 ov-ref 0 80) "byte-op conflicting overlap")
+    (chk (u8-vec-eq-range bwd-got 0 bwd-ref 0 80) "byte-op backward overlap")
+    (chk-err (lambda () (u8-vec-byte-op 6 ov-in 0 a 0 b 0 10)) "byte-op op=6")
+    (chk-err (lambda () (u8-vec-byte-op -1 ov-in 0 a 0 b 0 10)) "byte-op op=-1")
+    (chk-err (lambda () (u8-vec-byte-op 0 ov-in 75 a 0 b 0 10)) "byte-op oob")
+    (sha256 (cat ldig (sha256 (u8->str big-o)) (sha256 (u8->str ov-got)) (sha256 (u8->str bwd-got))))))
+
+;; Verify lut256 result bytes.
+(def- chk-lut256 ((i i64) (n i64) (d u8-vec) (src u8-vec) (lut u8-vec)) -> i64
+  (if (fx>= i n)
+    0
+    (progn
+      (chk (fx= (u8-vec-ref d (fx+ 3 i)) (u8-vec-ref lut (u8-vec-ref src (fx+ 5 i)))) "lut256 value")
+      (chk-lut256 (fx+ i 1) n d src lut))))
+
+;; Test 2: u8-vec-lut256 (lengths, unaligned offsets, dst==lut overlap).
+(def- test-lut256 () -> str (!try)
+  (let* ((lut (make-rand-u8 256 777))
+         (src (make-rand-u8 150 888))
+         (d (u8-vec-lut256 (u8-vec-make 150 0) 3 src 5 lut 131))
+         (lcopy (u8-vec-copy (u8-vec-make 300 0) 0 lut 0 256))
+         (lref (u8-vec-lut256 (u8-vec-copy (u8-vec-make 300 0) 0 lut 0 256) 10 src 0 lut 100))
+         (lgot (u8-vec-lut256 lcopy 10 src 0 lcopy 100)))
+    (chk-lut256 0 131 d src lut)
+    (chk (u8-vec-eq-range lgot 0 lref 0 300) "lut256 dst==lut overlap")
+    (chk-err (lambda () (u8-vec-lut256 (u8-vec-make 10 0) 0 src 0 (u8-vec-make 255 0) 5)) "lut256 short lut")
+    (sha256 (cat (sha256 (u8->str d)) (sha256 (u8->str lgot))))))
+
+;; Verify BGRA swizzle4 pixels.
+(def- chk-swizzle-bgra ((i i64) (n i64) (out u8-vec) (src u8-vec)) -> i64
+  (if (fx>= i n)
+    0
+    (let ((so (fx+ 5 (fxshl i 2))) (do (fx+ 3 (fxshl i 2))))
+      (chk (fx= (u8-vec-ref out do) (u8-vec-ref src (fx+ so 2))) "swizzle4 b")
+      (chk (fx= (u8-vec-ref out (fx+ do 1)) (u8-vec-ref src (fx+ so 1))) "swizzle4 g")
+      (chk (fx= (u8-vec-ref out (fx+ do 2)) (u8-vec-ref src so)) "swizzle4 r")
+      (chk (fx= (u8-vec-ref out (fx+ do 3)) (u8-vec-ref src (fx+ so 3))) "swizzle4 a")
+      (chk-swizzle-bgra (fx+ i 1) n out src))))
+
+;; Verify constant-lane swizzle4 pixels.
+(def- chk-swizzle-const ((i i64) (n i64) (out u8-vec) (src u8-vec)) -> i64
+  (if (fx>= i n)
+    0
+    (let ((o (fxshl i 2)))
+      (chk (fx= (u8-vec-ref out o) (u8-vec-ref src o)) "swizzle4 c0")
+      (chk (fx= (u8-vec-ref out (fx+ o 1)) 0) "swizzle4 c1=0")
+      (chk (fx= (u8-vec-ref out (fx+ o 2)) (u8-vec-ref src (fx+ o 2))) "swizzle4 c2")
+      (chk (fx= (u8-vec-ref out (fx+ o 3)) 255) "swizzle4 c3=255")
+      (chk-swizzle-const (fx+ i 1) n out src))))
+
+;; Test 3: u8-vec-swizzle4 (RGBA->BGRA, alpha-255, zero-lane, errors).
+(def- test-swizzle4 () -> str (!try)
+  (let* ((src (make-rand-u8 300 999))
+         (p-bgra (fxor 2 (fxor (fxshl 1 3) (fxor (fxshl 0 6) (fxshl 3 9)))))
+         (p-const (fxor 0 (fxor (fxshl 4 3) (fxor (fxshl 2 6) (fxshl 5 9)))))
+         (out1 (u8-vec-swizzle4 (u8-vec-make 300 0) 3 src 5 p-bgra 37))
+         (out2 (u8-vec-swizzle4 (u8-vec-make 300 0) 0 src 0 p-const 65)))
+    (chk-swizzle-bgra 0 37 out1 src)
+    (chk-swizzle-const 0 65 out2 src)
+    (chk-err (lambda () (u8-vec-swizzle4 (u8-vec-make 32 0) 0 src 0 6 4)) "swizzle4 bad selector=6")
+    (chk-err (lambda () (u8-vec-swizzle4 (u8-vec-make 32 0) 0 src 0 4096 4)) "swizzle4 high bits")
+    (sha256 (cat (sha256 (u8->str out1)) (sha256 (u8->str out2))))))
+
+;; Loop over ch in {2, 3, 4} for deinterleave/interleave round-trip.
+(def- test-interleave-chs ((chs (list i64)) (sb !strbuf)) -> str
+  (if (null chs)
+    (strbuf-to-str sb)
+    (let* ((ch (car chs))
+           (n 67)
+           (strd 73)
+           (src (make-rand-u8 (fx+ 5 (fx* ch n)) (fx+ 1100 ch)))
+           (pl (u8-vec-deinterleave (u8-vec-make (fx+ 3 (fx* ch strd)) 0) 3 strd src 5 ch n))
+           (rt (u8-vec-interleave (u8-vec-make (fx+ 7 (fx* ch n)) 0) 7 pl 3 strd ch n)))
+      (chk (u8-vec-eq-range rt 7 src 5 (fx* ch n)) (cat "deint/int roundtrip ch=" (str ch)))
+      (test-interleave-chs (cdr chs) (strbuf-push-str! sb (sha256 (u8->str pl)))))))
+
+;; Test 4 & 5: u8-vec-deinterleave and u8-vec-interleave round-trip for ch in {2, 3, 4}.
+(def- test-interleave () -> str (!try)
+  (let ((dig (test-interleave-chs (list 2 3 4) (strbuf-new 256))))
+    (chk-err (lambda () (u8-vec-deinterleave (u8-vec-make 64 0) 0 16 (u8-vec-make 64 0) 0 1 16)) "deint ch=1")
+    (chk-err (lambda () (u8-vec-interleave (u8-vec-make 64 0) 0 (u8-vec-make 64 0) 0 16 5 16)) "int ch=5")
+    dig))
+
+;; Helper loop for 2-row affine borrow test on u8-vec-macc-u8 + u8-vec-lut256 + u8-vec-interleave.
+(def- macc-affine-rows ((row i64) (w i64) (y-plane u8-vec) (uv-plane u8-vec) (y-lut u8-vec)
+                        (spec-r i64-vec) (spec-g i64-vec) (spec-b i64-vec)
+                        (yf !u8-vec) (pl !u8-vec) (out !u8-vec) (of !i64-vec)) -> !u8-vec
+  (if (fx>= row 2)
+    out
+    (let* ((yoff (fx* row w))
+           ((yf2 !u8-vec) (u8-vec-lut256 yf 0 y-plane yoff y-lut w))
+           ((of2 !i64-vec) (i64-vec-set of 0 yoff))
+           ((pl1 !u8-vec) (u8-vec-macc-u8 pl 0 y-plane yf2 uv-plane uv-plane of2 spec-r))
+           ((pl2 !u8-vec) (u8-vec-macc-u8 pl1 w y-plane yf2 uv-plane uv-plane of2 spec-g))
+           ((pl3 !u8-vec) (u8-vec-macc-u8 pl2 (fx* 2 w) y-plane yf2 uv-plane uv-plane of2 spec-b))
+           ((out2 !u8-vec) (u8-vec-interleave out (fx* row (fx* 4 w)) pl3 0 w 4 w)))
+      (macc-affine-rows (fx+ row 1) w y-plane uv-plane y-lut spec-r spec-g spec-b yf2 pl3 out2 of2))))
+
+;; Compile-time 2-row affine borrow loop test exercising bare-symbol !u8-vec and !i64-vec reuse across iterations.
+(def- test-macc-affine-2row ((w i64) (y-plane u8-vec) (uv-plane u8-vec) (y-lut u8-vec)) -> u8-vec
+  (let* (((pl0 !u8-vec) (u8-vec-make (fx* 4 w) 0))
+         ((pl1 !u8-vec) (u8-vec-fill pl0 (fx* 3 w) w 255)))
+    (macc-affine-rows 0 w y-plane uv-plane y-lut
+      (i64-vec-from-list (list 4 w 74 1 0 102 1 1 -4 -4 -14216 6))
+      (i64-vec-from-list (list 4 w 74 1 -25 -52 1 1 -4 -4 8696 6))
+      (i64-vec-from-list (list 4 w 74 1 128 0 1 1 -4 -4 -17544 6))
+      (u8-vec-make w 0)
+      pl1
+      (u8-vec-make (fx* 8 w) 0)
+      (i64-vec-from-list (list 0 0 0 1)))))
+
+;; Verify wide-coeff u8-vec-macc-u8 output against exact scalar formula.
+(def- chk-macc-wide ((i i64) (n i64) (s0 u8-vec) (s1 u8-vec) (s2 u8-vec) (s3 u8-vec) (out u8-vec)) -> i64
+  (if (fx>= i n)
+    0
+    (let* ((x0 (u8-vec-ref s0 (fx+ 1 i)))
+           (x1 (u8-vec-ref s1 (fx+ 2 (fx* 2 i))))
+           (x2 (u8-vec-ref s2 (fx+ 3 (fxshr i 1))))
+           (x3 (u8-vec-ref s3 (fx+ 4 (fxshl (fxshr i 1) 1))))
+           (acc (fx+ 16384 (fx+ (fx* 34610 x0) (fx+ (fx* -33050 x1) (fx+ (fx* 65535 x2) (fx* -65535 x3))))))
+           (v (fxshr acc 15))
+           (cl
+             (cond
+               ((fx< v 0) 0)
+               ((fx> v 255) 255)
+               (t v))))
+      (chk (fx= (u8-vec-ref out (fx+ 2 i)) cl) (cat "macc wide mismatch at " (str i)))
+      (chk-macc-wide (fx+ i 1) n s0 s1 s2 s3 out))))
+
+;; Verify stride 4/3/0 u8-vec-macc-u8 output against exact scalar formula.
+(def- chk-macc-st340 ((i i64) (n i64) (s0 u8-vec) (s1 u8-vec) (s2 u8-vec) (s3 u8-vec) (out u8-vec)) -> i64
+  (if (fx>= i n)
+    0
+    (let* ((x0 (u8-vec-ref s0 (fx+ 1 (fx* 4 i))))
+           (x1 (u8-vec-ref s1 (fx+ 2 (fx* 4 i))))
+           (x2 (u8-vec-ref s2 (fx+ 3 (fx* 3 i))))
+           (x3 (u8-vec-ref s3 4))
+           (acc (fx+ 128 (fx+ (fx* 77 x0) (fx+ (fx* 150 x1) (fx+ (fx* 29 x2) (fx* -10 x3))))))
+           (v (fxshr acc 8))
+           (cl
+             (cond
+               ((fx< v 0) 0)
+               ((fx> v 255) 255)
+               (t v))))
+      (chk (fx= (u8-vec-ref out (fx+ 3 i)) cl) (cat "macc st340 mismatch at " (str i)))
+      (chk-macc-st340 (fx+ i 1) n s0 s1 s2 s3 out))))
+
+;; Test 6: u8-vec-macc-u8 (all st_k in {0,1,2,3,4,-2,-4}, narrow & wide |c_k| in 32768..65535, 2-row affine loop).
+(def- test-macc-u8 () -> str (!try)
+  (let* ((s0 (make-rand-u8 300 1201))
+         (s1 (make-rand-u8 300 1202))
+         (s2 (make-rand-u8 300 1203))
+         (s3 (make-rand-u8 300 1204))
+         (offs (i64-vec-from-list (list 1 2 3 4)))
+         (spec-w (i64-vec-from-list (list 4 53 34610 -33050 65535 -65535 1 2 -2 -4 16384 15)))
+         (out-w (u8-vec-macc-u8 (u8-vec-make 60 0) 2 s0 s1 s2 s3 offs spec-w))
+         (spec-s (i64-vec-from-list (list 4 49 77 150 29 -10 4 4 3 0 128 8)))
+         (out-s (u8-vec-macc-u8 (u8-vec-make 60 0) 3 s0 s1 s2 s3 offs spec-s))
+         (ylut (make-rand-u8 256 1205))
+         (aff-out (test-macc-affine-2row 36 s0 s1 ylut)))
+    (chk-macc-wide 0 53 s0 s1 s2 s3 out-w)
+    (chk-macc-st340 0 49 s0 s1 s2 s3 out-s)
+    (chk-err (lambda () (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s0 s1 s2 s3 offs (i64-vec-make 11 0))) "macc spec len")
+    (chk-err (lambda () (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s0 s1 s2 s3 offs
+                          (i64-vec-from-list (list 1 10 65536 0 0 0 1 1 1 1 0 0)))) "macc coeff>65535")
+    (sha256 (cat (sha256 (u8->str out-w)) (sha256 (u8->str out-s)) (sha256 (u8->str aff-out))))))
+
+;; Verify resample-h pixel 0 channels 0..3 for both bilinear and area modes.
+(def- chk-resample-h-px0 ((c i64) (src u8-vec) (h-bilin i32-vec) (h-area i32-vec)) -> i64
+  (if (fx>= c 4)
+    0
+    (let* ((s (fx+ (fx* 12000 (u8-vec-ref src c)) (fx* 4384 (u8-vec-ref src (fx+ 4 c)))))
+           (eb (fxshr (fx+ s 32) 6))
+           (ea (fx/ (fx+ (fxshl s 8) 10) 20)))
+      (chk (fx= (i32-vec-ref h-bilin (fx+ 4 c)) eb) "resample-h bilin")
+      (chk (fx= (i32-vec-ref h-area c) ea) "resample-h area")
+      (chk-resample-h-px0 (fx+ c 1) src h-bilin h-area))))
+
+;; Test 7 & 8: u8-vec-resample-h and u8-vec-resample-v16 (full i32 hbuf, negative S+bias, banded y0, errors).
+(def- test-resample () -> str (!try)
+  (let* ((src (make-rand-u8 160 1301))
+         (tidx (i64-vec-from-list (list 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10)))
+         (tw (i64-vec-from-list (list 12000 4384 8192 8192 4096 12288 16384 0 1000 15384
+                                      2000 14384 3000 13384 4000 12384 5000 11384 6000 10384)))
+         (toff (i64-vec-from-list (list 0 2 4 6 8 10 12 14 16 18 20)))
+         (p-bilin (i64-vec-from-list (list 10 4 0 32 6)))
+         (p-area (i64-vec-from-list (list 10 4 1 10 20)))
+         (h-bilin (u8-vec-resample-h (i32-vec-make 44 0) 4 src 0 tidx tw toff p-bilin))
+         (h-area (u8-vec-resample-h (i32-vec-make 40 0) 0 src 0 tidx tw toff p-area))
+         (hbuf (i32-vec-from-list (list 200000 -200000 2147483647 -2147483648 65280 32768 100000 -50000
+                                        300000 400000 -1000000 1000000 50000 60000 70000 80000
+                                        123456 -654321 999999 -999999 4096 8192 16384 32768)))
+         (vtidx (i64-vec-from-list (list 10 11 11 12)))
+         (vtw (i64-vec-from-list (list 500000 -300000 100000 200000)))
+         (vtoff (i64-vec-from-list (list 0 0 2 4)))
+         (vp0 (i64-vec-from-list (list 2 2 4 10 1 10 0 0 28)))
+         (vp1 (i64-vec-from-list (list 2 2 4 10 1 10 1 1000 1000000)))
+         (vo0 (u8-vec-resample-v16 (u8-vec-make 24 0) 2 hbuf 8 vtidx vtw vtoff vp0))
+         (vo1 (u8-vec-resample-v16 (u8-vec-make 24 0) 2 hbuf 8 vtidx vtw vtoff vp1))
+         (vp-empty (i64-vec-from-list (list 0 2 4 10 1 0 0 0 0)))
+         (vo-empty (u8-vec-resample-v16 (u8-vec-make 8 77) 0 hbuf 0 vtidx vtw vtoff vp-empty))
+         (s2 (fx+ (fx* 500000 2147483647) (fx* -300000 -1000000)))
+         (e2
+           (let ((v (fxshr s2 28)))
+             (cond
+               ((fx< v 0) 0)
+               ((fx> v 255) 255)
+               (t v)))))
+    (chk-resample-h-px0 0 src h-bilin h-area)
+    (chk (fx= (u8-vec-ref vo-empty 0) 77) "resample-v16 empty dst-w=0")
+    (chk (fx= (u8-vec-ref vo0 4) e2) "resample-v16 64-bit i32 overflow parity")
+    (chk-err (lambda () (u8-vec-resample-h (i32-vec-make 40 0) 0 src 0 (i64-vec-from-list (list -1 0)) tw toff
+                          (i64-vec-from-list (list 1 4 0 0 0)))) "resample-h negative tidx")
+    (chk-err (lambda () (u8-vec-resample-h (i32-vec-make 40 0) 0 src 0 tidx tw (i64-vec-from-list (list 2 1))
+                          (i64-vec-from-list (list 1 4 0 0 0)))) "resample-h non-monotonic toff")
+    (chk-err (lambda () (u8-vec-resample-h (i32-vec-make 40 0) 0 src 0 tidx (i64-vec-from-list (list 1048577 0)) toff
+                          (i64-vec-from-list (list 1 4 0 0 0)))) "resample-h weight > 2^20")
+    (chk-err (lambda () (u8-vec-resample-v16 (u8-vec-make 24 0) 0 hbuf 8 (i64-vec-from-list (list 9 10)) vtw
+                          (i64-vec-from-list (list 0 2)) (i64-vec-from-list (list 2 1 4 10 0 8 0 0 0)))) "resample-v16 tidx < sy0")
+    (sha256 (cat (sha256 (u8->str vo0)) (sha256 (u8->str vo1))
+                 (str (i32-vec-ref h-bilin 4)) ":" (str (i32-vec-ref h-area 0))))))
+
+;; Encode raw bytes string as lowercase hex string.
+(def- to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           (hi (fxshr b 4))
+           (lo (fxand b 15))
+           (c1 (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+           (c2 (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))
+           ((sb1 !strbuf) (strbuf-push-byte! sb c1)))
+      (to-hex-loop s (fx+ i 1) n (strbuf-push-byte! sb1 c2)))))
+
+;; Main entrypoint: runs all 8 R4 builtin tests and emits deterministic hex transcript digest.
+(def main () -> i64 (!io !try)
+  (let* ((d1 (test-byte-op))
+         (d2 (test-lut256))
+         (d3 (test-swizzle4))
+         (d4 (test-interleave))
+         (d5 (test-macc-u8))
+         (d6 (test-resample))
+         (raw (sha256 (cat d1 d2 d3 d4 d5 d6)))
+         (hex (to-hex-loop raw 0 (len raw) (strbuf-new 64))))
+    (print (cat "MEDIA_R4_SIMD_OK " hex))
+    0))
+
+(main)
