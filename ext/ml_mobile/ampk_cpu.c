@@ -1,7 +1,7 @@
 /* AMPK CPU feature detection and tier dispatch (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.1). Each tier
- * lists its required features and is selected only when the CPU reports all of them: DotProd for the
- * DotProd tier; the I8MM tier (a later wave) will need DotProd too, so a CPU reporting I8MM without
- * DotProd gets the NEON tier. Baseline unit; no libc headers, so it builds freestanding. */
+ * lists its required features and is selected (or permitted via force_tier) only when the CPU reports all
+ * of them: DotProd for DotProd; BOTH DotProd and I8MM for I8MM (a CPU reporting I8MM without DotProd gets
+ * the NEON tier). Baseline unit; no libc headers, so it builds freestanding. */
 #include "ampk_kernels.h"
 
 #if defined(__aarch64__) && defined(__APPLE__)
@@ -39,10 +39,22 @@ ampk_cpu_features ampk_cpu_detect(void) {
 #endif
 }
 
+int ampk_tier_supported(const ampk_tier *t, ampk_cpu_features f) {
+    if (t == &ampk_tier_scalar) return 1;
+#if defined(__aarch64__)
+    if (t == &ampk_tier_neon) return 1;
+    if (t == &ampk_tier_dotprod) return f.dotprod != 0u;
+    if (t == &ampk_tier_i8mm) return f.dotprod != 0u && f.i8mm != 0u;
+#else
+    (void)f;
+#endif
+    return 0;
+}
+
 const ampk_tier *ampk_select_tier(ampk_cpu_features f) {
 #if defined(__aarch64__)
-    if (f.dotprod && f.i8mm) return &ampk_tier_i8mm;
-    if (f.dotprod) return &ampk_tier_dotprod;
+    if (ampk_tier_supported(&ampk_tier_i8mm, f)) return &ampk_tier_i8mm;
+    if (ampk_tier_supported(&ampk_tier_dotprod, f)) return &ampk_tier_dotprod;
     return &ampk_tier_neon;
 #else
     (void)f;

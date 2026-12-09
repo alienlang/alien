@@ -1068,7 +1068,8 @@
         "--export=ampk_dot_q8_0_l2_a8_32_scalar" "--export=ampk_dot_q4_0_l2_a8_32_scalar"
         "--export=ampk_dot_q4_k_a8_256_scalar" "--export=ampk_dot_q4_k_l3_a8_256_scalar"
         "--export=ampk_dot_q6_k_a8_256_scalar" "--export=ampk_dot_q6_k_l3_a8_256_scalar"
-        "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_find_tier" "--export=ampk_exec_step"))
+        "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_tier_supported"
+        "--export=ampk_find_tier" "--export=ampk_exec_step"))
 
 ;; The wasm-ld exports of every landed entry point: the text kernels, text ops, structural/plan validators,
 ;; state machine, sampler, token decode and environment wrapper.
@@ -1467,14 +1468,20 @@
             (cons nm (bl-targets (cdr insns)))))
         (bl-targets (cdr insns))))))
 
-;; Instructions of mnemonic mnem reachable from name (in itself or a direct callee).
-(def- mnem-reach ((ls (list str)) (name str) (mnem str)) -> i64
-  (let ((own (map-decoded (function-lines ls name nil nil))))
-    (fx+ (count-insns own (list mnem)) (mnem-callees ls (bl-targets own) mnem))))
+;; Transitive DFS counting mnemonic mnem reachable from worklist of intra-object functions (handles -O0 two-hop chains).
+(def- mnem-reach-dfs ((ls (list str)) (work (list str)) (seen (list str)) (mnem str)) -> i64
+  (cond
+    ((null work) 0)
+    ((has-word seen (car work)) (mnem-reach-dfs ls (cdr work) seen mnem))
+    (t (let* ((nm (car work))
+              (own (map-decoded (function-lines ls nm nil nil)))
+              (here (count-insns own (list mnem)))
+              (next (append (bl-targets own) (cdr work))))
+         (fx+ here (mnem-reach-dfs ls next (cons nm seen) mnem))))))
 
-;; Count mnem in each direct callee.
-(def- mnem-callees ((ls (list str)) (names (list str)) (mnem str)) -> i64
-  (if (null names) 0 (fx+ (count-insns (map-decoded (function-lines ls (car names) nil nil)) (list mnem)) (mnem-callees ls (cdr names) mnem))))
+;; Instructions of mnemonic mnem reachable transitively from name within the object.
+(def- mnem-reach ((ls (list str)) (name str) (mnem str)) -> i64
+  (mnem-reach-dfs ls (list name) nil mnem))
 
 ;; Each DotProd dot entry point reaches sdot; returns the failure count.
 (def- dotprod-uses-sdot ((od str) (obj str)) -> i64 (!io !exec)
@@ -1578,17 +1585,27 @@
     (if (fx= fails 0) (print "[PASS] unit lists: every ext/ml_mobile/*.c is audited and built by the Makefile, the validation units cold at -Os") nil)
     fails))
 
-;; The validation units must be exactly the Makefile's cold units, built by its cold rule with MLM_COLD_FLAGS last
-;; among the optimization flags (Section 7.1); returns the failure count.
+;; True when two word lists share any element.
+(def- lists-overlap-p ((a (list str)) (b (list str))) -> bool
+  (cond ((null a) nil) ((has-word b (car a)) t) (t (lists-overlap-p (cdr a) b))))
+
+;; The validation units must be exactly the Makefile's cold units, disjoint from hot MLM_UNITS, built by
+;; the audited cold rule, and the DotProd/I8MM units must use MLM_ISA_DOTPROD / MLM_ISA_I8MM (Section 7.1).
 (def- check-cold-units () -> i64 (!io !fs-ro)
   (let ((cold (mk-flags "" "MLM_COLD_UNITS"))
+        (hot (mk-flags "" "MLM_UNITS"))
+        (mk (read-file "Makefile"))
         (want (list "ampk_validate" "ampk_plan" "ampk_plan_ops" "ampk_run" "ampk_sample" "ampk_tok" "ampk_pool" "ampk_open" "ampk_ffi"))
-        (rule "$(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c"))
+        (rule "$(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c")
+        (dp-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_dotprod.c")
+        (i8-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_i8mm.c"))
     (cond
       ((not (equal cold want))
        (print-err (cat "[FAIL] unit lists: MLM_COLD_UNITS is '" (cat (string-join cold " ") (cat "', want '" (cat (string-join want " ") "'"))))) 1)
-      ((not (s/contains (read-file "Makefile") (cat "for u in $(MLM_COLD_UNITS); do " rule))) (print-err "[FAIL] unit lists: the Makefile's cold rule is not the audited one") 1)
-      ((has-word (mk-flags "" "MLM_UNITS") "ampk_validate") (print-err "[FAIL] unit lists: a validation unit is also a hot unit") 1)
+      ((not (s/contains mk (cat "for u in $(MLM_COLD_UNITS); do " rule))) (print-err "[FAIL] unit lists: the Makefile's cold rule is not the audited one") 1)
+      ((not (s/contains mk dp-rule)) (print-err "[FAIL] unit lists: Makefile lacks audited DotProd rule") 1)
+      ((not (s/contains mk i8-rule)) (print-err "[FAIL] unit lists: Makefile lacks audited I8MM rule") 1)
+      ((lists-overlap-p hot cold) (print-err "[FAIL] unit lists: MLM_UNITS and MLM_COLD_UNITS overlap") 1)
       (t 0))))
 
 ;; The paths of the audited units.

@@ -132,4 +132,7 @@ ampk_cpu_features ampk_cpu_detect(void);
 /* The best tier whose every required feature f reports (scalar off AArch64). */
 const ampk_tier *ampk_select_tier(ampk_cpu_features f);
 
+/* True when every CPU feature required by tier t is present in f (shared by select and force_tier). */
+int ampk_tier_supported(const ampk_tier *t, ampk_cpu_features f);
+
 #endif /* AMPK_KERNELS_H */

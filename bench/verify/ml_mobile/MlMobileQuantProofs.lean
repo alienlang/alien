@@ -1,6 +1,7 @@
 /-
-  MlMobileQuantProofs.lean -- Wave 1 quantization integer-arithmetic bounds and Q4_0 XOR identity
-  (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 5.4, Section 5.5, Section 10.1 and Appendix B1 to B4).
+  MlMobileQuantProofs.lean -- Wave 1 + Wave 2 quantization integer-arithmetic bounds, Q4_0 XOR
+  identity, Q4_K scale decoding, and smmla lane bounds
+  (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.3 to 5.5, 8.2, 10.1 and Appendix B1..B10, B12).
 
   Self-contained Init-only Lean 4 (no imports, 0 sorry, 0 axiom, standard axioms only).
 -/
@@ -286,7 +287,10 @@ private theorem smmlaPrefix_eq_sumInt32 (w a : Nat -> Int) :
 
 /-- B10 [M] W2: A 32-element block accumulated by four `smmla` steps of 8 products equals the full
     32-element dot sum and stays within the B1/B4 int32 bounds (`|acc| <= 520,192`) at every step
-    for both Q8_0 and shifted XOR-0x88 Q4_0 weights, with final shifted Q4_0 sum divisible by 16. -/
+    for both Q8_0 and shifted XOR-0x88 Q4_0 weights, with final shifted Q4_0 sum divisible by 16.
+    Because `q4` and `qa` are universally quantified over `Nat -> Int`, instantiating this theorem
+    with the chunk permutation `(0..7, 16..23, 8..15, 24..31)` directly covers the C Q4_0 Layout-2
+    `smmla` accumulation order (while hardware 2x2 lane routing is verified by bit-exact tests). -/
 theorem smmla_lane_bound (qw q4 qa : Nat -> Int)
     (hw : forall i, i < 32 -> -128 <= qw i /\ qw i <= 127)
     (hq4 : forall i, i < 32 -> -8 <= q4 i /\ q4 i <= 7)
