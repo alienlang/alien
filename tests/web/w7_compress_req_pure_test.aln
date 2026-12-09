@@ -73,18 +73,28 @@
   (let* ((raw (zstd-raw 0)) (dict (cat (sub raw 0 4) (bytes-byte 1) (bytes-byte 0) (bytes-byte 7) (sub raw 6 (len raw))))
          ;; Single-segment frame (flags=0xA0, 4-byte FCS=10485760 > 8 MiB window & > 64 B cap) must be 413 output, not 400.
          (ss-big (cat (bytes-u32 4247762216) (bytes-byte 160) (bytes-u32 10485760) (sub (bytes-u32 1) 0 3)))
+         ;; Explicit-window frame (flags=0x80, wd=105 > 8 MiB, 4-byte FCS=10485760 > 64 B cap) stays 400 unsupported.
+         (ew-both (cat (bytes-u32 4247762216) (bytes-byte 128) (bytes-byte 105) (bytes-u32 10485760) (sub (bytes-u32 1) 0 3)))
          ;; Single-segment frame with FCS=2048 > 1024 B window-cap and <= 4096 B cap stays 400 unsupported.
          (p-win (checked-plan (dec/make-reqdecodecfg 128 4096 1000 0 (list (hc/CodingZstd)) 1024)))
          (ss-win (cat (bytes-u32 4247762216) (bytes-byte 160) (bytes-u32 2048) (sub (bytes-u32 1) 0 3)))
+         ;; Exact-cap single-segment frame (flags=0x20, 1-byte FCS=64) succeeds; FCS=65 yields 413 output.
+         (body64 (b/repeat-byte 65 64))
+         (ss-exact (cat (bytes-u32 4247762216) (bytes-byte 32) (bytes-byte 64) (sub (bytes-u32 513) 0 3) body64))
+         (ss-cap1 (cat (bytes-u32 4247762216) (bytes-byte 32) (bytes-byte 65) (sub (bytes-u32 1) 0 3)))
          ;; Flushed empty raw blocks (00 00 00) do not consume work slots; two non-empty blocks exceed 64 B cap's 1 slot.
          (flushed-empty (cat (sub raw 0 6) (b/repeat-pattern (sub (bytes-u32 0) 0 3) 30) (sub raw 6 (len raw))))
          (two-data (cat (sub raw 0 6) (sub (bytes-u32 8) 0 3) "A" (sub (bytes-u32 9) 0 3) "B")))
     (and (chk "zstd positive control" (decoded-p (decode p "zstd" raw) "A"))
          (chk "zstd dictionary id refused" (reject-p (decode p "zstd" dict) 400 "unsupported"))
          (chk "zstd window above 8 MiB refused" (reject-p (decode p "zstd" (zstd-raw 105)) 400 "unsupported"))
+         (chk "zstd explicit window above 8 MiB with oversize FCS yields 400 unsupported"
+              (reject-p (decode p "zstd" ew-both) 400 "unsupported"))
          (chk "zstd single-segment FCS above cap and window yields 413 output" (reject-p (decode p "zstd" ss-big) 413 "output"))
          (chk "zstd single-segment FCS within cap above window yields 400 unsupported"
               (reject-p (decode p-win "zstd" ss-win) 400 "unsupported"))
+         (chk "zstd single-segment exact cap accepted" (decoded-p (decode p "zstd" ss-exact) body64))
+         (chk "zstd single-segment cap plus one yields 413 output" (reject-p (decode p "zstd" ss-cap1) 413 "output"))
          (chk "zstd empty raw flush blocks accepted" (decoded-p (decode p "zstd" flushed-empty) "A"))
          (chk "zstd two data blocks exceed work budget at 64 B cap" (reject-p (decode p "zstd" two-data) 400 "work"))
          (chk "two zstd frames refused" (reject-p (decode p "zstd" (cat raw raw)) 400 "trailing"))
