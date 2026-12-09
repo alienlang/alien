@@ -404,12 +404,9 @@
          (kid (kload! gpu lab t (jb/jagged-dense-bmm-ast-for dt off-ty n-dim)))
          (grid (jb/jagged-dense-bmm-grid dt b-cnt total-l n-dim))
          (blk (if odd-p '(128 1 1) '(256 1 1)))
-         (args (if odd-p
-                 (list (list 'r dt h-j) (list 'r dt h-d) (list 'r dt h-b) (list 'r off-ty h-o) (list 'w dt h-out)
-                       (list 's 'i64 b-cnt) (list 's 'i64 total-l) (list 's 'i64 k-dim) (list 's 'i64 n-dim)
-                       (list 's 'i32 (if has-bias 1 0)))
-                 (list (list 'r dt h-j) (list 'r dt h-d) (list 'r dt h-b) (list 'r off-ty h-o) (list 'w dt h-out)
-                       (list 's 'i64 b-cnt) (list 's 'i64 k-dim) (list 's 'i64 n-dim) (list 's 'i32 (if has-bias 1 0)))))
+         (args (list (list 'r dt h-j) (list 'r dt h-d) (list 'r dt h-b) (list 'r off-ty h-o) (list 'w dt h-out)
+                     (list 's 'i64 b-cnt) (list 's 'i64 total-l) (list 's 'i64 k-dim) (list 's 'i64 n-dim)
+                     (list 's 'i32 (if has-bias 1 0))))
          (_l1 (ok (cat "launch " lab) (rt/rt-kernel-launch gpu kid grid blk nil args)))
          (b1 (ok "jd b1" (rt/rt-download-bytes gpu h-out)))
          (_l2 (ok (cat "launch2 " lab) (rt/rt-kernel-launch gpu kid grid blk nil args)))
@@ -442,7 +439,7 @@
          (grid (jb/jagged-jagged-bmm-grid dt b-cnt d1-dim d2-dim))
          (blk (if odd-p '(128 1 1) '(256 1 1)))
          (args (list (list 'r dt h-a) (list 'r dt h-b) (list 'r off-ty h-o) (list 'w dt h-out)
-                     (list 's 'i64 b-cnt) (list 's 'i64 d1-dim) (list 's 'i64 d2-dim)))
+                     (list 's 'i64 b-cnt) (list 's 'i64 total-l) (list 's 'i64 d1-dim) (list 's 'i64 d2-dim)))
          (_l1 (ok (cat "launch " lab) (rt/rt-kernel-launch gpu kid grid blk nil args)))
          (b1 (ok "jj b1" (rt/rt-download-bytes gpu h-out)))
          (_l2 (ok (cat "launch2 " lab) (rt/rt-kernel-launch gpu kid grid blk nil args)))
@@ -484,8 +481,8 @@
          (_ljd (ok "launch jd B=70000"
                    (rt/rt-kernel-launch gpu k-jd g-jd '(256 1 1) nil
                      (list (list 'r 'bf16 h-j) (list 'r 'bf16 h-d) (list 'r 'bf16 h-b) (list 'r 'i32 h-o)
-                           (list 'w 'bf16 h-jd-out) (list 's 'i64 b-cnt) (list 's 'i64 4) (list 's 'i64 32)
-                           (list 's 'i32 1)))))
+                           (list 'w 'bf16 h-jd-out) (list 's 'i64 b-cnt) (list 's 'i64 total-l) (list 's 'i64 4)
+                           (list 's 'i64 32) (list 's 'i32 1)))))
          (jd-err (max-rel-n (dn! gpu 'bf16 h-jd-out) jd-ref (fx* total-l 32) 0 0.0))
          (h-a (up! gpu 'f32 (rnd 504 (fx* total-l 4) 0.5)))
          (h-bi (up! gpu 'f32 (rnd 505 (fx* total-l 4) 0.5)))
@@ -496,7 +493,7 @@
          (_ljj (ok "launch jj B=70000"
                    (rt/rt-kernel-launch gpu k-jj g-jj '(256 1 1) nil
                      (list (list 'r 'f32 h-a) (list 'r 'f32 h-bi) (list 'r 'i32 h-o) (list 'w 'f32 h-jj-out)
-                           (list 's 'i64 b-cnt) (list 's 'i64 4) (list 's 'i64 4)))))
+                           (list 's 'i64 b-cnt) (list 's 'i64 total-l) (list 's 'i64 4) (list 's 'i64 4)))))
          (jj-err (max-rel-n (dn! gpu 'f32 h-jj-out) jj-ref (fx* b-cnt 16) 0 0.0)))
     (check (cat "jd B=70000 gy clamped <= 65535") (fx<= (nth 1 g-jd) 65535))
     (check (cat "jj B=70000 gz clamped <= 65535") (fx<= (nth 2 g-jj) 65535))
@@ -534,7 +531,7 @@
          (_l0 (ok "launch jj all-empty"
                   (rt/rt-kernel-launch gpu k0 (jb/jagged-jagged-bmm-grid 'bf16 8 16 16) '(256 1 1) nil
                     (list (list 'r 'bf16 h-a0) (list 'r 'bf16 h-b0) (list 'r 'i32 h-o0) (list 'w 'bf16 h-out0)
-                          (list 's 'i64 8) (list 's 'i64 16) (list 's 'i64 16)))))
+                          (list 's 'i64 8) (list 's 'i64 0) (list 's 'i64 16) (list 's 'i64 16)))))
          (err0 (max-rel-n (dn! gpu 'bf16 h-out0) (f32-vec-make 2048 0.0) 2048 0 0.0)))
     (check (cat "jd B=1 L=1 N=31 err=" (str err1)) (f64< err1 (tol-bmm 'bf16)))
     (check-canary! gpu 'bf16 raw1 31 extra "jd B=1 L=1 N=31")

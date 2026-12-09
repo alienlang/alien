@@ -9,8 +9,11 @@
  * aperture [G_DMA, G_DMA + G_DMA_LEN) and complete requests by raising KVM_IRQ_LINE.
  *
  * Usage: kvm_unified --kernel ELF [--cpus N] [--disk FILE] [--net-echo] [--pin C0,C1,..]
- *                    [--script FILE | --script-text TEXT] [--timeout SEC] [--blk-delay-ms MS] [--quiet]
- * Exit 0 after a clean guest poweroff, 1 on any failure, 77 when /dev/kvm is missing or denied. */
+ *                    [--script FILE | --script-text TEXT] [--timeout SEC] [--blk-delay-ms MS]
+ *                    [--scanout-ppm FILE] [--input-event T:C:V] [--quiet] [--kvm-dev PATH] [--nosmap] [--noumip]
+ * Exit 0 after a clean guest poweroff, 1 on any failure (ELF, disk, and script are O_NONBLOCK regular files
+ * validated before the KVM device opens), 2 with Usage: on bad/repeated/conflicting options, 77 when the KVM
+ * device is missing, denied, or not a KVM device. */
 #define _GNU_SOURCE
 #include <elf.h>
 #include <fcntl.h>
@@ -38,8 +41,8 @@ struct hvm_memmap_entry {
     uint32_t type, reserved;
 };
 typedef struct {
-    int cpus, pin[MAX_CPUS], net_echo, timeout, quiet, blk_delay_ms;
-    const char *kernel, *disk, *script_path, *script_text, *scanout_ppm;
+    int cpus, pin[MAX_CPUS], net_echo, timeout, quiet, blk_delay_ms, mask_smap, mask_umip;
+    const char *kernel, *disk, *script_path, *script_text, *scanout_ppm, *kvm_dev;
     uint16_t inp_type, inp_code;
     uint32_t inp_val;
     int has_inp_ev;
@@ -114,7 +117,7 @@ static void vm_finish(int code, const char *why) {
     atomic_store(&vm.exit_code, code);
     snprintf(vm.why, sizeof vm.why, "%s", why);
     for (int i = 0; i < vm.ncpu; ++i)
-        if (vm.run[i]) vm.run[i]->immediate_exit = 1;
+        if (vm.run[i]) __atomic_store_n(&vm.run[i]->immediate_exit, 1, __ATOMIC_RELEASE);
     for (int i = 0; i < vm.ncpu; ++i)
         if (vm.thread[i]) pthread_kill(vm.thread[i], SIGUSR1);
     atomic_store_explicit(&vm.stop_ready, 1, memory_order_release);
@@ -130,85 +133,160 @@ static void pin_self(int cpu) {
     }
 }
 
-/* ---- ELF64 loader: PT_LOAD by physical address, W^X and overlap checks, PVH entry from the Xen note ---- */
-static const char *elf_note_entry(const uint8_t *img, const Elf64_Phdr *ph, uint64_t *entry, int *found) {
-    uint64_t end = ph->p_offset + ph->p_filesz;
-    for (uint64_t p = ph->p_offset; p < end;) {
+/* ---- ELF64 loader: PT_LOAD by physical address, W^X and overlap checks, PVH entry from the Xen note ----
+ * The image is read once into a host malloc buffer (O_NONBLOCK regular-file check, no mmap that concurrent
+ * truncation could SIGBUS) and validated completely before /dev/kvm is opened; elf_copy runs only after KVM
+ * allocates guest RAM. */
+#define ELF_MAX_PHDRS 64
+#define ELF_MAX_BYTES (G_RAM_SIZE + 0x100000ull)
+#define XEN_ELFNOTE_PHYS32_ENTRY 18u
+
+typedef struct {
+    uint64_t lo, hi, file_hi, pg_lo, pg_hi, off;
+    uint32_t flags;
+} ElfSpan;
+
+typedef struct {
+    uint8_t *img;
+    uint64_t size, entry;
+    int nspans;
+    ElfSpan spans[ELF_MAX_PHDRS];
+} ElfImage;
+
+static ElfImage kimg;
+
+static const char *elf_read(const char *path, ElfImage *k) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    struct stat st;
+    if (fd < 0) return "cannot open the kernel image";
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr) ||
+        (uint64_t)st.st_size > ELF_MAX_BYTES) {
+        close(fd);
+        return "kernel image is not a regular file of a plausible size";
+    }
+    k->size = (uint64_t)st.st_size;
+    k->img = malloc((size_t)k->size);
+    size_t done = 0;
+    while (k->img && done < k->size) {
+        ssize_t n = read(fd, k->img + done, (size_t)k->size - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += (size_t)n;
+    }
+    close(fd);
+    return k->img && done == k->size ? NULL : "short read of the kernel image";
+}
+static const char *elf_scan_notes(ElfImage *k, uint64_t off, uint64_t n, uint64_t al, int *found) {
+    const uint8_t *img = k->img;
+    uint64_t end = off + n;
+    for (uint64_t p = off; p < end;) {
         if (end - p < 12) return "truncated ELF note header";
         uint32_t nsz, dsz, type;
         memcpy(&nsz, img + p, 4);
         memcpy(&dsz, img + p + 4, 4);
         memcpy(&type, img + p + 8, 4);
-        uint64_t name = p + 12, nspan = ((uint64_t)nsz + 3) & ~3ull, dspan = ((uint64_t)dsz + 3) & ~3ull;
+        uint64_t name = p + 12, nspan = ((uint64_t)nsz + al - 1) & ~(al - 1);
+        uint64_t dspan = ((uint64_t)dsz + al - 1) & ~(al - 1);
         if (nspan > end - name || dspan > end - name - nspan) return "truncated ELF note payload";
-        if (nsz == 4 && !memcmp(img + name, "Xen", 4) && type == 18) {
+        uint64_t desc = name + nspan;
+        if (nsz == 4 && !memcmp(img + name, "Xen", 4) && type == XEN_ELFNOTE_PHYS32_ENTRY) {
             uint32_t e;
             if (dsz != sizeof e) return "invalid PVH entry size";
-            memcpy(&e, img + name + nspan, sizeof e);
-            if (*found && *entry != e) return "conflicting PVH entries";
-            *entry = e;
+            memcpy(&e, img + desc, sizeof e);
+            if (*found && k->entry != e) return "conflicting PVH entries";
+            k->entry = e;
             *found = 1;
         }
-        p = name + nspan + dspan;
+        p = desc + dspan;
     }
     return NULL;
 }
-static const char *elf_load_seg(const uint8_t *img, const Elf64_Phdr *ph, uint64_t lo[], uint64_t hi[], int *n) {
+static const char *elf_check_load(const Elf64_Phdr *ph, const ElfSpan *spans, int nspans, ElfSpan *s) {
+    memset(s, 0, sizeof *s);
     if (ph->p_filesz > ph->p_memsz) return "PT_LOAD filesz > memsz";
+    if (ph->p_flags & ~(uint32_t)(PF_R | PF_W | PF_X)) return "PT_LOAD has unsupported p_flags bits";
     if ((ph->p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) return "W+X PT_LOAD segment";
     if (!ph->p_memsz) return NULL;
+    if (!(ph->p_flags & PF_R)) return "PT_LOAD without PF_R";
+    if (ph->p_align < 0x1000ull || (ph->p_align & (ph->p_align - 1)))
+        return "PT_LOAD p_align is not a power of two >= 4096";
+    if ((ph->p_offset ^ ph->p_vaddr) & (ph->p_align - 1))
+        return "PT_LOAD p_offset not congruent to p_vaddr modulo p_align";
     uint64_t a = ph->p_paddr;
     if (a < 0x1000ull) return "PT_LOAD below page 0x1000";
-    if (a >= G_RAM_SIZE || ph->p_memsz > G_RAM_SIZE - a || (a < G_PVH_END && a + ph->p_memsz > G_PVH_INFO) ||
-        (a < G_DMA + G_DMA_LEN && a + ph->p_memsz > G_POOL))
-        return "PT_LOAD out of kernel RAM or overlaps PVH/pool/DMA";
-    for (int j = 0; j < *n; ++j)
-        if (a < hi[j] && lo[j] < a + ph->p_memsz) return "overlapping PT_LOAD segments";
-    lo[*n] = a;
-    hi[(*n)++] = a + ph->p_memsz;
-    if (ph->p_filesz) memcpy(vm.ram + a, img + ph->p_offset, ph->p_filesz);
+    if (ph->p_vaddr != a) return "PT_LOAD not identity-linked (p_vaddr != p_paddr)";
+    if (a >= G_RAM_SIZE || ph->p_memsz > G_RAM_SIZE - a) return "PT_LOAD out of guest RAM";
+    uint64_t end = a + ph->p_memsz;
+    if (a < G_PVH_END && end > G_PVH_INFO) return "PT_LOAD overlaps the PVH start_info page";
+    if (a < G_DMA + G_DMA_LEN && end > G_DMA) return "PT_LOAD overlaps the virtio DMA region";
+    if (end > G_POOL) return "PT_LOAD beyond the kernel image window (domain pool)";
+    s->lo = a;
+    s->hi = end;
+    s->file_hi = a + ph->p_filesz;
+    s->pg_lo = a & ~0xfffull;
+    s->pg_hi = (end + 0xfffull) & ~0xfffull;
+    s->off = ph->p_offset;
+    s->flags = ph->p_flags;
+    for (int j = 0; j < nspans; ++j) {
+        if (s->lo < spans[j].hi && spans[j].lo < s->hi) return "overlapping PT_LOAD segments";
+        if (s->pg_lo < spans[j].pg_hi && spans[j].pg_lo < s->pg_hi && ((s->flags ^ spans[j].flags) & (PF_W | PF_X)))
+            return "PT_LOAD segments with different W/X permissions share a 4 KiB page";
+    }
     return NULL;
 }
-static int load_elf(const char *path, uint64_t *entry) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    struct stat st;
-    if (fd < 0) return -1;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
-        close(fd);
-        return -1;
-    }
-    uint8_t *img = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (img == MAP_FAILED) return -1;
-    uint64_t size = (uint64_t)st.st_size, lo[64], hi[64], xlo[64], xhi[64];
-    const Elf64_Ehdr *eh = (const void *)img;
-    const char *bad = NULL;
-    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_ident[EI_CLASS] != ELFCLASS64 ||
-        eh->e_ident[EI_DATA] != ELFDATA2LSB || eh->e_type != ET_EXEC || eh->e_machine != EM_X86_64 ||
-        eh->e_phentsize != sizeof(Elf64_Phdr) || eh->e_phnum == 0 || eh->e_phnum > 64 || eh->e_phoff >= size ||
-        eh->e_phnum > (size - eh->e_phoff) / sizeof(Elf64_Phdr))
-        bad = "invalid ELF header";
-    int n = 0, nx = 0, found = 0;
-    *entry = 0;
-    for (int i = 0; !bad && i < eh->e_phnum; ++i) {
+static const char *elf_validate(ElfImage *k) {
+    Elf64_Ehdr eh;
+    memcpy(&eh, k->img, sizeof eh);
+    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) || eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh.e_ident[EI_DATA] != ELFDATA2LSB || eh.e_ident[EI_VERSION] != EV_CURRENT || eh.e_version != EV_CURRENT ||
+        eh.e_type != ET_EXEC || eh.e_machine != EM_X86_64 || eh.e_ehsize != sizeof(Elf64_Ehdr) ||
+        eh.e_phentsize != sizeof(Elf64_Phdr))
+        return "invalid ELF64 header (want ELF64 LSB x86-64 ET_EXEC)";
+    if (eh.e_phnum == 0 || eh.e_phnum > ELF_MAX_PHDRS) return "bad program header count";
+    if (eh.e_phoff < sizeof eh || eh.e_phoff > k->size ||
+        (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr) > k->size - eh.e_phoff)
+        return "program header table out of bounds";
+    int found = 0;
+    k->entry = 0;
+    k->nspans = 0;
+    for (int i = 0; i < eh.e_phnum; ++i) {
         Elf64_Phdr ph;
-        memcpy(&ph, img + eh->e_phoff + (uint64_t)i * sizeof ph, sizeof ph);
-        if (ph.p_offset > size || ph.p_filesz > size - ph.p_offset) bad = "phdr file span out of bounds";
-        else if (ph.p_type == PT_INTERP || ph.p_type == PT_DYNAMIC) bad = "unexpected PT_INTERP/PT_DYNAMIC";
-        else if (ph.p_type == PT_LOAD && !(bad = elf_load_seg(img, &ph, lo, hi, &n)) && (ph.p_flags & PF_X) &&
-                 ph.p_filesz) {
-            xlo[nx] = ph.p_paddr;
-            xhi[nx++] = ph.p_paddr + ph.p_filesz;
-        } else if (ph.p_type == PT_NOTE) bad = elf_note_entry(img, &ph, entry, &found);
+        memcpy(&ph, k->img + eh.e_phoff + (uint64_t)i * sizeof ph, sizeof ph);
+        if (ph.p_offset > k->size || ph.p_filesz > k->size - ph.p_offset) return "phdr file span out of bounds";
+        if (ph.p_type == PT_INTERP || ph.p_type == PT_DYNAMIC || ph.p_type == PT_TLS)
+            return "unexpected PT_INTERP/PT_DYNAMIC/PT_TLS";
+        const char *bad = ph.p_type == PT_GNU_STACK && (ph.p_flags & PF_X) ? "executable PT_GNU_STACK" : NULL;
+        if (ph.p_type == PT_NOTE) bad = elf_scan_notes(k, ph.p_offset, ph.p_filesz, ph.p_align == 8 ? 8 : 4, &found);
+        else if (ph.p_type == PT_LOAD) {
+            ElfSpan s;
+            bad = elf_check_load(&ph, k->spans, k->nspans, &s);
+            if (!bad && s.hi > s.lo) k->spans[k->nspans++] = s;
+        }
+        if (bad) return bad;
     }
-    munmap(img, (size_t)size);
-    int covered = 0;
-    for (int j = 0; j < nx; ++j) covered |= *entry >= xlo[j] && *entry < xhi[j];
-    if (!bad && !found) bad = "missing PVH entry note";
-    if (!bad && !covered) bad = "PVH entry not executable";
+    if (!found) return "missing PVH entry note";
+    if (!k->nspans) return "no loadable PT_LOAD segment";
+    if (eh.e_entry != k->entry) return "e_entry does not match the PVH entry note";
+    for (int j = 0; j < k->nspans; ++j)
+        if ((k->spans[j].flags & PF_X) && k->entry >= k->spans[j].lo && k->entry < k->spans[j].file_hi) return NULL;
+    return "PVH entry not executable";
+}
+static int elf_prepare(const char *path, ElfImage *k) {
+    const char *bad = elf_read(path, k);
+    if (!bad) bad = elf_validate(k);
     if (!bad) return 0;
     fprintf(stderr, "kvm_unified: bad ELF: %s\n", bad);
+    fprintf(stderr, "kvm_unified: cannot load PVH ELF kernel %s\n", path);
+    free(k->img);
+    k->img = NULL;
     return -1;
+}
+static void elf_copy(ElfImage *k, uint8_t *ram) {
+    for (int j = 0; j < k->nspans; ++j)
+        if (k->spans[j].file_hi > k->spans[j].lo)
+            memcpy(ram + k->spans[j].lo, k->img + k->spans[j].off, (size_t)(k->spans[j].file_hi - k->spans[j].lo));
+    free(k->img);
+    k->img = NULL;
 }
 static void write_start_info(int cpus) {
     struct hvm_memmap_entry map[3] = {
@@ -653,7 +731,8 @@ static int handle_io(int i) {
     struct kvm_run *run = vm.run[i];
     uint32_t size = run->io.size, count = run->io.count;
     uint64_t total = (uint64_t)size * count;
-    if ((size != 1 && size != 2 && size != 4) || count == 0 || run->io.data_offset < sizeof *run ||
+    if ((run->io.direction != KVM_EXIT_IO_IN && run->io.direction != KVM_EXIT_IO_OUT) ||
+        (size != 1 && size != 2 && size != 4) || count == 0 || run->io.data_offset < sizeof *run ||
         run->io.data_offset > vm.run_size || total > vm.run_size - run->io.data_offset) {
         vm_finish(1, "invalid KVM_EXIT_IO");
         return -1;
@@ -698,14 +777,29 @@ static int handle_mmio(int i) {
 static void *vcpu_main(void *arg) {
     int i = (int)(intptr_t)arg;
     pin_self(opt.pin[i]);
-    sigset_t kicks;
+    sigset_t kicks, cur;
     sigemptyset(&kicks);
     sigaddset(&kicks, SIGUSR1);
-    pthread_sigmask(SIG_UNBLOCK, &kicks, NULL);
+    pthread_sigmask(SIG_SETMASK, NULL, &cur);
+    sigdelset(&cur, SIGUSR1);
+    union {
+        struct kvm_signal_mask sm;
+        uint8_t raw[sizeof(struct kvm_signal_mask) + 8];
+    } smbuf;
+    memset(&smbuf, 0, sizeof smbuf);
+    smbuf.sm.len = 8;
+    memcpy(smbuf.sm.sigset, &cur, 8);
+    if (ioctl(vm.vcpu[i], KVM_SET_SIGNAL_MASK, &smbuf.sm) != 0) pthread_sigmask(SIG_UNBLOCK, &kicks, NULL);
     pthread_barrier_wait(&vm.start);
     while (!atomic_load(&vm.stop)) {
         if (ioctl(vm.vcpu[i], KVM_RUN, 0) < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
+            if (errno == EINTR || errno == EAGAIN) {
+                if (errno == EINTR && !atomic_load(&vm.stop)) {
+                    struct timespec zero = {0, 0};
+                    (void)sigtimedwait(&kicks, NULL, &zero);
+                }
+                continue;
+            }
             fprintf(stderr, "kvm_unified: vcpu %d KVM_RUN: %s\n", i, strerror(errno));
             vm_finish(1, "KVM_RUN failed");
             break;
@@ -739,6 +833,10 @@ static int set_cpuid(int vcpu, int id) {
                 struct kvm_cpuid_entry2 *e = &c->entries[k];
                 if (e->function == 1) e->ebx = (e->ebx & 0x00ffffffu) | ((uint32_t)id << 24);
                 if (e->function == 0xb || e->function == 0x1f) e->edx = (uint32_t)id;
+                if (e->function == 7 && e->index == 0) {
+                    if (opt.mask_smap) e->ebx &= ~(1u << 20); /* CPUID.7.0:EBX.SMAP */
+                    if (opt.mask_umip) e->ecx &= ~(1u << 2);  /* CPUID.7.0:ECX.UMIP */
+                }
             }
             int rc = ioctl(vcpu, KVM_SET_CPUID2, c);
             free(c);
@@ -778,13 +876,31 @@ static int bsp_regs(uint64_t entry) {
     return ioctl(vm.vcpu[0], KVM_SET_REGS, &r);
 }
 static int vm_create(void) {
-    vm.kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+    vm.kvm = open(opt.kvm_dev, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     if (vm.kvm < 0) {
         int e = errno;
-        fprintf(stderr, "[SKIP] kvm_unified: /dev/kvm unavailable: %s\n", strerror(e));
-        return (e == ENOENT || e == ENODEV || e == EACCES || e == EPERM) ? EXIT_NO_KVM : 1;
+        if (e == ENOENT || e == ENODEV || e == EACCES || e == EPERM || e == EISDIR || e == ENXIO || e == ENOTDIR) {
+            fprintf(stderr, "[SKIP] kvm_unified: %s unavailable: %s\n", opt.kvm_dev, strerror(e));
+            return EXIT_NO_KVM;
+        }
+        fprintf(stderr, "kvm_unified: open %s: %s\n", opt.kvm_dev, strerror(e));
+        return 1;
     }
-    if (ioctl(vm.kvm, KVM_GET_API_VERSION, 0) != 12 || ioctl(vm.kvm, KVM_CHECK_EXTENSION, KVM_CAP_IRQCHIP) <= 0)
+    struct stat kst;
+    if (fstat(vm.kvm, &kst) != 0 || !S_ISCHR(kst.st_mode)) {
+        fprintf(stderr, "[SKIP] kvm_unified: %s is not a character device\n", opt.kvm_dev);
+        close(vm.kvm);
+        vm.kvm = -1;
+        return EXIT_NO_KVM;
+    }
+    int api = ioctl(vm.kvm, KVM_GET_API_VERSION, 0);
+    if (api < 0 && (errno == ENOTTY || errno == EINVAL)) {
+        fprintf(stderr, "[SKIP] kvm_unified: %s is not a KVM device: %s\n", opt.kvm_dev, strerror(errno));
+        close(vm.kvm);
+        vm.kvm = -1;
+        return EXIT_NO_KVM;
+    }
+    if (api != 12 || ioctl(vm.kvm, KVM_CHECK_EXTENSION, KVM_CAP_IRQCHIP) <= 0)
         return fprintf(stderr, "kvm_unified: KVM API 12 with KVM_CAP_IRQCHIP required\n"), 1;
     vm.vm = ioctl(vm.kvm, KVM_CREATE_VM, 0);
     if (vm.vm < 0 || ioctl(vm.vm, KVM_SET_TSS_ADDR, 0xfffbd000ul) != 0) return perror("KVM_CREATE_VM"), 1;
@@ -793,9 +909,8 @@ static int vm_create(void) {
     struct kvm_userspace_memory_region region = {0, 0, 0, G_RAM_SIZE, (uint64_t)(uintptr_t)vm.ram};
     if (ioctl(vm.vm, KVM_SET_USER_MEMORY_REGION, &region) != 0) return perror("KVM_SET_USER_MEMORY_REGION"), 1;
     if (ioctl(vm.vm, KVM_CREATE_IRQCHIP, 0) != 0) return perror("KVM_CREATE_IRQCHIP"), 1;
-    uint64_t entry;
-    if (load_elf(opt.kernel, &entry) != 0)
-        return fprintf(stderr, "kvm_unified: cannot load PVH ELF kernel %s\n", opt.kernel), 1;
+    uint64_t entry = kimg.entry;
+    elf_copy(&kimg, vm.ram); /* validated by elf_prepare before the KVM device opened */
     int msz = ioctl(vm.kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     if (msz < (int)sizeof(struct kvm_run)) return fprintf(stderr, "kvm_unified: bad vCPU mapping size\n"), 1;
     vm.run_size = (size_t)msz;
@@ -814,74 +929,145 @@ static int vm_create(void) {
     return 0;
 }
 
-static char *read_text(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    char *buf = NULL;
-    size_t cap = 0;
-    *len = 0;
-    for (;;) {
-        if (*len + 4096 > cap) {
-            char *nb = realloc(buf, cap = cap * 2 + 8192);
-            if (!nb) break;
-            buf = nb;
-        }
-        size_t n = fread(buf + *len, 1, 4096, f);
-        *len += n;
-        if (n < 4096) break;
+static void usage(void);
+/* Strict decimal integer in [lo, hi]: ASCII digits only (no sign, whitespace, or leading zero). */
+static uint64_t opt_u64(const char *s, uint64_t lo, uint64_t hi) {
+    uint64_t v = 0;
+    if (s[0] < '0' || s[0] > '9' || (s[0] == '0' && s[1])) usage();
+    for (const char *p = s; *p; ++p) {
+        if (*p < '0' || *p > '9') usage();
+        uint64_t d = (uint64_t)(*p - '0');
+        if (d > hi || v > (hi - d) / 10ull) usage();
+        v = v * 10ull + d;
     }
-    fclose(f);
+    if (v < lo || v > hi) usage();
+    return v;
+}
+static int opt_int(const char *s, long lo, long hi) { return (int)opt_u64(s, (uint64_t)lo, (uint64_t)hi); }
+static const char *opt_path(const char *s) {
+    if (!s[0] || !strncmp(s, "--", 2)) usage();
+    return s;
+}
+static void opt_flag(int *flag) {
+    if (*flag) usage();
+    *flag = 1;
+}
+static void parse_pins(const char *s) {
+    char buf[64];
+    if (strlen(s) >= sizeof buf) usage();
+    strcpy(buf, s);
+    int n = 0;
+    for (char *save = NULL, *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        if (n >= MAX_CPUS) usage();
+        opt.pin[n++] = opt_int(tok, 0, CPU_SETSIZE - 1);
+    }
+    if (n == 0 || s[0] == ',' || s[strlen(s) - 1] == ',' || strstr(s, ",,")) usage();
+}
+static void parse_input_event(const char *s) {
+    const char *c1 = strchr(s, ':');
+    if (!c1) usage();
+    const char *c2 = strchr(c1 + 1, ':');
+    if (!c2 || strchr(c2 + 1, ':')) usage();
+    char b0[16], b1[16];
+    size_t l0 = (size_t)(c1 - s), l1 = (size_t)(c2 - (c1 + 1));
+    if (l0 == 0 || l0 >= sizeof b0 || l1 == 0 || l1 >= sizeof b1) usage();
+    memcpy(b0, s, l0);
+    b0[l0] = 0;
+    memcpy(b1, c1 + 1, l1);
+    b1[l1] = 0;
+    opt.inp_type = (uint16_t)opt_u64(b0, 0, 65535ull);
+    opt.inp_code = (uint16_t)opt_u64(b1, 0, 65535ull);
+    opt.inp_val = (uint32_t)opt_u64(c2 + 1, 0, 4294967295ull);
+    opt.has_inp_ev = 1;
+}
+/* Snapshots a bounded (16 MiB) regular script file completely; O_NONBLOCK avoids blocking on a FIFO. */
+static char *read_text(const char *path, size_t *len) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    struct stat st;
+    if (fd < 0) return NULL;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > (off_t)(16u << 20)) {
+        close(fd);
+        return NULL;
+    }
+    size_t want = (size_t)st.st_size, done = 0;
+    char *buf = malloc(want + 1);
+    while (buf && done < want) {
+        ssize_t n = read(fd, buf + done, want - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += (size_t)n;
+    }
+    close(fd);
+    if (!buf || done != want) {
+        free(buf);
+        return NULL;
+    }
+    buf[want] = 0;
+    *len = want;
     return buf;
 }
 static void usage(void) {
-    fprintf(stderr, "usage: kvm_unified --kernel ELF [--cpus 1..4] [--disk FILE] [--net-echo] [--pin C0,C1,..]\n"
-                    "       [--script FILE | --script-text TEXT] [--timeout SEC] [--blk-delay-ms MS] [--quiet]\n");
+    fprintf(stderr,
+            "Usage: kvm_unified --kernel ELF [--cpus 1..4] [--disk FILE] [--net-echo] [--pin C0,C1,..]\n"
+            "       [--script FILE | --script-text TEXT] [--timeout SEC] [--blk-delay-ms MS]\n"
+            "       [--scanout-ppm FILE] [--input-event T:C:V] [--quiet] [--kvm-dev PATH] [--nosmap] [--noumip]\n");
     exit(2);
 }
 static void parse_args(int argc, char **argv) {
+    enum { S_KERNEL, S_CPUS, S_DISK, S_SCRIPT, S_TEXT, S_TIMEOUT, S_DELAY, S_PPM, S_INP, S_PIN, S_KVM, S_N };
+    int seen[S_N] = {0};
     opt.cpus = 1;
     opt.timeout = 120;
+    opt.kvm_dev = "/dev/kvm";
     for (int i = 0; i < MAX_CPUS; ++i) opt.pin[i] = -1;
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        if (!strcmp(a, "--net-echo")) opt.net_echo = 1;
-        else if (!strcmp(a, "--quiet")) opt.quiet = 1;
-        else if (!v) usage();
-        else if (!strcmp(a, "--kernel")) opt.kernel = v, ++i;
-        else if (!strcmp(a, "--cpus")) opt.cpus = atoi(v), ++i;
-        else if (!strcmp(a, "--disk")) opt.disk = v, ++i;
-        else if (!strcmp(a, "--script")) opt.script_path = v, ++i;
-        else if (!strcmp(a, "--script-text")) opt.script_text = v, ++i;
-        else if (!strcmp(a, "--timeout")) opt.timeout = atoi(v), ++i;
-        else if (!strcmp(a, "--blk-delay-ms")) opt.blk_delay_ms = atoi(v), ++i;
-        else if (!strcmp(a, "--scanout-ppm")) opt.scanout_ppm = v, ++i;
-        else if (!strcmp(a, "--input-event")) {
-            unsigned et = 1, ec = 28, ev = 1;
-            if (sscanf(v, "%u:%u:%u", &et, &ec, &ev) != 3) usage();
-            opt.inp_type = (uint16_t)et;
-            opt.inp_code = (uint16_t)ec;
-            opt.inp_val = ev;
-            opt.has_inp_ev = 1;
+        int slot = !strcmp(a, "--kernel") ? S_KERNEL : !strcmp(a, "--cpus") ? S_CPUS : !strcmp(a, "--disk") ? S_DISK
+                   : !strcmp(a, "--script") ? S_SCRIPT : !strcmp(a, "--script-text") ? S_TEXT
+                   : !strcmp(a, "--timeout") ? S_TIMEOUT : !strcmp(a, "--blk-delay-ms") ? S_DELAY
+                   : !strcmp(a, "--scanout-ppm") ? S_PPM : !strcmp(a, "--input-event") ? S_INP
+                   : !strcmp(a, "--pin") ? S_PIN : !strcmp(a, "--kvm-dev") ? S_KVM : -1;
+        if (!strcmp(a, "--net-echo")) opt_flag(&opt.net_echo);
+        else if (!strcmp(a, "--quiet")) opt_flag(&opt.quiet);
+        else if (!strcmp(a, "--nosmap")) opt_flag(&opt.mask_smap);
+        else if (!strcmp(a, "--noumip")) opt_flag(&opt.mask_umip);
+        else if (slot < 0 || !v || seen[slot]++) usage();
+        else {
             ++i;
-        } else if (!strcmp(a, "--pin")) {
-            const char *s = v;
-            for (int k = 0; k < MAX_CPUS && *s; ++k) {
-                opt.pin[k] = atoi(s);
-                while (*s && *s != ',') ++s;
-                if (*s == ',') ++s;
+            switch (slot) {
+            case S_KERNEL: opt.kernel = opt_path(v); break;
+            case S_CPUS: opt.cpus = opt_int(v, 1, MAX_CPUS); break;
+            case S_DISK: opt.disk = opt_path(v); break;
+            case S_SCRIPT: opt.script_path = opt_path(v); break;
+            case S_TEXT: opt.script_text = v; break;
+            case S_TIMEOUT: opt.timeout = opt_int(v, 1, 3600); break;
+            case S_DELAY: opt.blk_delay_ms = opt_int(v, 0, 5000); break;
+            case S_PPM: opt.scanout_ppm = opt_path(v); break;
+            case S_INP: parse_input_event(v); break;
+            case S_PIN: parse_pins(v); break;
+            default: opt.kvm_dev = opt_path(v); break;
             }
-            ++i;
-        } else usage();
+        }
     }
-    if (!opt.kernel || opt.cpus < 1 || opt.cpus > MAX_CPUS || opt.timeout < 1 || opt.blk_delay_ms < 0 || opt.blk_delay_ms > 5000) usage();
+    if (!opt.kernel || opt.cpus < 1 || opt.cpus > MAX_CPUS || opt.timeout < 1 || (seen[S_SCRIPT] && seen[S_TEXT]))
+        usage();
+}
+/* Opens and validates --disk as a regular file (>= 512 bytes) before /dev/kvm is opened; O_NONBLOCK avoids FIFO hang. */
+static int disk_prepare(void) {
+    blk.fd = -1;
+    if (!opt.disk) return 0;
+    blk.fd = open(opt.disk, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    struct stat st;
+    if (blk.fd < 0 || fstat(blk.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 512) {
+        if (blk.fd >= 0) close(blk.fd);
+        blk.fd = -1;
+        return fprintf(stderr, "kvm_unified: cannot open disk %s\n", opt.disk), -1;
+    }
+    blk.sectors = (uint64_t)st.st_size / 512;
+    return 0;
 }
 static int devices_create(int sv[2]) {
     if (opt.disk) {
-        blk.fd = open(opt.disk, O_RDWR | O_CLOEXEC);
-        struct stat st;
-        if (blk.fd < 0 || fstat(blk.fd, &st) != 0 || st.st_size < 512)
-            return fprintf(stderr, "kvm_unified: cannot open disk %s\n", opt.disk), -1;
-        blk.sectors = (uint64_t)st.st_size / 512;
         vdev_setup(&blk.dev, "virtio-blk", 2, 1, GSI_BLK);
         memcpy(blk.dev.config, &blk.sectors, 8);
         blk.dev.notify = blk_notify;
@@ -915,6 +1101,10 @@ int main(int argc, char **argv) {
     sa.sa_handler = on_kick;
     sigaction(SIGUSR1, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+    sigset_t kicks;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &kicks, NULL);
     pthread_mutex_init(&com1.lock, NULL);
     com1.quiet = opt.quiet;
     if (opt.script_path) {
@@ -925,6 +1115,8 @@ int main(int argc, char **argv) {
         if (!(com1.script = malloc(com1.script_len + 1))) return 1;
         memcpy(com1.script, opt.script_text, com1.script_len);
     } else com1.interactive = 1;
+    if (elf_prepare(opt.kernel, &kimg) != 0) return 1;
+    if (disk_prepare() != 0) return 1;
     int rc = vm_create(), sv[2];
     if (rc) return rc;
     if (devices_create(sv) != 0) return 1;
