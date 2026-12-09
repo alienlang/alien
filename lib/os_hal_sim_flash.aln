@@ -33,7 +33,9 @@
     FS-ERASE-IDLE FS-ERASE-ZERO-PASS FS-ERASE-ZERO-FLUSHED FS-ERASE-FF-PASS
     FsGeom make-fsgeom fsgeom-p fsgeom-erase-blk fsgeom-prog-unit fsgeom-usable-bytes
     fsgeom-signed-ev fsgeom-ctrl-ev-mask fsgeom-media-retains-erased fsgeom-volatile-cache
-    EraseTok erasetok-p erasetok-inc-lo erasetok-inc-hi erasetok-seq
+    EraseTok erasetok-p erasetok-media-id erasetok-part-id erasetok-inc-lo erasetok-inc-hi
+    erasetok-boot-b0 erasetok-boot-b1 erasetok-boot-b2 erasetok-boot-b3
+    erasetok-init-seq erasetok-agen erasetok-seq
     RamWrite make-ramwrite ramwrite-p ramwrite-wseq ramwrite-agen ramwrite-blk ramwrite-off
     ramwrite-payload ramwrite-issued ramwrite-wstate
     ActiveErase make-activeerase activeerase-p activeerase-active activeerase-blk activeerase-phase
@@ -41,7 +43,8 @@
     ActiveFlush make-activeflush activeflush-p activeflush-frontier activeflush-agen
     activeflush-waited activeflush-issued activeflush-cmd-free activeflush-covered-outs
     RamFs ramfs-p ramfs-media-id ramfs-part-id ramfs-geom ramfs-attach-gen
-    ramfs-inc-lo ramfs-inc-hi ramfs-bound-mtok ramfs-mounted-ro ramfs-ro-open-gen
+    ramfs-inc-lo ramfs-inc-hi ramfs-boot-b0 ramfs-boot-b1 ramfs-boot-b2 ramfs-boot-b3
+    ramfs-init-seq ramfs-bound-mtok ramfs-mounted-ro ramfs-ro-open-gen
     ramfs-mounted-rw ramfs-rw-gen
     ramfs-pending ramfs-volatile-completed ramfs-erase-state ramfs-flush-state
     ramfs-ecc-corr-count ramfs-power-fail ramfs-media-writes ramfs-flush-cmds
@@ -352,8 +355,12 @@
     (erase-blk i64) (prog-unit i64) (usable-bytes i64) (signed-ev i64) (ctrl-ev-mask i64)
     (media-retains-erased bool) (volatile-cache bool))
 
-  ;; Erase completion token: 128-bit attachment incarnation (inc-lo, inc-hi) + monotone seq (Rule 11).
-  (struct EraseTok (inc-lo i64) (inc-hi i64) (seq i64))
+  ;; Erase completion token: exact media-id, part-id, 128-bit boot nonce (b0..b3), init-seq,
+  ;; attach-gen, incarnation tags (inc-lo, inc-hi), and monotone erase seq (Rule 11).
+  (struct EraseTok
+    (media-id str) (part-id i64)
+    (inc-lo i64) (inc-hi i64) (boot-b0 i64) (boot-b1 i64) (boot-b2 i64) (boot-b3 i64)
+    (init-seq i64) (agen i64) (seq i64))
 
   ;; One accepted write tracked by the RAM FsBackend.
   (struct RamWrite
@@ -372,7 +379,9 @@
   ;; volatile-completed separates write completion (after flush-wait) from media durability (after FLUSH).
   (struct RamFs
     (media-id str) (part-id i64) (geom FsGeom)
-    (attach-gen i64) (inc-lo i64) (inc-hi i64) (next-eseq i64) (next-wseq i64)
+    (attach-gen i64) (inc-lo i64) (inc-hi i64)
+    (boot-b0 i64) (boot-b1 i64) (boot-b2 i64) (boot-b3 i64) (init-seq i64)
+    (next-eseq i64) (next-wseq i64)
     (bound-mtok i64) (mounted-ro bool) (ro-open-gen i64) (mounted-rw bool) (rw-gen i64)
     (durable-blks (map i64 str)) (unit-erased (map i64 bool))
     (pending (list RamWrite)) (volatile-completed (list RamWrite))
@@ -381,9 +390,9 @@
     (power-fail bool) (media-writes i64) (flush-cmds i64))
 
   ;; Nominal opaque affine per-boot monotonic incarnation clock:
-  ;; #(next-seq last-init-result boot-lo boot-hi ok-p).
-  ;; Single per-boot instance initialized from a non-zero 128-bit boot CSPRNG nonce (boot-lo, boot-hi);
-  ;; guarantees strictly distinct incarnations across identical-input ramfs-init calls and across boots.
+  ;; #(next-seq last-init-result b0 b1 b2 b3 ok-p).
+  ;; Single per-boot instance initialized from a non-zero 128-bit boot CSPRNG nonce (4x u32 limbs);
+  ;; binds every RamFs and EraseTok losslessly to (b0, b1, b2, b3, init-seq) with zero hash mixing.
   (newtype RamFsClock (!vec any))
 
   ;; Unified result record for RamFs operations.
@@ -398,13 +407,13 @@
   (def- id52-p ((x i64)) -> bool
     (and (fx>= x 1) (fx<= x 4503599627370495)))
 
-  ;; Exact non-negative 52-bit integer.
-  (def- nat52-p ((x i64)) -> bool
-    (and (fx>= x 0) (fx<= x 4503599627370495)))
+  ;; Exact unsigned 32-bit integer limb (0..4294967295) for lossless 128-bit boot nonces.
+  (def- u32-p ((x i64)) -> bool
+    (and (fx>= x 0) (fx<= x 4294967295)))
 
   ;; Empty erase token sentinel.
   (def- zero-etok () -> EraseTok
-    (make-erasetok 0 0 0))
+    (make-erasetok "" 0 0 0 0 0 0 0 0 0 0))
 
   ;; Idle active erase record.
   (def- idle-erase () -> ActiveErase
@@ -474,23 +483,17 @@
         ((fx= sev (FS-EV-ATOMIC-UNIT)) (fx= (fxand cm (FS-CTRL-ATOMIC-UNIT)) (FS-CTRL-ATOMIC-UNIT)))
         (t nil))))
 
-  ;; Mix a 52-bit non-zero hash over string bytes into acc for attachment incarnation binding.
-  (def- mix-str-52 ((s str) (i i64) (acc i64)) -> i64
-    (if (fx>= i (len s))
-      acc
-      (let ((nxt (fxand (fx+ (fx* acc 131) (fx+ (byte s i) 17)) 4503599627370495)))
-        (mix-str-52 s (fx+ i 1) nxt))))
-
-  ;; Create the single per-boot affine monotonic incarnation clock seeded by a non-zero 128-bit
-  ;; boot CSPRNG nonce (boot-lo, boot-hi). Rejects (0, 0) or out-of-range nonces with ERR_ARG.
-  (def ramfs-clock-init ((boot-lo i64) (boot-hi i64)) -> RamFsClock
-    (if (and (nat52-p boot-lo) (nat52-p boot-hi) (or (fx> boot-lo 0) (fx> boot-hi 0)))
-      (make-ramfsclock (vec 1 (res/Err "ERR_STATE") boot-lo boot-hi t))
-      (make-ramfsclock (vec 1 (res/Err "ERR_ARG") 0 0 nil))))
+  ;; Create the single per-boot affine monotonic incarnation clock seeded by a full non-zero 128-bit
+  ;; boot CSPRNG nonce as four exact u32 limbs (b0 b1 b2 b3). Rejects all-zero or out-of-range limbs.
+  (def ramfs-clock-init ((b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> RamFsClock
+    (if (and (u32-p b0) (u32-p b1) (u32-p b2) (u32-p b3)
+             (or (fx> b0 0) (fx> b1 0) (fx> b2 0) (fx> b3 0)))
+      (make-ramfsclock (vec 1 (res/Err "ERR_STATE") b0 b1 b2 b3 t))
+      (make-ramfsclock (vec 1 (res/Err "ERR_ARG") 0 0 0 0 nil))))
 
   ;; True iff clk was initialized with a valid non-zero 128-bit per-boot nonce.
   (def ramfs-clock-ok-p ((clk &RamFsClock)) -> bool
-    (at (ramfsclock-val clk) 4))
+    (at (ramfsclock-val clk) 6))
 
   ;; Borrow the Result of the most recent ramfs-init call on clk without consuming clk.
   (def ramfs-clock-fs ((clk &RamFsClock)) -> (res/Result RamFs str)
@@ -500,29 +503,17 @@
   (def ramfs-clock-seq ((clk &RamFsClock)) -> i64
     (at (ramfsclock-val clk) 0))
 
-  ;; Derive a fresh non-zero 52-bit incarnation half bound to media-id, part-id, geometry,
-  ;; caller seed, both 128-bit per-boot nonce halves (boot-lo, boot-hi) and monotonic seq.
-  (def- derive-inc-half ((media-id str) (part-id i64) (g FsGeom) (seed i64)
-                         (boot-lo i64) (boot-hi i64) (seq i64) (salt i64)) -> i64
-    (let* ((b0 (fxand (fx+ (fx* boot-lo 104723) (fx+ (fx* boot-hi 1299721) salt)) 4503599627370495))
-           (h0 (mix-str-52 media-id 0 (fxxor (fxxor seed b0) (fx+ (fx* seq 1000003) salt))))
-           (h1 (fxand (fx+ (fx* h0 65537) (fx+ (fx* part-id 257) (fx* seq 4099))) 4503599627370495))
-           (h2 (fxand (fx+ (fx* h1 31)
-                           (fx+ (fsgeom-erase-blk g)
-                                (fx+ (fsgeom-usable-bytes g) (fxxor boot-lo (fx* boot-hi 37)))))
-                      4503599627370495)))
-      (fxor 1 h2)))
-
-  ;; Construct a fresh RAM FsBackend with all blocks initially erased (0xFF) and a strictly unique
-  ;; incarnation drawn from the per-boot affine monotonic clock clk (identical inputs across calls
-  ;; or across boots with distinct per-boot nonces always get distinct incarnations).
+  ;; Construct a fresh RAM FsBackend with all blocks initially erased (0xFF) and a lossless unique
+  ;; identity (b0, b1, b2, b3, init-seq) drawn from the per-boot affine monotonic clock clk.
   (def ramfs-init ((clk RamFsClock) (media-id str) (part-id i64) (g FsGeom) (inc-lo i64) (inc-hi i64))
       -> RamFsClock
     (let* (((v (!vec any)) (ramfsclock-val clk))
            (seq (at v 0))
-           (blo (at v 2))
-           (bhi (at v 3))
-           (okp (at v 4))
+           (b0 (at v 2))
+           (b1 (at v 3))
+           (b2 (at v 4))
+           (b3 (at v 5))
+           (okp (at v 6))
            ((v1 (!vec any)) (vec-set v 0 (fx+ seq 1)))
            (r (cond
                 ((not okp) (res/Err "ERR_ARG"))
@@ -531,11 +522,10 @@
                 ((not (and (id52-p inc-lo) (id52-p inc-hi))) (res/Err "ERR_ARG"))
                 ((not (ramfs-geom-ok-p g)) (res/Err "ERR_ARG"))
                 (t
-                 (let ((ilo (derive-inc-half media-id part-id g inc-lo blo bhi seq 104729))
-                       (ihi (derive-inc-half media-id part-id g inc-hi bhi blo seq 1299709)))
-                   (res/Ok (make-ramfs media-id part-id g 1 ilo ihi 1 1 0 nil 0 nil 0
-                                       (map) (map) nil nil (idle-erase) (idle-flush)
-                                       (map) (map) 0 nil 0 0)))))))
+                 (res/Ok (make-ramfs media-id part-id g 1 inc-lo inc-hi
+                                     b0 b1 b2 b3 seq 1 1 0 nil 0 nil 0
+                                     (map) (map) nil nil (idle-erase) (idle-flush)
+                                     (map) (map) 0 nil 0 0))))))
       (make-ramfsclock (vec-set v1 1 r))))
 
   ;; Current attachment generation (Rule 10).
@@ -875,7 +865,11 @@
               (u1 (fx+ u0 (fx/ eb pu)))
               (ue1 (mark-units (ramfs-unit-erased fs) u0 u1 nil))
               (eseq (ramfs-next-eseq fs))
-              (et (make-erasetok (ramfs-inc-lo fs) (ramfs-inc-hi fs) eseq))
+              (et (make-erasetok (ramfs-media-id fs) (ramfs-part-id fs)
+                                 (ramfs-inc-lo fs) (ramfs-inc-hi fs)
+                                 (ramfs-boot-b0 fs) (ramfs-boot-b1 fs)
+                                 (ramfs-boot-b2 fs) (ramfs-boot-b3 fs)
+                                 (ramfs-init-seq fs) (ramfs-attach-gen fs) eseq))
               (ph (if (fx= (fsgeom-signed-ev g) (FS-EV-TWO-PHASE))
                     (FS-ERASE-ZERO-PASS)
                     (FS-ERASE-FF-PASS)))
@@ -918,7 +912,9 @@
              (t
               (let* ((u0 (fx/ (fx* blk eb) pu))
                      (u1 (fx+ u0 (fx/ eb pu)))
-                     (rec (vec (erasetok-inc-lo et) (erasetok-inc-hi et) blk))
+                     (rec (vec (erasetok-boot-b0 et) (erasetok-boot-b1 et)
+                               (erasetok-boot-b2 et) (erasetok-boot-b3 et)
+                               (erasetok-init-seq et) (erasetok-agen et) blk))
                      (f1 (ramfs-with-durable-blks fs (put (ramfs-durable-blks fs) blk (fill-bytes 255 eb))))
                      (f2 (ramfs-with-unit-erased f1 (mark-units (ramfs-unit-erased f1) u0 u1 t)))
                      (f3 (ramfs-with-completed-erases f2 (put (ramfs-completed-erases f2) (erasetok-seq et) rec)))
@@ -943,18 +939,32 @@
             r1
             (erase-drain-loop r1 (fx+ iters 1)))))))
 
-  ;; Return the erase block index recorded for completed token et in this incarnation, or -1.
+  ;; Return the erase block index recorded for completed token et in this exact incarnation
+  ;; (matching media-id, part-id, all four 32-bit boot nonce limbs, init-seq, attach-gen,
+  ;; inc-lo/hi, and seq), or -1.
   (def- erase-completed-blk ((fs RamFs) (et EraseTok)) -> i64
     (let ((ce (ramfs-completed-erases fs))
           (sq (erasetok-seq et)))
       (if (not (has ce sq))
         -1
         (let ((rec (get ce sq)))
-          (if (and (fx= (at rec 0) (ramfs-inc-lo fs))
-                   (fx= (at rec 1) (ramfs-inc-hi fs))
+          (if (and (fx= (at rec 0) (ramfs-boot-b0 fs))
+                   (fx= (at rec 1) (ramfs-boot-b1 fs))
+                   (fx= (at rec 2) (ramfs-boot-b2 fs))
+                   (fx= (at rec 3) (ramfs-boot-b3 fs))
+                   (fx= (at rec 4) (ramfs-init-seq fs))
+                   (fx= (at rec 5) (ramfs-attach-gen fs))
+                   (equal (erasetok-media-id et) (ramfs-media-id fs))
+                   (fx= (erasetok-part-id et) (ramfs-part-id fs))
+                   (fx= (erasetok-boot-b0 et) (ramfs-boot-b0 fs))
+                   (fx= (erasetok-boot-b1 et) (ramfs-boot-b1 fs))
+                   (fx= (erasetok-boot-b2 et) (ramfs-boot-b2 fs))
+                   (fx= (erasetok-boot-b3 et) (ramfs-boot-b3 fs))
+                   (fx= (erasetok-init-seq et) (ramfs-init-seq fs))
+                   (fx= (erasetok-agen et) (ramfs-attach-gen fs))
                    (fx= (erasetok-inc-lo et) (ramfs-inc-lo fs))
                    (fx= (erasetok-inc-hi et) (ramfs-inc-hi fs)))
-            (at rec 2)
+            (at rec 6)
             -1)))))
 
   ;; Rule 11: true iff the exact erase identified by etok completed in this attachment incarnation.
