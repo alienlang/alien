@@ -12,6 +12,8 @@
   (import ml.philox :as ph)
   (import ml.tensor :as ten)
   (import ml.ops :as ops)
+  (import ml.cuda_ple :as cple)
+  (import ml.cuda_node_tree :as cnode)
   (export PleSpec make-plespec plespec-p
           plespec-in-dim plespec-out-dim
           plespec-col-idx plespec-bin-lo plespec-bin-inv-w
@@ -23,7 +25,10 @@
           init-oblivious-trees oblivious-trees-fwd
           DenseFmCfg make-densefmcfg densefmcfg-p
           densefmcfg-in-dim densefmcfg-rank densefmcfg-out-dim densefmcfg-use-linear-p dense-fm-cfg
-          init-dense-bilin-fm dense-bilin-fm-fwd)
+          init-dense-bilin-fm dense-bilin-fm-fwd
+          ple-spec->cuda-cfg ple-spec-col-idx-i32 ple-spec-col-offsets
+          ple-cuda-fwd-plan-build ple-cuda-bwd-plan-build
+          node-cfg->cuda-cfg node-cuda-fwd-plan-build node-cuda-train-plan-build)
 
   ;; ---------------------------------------------------------------------------
   ;; Config & Specification Structs
@@ -347,4 +352,61 @@
                        (ops/t-add fm-out (ops/t-matmul x (get params "w_lin")))
                        fm-out)))
       (ops/t-add with-lin bias)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; GPU PTX / CUDA-Graph Bridge Helpers (ml.cuda_ple & ml.cuda_node_tree)
+  ;; ---------------------------------------------------------------------------
+
+  (def- list->i32-vec-loop ((xs (list any)) (i i64) (dst !i32-vec)) -> i32-vec
+    (if (null xs)
+      dst
+      (list->i32-vec-loop (cdr xs) (fx+ i 1) (put dst i (int (car xs))))))
+
+  ;; Converts a fitted PleSpec into a ml.cuda_ple PleCudaCfg for fused GPU PLE (+ optional atoms).
+  (def ple-spec->cuda-cfg ((spec PleSpec) (dt sym) (b-sz i64) (with-atoms bool)) -> cple/PleCudaCfg
+    (let ((cfg (cple/make-plecudacfg dt b-sz (plespec-in-dim spec) (plespec-out-dim spec)
+                                     with-atoms (cple/ple-default-eps-bits))))
+      (if (cple/ple-cfg-ok-p cfg)
+        cfg
+        (error "ple-spec->cuda-cfg: invalid dtype, batch size, or PleSpec dimensions"))))
+
+  ;; Extracts PleSpec col-idx tensor into a contiguous i32-vec ready for rt-upload-i32.
+  (def ple-spec-col-idx-i32 ((spec PleSpec)) -> i32-vec
+    (let* ((xs (ten/tensor-to-list (plespec-col-idx spec)))
+           (n (length xs)))
+      (list->i32-vec-loop xs 0 (i32-vec-make n 0))))
+
+  ;; Builds CSR column offsets col_off[D_in + 1] from PleSpec for zero-atomic GPU PLE backward.
+  (def ple-spec-col-offsets ((spec PleSpec)) -> i32-vec
+    (cple/ple-spec-col-offsets (ple-spec-col-idx-i32 spec) (plespec-in-dim spec)))
+
+  ;; Pure PLAN_CREATE builder for fused GPU PLE (+ optional zero/one atom indicators) forward.
+  (def ple-cuda-fwd-plan-build ((spec PleSpec) (dt sym) (b-sz i64) (with-atoms bool)
+                                (refs (map str str)) (kids (map str i64))) -> cple/PlePlan
+    (cple/ple-fwd-plan-build (ple-spec->cuda-cfg spec dt b-sz with-atoms) kids refs))
+
+  ;; Pure PLAN_CREATE builder for zero-atomic GPU PLE backward (grad_x, grad_lo, grad_inv_w).
+  (def ple-cuda-bwd-plan-build ((spec PleSpec) (dt sym) (b-sz i64) (with-atoms bool)
+                                (refs (map str str)) (kids (map str i64))) -> cple/PlePlan
+    (cple/ple-bwd-plan-build (ple-spec->cuda-cfg spec dt b-sz with-atoms) kids refs))
+
+  ;; Converts a NodeCfg into a ml.cuda_node_tree NodeTreeCfg (auto-enabling Flash-NODE for d<=6, C<=4).
+  (def node-cfg->cuda-cfg ((cfg NodeCfg) (dt sym) (b-sz i64) (has-mask bool)) -> cnode/NodeTreeCfg
+    (let ((nc (cnode/make-nodetreecfg dt (nodecfg-gate-mode cfg) b-sz
+                                      (nodecfg-in-dim cfg) (nodecfg-num-trees cfg)
+                                      (nodecfg-depth cfg) (nodecfg-out-dim cfg)
+                                      (nodecfg-gate-param cfg) has-mask)))
+      (if (cnode/node-cfg-ok-p nc)
+        nc
+        (error "node-cfg->cuda-cfg: invalid dtype, batch size, or NodeCfg dimensions"))))
+
+  ;; Pure PLAN_CREATE builder for fused GPU NODE layer forward (Flash-NODE when eligible).
+  (def node-cuda-fwd-plan-build ((cfg NodeCfg) (dt sym) (b-sz i64) (has-mask bool)
+                                 (refs (map str str)) (kids (map str i64))) -> cnode/NodeTreePlan
+    (cnode/node-fwd-plan-build (node-cfg->cuda-cfg cfg dt b-sz has-mask) kids refs))
+
+  ;; Pure PLAN_CREATE builder for fused GPU NODE layer training (fwd + zero-atomic bwd).
+  (def node-cuda-train-plan-build ((cfg NodeCfg) (dt sym) (b-sz i64) (has-mask bool)
+                                   (refs (map str str)) (kids (map str i64))) -> cnode/NodeTreePlan
+    (cnode/node-train-plan-build (node-cfg->cuda-cfg cfg dt b-sz has-mask) kids refs))
 )
