@@ -680,6 +680,16 @@ func xaAirRtW1dBlake2bDrivers() any {
 					alSym("olen"),
 				},
 				[]any{alSym("call-void"), "rt_w1d_aead_zero_buf", alSym("scr"), 192},
+				[]any{
+					alSym("call-void"),
+					"rt_w1d_blake2b_compress",
+					alSym("st"),
+					[]any{alSym("ptr->i64"), alSym("blk")},
+					0,
+					0,
+					0,
+				},
+				[]any{alSym("call-void"), "rt_w1d_aead_zero_buf", alSym("st"), 64},
 			},
 		},
 		[]any{

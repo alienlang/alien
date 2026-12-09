@@ -1,5 +1,6 @@
 ;; Native and pure cryptographic hash primitives: hardware-dispatched SHA-256/HMAC-SHA256
-;; plus zero-copy FIPS 180-4 / RFC 3174 SHA-1 over whole strings, slices, and prefix+body pairs.
+;; plus native constant-time FIPS 180-4 / RFC 3174 SHA-1 (legacy/compatibility only, RFC 9155)
+;; over whole strings, slices, and prefix+body pairs.
 (module crypto_hash
   (export digest hmac sha1 sha1-span sha1-pair sha1-hex)
 
@@ -11,164 +12,21 @@
   (def hmac ((key str) (message str)) -> str
     (hmac-sha256 key message))
 
-  ;; Append a 32-bit big-endian integer to an affine strbuf.
-  (def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf
-    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
-           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
-           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
-      (strbuf-push-byte! s3 (fxand v 255))))
-
-  ;; Append n zero bytes to an affine strbuf.
-  (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0)
-      sb
-      (push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
-
-  ;; Allocate and initialize the 85-slot SHA-1 state vector (slots 0..79 schedule W, 80..84 H0..H4).
-  (def- sha1-init () -> !i64-vec
-    (let* (((st !i64-vec) (i64-vec-make 85 0))
-           ((st !i64-vec) (i64-vec-set st 80 1732584193))
-           ((st !i64-vec) (i64-vec-set st 81 4023233417))
-           ((st !i64-vec) (i64-vec-set st 82 2562383102))
-           ((st !i64-vec) (i64-vec-set st 83 271733878)))
-      (i64-vec-set st 84 3285377520)))
-
-  ;; Load 16 big-endian 32-bit words from s[off..off+64) into st[0..15].
-  (def- sha1-load ((st !i64-vec) (s str) (off i64) (i i64)) -> !i64-vec
-    (if (fx= i 16)
-      st
-      (sha1-load (i64-vec-set st i (bytes-u32be-at s (fx+ off (fxshl i 2)))) s off (fx+ i 1))))
-
-  ;; Expand SHA-1 message schedule words W[16..79] in place.
-  (def- sha1-expand ((st !i64-vec) (i i64)) -> !i64-vec
-    (if (fx= i 80)
-      st
-      (let* ((x (fxxor (fxxor (i64-vec-ref st (fx- i 3)) (i64-vec-ref st (fx- i 8)))
-                       (fxxor (i64-vec-ref st (fx- i 14)) (i64-vec-ref st (fx- i 16)))))
-             (r (fxor (fxshl (fxand x 2147483647) 1) (fxshr x 31))))
-        (sha1-expand (i64-vec-set st i r) (fx+ i 1)))))
-
-  ;; Expand five rounds at a time; offsets and the phase-specific logic are compile-time constants.
-  (defmacro sha1-steps (self st i a b c d e phase k remaining)
-    (if (fx= remaining 0)
-      `(,self ,st (fx+ ,i 5) ,a ,b ,c ,d ,e)
-      (let* ((na (sym (cat "sha-a-" (str remaining))))
-             (nc (sym (cat "sha-c-" (str remaining))))
-             (f (cond ((eq phase 'choose) `(fxxor ,d (fxand ,b (fxxor ,c ,d))))
-                      ((eq phase 'majority) `(fxor (fxand ,b ,c) (fxand ,d (fxor ,b ,c))))
-                      (t `(fxxor (fxxor ,b ,c) ,d))))
-             (wi `(i64-vec-ref ,st (fx+ ,i ,(fx- 5 remaining)))))
-        `(let ((,na (fxand (fx+ (fx+ (fxor (fxshl ,a 5) (fxshr ,a 27)) ,f)
-                            (fx+ (fx+ ,e ,k) ,wi)) 4294967295))
-               (,nc (fxor (fxshl (fxand ,b 3) 30) (fxshr ,b 2))))
-           (sha1-steps ,self ,st ,i ,na ,a ,nc ,c ,d ,phase ,k ,(fx- remaining 1))))))
-
-  ;; Execute SHA-1 compression rounds 60..79 and add the working registers back into st[80..84].
-  (def- sha1-r3 ((st !i64-vec) (i i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> !i64-vec
-    (if (fx= i 80)
-      (let* (((s0 !i64-vec) (i64-vec-set st 80 (fxand (fx+ (i64-vec-ref st 80) a) 4294967295)))
-             ((s1 !i64-vec) (i64-vec-set s0 81 (fxand (fx+ (i64-vec-ref s0 81) b) 4294967295)))
-             ((s2 !i64-vec) (i64-vec-set s1 82 (fxand (fx+ (i64-vec-ref s1 82) c) 4294967295)))
-             ((s3 !i64-vec) (i64-vec-set s2 83 (fxand (fx+ (i64-vec-ref s2 83) d) 4294967295))))
-        (i64-vec-set s3 84 (fxand (fx+ (i64-vec-ref s3 84) e) 4294967295)))
-      (sha1-steps sha1-r3 st i a b c d e parity 3395469782 5)))
-
-  ;; Execute SHA-1 compression rounds 40..59 and hand off to sha1-r3.
-  (def- sha1-r2 ((st !i64-vec) (i i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> !i64-vec
-    (if (fx= i 60) (sha1-r3 st 60 a b c d e)
-      (sha1-steps sha1-r2 st i a b c d e majority 2400959708 5)))
-
-  ;; Execute SHA-1 compression rounds 20..39 and hand off to sha1-r2.
-  (def- sha1-r1 ((st !i64-vec) (i i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> !i64-vec
-    (if (fx= i 40) (sha1-r2 st 40 a b c d e)
-      (sha1-steps sha1-r1 st i a b c d e parity 1859775393 5)))
-
-  ;; Execute SHA-1 compression rounds 0..19 and hand off to sha1-r1.
-  (def- sha1-r0 ((st !i64-vec) (i i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> !i64-vec
-    (if (fx= i 20) (sha1-r1 st 20 a b c d e)
-      (sha1-steps sha1-r0 st i a b c d e choose 1518500249 5)))
-
-  ;; Compress one 64-byte block from s at byte offset off into st in place.
-  (def- sha1-compress-at ((st !i64-vec) (s str) (off i64)) -> !i64-vec
-    (let* (((s1 !i64-vec) (sha1-load st s off 0))
-           ((s2 !i64-vec) (sha1-expand s1 16))
-           (h0 (i64-vec-ref s2 80))
-           (h1 (i64-vec-ref s2 81))
-           (h2 (i64-vec-ref s2 82))
-           (h3 (i64-vec-ref s2 83))
-           (h4 (i64-vec-ref s2 84)))
-      (sha1-r0 s2 0 h0 h1 h2 h3 h4)))
-
-  ;; Compress every full 64-byte block inside s[off..end).
-  (def- sha1-blocks ((st !i64-vec) (s str) (off i64) (end i64)) -> !i64-vec
-    (if (fx> off (fx- end 64))
-      st
-      (sha1-blocks (sha1-compress-at st s off) s (fx+ off 64) end)))
-
-  ;; Pad a final tail of length 0..63 with 0x80, zero bytes, and 64-bit big-endian bit length, compress it,
-  ;; and serialize the resulting 20-byte SHA-1 digest.
-  (def- sha1-finalize ((st !i64-vec) (tail str) (total-bytes i64)) -> str
-    (let* ((r (len tail))
-           (pad-total (if (fx<= r 55) 64 128))
-           (zeros (fx- (fx- pad-total r) 9))
-           (hi-bits (fxshr total-bytes 29))
-           (lo-bits (fxshl (fxand total-bytes 536870911) 3))
-           ((sb0 !strbuf) (strbuf-new pad-total))
-           ((sb1 !strbuf) (strbuf-push-str! sb0 tail))
-           ((sb2 !strbuf) (strbuf-push-byte! sb1 128))
-           ((sb3 !strbuf) (push-zeros sb2 zeros))
-           ((sb4 !strbuf) (push-be32 sb3 hi-bits))
-           ((sb5 !strbuf) (push-be32 sb4 lo-bits))
-           (blk (strbuf-to-str sb5))
-           ((st1 !i64-vec) (sha1-blocks st blk 0 pad-total))
-           ((out !strbuf) (strbuf-new 20))
-           ((out !strbuf) (push-be32 out (i64-vec-ref st1 80)))
-           ((out !strbuf) (push-be32 out (i64-vec-ref st1 81)))
-           ((out !strbuf) (push-be32 out (i64-vec-ref st1 82)))
-           ((out !strbuf) (push-be32 out (i64-vec-ref st1 83)))
-           ((out !strbuf) (push-be32 out (i64-vec-ref st1 84))))
-      (strbuf-to-str out)))
-
-  ;; Compute the raw 20-byte FIPS 180-4 SHA-1 digest of byte slice msg[start..end) without copying the slice.
+  ;; Compute the raw 20-byte FIPS 180-4 SHA-1 digest of byte slice msg[start..end).
+  ;; Delegates to the native constant-time bytes-sha1 builtin (legacy/compatibility only).
   (def sha1-span ((msg str) (start i64) (end i64)) -> str
     (let* ((n (len msg))
            (s0 (cond ((fx< start 0) 0) ((fx> start n) n) (t start)))
-           (e0 (cond ((fx< end s0) s0) ((fx> end n) n) (t end)))
-           (total (fx- e0 s0))
-           (full-end (fx+ s0 (fxand total -64)))
-           ((st !i64-vec) (sha1-blocks (sha1-init) msg s0 full-end))
-           (tail (if (fx< full-end e0) (sub msg full-end e0) "")))
-      (sha1-finalize st tail total)))
+           (e0 (cond ((fx< end s0) s0) ((fx> end n) n) (t end))))
+      (bytes-sha1 (if (and (fx= s0 0) (fx= e0 n)) msg (sub msg s0 e0)))))
 
-  ;; Compute the raw 20-byte FIPS 180-4 SHA-1 digest of the concatenation (a || b) without copying b.
+  ;; Compute the raw 20-byte FIPS 180-4 SHA-1 digest of the concatenation (a || b).
   (def sha1-pair ((a str) (b str)) -> str
-    (let* ((na (len a))
-           (nb (len b))
-           (total (fx+ na nb))
-           (fa (fxand na -64))
-           ((st0 !i64-vec) (sha1-blocks (sha1-init) a 0 fa))
-           (ra (fx- na fa)))
-      (cond
-        ((fx= ra 0)
-         (let* ((fb (fxand nb -64))
-                ((st1 !i64-vec) (sha1-blocks st0 b 0 fb))
-                (tail (if (fx< fb nb) (sub b fb nb) "")))
-           (sha1-finalize st1 tail total)))
-        ((fx< (fx+ ra nb) 64)
-         (sha1-finalize st0 (cat (sub a fa na) b) total))
-        (t
-         (let* ((need (fx- 64 ra))
-                (bridge (cat (sub a fa na) (sub b 0 need)))
-                ((st1 !i64-vec) (sha1-compress-at st0 bridge 0))
-                (rem-b (fx- nb need))
-                (fb-end (fx+ need (fxand rem-b -64)))
-                ((st2 !i64-vec) (sha1-blocks st1 b need fb-end))
-                (tail (if (fx< fb-end nb) (sub b fb-end nb) "")))
-           (sha1-finalize st2 tail total))))))
+    (bytes-sha1 (cat a b)))
 
   ;; Compute the raw 20-byte FIPS 180-4 SHA-1 digest of msg.
   (def sha1 ((msg str)) -> str
-    (sha1-span msg 0 (len msg)))
+    (bytes-sha1 msg))
 
   ;; Map a 4-bit nibble (0..15) to its lowercase ASCII hex byte code.
   (def- hex-nib ((v i64)) -> i64

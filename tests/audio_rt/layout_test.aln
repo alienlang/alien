@@ -131,6 +131,8 @@
                      (mk (list (lay/make-placed (ir/make-region "w" (ir/EF32) 4 16 (ir/KConst) "") 8 t)) 384 128 24 16)) 1)
          (fx>= (nbad (list (ir/make-region "w" (ir/EF32) 4 64 (ir/KConst) ""))
                      (mk (list (lay/make-placed (ir/make-region "w" (ir/EF32) 4 64 (ir/KConst) "") 0 t)) 384 128 16 16)) 1)
+         (fx>= (nbad nil (mk nil 8192 8192 0 16)) 1)
+         (fx>= (nbad nil (mk nil 384 128 0 8192)) 1)
          (null (lay/layout-violations nil (lay/layout-of nil))))))
 
 ;; Group 8: an element count whose byte size would overflow, or exceed its area, is rejected before anything
