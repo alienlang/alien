@@ -127,13 +127,13 @@ static void adam_v3_reference(float *weights, float *avg, float *var, float *pea
         var[i] = fmaf(c2, g * g, b->beta2 * var[i]);
         float vv = var[i];
         if (peak) vv = peak[i] = (isnan(peak[i]) || isnan(vv)) ? (peak[i] + vv) : fmaxf(peak[i], vv);
-        float bound = fmaf(b->gamma1, fabsf(weights[i]), b->gamma2);
         if (tw) {
             double delta = (double)b->lr * (((double)avg[i] / (double)bc1) / (sqrt((double)vv / (double)bc2) + (double)b->eps));
-            double a = fabs(delta), lim = (double)bound;
+            double a = fabs(delta), lim = (double)b->gamma1 * fabs((double)weights[i]) + (double)b->gamma2;
             double r = (lim == 0.0) ? ((a > 0.0) ? (double)INFINITY : a) : (a / lim);
             max_ratio = (isnan(max_ratio) || isnan(r)) ? (max_ratio + r) : fmax(max_ratio, r);
         } else {
+            float bound = fmaf(b->gamma1, fabsf(weights[i]), b->gamma2);
             float delta = b->lr * ((avg[i] / bc1) / (sqrtf(vv / bc2) + b->eps));
             float clamped = (isnan(delta) || isnan(bound)) ? (delta + bound) : fmaxf(-bound, fminf(bound, delta));
             weights[i] = fmaf(-decay, weights[i], weights[i]) - clamped;
@@ -257,6 +257,24 @@ static void test_adam_v3(rt_cuda_shampoo_t *cu) {
         };
         OK(rt_cpu_adam_clippy_v3_step(&sw, NULL, &sg, &sm, &sv, NULL, 1, RT_SHAMPOO_F32, &so));
         CHECK(fabsf(sw - (-0.125f)) < 1e-6f);
+        /* FP32 limit underflow resistance: gamma1 * |w0| = 2^-155 underflows f32 to 0, but FP64 limit keeps scale=1. */
+        float uw[2] = {ldexpf(1.0f, -135), 1.0f}, ug[2] = {ldexpf(1.0f, -135), 1.0f};
+        float um[2] = {0.0f, 0.0f}, uv[2] = {0.0f, 0.0f};
+        rt_adam_clippy_v3_options_t uo = {
+            {ldexpf(1.0f, -22), 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, ldexpf(1.0f, -20), 0.0f, 1},
+            RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0
+        };
+        OK(rt_cpu_adam_clippy_v3_step(uw, NULL, ug, um, uv, NULL, 2, RT_SHAMPOO_F32, &uo));
+        CHECK(uw[1] == (1.0f - ldexpf(1.0f, -23)));
+        /* FP32 limit overflow resistance: 2.5 * 2^127 overflows f32 to +Inf, FP64 limit enforces ratio=3276.8 on hw[1]. */
+        float hw[2] = {ldexpf(1.0f, 127), ldexpf(1.0f, 125)}, hg[2] = {ldexpf(1.0f, -80), 1.0f};
+        float hm[2] = {0.0f, 0.0f}, hv[2] = {0.0f, 0.0f};
+        rt_adam_clippy_v3_options_t ho = {
+            {ldexpf(1.0f, 120), 0.0f, 1.0f, ldexpf(1.0f, -100), 0.0f, 1.0f, 2.5f, 0.0f, 1},
+            RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0
+        };
+        OK(rt_cpu_adam_clippy_v3_step(hw, NULL, hg, hm, hv, NULL, 2, RT_SHAMPOO_F32, &ho));
+        CHECK(isfinite(hw[1]) && fabsf((ldexpf(1.0f, 125) - hw[1]) - (2.5f * ldexpf(1.0f, 107))) <= ldexpf(1.0f, 102));
         /* Large-N CPU check (N = 262145) with unique max ratio at final index. */
         enum { NBig = 262145 };
         float *bw = calloc(NBig, sizeof(float)), *bg = calloc(NBig, sizeof(float));
