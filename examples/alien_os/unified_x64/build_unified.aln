@@ -38,8 +38,11 @@
         "u_bench.o" "u_fpu.o" "u_spawner.o" "u_child.o" "u_irqio.o" "u_mover.o" "u_rogue.o" "bench.elf" "fpu.elf"
         "spawner.elf" "child.elf" "irqio.elf" "mover.elf" "rogue.elf"
         "u_cap_init.o" "u_cap_blk.o" "u_cap_files.o" "u_cap_probe.o" "u_cap_display.o" "u_cap_alienpic.o"
+        "u_cap_nic.o" "u_cap_alienai.o"
         "cap_init.elf" "cap_blk.elf" "cap_files.elf" "cap_probe.elf" "cap_display.elf" "cap_alienpic.elf"
+        "cap_nic.elf" "cap_alienai.elf"
         "k_kernel.o" "k_kdomain.o" "k_kdev.o" "k_kdev_test.o" "k_kshell.o" "k_kcapstone.o" "k_kcapstone_test.o"
+        "k_knetbroker.o"
         "entry.o" "user_images.o" "unified.elf" "unified_test.elf" "kvm_unified" "linux_baseline" "disk.img" "disk.map"))
 
 ;; Unlinks regular files and dangling symlinks across all outputs (sys-lstat sees dangling links), attempting
@@ -430,8 +433,8 @@
 ;; Kernel C units, assembly entry, embedded bench image and verified Alien-S leaf blobs, linked by kernel.ld.
 ;; Produces clean release unified.elf (zero Wave-1 test hooks) AND unified_test.elf (-DCAPSTONE_W1_TESTS).
 (def- build-kernel ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !io !exec)
-  (let ((base-units (list "kernel" "kdomain" "kshell"))
-        (rel-units (list "kernel" "kdomain" "kdev" "kshell" "kcapstone")))
+  (let ((base-units (list "kernel" "kdomain" "kshell" "knetbroker"))
+        (rel-units (list "kernel" "kdomain" "kdev" "kshell" "kcapstone" "knetbroker")))
     (and (run-ok (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
                        "--emit-policy-header" (cat work "/capstone_policy_tables.h"))
                  120)
@@ -596,7 +599,7 @@
             (run-ok (list cc "-m64" "-c" (src "user_start.S") "-o" (cat work "/user_start.o")) 120)
             (run-ok (list cc "-m64" "-c" (src "user_fpu.S") "-o" (cat work "/user_fpu.o")) 120)
             (build-user work cc ld (user-kinds) 0)
-            (build-cap-users work cc ld (list "init" "blk" "files" "probe" "display" "alienpic"))
+            (build-cap-users work cc ld (list "init" "blk" "files" "probe" "display" "alienpic" "nic" "alienai"))
             (build-kernel work cc as ld)
             (build-host work cc)
             (build-disk work))

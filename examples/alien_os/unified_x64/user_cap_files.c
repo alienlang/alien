@@ -939,6 +939,63 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
             continue;
         }
 
+        if (op == OP_FS_BROKER_FETCH) {
+            if (src_dom != DOM_KERNEL) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            if (plen != 56u) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            u64 sid = u_g64(pl, 0);
+            u64 oid = u_g64(pl, 8);
+            u64 over = u_g64(pl, 16);
+            u8 want_cid[32];
+            u_memcpy(want_cid, pl + 24, 32);
+            (void)sys2(SYS_MEM_UNMAP, pva, 1);
+
+            if (sid != 2ull) {
+                send_env_reply(rtok, op, CAP_ERR_RIGHTS, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            if (sys3(SYS_CAP32_OP, CAP32_OP_SNAPSHOT_SPACE_EPOCH, 2ull, 0ull) < 0) {
+                send_env_reply(rtok, op, CAP_ERR_STATE, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            struct fs_obj *found = 0;
+            for (u32 i = 0; i < MAX_OBJS; ++i) {
+                if (g_objs[i].used && g_objs[i].space_id == 2ull && g_objs[i].obj_id == oid) {
+                    found = &g_objs[i];
+                    break;
+                }
+            }
+            if (!found) {
+                send_env_reply(rtok, op, CAP_ERR_ENOENT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            if (found->obj_ver != over || !u_memeq(found->cid, want_cid, 32)) {
+                send_env_reply(rtok, op, CAP_ERR_STALE, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            if (found->data_len > 1384u) {
+                send_env_reply(rtok, op, CAP_ERR_SIZE, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+                continue;
+            }
+            static u8 brep[20 + 1384];
+            u_p32(brep, 0, found->conf_cls);
+            u_p32(brep, 4, 0u); /* origin_foreign = 0 */
+            u_p32(brep, 8, found->allowed_sinks);
+            u_p32(brep, 12, found->obj_meta_epoch);
+            u_p16(brep, 16, found->data_len);
+            u_p16(brep, 18, 0u);
+            u_memcpy(brep + 20, found->data, found->data_len);
+            send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_CLEAN_NONE, op_id, (u16)(20u + found->data_len), brep);
+            continue;
+        }
+
         if (op == OP_FS_PICKER_LIST) {
             if (plen != 8u) {
                 (void)sys2(SYS_MEM_UNMAP, pva, 1);

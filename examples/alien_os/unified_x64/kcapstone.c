@@ -19,108 +19,40 @@ struct cap_snapshot {
     u64 frames[CAP_MAX_SNAP_FRAMES];
 };
 
-struct reply_ticket {
-    u8 state; /* TICKET_FREE, TICKET_LIVE, TICKET_EXPIRED_PENDING */
-    u8 err_code;
-    u16 opcode;
-    u16 req_tag;
-    u16 res;
-    u32 req_dom_id;
-    u32 dst_dom_id;
-    u64 boot_id;
-    u64 req_dom_gen;
-    u64 dst_dom_gen;
-    u64 reply_tok;
-    u64 slot_ep;
-    u64 expires_ns;
-    u64 lease_exp_ms;
-};
-
 struct reaper_item {
     u32 slot;
     u32 res;
     u64 dom_gen;
 };
 
-#define CONSENT_TICKET_CAP 16u
-#define CTICKET_FREE 0u
-#define CTICKET_ARMED 1u
-#define CTICKET_PUBLISHED 2u
-#define CTICKET_CANCELLED 3u
-
-struct consent_ticket {
-    u8 state;
-    u8 cancelled;
-    u16 dest_port;
-    u16 proto;
-    u16 res;
-    u64 ticket_id;
-    u64 boot_id;
-    u32 req_dom_id;
-    u32 owner_dom_id;
-    u64 req_dom_gen;
-    u64 owner_dom_gen;
-    u64 display_dom_gen;
-    u64 space_id;
-    u64 obj_id;
-    u64 obj_ver;
-    u64 expiry_ms;
-    u64 confirm_ms;
-    u64 presented_egress_epoch;
-    u64 picker_space_epoch;
-    u32 obj_meta_epoch;
-    u32 sink;
-    u32 dest_ip;
-    u32 ev_m_gen;
-    u8 photo_cid[32];
-};
-
-struct consent_bind {
-    u8 active;
-    u8 res0;
-    u16 dest_port;
-    u16 proto;
-    u16 res1;
-    u32 dst_dom_id;
-    u32 obj_meta_epoch;
-    u64 dst_dom_gen;
-    u64 space_id;
-    u64 obj_id;
-    u64 obj_ver;
-    u64 expiry_ms;
-    u64 presented_egress_epoch;
-    u64 picker_space_epoch;
-    u32 sink;
-    u32 dest_ip;
-    u8 photo_cid[32];
-};
-
 /* ---- Capstone global state ---- */
-static volatile u32 lifecycle_lock, permit_lock, prov_lock, shoot_lock;
+volatile u32 lifecycle_lock, permit_lock, prov_lock, shoot_lock;
 static volatile u32 g_health_state = HEALTH_NOT_READY;
 static volatile u32 g_health_dirty;
 static volatile u64 g_svc_inval_epoch;
-static u64 g_boot_id = 1;
+u64 g_boot_id = 1;
 static u64 g_next_dom_gen;
-static u64 g_next_reply_tok;
+u64 g_next_reply_tok;
 static u32 g_aosu1_svn;
 static u32 g_floor_svn;
 static int g_multi_caller;
 static int g_wave2_mode;
+int g_wave3_mode;
+int g_neg_probe_mode;
 static int g_init_slot = -1;
 static volatile int g_init_done;
 static volatile int g_init_exit_code;
 
 /* Wave-2 Cap32, ConsentTicket, ConsentBindTable & SpaceEpoch state (all under PermitLock IRQ-save). */
-static u8 g_cap32_tbl[CAP32_LEN] __attribute__((aligned(64)));
-static struct consent_bind g_consent_bind[32];
+u8 g_cap32_tbl[CAP32_LEN] __attribute__((aligned(64)));
+struct consent_bind g_consent_bind[32];
 static struct consent_ticket g_consent_tickets[CONSENT_TICKET_CAP];
 static u64 g_next_consent_tid;
-static u64 g_live_egress_epoch = 1;
+u64 g_live_egress_epoch = 1;
 static u32 g_ev_m_gen = 1;
-static u64 g_space_epoch[4] = {0, 2, 2, 2};
+u64 g_space_epoch[4] = {0, 2, 2, 2};
 static u64 g_space_mut_owner_gen[4];
-static u8 g_space_needs_reconcile[4];
+u8 g_space_needs_reconcile[4];
 #ifdef CAPSTONE_W1_TESTS
 static int g_test_svc_ready_kill_slot = -1;
 static int g_test_svc_ready_post_store_kill_slot = -1;
@@ -132,8 +64,8 @@ static void cut1_end_locked(unsigned d, int why, int code);
 #endif
 
 static struct cap_snapshot g_snaps[CAP_MAX_SNAPS];
-static struct reply_ticket g_tickets[REPLY_TICKET_CAP];
-static u64 g_ticket_slot_ep[REPLY_TICKET_CAP];
+struct reply_ticket g_tickets[REPLY_TICKET_CAP];
+u64 g_ticket_slot_ep[REPLY_TICKET_CAP];
 
 static struct reaper_item g_reaper_q[CAP_REAPER_Q_CAP];
 static volatile u32 g_reaper_head, g_reaper_tail;
@@ -167,6 +99,8 @@ static int mem_eq(const u8 *a, const u8 *b, u64 n) {
     return diff == 0;
 }
 
+int cap_mem_eq(const u8 *a, const u8 *b, u64 n) { return mem_eq(a, b, n); }
+
 static int mem_lt(const u8 *a, const u8 *b, u64 n) {
     for (u64 i = 0; i < n; ++i) {
         if (a[i] < b[i]) return 1;
@@ -191,12 +125,14 @@ static int is_zero32(const u8 *p) {
 }
 
 static u16 rd_u16(const u8 *p, u64 off) { return (u16)(p[off] | ((u16)p[off + 1] << 8)); }
+u16 cap_rd_u16(const u8 *p, u64 off) { return rd_u16(p, off); }
 
 static int dom_is_live_slot(unsigned s) {
     if (s >= ST_ND || !doms[s].used) return 0;
     u32 stv = __atomic_load_n((const u32 *)(st + ST_DOM(s) + D_STATE), __ATOMIC_SEQ_CST);
     return stv == DS_RUNNABLE || stv == DS_RUNNING || stv == DS_BLOCKED;
 }
+int cap_dom_is_live_slot(unsigned s) { return dom_is_live_slot(s); }
 
 static const struct cap_svc_desc *find_svc_desc(u32 dom_id) {
     for (u32 i = 0; i < CAP_SVC_TABLE_LEN; ++i)
@@ -214,6 +150,25 @@ static int find_live_slot_by_dom_id(u32 dom_id) {
     for (unsigned s = 0; s < ST_ND; ++s)
         if (doms[s].used && doms[s].dom_id == dom_id && dom_is_live_slot(s)) return (int)s;
     return -1;
+}
+int cap_find_live_slot_by_dom_id(u32 dom_id) { return find_live_slot_by_dom_id(dom_id); }
+
+void cap_merge_prov_locked(unsigned slot, u32 hwm, u32 fhwm, u32 sinks) {
+    if (slot >= ST_ND) return;
+    if (hwm > doms[slot].dom_hwm) doms[slot].dom_hwm = hwm;
+    if (fhwm > doms[slot].dom_fhwm) doms[slot].dom_fhwm = fhwm;
+    doms[slot].dom_sinks_ceil &= (sinks & 63u);
+}
+
+void cap_merge_ticket_pending_prov_locked(unsigned slot, const struct reply_ticket *t) {
+    if (!t || slot >= ST_ND) return;
+    if (t->req_prov_pending & PROV_PEND_OBJ) {
+        u32 fhwm = t->pending_obj_foreign ? t->pending_obj_cls : 0u;
+        cap_merge_prov_locked(slot, t->pending_obj_cls, fhwm, t->pending_obj_sinks);
+    }
+    if (t->req_prov_pending & PROV_PEND_PEER) {
+        cap_merge_prov_locked(slot, t->pending_peer_cls, t->pending_peer_cls, t->pending_peer_sinks);
+    }
 }
 
 static struct cap_snapshot *find_snap(u32 dom_id) {
@@ -345,6 +300,8 @@ static int svc_in_active_manifest(u32 dom_id) {
     if (dom_id == DOM_BLK_DRV || dom_id == DOM_FILES) return 1;
     if (g_multi_caller && dom_id == DOM_PROBE) return 1;
     if (g_wave2_mode && (dom_id == DOM_DISPLAY || dom_id == DOM_ALIEN_PIC)) return 1;
+    if (g_wave3_mode && dom_id == DOM_NIC_DRV) return 1;
+    if (g_neg_probe_mode && dom_id == DOM_ALIEN_AI) return 1;
     return 0;
 }
 
@@ -516,7 +473,7 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
     m->parent = parent_slot;
     m->entry = g64(cap_verify_buf, 24);
     m->arg[0] = dom_id;
-    m->arg[1] = (u64)(g_wave2_mode ? 2 : g_multi_caller);
+    m->arg[1] = g_wave3_mode ? (g_neg_probe_mode ? 4ull : 3ull) : (u64)(g_wave2_mode ? 2 : g_multi_caller);
     m->arg[2] = g_aosu1_svn;
     m->role_kind = dom_id == DOM_INIT ? 1u : (sd ? sd->role_kind : 2u);
     m->untrusted = dom_id == DOM_INIT ? 0u : (sd ? sd->untrusted : 0u);
@@ -546,6 +503,14 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
     if (dom_id == DOM_DISPLAY) {
         cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_GPU | ((u64)OBJ_GPU << 32)), AOS_R_USE | AOS_R_WRITE);
         cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_INP | ((u64)OBJ_INP << 32)), AOS_R_USE);
+    }
+    if (g_wave3_mode && (dom_id == DOM_ALIEN_PIC || dom_id == DOM_NIC_DRV || (g_neg_probe_mode && dom_id == DOM_ALIEN_AI))) {
+        cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_EP_NETBROKER | ((u64)OBJ_NETBROKER << 32)), AOS_R_SEND);
+    }
+    if (dom_id == DOM_NIC_DRV) {
+        u64 frf = spin_lock_irqsave(&frame_lock);
+        netbroker_nic_set_owner_locked(new_gen);
+        spin_unlock_irqrestore(&frame_lock, frf);
     }
     if (obj_init(objs, OBJS_LEN, OBJ_DOM(slot), slot, 8) != 0) panic("capstone dom obj");
     cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_SELF | ((u64)OBJ_DOM(slot) << 32)), AOS_R_USE | AOS_R_RECV);
@@ -640,6 +605,7 @@ static u64 ticket_ttl_ns(u32 dst_dom_id, u16 opcode) {
         return 2000000000ull;
     return 500000000ull;
 }
+u64 cap_ticket_ttl_ns(u32 dst_dom_id, u16 opcode) { return ticket_ttl_ns(dst_dom_id, opcode); }
 
 static void wake_slot_under_framelock(unsigned s) {
     u64 srf = spin_lock_irqsave(&sched_lock);
@@ -650,6 +616,7 @@ static void wake_slot_under_framelock(unsigned s) {
     }
     spin_unlock_irqrestore(&sched_lock, srf);
 }
+void cap_wake_slot_under_framelock(unsigned s) { wake_slot_under_framelock(s); }
 
 void capstone_inp_wake_slot(unsigned slot) {
     if (slot >= ST_ND) return;
@@ -677,6 +644,7 @@ void capstone_timer_tick(void) {
         }
     }
     spin_unlock_irqrestore(&frame_lock, rf);
+    if (g_wave3_mode) netbroker_timer_tick(now);
     /* Also wake any domain blocked in SYS_INP_RECV(flags & 1) past its 500 ms deadline. */
     for (unsigned s = 0; s < ST_ND; ++s) {
         if (__atomic_load_n(&doms[s].used, __ATOMIC_ACQUIRE) &&
@@ -765,6 +733,7 @@ int capstone_reaper_step(void) {
     u64 dying_gen = it.dom_gen;
     u32 dying_id = doms[slot].dom_id;
     int is_blk_drv = (dying_id == DOM_BLK_DRV);
+    int is_nic_drv = (dying_id == DOM_NIC_DRV);
 
     /* Cut 2 Step 1: close IPC, release requester tickets, close HW driver under FrameLock IRQ-save. */
     u64 rf = spin_lock_irqsave(&frame_lock);
@@ -777,6 +746,7 @@ int capstone_reaper_step(void) {
         }
     }
     if (is_blk_drv) capstone_blk_close_locked(dying_gen);
+    if (is_nic_drv) netbroker_nic_close_locked(dying_gen);
     spin_unlock_irqrestore(&frame_lock, rf);
 
     /* Wait <= 500 ms for CPU/CR3 switch (actual percpu[c].cr3), active_syscalls == 0, and ipc_in_flight == 0. */
@@ -819,6 +789,7 @@ int capstone_reaper_step(void) {
 
     if (!quiesced) {
         doms[slot].quarantined = 1;
+        if (is_nic_drv) netbroker_nic_cut2_post(slot, dying_gen, 0);
         if (is_blk_drv) {
             (void)capstone_blk_reset_sync(500);
             rf = spin_lock_irqsave(&frame_lock);
@@ -891,6 +862,9 @@ int capstone_reaper_step(void) {
             capstone_blk_quarantine_latch_locked();
             spin_unlock_irqrestore(&frame_lock, rf);
         }
+    }
+    if (is_nic_drv) {
+        netbroker_nic_cut2_post(slot, dying_gen, 1);
     }
     /* Clear any input wait state for ANY dying slot (especially display) before slot release. */
     capstone_inp_clear_waiter(slot);
@@ -1198,6 +1172,11 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         i64 oid = (cap < CAP_SLOTS && cap_check(caps_of(d), CAPS_DOM, objs, OBJS_LEN, (i64)cap, AOS_R_SEND) == 1)
                       ? (i64)g64(caps_of(d), cap * 32)
                       : -1;
+        if (oid == OBJ_NETBROKER) {
+            spin_unlock_irqrestore(&permit_lock, prf);
+            netbroker_handle_send_from_user(d, f, cap, msg, va);
+            return;
+        }
         if (oid >= OBJ_DOM(0) && oid < OBJ_DOM(ST_ND)) {
             dst_slot = (int)(oid - OBJ_DOM(0));
             cap_obj_ep = g64(caps_of(d), cap * 32 + 8);
@@ -1227,6 +1206,11 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
                     return;
                 }
                 t_idx = (int)i;
+                if (t->req_dom_id == DOM_KERNEL) {
+                    spin_unlock_irqrestore(&frame_lock, rf);
+                    netbroker_handle_reply_from_files(d, f, msg, va, rtok, t_idx);
+                    return;
+                }
                 dst_slot = find_live_slot_by_dom_id(t->req_dom_id);
                 dst_gen = t->req_dom_gen;
                 break;
@@ -1516,12 +1500,21 @@ static int sys_ipc_recv_cap(unsigned d, unsigned c, u64 *f, int wait) {
     for (unsigned i = 0; i < REPLY_TICKET_CAP; ++i) {
         struct reply_ticket *t = &g_tickets[i];
         if (t->state == TICKET_EXPIRED_PENDING && t->req_dom_id == doms[d].dom_id && t->req_dom_gen == doms[d].dom_gen) {
+            struct reply_ticket snap_t = *t;
             u64 rtok = t->reply_tok;
             u64 syn_msg = IPC_MSG_IS_REPLY | (u64)t->opcode | ((u64)t->err_code << 16) |
                           ((u64)(OUTCOME_ISSUED_INDETERMINATE << 1) << 32) | ((u64)(t->req_tag & 0x3fffu) << 48);
             t->state = TICKET_FREE;
             g_ticket_slot_ep[i]++;
             spin_unlock_irqrestore(&frame_lock, rf);
+            if (snap_t.req_prov_pending != 0) {
+                spin_lock(&prov_lock);
+                rf = spin_lock_irqsave(&frame_lock);
+                if (dom_is_live_slot(d) && doms[d].dom_gen == snap_t.req_dom_gen)
+                    cap_merge_ticket_pending_prov_locked(d, &snap_t);
+                spin_unlock_irqrestore(&frame_lock, rf);
+                spin_unlock(&prov_lock);
+            }
             f[F_RAX] = syn_msg;
             f[F_RDX] = ((u64)DOM_KERNEL << 32) | (rtok & 0xffffu);
             f[F_R10] = rtok;
@@ -1667,6 +1660,10 @@ static i64 sys_dma_cap(unsigned d, u64 slot, u64 va) {
 
 static i64 sys_blk_io_cap(unsigned d, u64 *f) {
     u64 cap = f[F_RDI], op = f[F_RSI], arg = f[F_RDX], va = f[F_R10];
+    if (op == NET_OP_TX_IDX || op == NET_OP_RX_IDX) {
+        if (doms[d].dom_id != DOM_NIC_DRV || cap_obj_permit(d, cap, AOS_R_USE) != OBJ_NET) return AOS_EPERM;
+        return netbroker_sys_net_idx(d, doms[d].dom_gen, op, arg);
+    }
     if (op == BLK_OP_INIT) {
         if (doms[d].dom_id != DOM_BLK_DRV || cap_obj_permit(d, cap, AOS_R_USE) != OBJ_BLK) return AOS_EPERM;
         return capstone_blk_init(doms[d].dom_gen);
@@ -1685,10 +1682,12 @@ static i64 sys_blk_io_cap(unsigned d, u64 *f) {
 }
 
 static int sys_irq_wait_cap(unsigned d, unsigned c, u64 *f) {
-    if (cap_obj_permit(d, f[F_RDI], AOS_R_USE) != OBJ_IRQ_BLK) {
+    i64 oid = cap_obj_permit(d, f[F_RDI], AOS_R_USE);
+    if (oid != OBJ_IRQ_BLK && oid != OBJ_IRQ_NET) {
         f[F_RAX] = (u64)AOS_EPERM;
         return 0;
     }
+    unsigned which = (oid == OBJ_IRQ_NET) ? 1u : 0u;
     u64 srf = spin_lock_irqsave(&sched_lock);
     if (!dom_is_live_slot(d)) {
         resched_locked(f, c);
@@ -1696,7 +1695,7 @@ static int sys_irq_wait_cap(unsigned d, unsigned c, u64 *f) {
         stop_if_idle_now(c);
         return 1;
     }
-    i64 n = irq_take(0, d);
+    i64 n = irq_take(which, d);
     if (n != 0) {
         spin_unlock_irqrestore(&sched_lock, srf);
         f[F_RAX] = (u64)n;
@@ -2175,10 +2174,23 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
         }
         break;
     }
+    case SYS_CAP_INSPECT: {
+        u64 slot = f[F_RDI];
+        u64 prf = spin_lock_irqsave(&permit_lock);
+        i64 r = AOS_EPERM;
+        if (slot < CAP_SLOTS && cap_check(caps_of(d), CAPS_DOM, objs, OBJS_LEN, (i64)slot, 0) == 1) {
+            r = (i64)((g64(caps_of(d), slot * 32) << 32) | g32(caps_of(d), slot * 32 + 16));
+        }
+        spin_unlock_irqrestore(&permit_lock, prf);
+        f[F_RAX] = (u64)r;
+        break;
+    }
     case SYS_IRQ_REGISTER:
     case SYS_IRQ_ACK: {
         i64 oid = cap_obj_permit(d, f[F_RDI], AOS_R_USE);
-        f[F_RAX] = (u64)(oid == OBJ_IRQ_BLK ? capstone_blk_irq_gate(0, d, doms[d].dom_gen, nr == SYS_IRQ_ACK) : AOS_EPERM);
+        if (oid == OBJ_IRQ_BLK) f[F_RAX] = (u64)capstone_blk_irq_gate(0, d, doms[d].dom_gen, nr == SYS_IRQ_ACK);
+        else if (oid == OBJ_IRQ_NET) f[F_RAX] = (u64)capstone_net_irq_gate(d, doms[d].dom_gen, nr == SYS_IRQ_ACK);
+        else f[F_RAX] = (u64)AOS_EPERM;
         break;
     }
     case SYS_CLOCK_NS: f[F_RAX] = clock_ns(); break;
@@ -2195,6 +2207,7 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
     }
 
     __atomic_sub_fetch(&doms[d].active_syscalls, 1, __ATOMIC_SEQ_CST);
+    if (g_wave3_mode) (void)netbroker_step();
     if (sw > 0 || !sysret_ok(f)) {
         ++percpu[c].sysret_slow;
         return 0;
@@ -2336,20 +2349,35 @@ _Noreturn void capstone_boot_stage1(void) {
     if (cap_ba_release_admit(ba_args, sizeof ba_args) != 1) boot_err("ERR_CORRUPT", "release_admit");
     if (!mem_eq(kernel_cid, bi->kernel_sha256, 32)) boot_err("ERR_CORRUPT", "kernel_cid");
     if (!mem_eq(d_aosp1, CAP_DIGEST_AOSP1, 32) || !mem_eq(d_aosbs1, CAP_DIGEST_AOSBS1, 32) ||
-        !mem_eq(d_aosn1, CAP_DIGEST_AOSN1, 32) || !mem_eq(d_aosd1, CAP_DIGEST_AOSD1, 32) ||
-        !mem_eq(d_aosh1, CAP_DIGEST_AOSH1, 32))
+        !mem_eq(d_aosd1, CAP_DIGEST_AOSD1, 32) || !mem_eq(d_aosh1, CAP_DIGEST_AOSH1, 32))
         boot_err("ERR_CORRUPT", "policy_digest");
-    if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_W1, 32)) {
-        g_multi_caller = 0;
-        g_wave2_mode = 0;
-    } else if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_MC, 32)) {
-        g_multi_caller = 1;
-        g_wave2_mode = 0;
-    } else if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_W2, 32)) {
+    if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1, 32) && mem_eq(d_aosn1, CAP_DIGEST_AOSN1, 32)) {
         g_multi_caller = 0;
         g_wave2_mode = 1;
+        g_wave3_mode = 1;
+        g_neg_probe_mode = 0;
+    } else if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_NEG, 32) && mem_eq(d_aosn1, CAP_DIGEST_AOSN1_NEG, 32)) {
+        g_multi_caller = 0;
+        g_wave2_mode = 1;
+        g_wave3_mode = 1;
+        g_neg_probe_mode = 1;
+    } else if (mem_eq(d_aosn1, CAP_DIGEST_AOSN1, 32)) {
+        g_wave3_mode = 0;
+        g_neg_probe_mode = 0;
+        if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_W1, 32)) {
+            g_multi_caller = 0;
+            g_wave2_mode = 0;
+        } else if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_MC, 32)) {
+            g_multi_caller = 1;
+            g_wave2_mode = 0;
+        } else if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_W2, 32)) {
+            g_multi_caller = 0;
+            g_wave2_mode = 1;
+        } else {
+            boot_err("ERR_CORRUPT", "policy_digest_aosi1");
+        }
     } else {
-        boot_err("ERR_CORRUPT", "policy_digest_aosi1");
+        boot_err("ERR_CORRUPT", "policy_digest");
     }
 
     u64 region_len = CAP_SLOT_A_CAP - (u64)payload_base;
@@ -2426,6 +2454,7 @@ _Noreturn void capstone_boot_stage1(void) {
     if (capstone_blk_reset_sync(500) != 0) boot_err("ERR_DEV_TIMEOUT", "vdev_reset");
 
     g_aosu1_svn = rel_svn;
+    if (obj_init(objs, OBJS_LEN, OBJ_NETBROKER, 255, OBJ_KIND_NETBROKER) != 0) panic("netbroker obj");
     if (obj_init(objs, OBJS_LEN, OBJ_CONSENT, 255, OBJ_CONSENT) != 0) panic("consent obj");
     if (obj_init(objs, OBJS_LEN, OBJ_GPU, 255, OBJ_GPU) != 0) panic("gpu obj");
     if (obj_init(objs, OBJS_LEN, OBJ_INP, 255, OBJ_INP) != 0) panic("inp obj");
@@ -2439,6 +2468,9 @@ _Noreturn void capstone_boot_stage1(void) {
     if (g_wave2_mode) {
         if (!capstone_gpu_boot_init()) boot_err("ERR_DEV_FAULT", "gpu_init");
         capstone_inp_boot_init();
+    }
+    if (g_wave3_mode) {
+        netbroker_boot_init();
     }
 
     print("CAPSTONE_STAGE1_OK svn=");
@@ -2471,7 +2503,7 @@ _Noreturn void capstone_boot_stage1(void) {
 
     u64 t0 = rdtsc(), max_run = 30000ull * tsc_khz;
     while (!__atomic_load_n(&g_init_done, __ATOMIC_ACQUIRE)) {
-        while (capstone_reaper_step()) {
+        while (capstone_reaper_step() || (g_wave3_mode && netbroker_step())) {
         }
         if (rdtsc() - t0 > max_run) {
             print("CAPSTONE_TIMEOUT\n");
