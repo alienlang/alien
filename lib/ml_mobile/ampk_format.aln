@@ -23,7 +23,7 @@
           meta-offset prefix-bytes header-bytes
           dt-f32 dt-f16 dt-q4-0 dt-q8-0 dt-q4-k dt-q6-k
           block-elems block-bytes tensor-sizes
-          AmpkProgram make-ampkprogram AmpkView make-ampkview AmpkOp make-ampkop AmpkBuffer make-ampkbuffer ampkbuffer-offset ampkbuffer-size AmpkRole make-ampkrole
+          AmpkProgram make-ampkprogram AmpkView make-ampkview ampkview-target AmpkOp make-ampkop ampkop-views AmpkBuffer make-ampkbuffer ampkbuffer-offset ampkbuffer-size AmpkRole make-ampkrole
           plan-section plan-error memplan-section memplan-error
           meta-section meta-error layout-file-size pack-error pack-ampk pack-ampk-full)
 
