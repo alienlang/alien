@@ -43,12 +43,27 @@
                 "  files=3 (trusted)  alien-pic=6 (trusted, hwm=1, sinks=23)  display=14 (trusted)\n"
                 "  blk_drv=40 (drv)   nic_drv=46 (drv)                        alien-ai=13 (untrusted=1)"))))
 
-  ;; Record a denial in `cs`, store it back in `st`, and return `(vec st1 msg)`.
-  (def- deny ((st (map str any)) (cs (map str any)) (msg str)) -> (vec any)
-    (let ((cs1 (put cs "denials" (push-bounded (get cs "denials") msg))))
-      (vec (put st "capstone" cs1) msg)))
+  ;; Sanitize and truncate an untrusted token to <= 32 printable ASCII characters.
+  (def- san-tok-loop ((s str) (i i64) (n i64) (acc str)) -> str
+    (if (or (fx>= i n) (fx>= (len acc) 32))
+      (if (fx= (len acc) 0) "?" acc)
+      (let ((b (byte s i)))
+        (if (and (fx>= b 32) (fx<= b 126))
+          (san-tok-loop s (fx+ i 1) n (cat acc (bytes-byte b)))
+          (san-tok-loop s (fx+ i 1) n acc)))))
 
-  ;; Gesture-gated Photo Picker consent (AOSD1 Root-10/11/12, >= 400 ms quiet interval).
+  ;; Sanitize user-supplied text for safe interpolation into denial audit messages.
+  (def- san-tok ((s str)) -> str
+    (san-tok-loop s 0 (len s) ""))
+
+  ;; Record a bounded display-safe denial (<= 256 B) in `cs`, store it back in `st`, and return `(vec st1 msg)`.
+  (def- deny ((st (map str any)) (cs (map str any)) (msg str)) -> (vec any)
+    (let* ((cut (if (fx> (len msg) 256) (sub msg 0 256) msg))
+           (safe (if (k/os-text-safe-p cut nil) cut "ERR_DENY: policy violation"))
+           (cs1 (put cs "denials" (push-bounded (get cs "denials") safe))))
+      (vec (put st "capstone" cs1) safe)))
+
+  ;; Gesture-gated Photo Picker consent (AOSD1 Root-10/11/12, simulated >= 400 ms quiet interval).
   (def- cmd-consent ((st (map str any)) (args (list str))) -> (vec any)
     (let ((cs (get-or st "capstone" nil)))
       (if (not (mapp cs))
@@ -58,15 +73,17 @@
                (raw-ms (if (fx>= na 2) (nth 1 args) "450"))
                (ms (if (fx= (len raw-ms) 0) -1 (parse-ms raw-ms 0 (len raw-ms) 0)))
                (is-sun (or (equal raw-f "sunset") (equal raw-f "sunset.ppm")))
-               (is-sec (or (equal raw-f "secret") (equal raw-f "secret.ppm"))))
+               (is-sec (or (equal raw-f "secret") (equal raw-f "secret.ppm")))
+               (nh (get cs "next_h")))
           (cond
             ((not (or is-sun is-sec)) (vec st "ERR_ARG: file must be sunset or secret"))
             ((fx< ms 0) (vec st "ERR_ARG: quiet interval ms must be a non-negative integer"))
+            ((fx>= nh 1000)
+             (deny st cs "ERR_QUOTA: handle table full (max 999)"))
             ((fx< ms 400)
-             (deny st cs (cat "ERR_PERM: AOSD1 Root-10/11/12 quiet=" (str ms) "ms < 400ms (consent denied)")))
+             (deny st cs (cat "ERR_PERM: AOSD1 Root-10/11/12 quiet=" (str ms) "ms < 400ms (simulated 400 ms Root-11 quiet interval; consent denied)")))
             (t
-             (let* ((nh (get cs "next_h"))
-                    (hid (cat "h" (str nh)))
+             (let* ((hid (cat "h" (str nh)))
                     (fname (if is-sun "sunset.ppm" "secret.ppm"))
                     (cls (if is-sun 1 2))
                     (ep (get cs "space_epoch"))
@@ -76,9 +93,10 @@
                (vec (put st "capstone" cs1)
                     (cat "AOSD1 CONSENT OK: minted one-shot Cap32 " hid " (file=" fname
                          ", cls=" (str cls) ", owner=alien-pic, gen=" (str nh)
-                         ", epoch=" (str ep) ", quiet=" (str ms) "ms)")))))))))
+                         ", epoch=" (str ep) ", quiet=" (str ms) "ms simulated 400 ms Root-11 quiet interval)")))))))))
 
   ;; Ring-0 NetBroker AOSN1 5-rank admission and Space-3 CoW export.log persistence.
+  ;; Check order: zone -> handle existence -> one-shot replay (stale) -> SSRF -> pre-burn provenance HWM.
   (def- cmd-export ((st (map str any)) (args (list str))) -> (vec any)
     (let ((cs (get-or st "capstone" nil)))
       (if (not (mapp cs))
@@ -87,17 +105,20 @@
                (hid (if (fx>= na 1) (nth 0 args) "h1"))
                (ip (if (fx>= na 2) (nth 1 args) "10.42.0.1"))
                (caller (if (fx>= na 3) (nth 2 args) "alien-pic"))
+               (s-hid (san-tok hid))
+               (s-ip (san-tok ip))
+               (s-caller (san-tok caller))
                (hs (get cs "handles"))
                (h (get-or hs hid nil)))
           (cond
             ((not (equal caller "alien-pic"))
-             (deny st cs (cat "ERR_ZONE: untrusted caller '" caller "' (alien-ai=13, untrusted=1) denied egress (0 B sent)")))
+             (deny st cs (cat "ERR_ZONE: untrusted caller '" s-caller "' (alien-ai=13, untrusted=1) denied egress (0 B sent)")))
             ((not (mapp h))
-             (deny st cs (cat "ERR_CAP: unknown Cap32 handle " hid)))
+             (deny st cs (cat "ERR_CAP: unknown Cap32 handle " s-hid)))
             ((not (equal (get h "state") "live"))
-             (deny st cs (cat "ERR_STALE: Cap32 " hid " already consumed (one-shot replay blocked)")))
+             (deny st cs (cat "ERR_STALE: Cap32 " s-hid " already consumed (one-shot replay blocked)")))
             ((not (equal ip "10.42.0.1"))
-             (deny st cs (cat "ERR_SSRF: destination " ip " blocked by AOSN1 (link-local/non-LAN, 0 B sent)")))
+             (deny st cs (cat "ERR_SSRF: destination " s-ip " blocked by AOSN1 (link-local/non-LAN, 0 B sent)")))
             (t
              (let* ((fcls (get h "cls"))
                     (hwm0 (get cs "dom_hwm"))
@@ -105,19 +126,19 @@
                     (cs-taint (put cs "dom_hwm" hwm1)))
                (if (fx> hwm1 1)
                  (deny st cs-taint
-                       (cat "ERR_PROVENANCE: pre-burn merge raised dom_hwm=" (str hwm1)
-                            " (" (get h "file") " cls=" (str fcls) "); egress denied, " hid " preserved unburned"))
+                       (cat "ERR_PROVENANCE: pre-burn merge raised monotonic dom_hwm=" (str hwm1)
+                            " (" (get h "file") " cls=" (str fcls) "); egress denied for domain lifetime, " s-hid " preserved unburned"))
                  (let* ((h1 (put h "state" "consumed"))
                         (cow1 (fx+ (get cs-taint "cow_count") 1))
-                        (rcpt (cat "AOSRCPT1 " hid " " (get h "file") " -> " ip ":4242 cow#" (str cow1)))
+                        (rcpt (cat "AOSRCPT1 " s-hid " " (get h "file") " -> " s-ip ":4242 cow#" (str cow1)))
                         (cs1 (put (put (put (put cs-taint "handles" (put hs hid h1))
                                             "cow_count" cow1)
                                        "exports" (push-bounded (get cs-taint "exports") rcpt))
                                   "dom_hwm" hwm1)))
                    (vec (put st "capstone" cs1)
-                        (cat "AOSN1 EXPORT OK: Cap32 " hid " consumed (one-shot), UDP receipt=\"AOSRCPT1\"\n"
+                        (cat "AOSN1 EXPORT OK: Cap32 " s-hid " consumed (one-shot), UDP receipt=\"AOSRCPT1\"\n"
                              "  file=" (get h "file") " (cls=1, sinks=" (str (get cs1 "dom_sinks"))
-                             ") -> " ip ":4242 via alien-pic\n"
+                             ") -> " s-ip ":4242 via alien-pic\n"
                              "  Space-3 export.log persisted (CoW #" (str cow1) ")")))))))))))
 
   ;; Format all minted Cap32 handles for `cap status`.
@@ -169,33 +190,44 @@
              (let ((s (at xs i)))
                (and (stringp s) (fx<= (len s) 256) (k/os-text-safe-p s nil) (log-vec-p xs (fx+ i 1)))))))
 
-  ;; Validate all Cap32 handle records in `hs`.
-  (def- handles-p ((ks (list str)) (hs (map str any))) -> bool
+  ;; Validate all Cap32 handle records in `hs`, enforcing key/gen binding and `dom_hwm` consistency.
+  (def- handles-p ((ks (list str)) (hs (map str any)) (nh i64) (hwm i64)) -> bool
     (if (null ks) t
       (let* ((id (car ks)) (h (get hs id)))
-        (and (mapp h) (fx= (map-len h) 7) (equal (get-or h "id" nil) id)
+        (and (stringp id) (k/os-text-safe-p id nil) (fx<= (len id) 16)
+             (mapp h) (fx= (map-len h) 7) (equal (get-or h "id" nil) id)
              (or (equal (get-or h "file" nil) "sunset.ppm") (equal (get-or h "file" nil) "secret.ppm"))
-             (let ((cls (k/os-as-i64 (get-or h "cls" nil) -1))) (or (fx= cls 1) (fx= cls 2)))
-             (equal (get-or h "owner" nil) "alien-pic")
-             (fx>= (k/os-as-i64 (get-or h "gen" nil) -1) 1)
-             (fx= (k/os-as-i64 (get-or h "epoch" nil) -1) 3)
-             (or (equal (get-or h "state" nil) "live") (equal (get-or h "state" nil) "consumed"))
-             (handles-p (cdr ks) hs)))))
+             (let ((cls (k/os-as-i64 (get-or h "cls" nil) -1))
+                   (gen (k/os-as-i64 (get-or h "gen" nil) -1))
+                   (st-h (get-or h "state" nil)))
+               (and (or (fx= cls 1) (fx= cls 2))
+                    (equal (get-or h "owner" nil) "alien-pic")
+                    (fx>= gen 1) (fx< gen nh)
+                    (equal id (cat "h" (str gen)))
+                    (fx= (k/os-as-i64 (get-or h "epoch" nil) -1) 3)
+                    (or (equal st-h "live")
+                        (and (equal st-h "consumed") (fx<= cls hwm)))))
+             (handles-p (cdr ks) hs nh hwm)))))
 
   ;; Validate the optional `"capstone"` sub-map in a Wasm snapshot.
   (def os-cap-valid-p ((cs any)) -> bool
     (and (mapp cs) (fx= (map-len cs) 11)
-         (fx= (k/os-as-i64 (get-or cs "booted" nil) -1) 1)
-         (fx= (k/os-as-i64 (get-or cs "svn" nil) -1) 2)
-         (fx= (k/os-as-i64 (get-or cs "floor" nil) -1) 2)
-         (fx= (k/os-as-i64 (get-or cs "space_epoch" nil) -1) 3)
-         (let ((nh (k/os-as-i64 (get-or cs "next_h" nil) -1))
+         (let ((booted (get-or cs "booted" nil))
+               (nh (k/os-as-i64 (get-or cs "next_h" nil) -1))
                (hs (get-or cs "handles" nil))
-               (hwm (k/os-as-i64 (get-or cs "dom_hwm" nil) -1)))
-           (and (fx>= nh 1) (fx<= nh 1000) (mapp hs) (fx= (map-len hs) (fx- nh 1))
-                (handles-p (map-keys hs) hs)
+               (hwm (k/os-as-i64 (get-or cs "dom_hwm" nil) -1))
+               (cow (k/os-as-i64 (get-or cs "cow_count" nil) -1))
+               (exps (get-or cs "exports" nil)))
+           (and (fx= (k/os-as-i64 (get-or cs "svn" nil) -1) 2)
+                (fx= (k/os-as-i64 (get-or cs "floor" nil) -1) 2)
+                (fx= (k/os-as-i64 (get-or cs "space_epoch" nil) -1) 3)
+                (fx>= nh 1) (fx<= nh 1000) (mapp hs) (fx= (map-len hs) (fx- nh 1))
                 (fx>= hwm 1) (fx<= hwm 2)
                 (fx= (k/os-as-i64 (get-or cs "dom_sinks" nil) -1) 23)
-                (fx>= (k/os-as-i64 (get-or cs "cow_count" nil) -1) 0)
-                (log-vec-p (get-or cs "exports" nil) 0)
-                (log-vec-p (get-or cs "denials" nil) 0))))))
+                (fx>= cow 0) (fx<= cow 1000)
+                (log-vec-p exps 0) (fx<= (len exps) cow)
+                (log-vec-p (get-or cs "denials" nil) 0)
+                (handles-p (map-keys hs) hs nh hwm)
+                (or (fx= (k/os-as-i64 booted -1) 1)
+                    (and (null booted) (fx= nh 1) (fx= cow 0)
+                         (fx= (map-len hs) 0) (fx= (len exps) 0))))))))
