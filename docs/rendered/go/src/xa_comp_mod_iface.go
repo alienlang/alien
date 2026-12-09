@@ -442,7 +442,7 @@ func xaAirXaoX64FlattenIrsAcr(irs any, fns any, mod any, objid any, preemptP any
 		opt1 := func() any { if alTruthy(preemptP) { return xaAcrInlinePollX64(opt0, fname, nil) }; return opt0 }()
 		_ver := func() any {
 			if alTruthy(preemptP) {
-				vr := xaAcrVerifyPostRaCfgNorm(fname, opt1, jtblMap, nil)
+				vr := xaAcrVerifyPostRaCfgNormPfx(fname, opt1, jtblMap, nil, objid)
 				if (pairp(vr) && alTruthy(alHead(vr))) {
 					return true
 				} else {
@@ -759,7 +759,7 @@ func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks a
 	tPl := func() any { if alTruthy(xaAirErrP(tRes)) { return func() any { panic(alTail(tRes)) }() }; return alTail(tRes) }()
 	tIrs := nth(0, tPl)
 	cmod0c := xaCmodUpd(nth(1, tPl), _code, nil)
-	jtblMap := func() any { if alTruthy(preemptP) { return xaAcrExtractJtbls(xaCmodXcmdata(cmod0c), nil, nil, map[any]any{}) }; return nil }()
+	jtblMap := func() any { if alTruthy(preemptP) { return xaAcrExtractJtblsPfx(xaCmodXcmdata(cmod0c), nil, nil, map[any]any{}, alCat(objid, "xjtbl_")) }; return nil }()
 	uFlat := func() any { if alTruthy(acrMode) { return xaAirXaoX64FlattenIrsAcr(uIrs, alHead(fSp), cmod0c, objid, preemptP, jtblMap, nil, 0) }; return alCons(xaAirXaoX64FlattenIrs(uIrs, cmod0c, nil), 0) }()
 	btEndLbl := alCat(objid, "xbt_end")
 	tFlat := func() any {
@@ -2343,7 +2343,7 @@ func xaXifDefTriggers(defs any, acc any) any {
 	}
 }
 
-// Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas.
+// Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks and preserved `__xa_mod_meta` records.
 func xaXifModTriggers(forms any, seen any, acc any) any {
 	if (forms == nil) {
 		return alCons(seen, acc)
@@ -2351,7 +2351,10 @@ func xaXifModTriggers(forms any, seen any, acc any) any {
 		f := alHead(forms)
 		if (pairp(f) &&
 			symbolp(alHead(f)) &&
-			alEqual(stringDowncase(alStr(alHead(f))), "module") &&
+			alTruthy(func() any {
+				hn := stringDowncase(alStr(alHead(f)))
+				return (alEqual(hn, "module") || alEqual(hn, "__xa_mod_meta"))
+			}()) &&
 			pairp(alTail(f))) {
 			mp := stringDowncase(alStr(nth(1, f)))
 			if (xaAvlGet(mp, seen) == nil) {
@@ -2545,8 +2548,8 @@ func xaXifExpandMacForms(forms0 any, ifm any, partial any) any {
 // and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 // !caps: (!jit !try)
 func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
-	tp0 := func() any { if alTruthy(xmeP) { return xaModXaoPrivmeta(forms0) }; return alCons(forms0, nil) }()
-	forms0b := xaNtDesugarForms(alHead(tp0))
+	tp0 := func() any { if alTruthy(xmeP) { return xaModXaoXmeMeta(forms0) }; return []any{forms0, nil, nil} }()
+	forms0b := xaNtDesugarForms(nth(0, tp0))
 	_pgchk := xaUmacChkPrognDefmacroLoop(xaUmacTagForms(forms0b, nil, nil))
 	hasMac := xaUmacHasDefmacroP(forms0b)
 	hasMod := func() any { if alTruthy(hasMac) { return nil }; return xaModHasFormsP(forms0b) }()
@@ -2560,8 +2563,10 @@ func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
 		}
 	}()
 	uif := func() any { if alTruthy(xaModHasFormsP(forms0b)) { return xaModUnitIface(forms0b, ifm) }; return alCons(nil, nil) }()
-	modMetas := alHead(uif)
-	privmap := func() any { if (alTail(tp0) == nil) { return alTail(uif) }; return xaModPrivUnion(xaAvlKeysStk([]any{alTail(tp0)}, nil), alTail(tp0), alTail(uif)) }()
+	xmeMods := nth(2, tp0)
+	modMetas := func() any { if (xmeMods == nil) { return alHead(uif) }; return xaAppendFast(alHead(uif), xmeMods) }()
+	xmePriv := nth(1, tp0)
+	privmap := func() any { if (xmePriv == nil) { return alTail(uif) }; return xaModPrivUnion(xaAvlKeysStk([]any{xmePriv}, nil), xmePriv, alTail(uif)) }()
 	tares := xaTaXifExpandIf(mforms0, ifm)
 	mforms := alHead(tares)
 	tmetas := alTail(tares)
@@ -2647,7 +2652,11 @@ func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
 		tgen,
 		xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, nil))),
 	)
-	mtrig := xaXifModTriggers(forms0b, nil, trigs0)
+	mtrig := xaXifModTriggers(
+		func() any { if (xmeMods == nil) { return forms0b }; return xaAppendFast(forms0b, xmeMods) }(),
+		nil,
+		trigs0,
+	)
 	trigs := xaXifSlashModTriggers(trigs0, alHead(mtrig), alTail(mtrig))
 	tline := xaJoinRev(alCons("\n", xaXifJoinNames(trigs, []any{"T"})))
 	mlines := xaXifMetaLines(metas, nil)
@@ -4907,23 +4916,26 @@ func xaXaoCollectPubDefs(forms any, acc any) any {
 				hinfo := xaParseTypeHdr(nth(1, f), "Struct error")
 				sn := nth(0, hinfo)
 				fields := xaMacStructFieldsInWith(f, nil, xaStrListToAvl(nth(2, hinfo), nil))
-				__th_1 := xaAvlPut(sn, true, xaAvlPut(alCat("make-", sn), true, xaAvlPut(alCat(sn, "-p"), true, acc)))
+				__th_1 := xaAvlPut(
+					alCat("@t:", sn),
+					true,
+					xaAvlPut(sn, true, xaAvlPut(alCat("make-", sn), true, xaAvlPut(alCat(sn, "-p"), true, acc))),
+				)
 				__th_2 := xaUmacAddStructOps(sn, fields, true, __th_1)
 				return xaXaoCollectPubDefs(alTail(forms), __th_2)
 			} else if (alEqual(hn, "data") &&
 				(xaListLen(f) >= 3) &&
 				(symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(alHead(nth(1, f)))))) {
 				tn := nth(0, xaParseTypeHdr(nth(1, f), "Data error"))
-				__th_1 := xaAvlPut(tn, true, xaAvlPut(alCat(tn, "-p"), true, acc))
+				__th_1 := xaAvlPut(alCat("@t:", tn), true, xaAvlPut(tn, true, xaAvlPut(alCat(tn, "-p"), true, acc)))
 				__th_2 := xaUmacAddDataOps(alTail(alTail(f)), true, __th_1)
-				return xaXaoCollectPubDefs(alTail(forms), __th_2)
+				__th_3 := xaXaoAddDataTypeTags(alTail(alTail(f)), __th_2)
+				return xaXaoCollectPubDefs(alTail(forms), __th_3)
 			} else if (alEqual(hn, "type") &&
 				alEqual(xaListLen(f), 3) &&
 				(symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(alHead(nth(1, f)))))) {
-				return xaXaoCollectPubDefs(
-					alTail(forms),
-					xaAvlPut(nth(0, xaParseTypeHdr(nth(1, f), "Type error")), true, acc),
-				)
+				tn := nth(0, xaParseTypeHdr(nth(1, f), "Type error"))
+				return xaXaoCollectPubDefs(alTail(forms), xaAvlPut(alCat("@t:", tn), true, xaAvlPut(tn, true, acc)))
 			} else {
 				return xaXaoCollectPubDefs(alTail(forms), acc)
 			}
@@ -4982,7 +4994,7 @@ func xaXaoCollectTodoExtRefs(todo any, hmap any, tmap any, mmap any, acc any) an
 	}
 }
 
-// Record all non-local evaluated references across a self-contained macro unit's reachable local helpers.
+// Record all non-local evaluated and ADT/type-pattern references across a macro unit's reachable local helpers.
 func xaXaoCollectHelpersExtRefs(helpers any, hmap any, tmap any, mmap any, acc any) any {
 	if (helpers == nil) {
 		if (acc == nil) {
@@ -5001,13 +5013,9 @@ func xaXaoCollectHelpersExtRefs(helpers any, hmap any, tmap any, mmap any, acc a
 		hlex := func() any { if alTruthy(isDef) { return xaUmacBindPsAvl(nth(2, hf), nil) }; return nil }()
 		hsyms0 := func() any { if alTruthy(isDef) { return xaUmacTagValSyms(xaUmacScanEvalSyms(xaUmacPushLexList(hbody, hlex, nil), nil), nil) }; return nil }()
 		hsyms := xaRevPrepend(xaXaoTaggedExtraSyms(hf, hmap), hsyms0)
-		return xaXaoCollectHelpersExtRefs(
-			alTail(helpers),
-			hmap,
-			tmap,
-			mmap,
-			xaXaoCollectTodoExtRefs(hsyms, hmap, tmap, mmap, acc),
-		)
+		acc1 := xaXaoCollectTodoExtRefs(hsyms, hmap, tmap, mmap, acc)
+		acc2 := func() any { if alTruthy(isDef) { return xaXaoPutTypeExtSyms(xaUmacAllSymsLoop([]any{hbody}, nil), hmap, tmap, acc1) }; return acc1 }()
+		return xaXaoCollectHelpersExtRefs(alTail(helpers), hmap, tmap, mmap, acc2)
 	}
 }
 
@@ -5040,15 +5048,34 @@ func xaXaoUnitPreludeSlice(uforms any, uidStr any) any {
 		tmap := nth(2, p2)
 		pubRaw := alTail(nth(3, p2))
 		if (tmacs0 == nil) {
-			return []any{[]any{alSym("xao-unit-pre"), types, mods, nil, nil, nil, pubDefs, nil}}
+			return []any{
+				[]any{
+					alSym("xao-unit-pre"),
+					types,
+					mods,
+					nil,
+					nil,
+					nil,
+					pubDefs,
+					func() any { if alTruthy(hasm) { return alHead(xaXaoPrivMacExtRefs(u0, typesAvl)) }; return nil }(),
+				},
+			}
 		} else if (!(xaXaoMacgenSet(tmacs0, nil) == nil)) {
 			return []any{[]any{alSym("xao-unit-pre"), types, mods, true, nil, true, pubDefs, nil}}
 		} else {
 			mmap0 := xaXaoIndexMacMap(tmacs0, nil)
 			todo0 := xaXaoSeedMacSyms(tmacs0, hmap, tmap, nil)
 			helpers0 := xaXaoReachAll(todo0, hmap, tmap, mmap0, alCons(nil, nil), alCons(nil, nil), nil, nil)
-			ext0 := xaXaoCollectTodoExtRefs(todo0, hmap, tmap, mmap0, nil)
-			extRefs := xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0)
+			ext0 := xaXaoCollectMacTypeExtRefs(
+				tmacs0,
+				hmap,
+				tmap,
+				xaXaoCollectTodoExtRefs(todo0, hmap, tmap, mmap0, nil),
+			)
+			extRefs := xaAppendFast(
+				xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0),
+				func() any { if alTruthy(hasm) { return alHead(xaXaoPrivMacExtRefs(u0, typesAvl)) }; return nil }(),
+			)
 			pal := xaXaoCollectPubAliases(helpers0, pubRaw, nil, nil)
 			items := xaXaoWrapPreItems(xaAppendFast(helpers0, tmacs0), nil)
 			return []any{

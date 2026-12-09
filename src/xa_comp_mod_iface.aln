@@ -155,7 +155,7 @@
            (fname (if (pairp fns) (xa-air-fn-name (car fns)) "xao_fn"))
            (opt1 (if preempt-p (xa-acr-inline-poll-x64 opt0 fname nil) opt0))
            (_ver (if preempt-p
-                   (let ((vr (xa-acr-verify-post-ra-cfg-norm fname opt1 jtbl-map nil)))
+                   (let ((vr (xa-acr-verify-post-ra-cfg-norm-pfx fname opt1 jtbl-map nil objid)))
                      (if (and (pairp vr) (car vr))
                        t
                        (error (cat "acr-compile: post-RA CFG verification failed in " fname))))
@@ -355,7 +355,7 @@
          (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
          (t-irs (nth 0 t-pl))
          (cmod0c (xa-cmod-upd (nth 1 t-pl) :code nil))
-         (jtbl-map (if preempt-p (xa-acr-extract-jtbls (xa-cmod-xcmdata cmod0c) nil nil (map)) nil))
+         (jtbl-map (if preempt-p (xa-acr-extract-jtbls-pfx (xa-cmod-xcmdata cmod0c) nil nil (map) (cat objid "xjtbl_")) nil))
          (u-flat (if acr-mode
                    (xa-air-xao-x64-flatten-irs-acr u-irs (car f-sp) cmod0c objid preempt-p jtbl-map nil 0)
                    (cons (xa-air-xao-x64-flatten-irs u-irs cmod0c nil) 0)))
@@ -1317,14 +1317,15 @@
     acc
     (xa-xif-def-triggers (cdr defs) (cons (string-downcase (str (xa-def-hdr-name (nth 1 (car defs))))) acc))))
 
-;; Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas.
+;; Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks and preserved `__xa_mod_meta` records.
 (def xa-xif-mod-triggers (forms seen acc)
   (if (null forms)
     (cons seen acc)
     (let ((f (car forms)))
       (if (and (pairp f)
             (symbolp (car f))
-            (equal (string-downcase (str (car f))) "module")
+            (let ((hn (string-downcase (str (car f)))))
+              (or (equal hn "module") (equal hn "__xa_mod_meta")))
             (pairp (cdr f)))
         (let ((mp (string-downcase (str (nth 1 f)))))
           (if (null (xa-avl-get mp seen))
@@ -1468,8 +1469,8 @@
 ;; Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 ;; and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 (def xa-xao-iface-core (forms0 ifm pins partial xme-p) (!jit !try)
-  (let* ((tp0 (if xme-p (xa-mod-xao-privmeta forms0) (cons forms0 nil)))
-         (forms0b (xa-nt-desugar-forms (car tp0)))
+  (let* ((tp0 (if xme-p (xa-mod-xao-xme-meta forms0) (list forms0 nil nil)))
+         (forms0b (xa-nt-desugar-forms (nth 0 tp0)))
          (_pgchk (xa-umac-chk-progn-defmacro-loop (xa-umac-tag-forms forms0b nil nil)))
          (has-mac (xa-umac-has-defmacro-p forms0b))
          (has-mod (if has-mac nil (xa-mod-has-forms-p forms0b)))
@@ -1478,10 +1479,12 @@
                     (has-mod (xa-xif-expand-mod-forms forms0b ifm partial))
                     (t forms0b)))
          (uif (if (xa-mod-has-forms-p forms0b) (xa-mod-unit-iface forms0b ifm) (cons nil nil)))
-         (mod-metas (car uif))
-         (privmap (if (null (cdr tp0))
+         (xme-mods (nth 2 tp0))
+         (mod-metas (if (null xme-mods) (car uif) (xa-append-fast (car uif) xme-mods)))
+         (xme-priv (nth 1 tp0))
+         (privmap (if (null xme-priv)
                     (cdr uif)
-                    (xa-mod-priv-union (xa-avl-keys-stk (list (cdr tp0)) nil) (cdr tp0) (cdr uif))))
+                    (xa-mod-priv-union (xa-avl-keys-stk (list xme-priv) nil) xme-priv (cdr uif))))
          (tares (xa-ta-xif-expand-if mforms0 ifm))
          (mforms (car tares))
          (tmetas (cdr tares))
@@ -1545,7 +1548,7 @@
          ;; a sibling unit requires this module's interface (top-level forms only, as module blocks are expanded).
          (trigs0 (xa-tgx-trigger-names tgen
                    (xa-trm-form-triggers mforms (xa-xif-def-triggers gdefs (xa-xif-meta-triggers pub-metas nil)))))
-         (mtrig (xa-xif-mod-triggers forms0b nil trigs0))
+         (mtrig (xa-xif-mod-triggers (if (null xme-mods) forms0b (xa-append-fast forms0b xme-mods)) nil trigs0))
          (trigs (xa-xif-slash-mod-triggers trigs0 (car mtrig) (cdr mtrig)))
          (tline (xa-join-rev (cons "\n" (xa-xif-join-names trigs (list "T")))))
          (mlines (xa-xif-meta-lines metas nil)))
@@ -2852,18 +2855,20 @@
              (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Struct error"))
                     (sn (nth 0 hinfo))
                     (fields (xa-mac-struct-fields-in-with f nil (xa-str-list-to-avl (nth 2 hinfo) nil))))
-               (->> (xa-avl-put sn t (xa-avl-put (cat "make-" sn) t (xa-avl-put (cat sn "-p") t acc)))
+               (->> (xa-avl-put (cat "@t:" sn) t (xa-avl-put sn t (xa-avl-put (cat "make-" sn) t (xa-avl-put (cat sn "-p") t acc))))
                  (xa-umac-add-struct-ops sn fields t)
                  (xa-xao-collect-pub-defs (cdr forms)))))
             ((and (equal hn "data") (>= (xa-list-len f) 3)
                   (or (symbolp (nth 1 f)) (and (pairp (nth 1 f)) (symbolp (car (nth 1 f))))))
              (let ((tn (nth 0 (xa-parse-type-hdr (nth 1 f) "Data error"))))
-               (->> (xa-avl-put tn t (xa-avl-put (cat tn "-p") t acc))
+               (->> (xa-avl-put (cat "@t:" tn) t (xa-avl-put tn t (xa-avl-put (cat tn "-p") t acc)))
                  (xa-umac-add-data-ops (cdr (cdr f)) t)
+                 (xa-xao-add-data-type-tags (cdr (cdr f)))
                  (xa-xao-collect-pub-defs (cdr forms)))))
             ((and (equal hn "type") (equal (xa-list-len f) 3)
                   (or (symbolp (nth 1 f)) (and (pairp (nth 1 f)) (symbolp (car (nth 1 f))))))
-             (xa-xao-collect-pub-defs (cdr forms) (xa-avl-put (nth 0 (xa-parse-type-hdr (nth 1 f) "Type error")) t acc)))
+             (let ((tn (nth 0 (xa-parse-type-hdr (nth 1 f) "Type error"))))
+               (xa-xao-collect-pub-defs (cdr forms) (xa-avl-put (cat "@t:" tn) t (xa-avl-put tn t acc)))))
             (t (xa-xao-collect-pub-defs (cdr forms) acc))))
         (xa-xao-collect-pub-defs (cdr forms) acc)))))
 
@@ -2881,7 +2886,7 @@
                        (xa-xao-special-form-p nm)))))
       (xa-xao-collect-todo-ext-refs (cdr todo) hmap tmap mmap (if skip acc (xa-avl-put nm t acc))))))
 
-;; Record all non-local evaluated references across a self-contained macro unit's reachable local helpers.
+;; Record all non-local evaluated and ADT/type-pattern references across a macro unit's reachable local helpers.
 (def xa-xao-collect-helpers-ext-refs (helpers hmap tmap mmap acc)
   (if (null helpers)
     (if (null acc) nil (xa-avl-keys-stk (list acc) nil))
@@ -2891,9 +2896,10 @@
            (hbody (if is-def (nth 4 (xa-split-defun-sig (cdr (cdr (cdr hf))))) nil))
            (hlex (if is-def (xa-umac-bind-ps-avl (nth 2 hf) nil) nil))
            (hsyms0 (if is-def (xa-umac-tag-val-syms (xa-umac-scan-eval-syms (xa-umac-push-lex-list hbody hlex nil) nil) nil) nil))
-           (hsyms (xa-rev-prepend (xa-xao-tagged-extra-syms hf hmap) hsyms0)))
-      (xa-xao-collect-helpers-ext-refs (cdr helpers) hmap tmap mmap
-        (xa-xao-collect-todo-ext-refs hsyms hmap tmap mmap acc)))))
+           (hsyms (xa-rev-prepend (xa-xao-tagged-extra-syms hf hmap) hsyms0))
+           (acc1 (xa-xao-collect-todo-ext-refs hsyms hmap tmap mmap acc))
+           (acc2 (if is-def (xa-xao-put-type-ext-syms (xa-umac-all-syms-loop (list hbody) nil) hmap tmap acc1) acc1)))
+      (xa-xao-collect-helpers-ext-refs (cdr helpers) hmap tmap mmap acc2))))
 
 ;; Extract one unit's cached prelude slice `(xao-unit-pre types mods has-exp-mac self-items need-full-pre pub-defs ext-refs)`
 ;; for incremental per-unit prelude assembly in `alien-link`.
@@ -2923,15 +2929,20 @@
               (hmap (nth 1 p2))
               (tmap (nth 2 p2))
               (pub-raw (cdr (nth 3 p2))))
+         ;; Module-private macros beside exported ones expand against the same prelude, so their references count too
+         ;; (only units with `(module ...)` forms can hold them, and only those module-expand cleanly in isolation).
          (cond
-           ((null tmacs0) (list (list 'xao-unit-pre types mods nil nil nil pub-defs nil)))
+           ((null tmacs0)
+            (list (list 'xao-unit-pre types mods nil nil nil pub-defs (if hasm (car (xa-xao-priv-mac-ext-refs u0 types-avl)) nil))))
            ((not (null (xa-xao-macgen-set tmacs0 nil))) (list (list 'xao-unit-pre types mods t nil t pub-defs nil)))
            (t
             (let* ((mmap0 (xa-xao-index-mac-map tmacs0 nil))
                    (todo0 (xa-xao-seed-mac-syms tmacs0 hmap tmap nil))
                    (helpers0 (xa-xao-reach-all todo0 hmap tmap mmap0 (cons nil nil) (cons nil nil) nil nil))
-                   (ext0 (xa-xao-collect-todo-ext-refs todo0 hmap tmap mmap0 nil))
-                   (ext-refs (xa-xao-collect-helpers-ext-refs helpers0 hmap tmap mmap0 ext0))
+                   (ext0 (xa-xao-collect-mac-type-ext-refs tmacs0 hmap tmap
+                           (xa-xao-collect-todo-ext-refs todo0 hmap tmap mmap0 nil)))
+                   (ext-refs (xa-append-fast (xa-xao-collect-helpers-ext-refs helpers0 hmap tmap mmap0 ext0)
+                               (if hasm (car (xa-xao-priv-mac-ext-refs u0 types-avl)) nil)))
                    (pal (xa-xao-collect-pub-aliases helpers0 pub-raw nil nil))
                    (items (xa-xao-wrap-pre-items (xa-append-fast helpers0 tmacs0) nil)))
               (list (list 'xao-unit-pre types mods t (xa-append-fast items (cdr pal)) nil pub-defs ext-refs))))))))))
