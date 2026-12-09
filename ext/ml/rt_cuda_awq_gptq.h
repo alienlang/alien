@@ -11078,8 +11078,8 @@ static int rt_awq_repack_awq(RtState *st, char **a, char *errcode, char *errbuf,
         !((qz->dtype == DT_I32 || qz->dtype == DT_U32) && (uint64_t)qz->numel >= qz_need) ||
         (uint64_t)sc->numel < sc_need ||
         !rt_l3_fits(pk, DT_U32, pk_need) || !rt_l3_fits(so, DT_F32, out_sc_need) || !rt_l3_fits(zo, DT_U8, out_sc_need) ||
-        ((uint64_t)so->numel % uG) != 0) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_AWQ: buffer dtype/size mismatch");
+        ((uint64_t)so->numel % uG) != 0 || (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_AWQ: buffer dtype/size/alignment mismatch");
         return -1;
     }
     uint64_t ntot64 = (uint64_t)so->numel / (uint64_t)uG;
@@ -11144,8 +11144,8 @@ static int rt_awq_repack_gptq(RtState *st, char **a, char *errcode, char *errbuf
         (gidx && !rt_l3_fits(gidx, DT_I32, uK)) ||
         (pout && !rt_l3_fits(pout, DT_I32, uK)) ||
         !rt_l3_fits(pk, DT_U32, pk_need) || !rt_l3_fits(so, DT_F32, out_sc_need) || !rt_l3_fits(zo, DT_U8, out_sc_need) ||
-        ((uint64_t)so->numel % uG) != 0) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_GPTQ: buffer dtype/size mismatch");
+        ((uint64_t)so->numel % uG) != 0 || (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_REPACK_GPTQ: buffer dtype/size/alignment mismatch");
         return -1;
     }
     uint64_t ntot64 = (uint64_t)so->numel / (uint64_t)uG;
@@ -11258,8 +11258,9 @@ static int rt_awq_load_safetensors(RtState *st, bool is_gptq, char **a, int narg
         }
     }
     if (rt_l3_overlap(pk, so) || rt_l3_overlap(pk, zo) || rt_l3_overlap(so, zo) ||
-        (pout && (rt_l3_overlap(pout, pk) || rt_l3_overlap(pout, so) || rt_l3_overlap(pout, zo)))) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS: overlapping destination slots");
+        (pout && (rt_l3_overlap(pout, pk) || rt_l3_overlap(pout, so) || rt_l3_overlap(pout, zo))) ||
+        (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL)) {
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS: overlapping or misaligned destination slots");
         return -1;
     }
     if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
@@ -11468,10 +11469,14 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
         (perm && !rt_l3_fits(perm, DT_I32, k)) ||
         (res && !rt_l3_fits(res, DT_BF16, mn)) ||
         (uint64_t)out->numel < mn ||
+        (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL) ||
+        (!in_f32 && !perm && (((uint64_t)x->dev_ptr & (m > 1u ? 15ULL : 7ULL)) != 0ULL)) ||
+        (!in_f32 && m > 1u && !out_f32 && (((uint64_t)out->dev_ptr & 3ULL) != 0ULL)) ||
+        (!in_f32 && m > 1u && res && (((uint64_t)res->dev_ptr & 3ULL) != 0ULL)) ||
         (!in_f32 && (!xgsum || !rt_l3_fits(xgsum, DT_F32, mg))) ||
         (splits > 1u && (!ws || !sem || !rt_l3_fits(ws, DT_F32, ws_need) ||
                          !(rt_l3_fits(sem, DT_U32, sem_need) || rt_l3_fits(sem, DT_I32, sem_need))))) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: slot dtype/size mismatch");
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_GEMM: slot dtype/size/alignment mismatch");
         return -1;
     }
     const RtSlot *ro[] = {x, pk, sc, zr, perm, ws, sem, xgsum};
@@ -11586,9 +11591,10 @@ static int rt_awq_w4_dequant(RtState *st, char **a, char *errcode, char *errbuf,
         zr->dtype != DT_U8 || (uint64_t)zr->numel != ng ||
         (perm && !rt_l3_fits(perm, DT_I32, k)) ||
         (uint64_t)out->numel < nk ||
+        (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL) || (((uint64_t)out->dev_ptr & 15ULL) != 0ULL) ||
         rt_l3_overlap(out, pk) || rt_l3_overlap(out, sc) || rt_l3_overlap(out, zr) ||
         (perm && rt_l3_overlap(out, perm))) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_DEQUANT: buffer shape/dtype/aliasing error");
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_W4_DEQUANT: buffer shape/dtype/alignment/aliasing error");
         return -1;
     }
     if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;
@@ -11970,8 +11976,11 @@ static int rt_awq_load_symgptq_w4(RtState *st, char **a, int nargs, char *errcod
         char pfx[512];
         bool sliced = false;
         uint64_t nf = 0, kf = 0;
-        if (!rt_awq_parse_sym_tok(a[3 + i], pfx, sizeof(pfx), &sliced, &r0[i], &nr[i], &c0[i], &nc[i]) ||
-            !rt_awq_symgptq_lookup(f, pfx, 0, 0, &iw[i], &iz[i], &isc[i], &igi[i], &nf, &kf, errcode, errbuf, errsz))
+        if (!rt_awq_parse_sym_tok(a[3 + i], pfx, sizeof(pfx), &sliced, &r0[i], &nr[i], &c0[i], &nc[i])) {
+            RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4: invalid projection token");
+            return -1;
+        }
+        if (!rt_awq_symgptq_lookup(f, pfx, 0, 0, &iw[i], &iz[i], &isc[i], &igi[i], &nf, &kf, errcode, errbuf, errsz))
             return -1;
         if (!sliced) { r0[i] = 0; nr[i] = nf; c0[i] = 0; nc[i] = kf; }
         if (nr[i] < 8u || (nr[i] & 7u) || (r0[i] & 7u) || nc[i] < 128u || (nc[i] & 127u) || (c0[i] & 127u) ||
@@ -11994,7 +12003,8 @@ static int rt_awq_load_symgptq_w4(RtState *st, char **a, int nargs, char *errcod
         return -1;
     }
     uint64_t pk_need = rt_w4t_packed_words((uint32_t)tot_n, (uint32_t)K);
-    if (!rt_l3_fits(pk, DT_U32, pk_need) || !rt_l3_fits(sc, DT_F32, sc_need)) {
+    if (!rt_l3_fits(pk, DT_U32, pk_need) || !rt_l3_fits(sc, DT_F32, sc_need) ||
+        (((uint64_t)pk->dev_ptr & 15ULL) != 0ULL)) {
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_W4: destination buffer shape/alignment mismatch");
         return -1;
     }
@@ -12069,9 +12079,10 @@ static int rt_awq_load_symgptq_moe_w4(RtState *st, char **a, char *errcode, char
     }
     if (!rt_l3_fits(pgu, DT_U32, tot_guw) || !rt_l3_fits(sgu, DT_F32, tot_gus) ||
         !rt_l3_fits(pdn, DT_U32, tot_dnw) || !rt_l3_fits(sdn, DT_F32, tot_dns) ||
+        (((uint64_t)pgu->dev_ptr & 15ULL) != 0ULL) || (((uint64_t)pdn->dev_ptr & 15ULL) != 0ULL) ||
         rt_l3_overlap(pgu, sgu) || rt_l3_overlap(pgu, pdn) || rt_l3_overlap(pgu, sdn) ||
         rt_l3_overlap(sgu, pdn) || rt_l3_overlap(sgu, sdn) || rt_l3_overlap(pdn, sdn)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_MOE_W4: destination buffer mismatch");
+        RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SYMGPTQ_MOE_W4: destination buffer shape/alignment mismatch");
         return -1;
     }
     if (!rt_awq_ensure_module(st, errcode, errbuf, errsz)) return -1;

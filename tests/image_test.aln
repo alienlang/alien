@@ -61,7 +61,14 @@
          (bad-ch (is-err? (img/image-make 2 2 5 8 (u8-vec-make 20 0))))
          (bad-d (is-err? (img/image-make 2 2 3 12 (u8-vec-make 12 0))))
          (bad-cs (is-err? (img/image-make-cs 2 2 3 8 'cmyk (u8-vec-make 12 0))))
-         (bad-ck (is-err? (img/image-make-chunked 6 4 3 8 'rgb (vec c0) 2))))
+         (bad-ck (is-err? (img/image-make-chunked 6 4 3 8 'rgb (vec c0) 2)))
+         (bad-ck-wrap (is-err? (img/image-make-chunked 288230376151711744 1 4 16 'rgba (vec (u8-vec-make 0 0)) 1)))
+         (bad-ck-rowb (is-err? (img/image-make-chunked 100000000 1 4 8 'rgba (vec (u8-vec-make 0 0)) 1)))
+         (bad-ck-tot (is-err? (img/image-make-chunked 16384 1000000 4 8 'rgba (vec (u8-vec-make 0 0)) 1)))
+         (bad-ck-nr (is-err? (img/image-make-chunked 1024 1000000 4 8 'rgba (vec (u8-vec-make 0 0)) 1000000)))
+         (ck1m (u8-vec-make 1048576 0))
+         (ok-ck-8g (not (is-err? (img/image-make-chunked 1 8589934592 1 8 'gray (vec-make 8192 ck1m) 1048576))))
+         (bad-ck-8g (is-err? (img/image-make-chunked 1 8590983168 1 8 'gray (vec-make 8193 ck1m) 1048576))))
     (and (img/image-p im)
          (not (img/image-chunked-p im))
          (img/image-chunked-p cim)
@@ -73,7 +80,7 @@
          (fx= (img/image-byte-at cim 72) -1)
          (fx= (img/image-sample-at cim 4 3 2) (img/image-sample-at im 4 3 2))
          (fx= (img/image-sample-at im -1 0 0) -1)
-         bad-len bad-dim bad-ch bad-d bad-cs bad-ck)))
+         bad-len bad-dim bad-ch bad-d bad-cs bad-ck bad-ck-wrap bad-ck-rowb bad-ck-tot bad-ck-nr ok-ck-8g bad-ck-8g)))
 
 ;; Copies n bytes from src[soff..] into affine dst[doff..], returning frozen u8-vec.
 (def- copy-sub ((src u8-vec) (soff i64) (dst !u8-vec) (doff i64) (n i64)) -> u8-vec
