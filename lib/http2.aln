@@ -1044,7 +1044,7 @@
   ;; max-continuations), 0 anything else.
   (def- frame-kind ((f fr/H2Frame)) -> i64
     (match f
-      ((fr/FData _ es _ flow) (if (and (fx= flow 0) (not es)) 1 0))
+      ((fr/FData _ es d _) (if (and (fx= (len d) 0) (not es)) 1 0))
       ((fr/FHeaders _ es eh blk _ _ _) (cond ((and (fx= (len blk) 0) (not es)) 1) (eh 0) (t 2)))
       ((fr/FContinuation _ eh blk) (cond ((fx= (len blk) 0) 1) (eh 0) (t 2)))
       ((fr/FPushPromise _ eh _ blk) (cond ((fx= (len blk) 0) 1) (eh 0) (t 2)))
@@ -1387,7 +1387,8 @@
           ((fx= (fxand (h2conn-goaway c) 2) 2) (res/Err "http2: peer sent GOAWAY; no new streams"))
           ((fx= (h2settings-enable-push (h2conn-remote c)) 0) (res/Err "http2: peer disabled server push"))
           ((or (null st) (not (or (fx= (h2stream-state st) 3) (fx= (h2stream-state st) 5)))) (res/Err "http2: stream is not open"))
-          ((not (fx= promised (h2ids-next-local ids))) (res/Err "http2: promised stream is not the next server stream"))
+          ((or (not (fx= promised (h2ids-next-local ids))) (fx> promised 2147483647))
+           (res/Err "http2: promised stream is not the next server stream"))
           ((not (equal err "")) (res/Err (cat "http2: invalid pushed request fields: " err)))
           ((not (push-safe m cl)) (res/Err "http2: pushed requests must be GET or HEAD without content"))
           (t (bind ((enc hp/HpackEncoder) (block str)) (hp/hpack-encode (h2conn-enc c) fs)

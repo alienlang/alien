@@ -2,12 +2,12 @@
 ;;;
 ;;; Pure (`--caps none --strict-types`). Validates decoded header lists of requests, responses and trailers:
 ;;; pseudo-header fields (only the defined ones, each at most once, all before regular fields, :protocol only with
-;;; SETTINGS_ENABLE_CONNECT_PROTOCOL and as a non-empty token, no SP/HTAB in :scheme, :authority, :path or
-;;; :protocol), CONNECT and extended CONNECT shapes (non-empty :authority), an RFC 3986 :scheme compared
-;;; case-insensitively, :path and authority rules for http/https (an :authority or Host, neither empty), a 3-digit
-;;; :status other than 101, lowercase token field names, RFC 9110 field values (no NUL, CR, LF or other controls,
-;;; no leading or trailing SP/HTAB), forbidden connection-specific fields (connection, proxy-connection, keep-alive,
-;;; transfer-encoding, upgrade; te other than "trailers"), a single Host that agrees with :authority, and
+;;; SETTINGS_ENABLE_CONNECT_PROTOCOL and as a non-empty token, no SP/HTAB in :scheme, :authority, :path,
+;;; :protocol or Host), CONNECT and extended CONNECT shapes (non-empty :authority), an RFC 3986 :scheme compared
+;;; case-insensitively, :path and authority rules for http/https (an :authority or Host, neither empty nor with
+;;; userinfo), a 3-digit :status other than 101, lowercase token field names, RFC 9110 field values (no NUL, CR, LF or
+;;; other controls, no leading or trailing SP/HTAB), forbidden connection-specific fields (connection, proxy-connection,
+;;; keep-alive, transfer-encoding, upgrade; te other than "trailers"), a single Host that agrees with :authority, and
 ;;; Content-Length (digits only, duplicates must agree). Every check returns an error message ("" when valid) and
 ;;; never raises.
 
@@ -131,7 +131,11 @@
              ((fx< n 0) (values "invalid content-length" sc))
              ((and (fx>= (scan-clen s2) 0) (not (fx= n (scan-clen s2)))) (values "conflicting content-length values" sc))
              (t (values "" (scan-with-clen s2 n))))))
-        ((equal nm "host") (if (scan-has-host s2) (values "duplicate host field" sc) (values "" (scan-with-has-host (scan-with-host s2 v) t))))
+        ((equal nm "host")
+         (cond
+           ((scan-has-host s2) (values "duplicate host field" sc))
+           ((not (no-blank v)) (values "whitespace in host" sc))
+           (t (values "" (scan-with-has-host (scan-with-host s2 v) t)))))
         (t (values "" s2)))))
 
   ;; Scans every field in order; allowed is the legal pseudo-header mask.
@@ -205,6 +209,7 @@
         ((and web auth (equal (scan-authority sc) "")) "empty :authority")
         ((and web (scan-has-host sc) (equal (scan-host sc) "")) "empty host field")
         ((and web (not (fx< (string-find (scan-authority sc) "@" 0) 0))) ":authority with userinfo")
+        ((and web (scan-has-host sc) (not (fx< (string-find (scan-host sc) "@" 0) 0))) "host with userinfo")
         (t (host-shape sc)))))
 
   ;; Checks the request-specific rules on a completed scan.
