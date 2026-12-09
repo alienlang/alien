@@ -421,7 +421,7 @@
       ((ht/EvFault c) (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_FAULT" c)))
       (_ (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))))
 
-  ;; Build a CMOS MC146818 RTC ClockSource preserving live executor NMI-disable policy under HwRegLock selector serialization; century-reg 0 selects 2000..2099.
+  ;; Build a CMOS MC146818 RTC ClockSource with immutable NMI-disable policy (rebuild under HwRegLock if policy changes); century-reg 0 selects 2000..2099.
   (def time-cmos-rtc-source ((err-us i64) (drift-ppm i64) (nmi-disable bool) (century-reg i64))
       -> (res/Result ht/ClockSource str)
     (if (not (and (inr err-us 0 1000000) (inr drift-ppm 0 (TIME-MAX-DRIFT-PPM)) (inr century-reg 0 127)))
@@ -864,37 +864,30 @@
                  (res/Ok (make-timepageslot (timepageslot-page-class slot) (car nxt) (cdr nxt)
                                             (patch-seq (timepageslot-bytes slot) (car nxt) (cdr nxt)) nil t)))))))
 
-  ;; Writer step 2: write the full page enforcing class binding, live broker state/epoch/boot-id, strict AUTH holdover horizon and even seq = odd + 1.
-  (def time-page-finish-write ((slot TimePageSlot) (tb TimeBroker) (pg TimePage)) -> (res/Result TimePageSlot str)
-    (let* ((tb1 (time-check-holdover tb (timebroker-mono-us tb)))
-           (st (timebroker-state tb1))
-           (exp (seq-inc (timepageslot-seq slot) (timepageslot-seq-hi slot)))
-           (wallp (fx= (fxand (timepage-flags pg) (TP-FLAG-WALL)) (TP-FLAG-WALL)))
-           (coarsep (fx= (fxand (timepage-flags pg) (TP-FLAG-COARSE)) (TP-FLAG-COARSE)))
-           (exp-base (if coarsep (time-mono-coarse-us (timestate-base-mono-us st)) (timestate-base-mono-us st))))
+  ;; Writer step 2: write the full page verifying every field against the canonical page built from live tb, mc and valid-until-us.
+  (def time-page-finish-write ((slot TimePageSlot) (tb TimeBroker) (mc MonoClock) (valid-until-us i64) (pg TimePage))
+      -> (res/Result TimePageSlot str)
+    (let* ((cls (timepageslot-page-class slot))
+           (exp (seq-inc (timepageslot-seq slot) (timepageslot-seq-hi slot))))
       (cond ((or (timepageslot-retired slot) (not (timepageslot-in-update slot))) (res/Err "ERR_STATE"))
-            ((not (fx= (timepage-flags pg) (timepageslot-page-class slot))) (res/Err "ERR_PERM"))
-            ((not (fx= (timepage-boot-id pg) (timestate-boot-id st))) (res/Err "ERR_STALE"))
-            ((not (fx= (timepage-base-mono-us pg) exp-base)) (res/Err "ERR_ARG"))
-            ((and wallp
-                  (or (not (fx= (timepage-quality pg) (timestate-quality st)))
-                      (not (fx= (timepage-epoch pg) (timestate-epoch st)))
-                      (not (fx= (timepage-utc-hi-ms pg) (timestate-utc-hi-ms st)))
-                      (not (fx= (timepage-floor-ms pg) (timestate-floor-ms st)))
-                      (not (fx= (timepage-drift-ppm pg) (timestate-drift-ppm st)))
-                      (if coarsep (fx> (timepage-utc-lo-ms pg) (timestate-utc-lo-ms st))
-                        (not (fx= (timepage-utc-lo-ms pg) (timestate-utc-lo-ms st))))))
-             (res/Err "ERR_STALE"))
-            ((and wallp (fx= (timepage-quality pg) (TQ-AUTH))
-                  (or (fx< (timebroker-last-auth-mono-us tb1) 0)
-                      (fx>= (timepage-valid-until-mono-us pg) (auth-expiry-us tb1))))
-             (res/Err "ERR_ARG"))
+            ((not (fx= (timepage-flags pg) cls)) (res/Err "ERR_PERM"))
             ((not (and (fx= (timepage-seq pg) (car exp)) (fx= (timepage-seq-hi pg) (cdr exp)))) (res/Err "ERR_ARG"))
-            (t (match (time-page-encode pg)
+            (t (match (time-page-from-broker-64 cls (car exp) (cdr exp) tb mc valid-until-us)
                  ((res/Err e) (res/Err e))
-                 ((res/Ok raw)
-                  (res/Ok (make-timepageslot (timepageslot-page-class slot) (timepage-seq pg) (timepage-seq-hi pg)
-                                             raw nil nil))))))))
+                 ((res/Ok canon)
+                  (cond ((not (fx= (timepage-boot-id pg) (timepage-boot-id canon))) (res/Err "ERR_STALE"))
+                        ((or (not (fx= (timepage-base-mono-us pg) (timepage-base-mono-us canon)))
+                             (not (fx= (timepage-counter-base pg) (timepage-counter-base canon)))
+                             (not (fx= (timepage-mult pg) (timepage-mult canon)))
+                             (not (fx= (timepage-shift pg) (timepage-shift canon)))
+                             (not (fx= (timepage-valid-until-mono-us pg) (timepage-valid-until-mono-us canon)))
+                             (not (fx= (timepage-coarse-now-us pg) (timepage-coarse-now-us canon))))
+                         (res/Err "ERR_ARG"))
+                        ((not (equal pg canon)) (res/Err "ERR_STALE"))
+                        (t (match (time-page-encode pg)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok raw)
+                              (res/Ok (make-timepageslot cls (timepage-seq pg) (timepage-seq-hi pg) raw nil nil))))))))))))
 
   ;; Single-writer atomic publication of tb/mc into slot (begin-write + finish-write).
   (def time-page-publish ((slot TimePageSlot) (tb TimeBroker) (mc MonoClock) (valid-until-us i64))
@@ -906,7 +899,7 @@
          (let ((ev (seq-inc (timepageslot-seq s1) (timepageslot-seq-hi s1))))
            (match (time-page-from-broker-64 (timepageslot-page-class s1) (car ev) (cdr ev) tb mc valid-until-us)
              ((res/Err e) (res/Err e))
-             ((res/Ok pg) (time-page-finish-write s1 tb pg))))))))
+             ((res/Ok pg) (time-page-finish-write s1 tb mc valid-until-us pg))))))))
 
   ;; Recover a slot interrupted mid-update (odd seq, in-update = t) by completing a fresh coherent write at seq + 1.
   (def time-page-recover ((slot TimePageSlot) (tb TimeBroker) (mc MonoClock) (valid-until-us i64))
@@ -915,7 +908,7 @@
           (t (let ((ev (seq-inc (timepageslot-seq slot) (timepageslot-seq-hi slot))))
                (match (time-page-from-broker-64 (timepageslot-page-class slot) (car ev) (cdr ev) tb mc valid-until-us)
                  ((res/Err e) (res/Err e))
-                 ((res/Ok pg) (time-page-finish-write slot tb pg)))))))
+                 ((res/Ok pg) (time-page-finish-write slot tb mc valid-until-us pg)))))))
 
   ;; Check whether a decoded TimePage is stale against the live kernel clock now-us (and coarse_now_us on coarse pages).
   (def- page-stale-p ((pg TimePage) (now-us i64)) -> bool
