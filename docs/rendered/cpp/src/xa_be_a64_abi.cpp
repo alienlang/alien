@@ -775,7 +775,8 @@ inline std::string al_string_downcase(std::string s) {
             al_equal(rt_name, "rt_b_map_has_sym_raw") ||
             al_equal(rt_name, "rt_b_bytes_find_byte") ||
             al_equal(rt_name, "rt_b_recv_stash_take") ||
-            al_equal(rt_name, "rt_b_shm_ring_attach"));
+            al_equal(rt_name, "rt_b_shm_ring_attach") ||
+            al_equal(rt_name, "rt_sha1_blocks_shani"));
         }
         case int64_t{22}:
         {
@@ -1220,7 +1221,8 @@ inline std::string al_string_downcase(std::string s) {
           return int64_t{2};
         } else if (al_equal(rt_name, "rt_b_bytes_find_byte") ||
           al_equal(rt_name, "rt_b_bytes_patch_u32") ||
-          al_equal(rt_name, "rt_ffi_f64_dot_ptr_u")) {
+          al_equal(rt_name, "rt_ffi_f64_dot_ptr_u") ||
+          al_equal(rt_name, "rt_sha1_blocks_shani")) {
           return int64_t{3};
         } else if (al_equal(rt_name, "rt_map_get_str_range")) {
           return int64_t{4};

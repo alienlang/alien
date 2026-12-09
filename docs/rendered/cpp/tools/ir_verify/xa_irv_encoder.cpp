@@ -1164,7 +1164,10 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       int64_t{205},
       int64_t{206},
       int64_t{208},
-      int64_t{209}
+      int64_t{209},
+      int64_t{240},
+      int64_t{241},
+      int64_t{242}
     ),
     al_list(
       al_cons(int64_t{0}, int64_t{1}),
@@ -1177,34 +1180,34 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     _x_th_24
   );
   [[maybe_unused]] const auto _x_th_26 = xav_gen_cross(
+    int64_t{239},
+    std::vector<AlVal>{
+      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
+      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
+      al_list(int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3}),
+    },
+    _x_th_25
+  );
+  [[maybe_unused]] const auto _x_th_27 = xav_gen_cross(
     int64_t{155},
     std::vector<AlVal>{
       al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
       al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
       al_list(int64_t{0}, int64_t{14}, int64_t{27}, int64_t{177}, int64_t{255}),
     },
-    _x_th_25
+    _x_th_26
   );
-  [[maybe_unused]] const auto _x_th_27 = xav_gen_cross(
+  [[maybe_unused]] const auto _x_th_28 = xav_gen_cross(
     int64_t{157},
     std::vector<AlVal>{
       al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
       al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
       al_list(int64_t{0}, int64_t{4}, int64_t{8}, int64_t{12}, int64_t{16}, int64_t{255}),
     },
-    _x_th_26
-  );
-  [[maybe_unused]] const auto _x_th_28 = xav_gen_cross(
-    int64_t{161},
-    std::vector<AlVal>{
-      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
-      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
-      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
-    },
     _x_th_27
   );
   [[maybe_unused]] const auto _x_th_29 = xav_gen_cross(
-    int64_t{162},
+    int64_t{161},
     std::vector<AlVal>{
       al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
       al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
@@ -1212,8 +1215,17 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     },
     _x_th_28
   );
-  [[maybe_unused]] const auto _x_th_30 = xav_gen_cross(int64_t{163}, std::vector<AlVal>{regs16, regs16}, _x_th_29);
-  [[maybe_unused]] const auto _x_th_31 = xav_gen_rr_ops(
+  [[maybe_unused]] const auto _x_th_30 = xav_gen_cross(
+    int64_t{162},
+    std::vector<AlVal>{
+      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
+      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
+      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
+    },
+    _x_th_29
+  );
+  [[maybe_unused]] const auto _x_th_31 = xav_gen_cross(int64_t{163}, std::vector<AlVal>{regs16, regs16}, _x_th_30);
+  [[maybe_unused]] const auto _x_th_32 = xav_gen_rr_ops(
     al_list(
       int64_t{164},
       int64_t{165},
@@ -1232,26 +1244,17 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       al_cons(int64_t{12}, int64_t{15}),
       al_cons(int64_t{15}, int64_t{0})
     ),
-    _x_th_30
+    _x_th_31
   );
-  [[maybe_unused]] const auto _x_th_32 = xav_gen_sse_mem(
+  [[maybe_unused]] const auto _x_th_33 = xav_gen_sse_mem(
     int64_t{171},
     al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{12}, int64_t{15}),
     al_list(int64_t{0}, int64_t{4}, int64_t{5}, int64_t{12}, int64_t{13}),
     al_list(int64_t{0}, int64_t{16}, int64_t{-16}, int64_t{256}),
-    _x_th_31
-  );
-  [[maybe_unused]] const auto _x_th_33 = xav_gen_cross(
-    int64_t{172},
-    std::vector<AlVal>{
-      al_list(int64_t{0}, int64_t{8}, int64_t{15}),
-      al_list(int64_t{0}, int64_t{7}, int64_t{12}),
-      al_list(int64_t{0}, int64_t{8}, int64_t{15}),
-    },
     _x_th_32
   );
   [[maybe_unused]] const auto _x_th_34 = xav_gen_cross(
-    int64_t{174},
+    int64_t{172},
     std::vector<AlVal>{
       al_list(int64_t{0}, int64_t{8}, int64_t{15}),
       al_list(int64_t{0}, int64_t{7}, int64_t{12}),
@@ -1260,7 +1263,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     _x_th_33
   );
   [[maybe_unused]] const auto _x_th_35 = xav_gen_cross(
-    int64_t{175},
+    int64_t{174},
     std::vector<AlVal>{
       al_list(int64_t{0}, int64_t{8}, int64_t{15}),
       al_list(int64_t{0}, int64_t{7}, int64_t{12}),
@@ -1269,7 +1272,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     _x_th_34
   );
   [[maybe_unused]] const auto _x_th_36 = xav_gen_cross(
-    int64_t{176},
+    int64_t{175},
     std::vector<AlVal>{
       al_list(int64_t{0}, int64_t{8}, int64_t{15}),
       al_list(int64_t{0}, int64_t{7}, int64_t{12}),
@@ -1278,16 +1281,16 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     _x_th_35
   );
   [[maybe_unused]] const auto _x_th_37 = xav_gen_cross(
-    int64_t{212},
+    int64_t{176},
     std::vector<AlVal>{
-      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
-      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
-      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
+      al_list(int64_t{0}, int64_t{8}, int64_t{15}),
+      al_list(int64_t{0}, int64_t{7}, int64_t{12}),
+      al_list(int64_t{0}, int64_t{8}, int64_t{15}),
     },
     _x_th_36
   );
   [[maybe_unused]] const auto _x_th_38 = xav_gen_cross(
-    int64_t{213},
+    int64_t{212},
     std::vector<AlVal>{
       al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
       al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
@@ -1295,7 +1298,16 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     },
     _x_th_37
   );
-  [[maybe_unused]] const auto _x_th_39 = xav_gen_rr_ops(
+  [[maybe_unused]] const auto _x_th_39 = xav_gen_cross(
+    int64_t{213},
+    std::vector<AlVal>{
+      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
+      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
+      al_list(int64_t{0}, int64_t{7}, int64_t{8}, int64_t{15}),
+    },
+    _x_th_38
+  );
+  [[maybe_unused]] const auto _x_th_40 = xav_gen_rr_ops(
     al_list(int64_t{214}),
     al_list(
       al_cons(int64_t{0}, int64_t{1}),
@@ -1306,11 +1318,11 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       al_cons(int64_t{15}, int64_t{0}),
       al_cons(int64_t{9}, int64_t{9})
     ),
-    _x_th_38
+    _x_th_39
   );
-  [[maybe_unused]] const auto _x_th_40 = xav_gen_fpx_ops(_x_th_39);
-  [[maybe_unused]] const auto _x_th_41 = xav_gen_cross(int64_t{177}, std::vector<AlVal>{regs16}, _x_th_40);
-  return xav_gen_cross(int64_t{178}, std::vector<AlVal>{regs16}, _x_th_41);
+  [[maybe_unused]] const auto _x_th_41 = xav_gen_fpx_ops(_x_th_40);
+  [[maybe_unused]] const auto _x_th_42 = xav_gen_cross(int64_t{177}, std::vector<AlVal>{regs16}, _x_th_41);
+  return xav_gen_cross(int64_t{178}, std::vector<AlVal>{regs16}, _x_th_42);
 }
 
 /// Exercise both REX/VEX extension bits and each VEX.vvvv extension independently.

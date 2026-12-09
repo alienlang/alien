@@ -463,7 +463,8 @@ xa_be_x64_rt_nogc_p(RtName) ->
                             114 -> ((RtName =:= "rt_rem_slot") orelse (RtName =:= "rt_ryu_ent_mv"));
                             115 -> ((RtName =:= "rt_slice_chk") orelse
                                 (RtName =:= "rt_str_range_eq") orelse
-                                (RtName =:= "rt_sha256_blocks_shani"));
+                                (RtName =:= "rt_sha256_blocks_shani") orelse
+                                (RtName =:= "rt_sha1_blocks_shani"));
                             118 -> ((RtName =:= "rt_val_to_i64") orelse (RtName =:= "rt_val_to_raw_i64"));
                             _ -> nil
                         end
@@ -961,7 +962,8 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
                 false -> case ((RtName =:= "rt_slice_chk") orelse
                     (RtName =:= "rt_str_range_to_str") orelse
                     (RtName =:= "rt_str_range_to_sym") orelse
-                    (RtName =:= "rt_sha256_blocks_shani")) of
+                    (RtName =:= "rt_sha256_blocks_shani") orelse
+                    (RtName =:= "rt_sha1_blocks_shani")) of
                     true -> 3;
                     false -> case (RtName =:= "rt_str_range_eq") of
                         true -> 4;

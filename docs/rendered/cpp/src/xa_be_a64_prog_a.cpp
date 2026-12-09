@@ -3743,6 +3743,8 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
     al_list(al_sym("cbnz"), int64_t{9}, ".La_cpu_sha_off"),
     al_list(al_sym("cbz"), int64_t{6}, ".La_cpu_sha_st"),
     al_list(al_sym("tbz"), int64_t{8}, int64_t{6}, ".La_cpu_sha_off"),
+    al_list(al_sym("movz"), int64_t{6}, int64_t{2}, int64_t{0}),
+    al_list(al_sym("tbz"), int64_t{8}, int64_t{5}, ".La_cpu_sha_st"),
     al_list(al_sym("movz"), int64_t{6}, int64_t{1}, int64_t{0}),
     al_list(al_sym("b"), ".La_cpu_sha_st"),
     al_list(al_sym("lbl"), ".La_cpu_sha_off"),

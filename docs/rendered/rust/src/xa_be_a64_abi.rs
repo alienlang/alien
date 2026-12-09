@@ -359,7 +359,10 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                             (rt_name == "rt_b_map_has_sym_raw") ||
                             (
                                 (rt_name == "rt_b_bytes_find_byte") ||
-                                ((rt_name == "rt_b_recv_stash_take") || (rt_name == "rt_b_shm_ring_attach"))
+                                (
+                                    (rt_name == "rt_b_recv_stash_take") ||
+                                    ((rt_name == "rt_b_shm_ring_attach") || (rt_name == "rt_sha1_blocks_shani"))
+                                )
                             )
                         )
                     )
@@ -779,7 +782,8 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
                 2
             } else if ((rt_name == "rt_b_bytes_find_byte") ||
                 (rt_name == "rt_b_bytes_patch_u32") ||
-                (rt_name == "rt_ffi_f64_dot_ptr_u")) {
+                (rt_name == "rt_ffi_f64_dot_ptr_u") ||
+                (rt_name == "rt_sha1_blocks_shani")) {
                 3
             } else if (rt_name == "rt_map_get_str_range") {
                 4
