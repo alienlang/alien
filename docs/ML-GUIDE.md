@@ -2035,6 +2035,9 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
 - **Single-GPU A100-40GB Low-Rank `DCN-V2` Cross & Dense `Bilinear-FM` (CUDA Graph vs PyTorch `2.8.0+cu128` Eager & Manual CUDAGraph; [`results_a100_recsys_cross.json`](../bench/ml/results_a100_recsys_cross.json)):**
   - Low-rank `DCN-V2` (`B=4096, L=2`, `BF16`): **1.37x** vs CG on `D=1024` fwd (`114.6 us`, **1.50x** eager), **1.04x** vs CG on `D=1024` train (`436.7 us`, **2.28x** eager), ties CG on SiLU (`0.98x`) and `D=2048` (`1.00x`).
   - Dense `Bilinear-FM` (`B=4096, D=1024, R=128`): **1.10x** vs CG on `FP32` train (`324.9 us`, **2.00x** eager), **2.10x-3.98x** vs eager on `BF16` (`0.78x` fwd / `0.95x` train vs CG).
+- **Single-GPU A100-40GB RecSys & 16-Bit Sequence Ops (vs best-of-6 PyTorch `2.17.0a0`; [`results_a100_recsys.json`](../bench/ml/results_a100_recsys.json), [charts](benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)):**
+  - Overall (`43` cells, `3.0%` tie rule, `43/43` parity PASS): **17** Alien wins, **8** ties, **18** PyTorch wins.
+  - Alien leads Sparse MoE v2 (**4.97x** `BF16`, **3.37x** `F16`, **1.35x** `FP32`), 4-layer Jagged HSTU (**1.21x** `BF16`, **1.06x** `FP32`), `B=4096` fused DLRM (**1.06x-1.99x** on 5/6 cells), sparse-Adagrad DLRM train (**8.90x-12.83x** vs eager-only), `FP32` DCN-V2 train (**1.11x**), and `ln_dwdb` (**1.14x-1.19x**); PyTorch `compile+cudagraph` leads `F16` DLRM train (`0.55x`), 16-bit DCN-V2 (`0.72x-0.85x`), `5/6` MMoE (`0.85x-0.94x`), and `colsum` (`0.91x-0.95x`).
 
 ---
 
