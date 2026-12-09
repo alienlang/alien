@@ -1,0 +1,223 @@
+// examples/alien_os/web_hal_bridge.mjs -- HW-HAL T3-Wasm Host Bridge (Section 8)
+//
+// Binds the AlienOS T3-Wasm broker cores to browser/host primitives:
+//   - monoUs(): performance.now() -> checked 52-bit integer microseconds
+//   - wallMs(coarse): Date.now() HOST-TRUSTED wall time (rounded to 1 ms when coarse)
+//   - getRandomBytes(n): crypto.getRandomValues bounded to 1..65536 bytes
+//   - Worker heartbeat watchdog: registerWorker / heartbeat / pollWatchdog -> worker.terminate()
+//   - Page-lifecycle power hooks: beforeunload / pagehide
+// Every integer crossing the bridge passes assertSafeHalInt ([0, 2^52 - 1]).
+
+export const HAL_MAX_SAFE_INT = 4503599627370495; // 2^52 - 1
+export const HAL_RNG_MAX_BYTES = 65536;
+export const HAL_COARSE_QUANTUM_US = 1000;
+
+/**
+ * Enforce the AlienOS HW-HAL 52-bit non-negative safe-integer contract.
+ * Rejects non-numbers, NaN, non-integers, negative values and values > 2^52 - 1.
+ */
+export function assertSafeHalInt(v, label = "value") {
+  if (typeof v !== "number" || Number.isNaN(v) || !Number.isInteger(v)) {
+    throw new RangeError(`HAL safe-int violation for ${label}: not an integer`);
+  }
+  if (v < 0 || v > HAL_MAX_SAFE_INT) {
+    throw new RangeError(`HAL safe-int violation for ${label}: out of [0, ${HAL_MAX_SAFE_INT}]`);
+  }
+  return v;
+}
+
+/**
+ * Create a T3-Wasm host bridge instance with optional injectable host primitives for testing.
+ */
+export function createWebHalBridge(opts = {}) {
+  const perfNow = typeof opts.perfNow === "function"
+    ? opts.perfNow
+    : () => globalThis.performance.now();
+  const dateNow = typeof opts.dateNow === "function"
+    ? opts.dateNow
+    : () => Date.now();
+  const getRandomValues = typeof opts.getRandomValues === "function"
+    ? opts.getRandomValues
+    : (buf) => globalThis.crypto.getRandomValues(buf);
+  const eventTarget = opts.eventTarget !== undefined
+    ? opts.eventTarget
+    : (typeof globalThis.addEventListener === "function" ? globalThis : null);
+
+  let lastMonoUs = 0;
+  const workers = new Map();
+  const lifecycleListeners = [];
+
+  /**
+   * Read monotonic time in integer microseconds [0, 2^52 - 1], clamped non-decreasing.
+   */
+  function monoUs() {
+    const raw = perfNow();
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+      throw new RangeError("HAL monoUs: invalid performance.now() reading");
+    }
+    const us = assertSafeHalInt(Math.floor(raw * 1000), "monoUs");
+    if (us > lastMonoUs) {
+      lastMonoUs = us;
+    }
+    return lastMonoUs;
+  }
+
+  /**
+   * Read coarse monotonic time quantized down to 1 ms (1000 us) steps.
+   */
+  function coarseMonoUs() {
+    const us = monoUs();
+    return assertSafeHalInt(us - (us % HAL_COARSE_QUANTUM_US), "coarseMonoUs");
+  }
+
+  /**
+   * Read HOST-TRUSTED wall time in integer milliseconds (rounded to 1 ms when coarse).
+   */
+  function wallMs(coarse = false) {
+    const raw = dateNow();
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+      throw new RangeError("HAL wallMs: invalid Date.now() reading");
+    }
+    const ms = coarse ? Math.floor(raw) : Math.trunc(raw);
+    return assertSafeHalInt(ms, "wallMs");
+  }
+
+  /**
+   * Draw n bytes (1..65536) from host CSPRNG (crypto.getRandomValues).
+   */
+  function getRandomBytes(n) {
+    assertSafeHalInt(n, "getRandomBytes.n");
+    if (n < 1 || n > HAL_RNG_MAX_BYTES) {
+      throw new RangeError(`HAL getRandomBytes: n must be in [1, ${HAL_RNG_MAX_BYTES}]`);
+    }
+    const out = new Uint8Array(n);
+    getRandomValues(out);
+    return out;
+  }
+
+  /**
+   * Register a Web Worker under the heartbeat watchdog.
+   */
+  function registerWorker(id, worker, periodMs, graceMs = 0, nowMs = undefined) {
+    assertSafeHalInt(id, "worker.id");
+    assertSafeHalInt(periodMs, "worker.periodMs");
+    assertSafeHalInt(graceMs, "worker.graceMs");
+    if (periodMs < 1 || periodMs > 86400000 || graceMs > 86400000) {
+      throw new RangeError("HAL registerWorker: periodMs/graceMs out of range");
+    }
+    if (!worker || typeof worker.terminate !== "function") {
+      throw new TypeError("HAL registerWorker: worker.terminate() required");
+    }
+    const startMs = nowMs === undefined
+      ? assertSafeHalInt(Math.floor(monoUs() / 1000), "worker.startMs")
+      : assertSafeHalInt(nowMs, "worker.startMs");
+    workers.set(id, {
+      id,
+      worker,
+      periodMs,
+      graceMs,
+      lastHbMs: startMs,
+      terminated: false,
+    });
+    return true;
+  }
+
+  /**
+   * Record a valid heartbeat for worker id at monotonic millisecond nowMs.
+   */
+  function heartbeat(id, nowMs = undefined) {
+    assertSafeHalInt(id, "heartbeat.id");
+    const rec = workers.get(id);
+    if (!rec || rec.terminated) {
+      return false;
+    }
+    const tMs = nowMs === undefined
+      ? assertSafeHalInt(Math.floor(monoUs() / 1000), "heartbeat.nowMs")
+      : assertSafeHalInt(nowMs, "heartbeat.nowMs");
+    if (tMs < rec.lastHbMs) {
+      throw new RangeError("HAL heartbeat: timestamp went backwards");
+    }
+    rec.lastHbMs = tMs;
+    return true;
+  }
+
+  /**
+   * Poll all registered workers at nowMs; invoke worker.terminate() on any missed deadline.
+   */
+  function pollWatchdog(nowMs = undefined) {
+    const tMs = nowMs === undefined
+      ? assertSafeHalInt(Math.floor(monoUs() / 1000), "pollWatchdog.nowMs")
+      : assertSafeHalInt(nowMs, "pollWatchdog.nowMs");
+    const terminatedIds = [];
+    for (const rec of workers.values()) {
+      if (rec.terminated) {
+        continue;
+      }
+      if (tMs < rec.lastHbMs) {
+        throw new RangeError("HAL pollWatchdog: nowMs precedes lastHbMs");
+      }
+      if (tMs - rec.lastHbMs > rec.periodMs + rec.graceMs) {
+        rec.terminated = true;
+        rec.worker.terminate();
+        terminatedIds.push(rec.id);
+      }
+    }
+    return terminatedIds;
+  }
+
+  /**
+   * Attach browser page-lifecycle power hooks (beforeunload, pagehide).
+   */
+  function attachPowerHooks(onTransition) {
+    if (typeof onTransition !== "function") {
+      throw new TypeError("HAL attachPowerHooks: callback required");
+    }
+    const handler = (ev) => {
+      const evType = ev && typeof ev.type === "string" ? ev.type : "unknown";
+      onTransition({
+        kind: "page-lifecycle",
+        event: evType,
+        monoUs: monoUs(),
+      });
+    };
+    lifecycleListeners.push(handler);
+    if (eventTarget && typeof eventTarget.addEventListener === "function") {
+      eventTarget.addEventListener("beforeunload", handler);
+      eventTarget.addEventListener("pagehide", handler);
+    }
+    return () => {
+      const idx = lifecycleListeners.indexOf(handler);
+      if (idx >= 0) {
+        lifecycleListeners.splice(idx, 1);
+      }
+      if (eventTarget && typeof eventTarget.removeEventListener === "function") {
+        eventTarget.removeEventListener("beforeunload", handler);
+        eventTarget.removeEventListener("pagehide", handler);
+      }
+    };
+  }
+
+  /**
+   * Dispatch a lifecycle event to attached power hooks (for host/test integration).
+   */
+  function triggerLifecycle(eventType) {
+    if (eventType !== "beforeunload" && eventType !== "pagehide") {
+      throw new RangeError("HAL triggerLifecycle: expected beforeunload or pagehide");
+    }
+    for (const fn of lifecycleListeners.slice()) {
+      fn({ type: eventType });
+    }
+  }
+
+  return {
+    monoUs,
+    coarseMonoUs,
+    wallMs,
+    getRandomBytes,
+    registerWorker,
+    heartbeat,
+    pollWatchdog,
+    attachPowerHooks,
+    triggerLifecycle,
+  };
+}
