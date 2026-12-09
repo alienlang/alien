@@ -1976,6 +1976,8 @@
         nil "main" "M13_CR17_MOE_V2_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr18_autolower_test" "tests/ml/m13_cr18_autolower_test.aln"
         nil "main" "M13_CR18_AUTOLOWER_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr18_graph_pool_test" "tests/ml/m13_cr18_graph_pool_test.aln"
+        nil "main" "M13_CR18_GRAPH_POOL_PASS" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")
