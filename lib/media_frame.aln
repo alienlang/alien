@@ -445,31 +445,46 @@
          (let ((pl (make-Plane 0 0 (fx* w ch) ch w h ch)))
            (frame-make w h fmt (vec buf) (vec pl) flim))))))
 
-  ;; Compares one plane row-by-row within its validated row span.
-  (def- plane-rows-equal? ((ba u8-vec) (sa i64) (ra i64) (bb u8-vec) (sb i64) (rb i64)
-                           (row-span i64) (r i64) (rows i64)) -> bool
-    (if (fx>= r rows)
+  ;; Compares one plane row sample-by-sample stepping by each plane's pixel-stride (ignores inactive holes).
+  (def- plane-row-samples-eq? ((ba u8-vec) (oa i64) (psa i64) (bb u8-vec) (ob i64) (psb i64)
+                               (sb i64) (x i64) (w i64)) -> bool
+    (if (fx>= x w)
       t
-      (let ((oa (mg/plane-row-offset sa ra r))
-            (ob (mg/plane-row-offset sb rb r)))
-        (if (equal (bytes-from-tvec ba oa row-span) (bytes-from-tvec bb ob row-span))
-          (plane-rows-equal? ba sa ra bb sb rb row-span (fx+ r 1) rows)
+      (let ((ia (fx+ oa (fx* x psa)))
+            (ib (fx+ ob (fx* x psb))))
+        (if (equal (bytes-from-tvec ba ia sb) (bytes-from-tvec bb ib sb))
+          (plane-row-samples-eq? ba oa psa bb ob psb sb (fx+ x 1) w)
           nil))))
 
-  ;; Compares planes 0..np-1 of two frames for logical pixel equality.
+  ;; Compares one plane row-by-row using contiguous fast path when pixel-stride == sample-bytes, else strided samples.
+  (def- plane-rows-equal? ((ba u8-vec) (sa i64) (ra i64) (psa i64)
+                           (bb u8-vec) (sb i64) (rb i64) (psb i64)
+                           (w i64) (sbytes i64) (r i64) (rows i64)) -> bool
+    (if (fx>= r rows)
+      t
+      (let* ((oa (mg/plane-row-offset sa ra r))
+             (ob (mg/plane-row-offset sb rb r))
+            (ok (if (and (fx= psa sbytes) (fx= psb sbytes))
+                  (equal (bytes-from-tvec ba oa (fx* w sbytes)) (bytes-from-tvec bb ob (fx* w sbytes)))
+                  (plane-row-samples-eq? ba oa psa bb ob psb sbytes 0 w))))
+        (if ok
+          (plane-rows-equal? ba sa ra psa bb sb rb psb w sbytes (fx+ r 1) rows)
+          nil))))
+
+  ;; Compares planes 0..np-1 of two frames for logical pixel equality (independent of chroma pixel-stride/holes).
   (def- planes-equal? ((fa Frame) (fb Frame) (i i64) (np i64)) -> bool
     (if (fx>= i np)
       t
       (let* ((pa (at (frame-planes fa) i))
-             (pb (at (frame-planes fb) i))
-             (rspan (mg/plane-row-span (plane-width pa) (plane-pixel-stride pa) (plane-sample-bytes pa))))
+             (pb (at (frame-planes fb) i)))
         (if (and (fx= (plane-width pa) (plane-width pb))
                  (fx= (plane-rows pa) (plane-rows pb))
-                 (fx= (plane-pixel-stride pa) (plane-pixel-stride pb))
                  (fx= (plane-sample-bytes pa) (plane-sample-bytes pb))
-                 (plane-rows-equal? (at (frame-buffers fa) (plane-slot pa)) (plane-offset pa) (plane-row-stride pa)
-                                    (at (frame-buffers fb) (plane-slot pb)) (plane-offset pb) (plane-row-stride pb)
-                                    rspan 0 (plane-rows pa)))
+                 (plane-rows-equal? (at (frame-buffers fa) (plane-slot pa)) (plane-offset pa)
+                                    (plane-row-stride pa) (plane-pixel-stride pa)
+                                    (at (frame-buffers fb) (plane-slot pb)) (plane-offset pb)
+                                    (plane-row-stride pb) (plane-pixel-stride pb)
+                                    (plane-width pa) (plane-sample-bytes pa) 0 (plane-rows pa)))
           (planes-equal? fa fb (fx+ i 1) np)
           nil))))
 

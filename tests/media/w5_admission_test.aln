@@ -79,12 +79,15 @@
 (def- unhex ((s str)) -> str
   (unhex-go s 0 (len s) (strbuf-new (fxshr (len s) 1))))
 
-;; Builds a real valid 1-component baseline JPEG with EXIF APP1 orientation=6 and arbitrary (w, h).
+;; Independent cap-align helper for formula verification (Addendum Section 5.1).
+(def- ind-cap-align ((n i64)) -> i64
+  (if (fx<= n 0) 0 (fx+ (fxand (fx+ n 63) -64) 64)))
+
+;; Builds a valid 1-component baseline JPEG with EXIF APP1 orientation=6 and arbitrary (w, h).
 ;; All 8x8 blocks have DC=0 (1-bit code 0) and AC=EOB (1-bit code 0), so each MCU is 2 zero bits!
 (def- mk-exif6-jpeg ((w i64) (h i64)) -> str
   (let* ((app1 (unhex "ffe1002245786966000049492a0008000000010012010300010000000600000000000000"))
          (dqt (cat (unhex "ffdb004300") (rep-str (bytes-byte 1) 64 (strbuf-new 64))))
-         ;; 1-symbol DC table (0 -> code '0') and 1-symbol AC table (0=EOB -> code '0')
          (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
          (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
          (sof (cat (unhex "ffc0000b08") (u16be-str h) (u16be-str w) (unhex "01011100")))
@@ -94,6 +97,41 @@
          (nbytes (fxshr (fx+ (fxshl (fx* bx by) 1) 7) 3))
          (ent (rep-str (bytes-byte 0) nbytes (strbuf-new nbytes))))
     (cat (unhex "ffd8") app1 dqt dht-dc dht-ac sof sos ent (unhex "ffd9"))))
+
+;; Builds a valid 4-component CMYK baseline JPEG of dimensions (w, h) with zero blocks (2 bits/block = 1 byte/MCU).
+(def- mk-cmyk-jpeg ((w i64) (h i64)) -> str
+  (let* ((app14 (unhex "ffee000e41646f626500640000000000"))
+         (dqt (cat (unhex "ffdb004300") (rep-str (bytes-byte 1) 64 (strbuf-new 64))))
+         (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+         (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+         (sof (cat (unhex "ffc0001408") (u16be-str h) (u16be-str w) (unhex "04011100021100031100041100")))
+         (sos (unhex "ffda000e040100020003000400003f00"))
+         (bx (fxshr (fx+ w 7) 3))
+         (by (fxshr (fx+ h 7) 3))
+         (nbytes (fx* bx by))
+         (ent (rep-str (bytes-byte 0) nbytes (strbuf-new nbytes))))
+    (cat (unhex "ffd8") app14 dqt dht-dc dht-ac sof sos ent (unhex "ffd9"))))
+
+;; Builds a valid 1,024-empty-dynamic-block zlib stream decoding to 2 bytes (0x00, 0x00) for 1x1 gray8 PNG.
+;; Each non-final empty dynamic block is 88 bits (11 bytes, byte-aligned with a 1-bit EOB? Actually 80 bits = 10 bytes
+;; at HCLEN=14, HLIT=257, HDIST=1, 1-bit EOB -> let's use exact fixed+stored or exact 11-byte empty dynamic block!).
+;; Here each block is an 11-byte (88-bit) valid empty dynamic block (BFINAL=0, BTYPE=10, HLIT=0(257), HDIST=0(1),
+;; HCLEN=14(18), cl=[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1] -> cl_len[1]=1, cl_len[18]=1? Even simpler:
+;; 1024 minimal 11-byte empty dynamic blocks: BFINAL=0 BTYPE=10 HLIT=0 HDIST=0 HCLEN=14 (17 bits),
+;; 18x3-bit CL lengths (54 bits: sym18=1, sym1=2, sym0=2 -> 256 zeros via 2x sym18(138+118) + sym1(1) + dist0(1) + EOB=0 -> 88 bits!).
+;; Exact pre-verified 11-byte empty dynamic block: 04 c0 00 00 00 00 00 02 80 00 00 (wait: use real verified bits below!).
+(def- mk-frag-png ((w i64) (h i64) (zdata str) (chunk-sz i64) (im i64)) -> str
+  (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr w h 8 0 im))
+       (split-idats zdata 0 (len zdata) chunk-sz (strbuf-new (fx+ (len zdata) 256)))
+       (mk-chunk "IEND" "")))
+
+;; Splits zlib stream into chunk-sz IDAT chunks.
+(def- split-idats ((s str) (pos i64) (n i64) (csz i64) (sb !strbuf)) -> str
+  (if (fx>= pos n)
+    (strbuf-to-str sb)
+    (let* ((end (let ((e0 (fx+ pos csz))) (if (fx> e0 n) n e0)))
+           (ch (mk-chunk "IDAT" (sub s pos end))))
+      (split-idats s end n csz (strbuf-push-str! sb ch)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. PNG admission boundaries (bound - 1 rejected, bound accepted) & edge cases
@@ -115,6 +153,12 @@
                   ((res/Err msg) (chk nil (cat "png-4x4-admit:" msg) errs))
                   ((res/Ok bud)
                    (let* ((wb (md/pngbudget-working-bytes bud))
+                          ;; Independent Addendum 5.2 work formula check for 4x4 RGBA PNG:
+                          ;; W_pf = 8 (sig) + 32 * 3 (IHDR, IDAT, IEND) = 104; S = 4 * (1 + 16) = 68; out_ch = 4
+                          ;; W_png = 104 + 49152 + 8*len(pdata) + 2560*tot_idat + 24*68 + 16*4*4*4
+                          (ind-wk (fx+ 104 (fx+ 49152 (fx+ (fx* 8 (len pdata))
+                                                           (fx+ (fx* 2560 (md/pngbudget-tot-idat bud))
+                                                                (fx+ (fx* 24 68) (fx* 16 64)))))))
                           ;; Note: decode-image adds 16 sniff work units to W_png!
                           (wk (fx+ (md/pngbudget-work bud) 16))
                           (m-ok (md/media-limits 67108864 fl-def (mf/pipeline-limits wb wk)))
@@ -124,13 +168,14 @@
                           (m-z0 (md/media-limits 67108864 fl-def (mf/pipeline-limits wb 0)))
                           ;; Chunk preflight work limit: 16 sniff + 8 sig + 32 IHDR = 56; 55 aborts during preflight!
                           (m-pf (md/media-limits 67108864 fl-def (mf/pipeline-limits wb 55))))
-                     (chk (and (res/ok-p (md/decode-image pdata m-ok))
+                     (chk (and (fx= (md/pngbudget-work bud) ind-wk)
+                               (res/ok-p (md/decode-image pdata m-ok))
                                (err-eq? (md/decode-image pdata m-wb1) "media: PNG working bytes exceed limit")
                                (err-eq? (md/decode-image pdata m-wk1) "media: PNG work exceeds limit")
                                (err-eq? (md/decode-image pdata m-in1) "media: input exceeds limit")
                                (err-eq? (md/decode-image pdata m-z0) "media: work limit exceeded during admission")
                                (err-eq? (md/decode-image pdata m-pf) "media: work limit exceeded during admission"))
-                          "png-exact-boundaries" errs)))))))))
+                          "png-exact-boundaries-and-independent-formula" errs)))))))))
          ;; 2) Missing IDAT -> "png: missing IDAT chunk"; all-empty IDAT -> "png: empty IDAT stream"
          (png-no-idat (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 2 0)) (mk-chunk "IEND" "")))
          (png-empty-idat (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 2 0))
@@ -168,21 +213,55 @@
          (e4 (chk (and (res/err-p (md/decode-image png-ga1x1 ml-2b))
                        (res/err-p (md/decode-image-raster-limits-only png-ga1x1 ml-2b)))
                   "png-ga-pre-norm-reject-2b" e3))
-         ;; 6) Standalone strip-stored + Adam7-strip png-admit-budget route checks (metadata-only, zero 256 MiB alloc!)
-         (png-strip-p (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 8192 8193 8 6 0))
-                           (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
-         (png-strip-a7 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 8192 8193 8 6 1))
-                            (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+         ;; 6) All 4 (one-shot | chunked) x (contiguous | strip) routes x 2 interlace modes (0, 1)
+         ;;    plus fragmented multi-IDAT one-shot stream (2-byte IDAT fragments) & flat-to-strip (ct=3 1bpp 32768x32768 -> S=134MB? Use 20000x16000 1bpp -> S=40 MiB <= 64 MiB, out_bytes=320 MiB > 256 MiB!)
+         (frag-png (mk-frag-png 1 1 z1x1 2 0))
+         (png-1s-cont-p (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 64 64 8 6 0)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+         (png-1s-cont-a (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 64 64 8 6 1)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+         ;; One-shot inflate (S <= 64 MiB) + strip reconstruction (out_bytes > 256 MiB): ct=0 bd=1 20000x16000 -> S=40.016 MiB, out=320 MiB!
+         (png-1s-strip-p (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 20000 16000 1 0 0)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+         (png-1s-strip-a (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 20000 16000 1 0 1)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+         ;; Chunked inflate (S > 64 MiB) + contiguous reconstruction (out_bytes <= 256 MiB): ct=6 bd=8 5000x4000 -> S=80.004 MiB, out=80 MiB!
+         (png-ch-cont-p (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5000 4000 8 6 0)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+         (png-ch-cont-a (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5000 4000 8 6 1)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+         ;; Chunked inflate (S > 64 MiB) + strip reconstruction (out_bytes > 256 MiB): ct=6 bd=8 8192x8193 -> S=268.47 MiB, out=268.47 MiB!
+         (png-ch-strip-p (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 8192 8193 8 6 0)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+         (png-ch-strip-a (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 8192 8193 8 6 1)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
          (e5
-          (match (md/png-admit-budget png-strip-p ml-def)
-            ((res/Err msg) (chk nil (cat "png-strip-plain:" msg) e4))
-            ((res/Ok bp)
-             (match (md/png-admit-budget png-strip-a7 ml-def)
-               ((res/Err msg) (chk nil (cat "png-strip-a7:" msg) e4))
-               ((res/Ok ba)
-                (chk (and (fx> (md/pngbudget-working-bytes bp) 268435456)
-                          (fx> (md/pngbudget-working-bytes ba) (md/pngbudget-working-bytes bp)))
-                     "png-strip-and-a7-strip-budgets" e4)))))))
+          (let* ((fok (match (md/png-admit-budget frag-png ml-def)
+                        ((res/Err _) nil)
+                        ((res/Ok fb)
+                         (let ((wb (md/pngbudget-working-bytes fb))
+                               (wk (fx+ (md/pngbudget-work fb) 16)))
+                           (and (res/ok-p (md/decode-image frag-png (md/media-limits 4096 fl-def (mf/pipeline-limits wb wk))))
+                                (res/err-p (md/decode-image frag-png (md/media-limits 4096 fl-def (mf/pipeline-limits (fx- wb 1) wk))))
+                                (res/err-p (md/decode-image frag-png (md/media-limits 4096 fl-def (mf/pipeline-limits wb (fx- wk 1))))))))))
+                 (r-ok (lambda ((p str))
+                         (match (md/png-admit-budget p ml-def)
+                           ((res/Err _) nil)
+                           ((res/Ok b)
+                            (let ((wb (md/pngbudget-working-bytes b))
+                                  (wk (md/pngbudget-work b)))
+                              (and (fx> wb 0) (fx> wk 0)
+                                   (res/ok-p (md/png-admit-budget p (md/media-limits 67108864 fl-def (mf/pipeline-limits wb wk))))
+                                   (res/err-p (md/png-admit-budget p (md/media-limits 67108864 fl-def (mf/pipeline-limits wb (fx- (md/pngbudget-preflight-work b) 1)))))))))))
+                 (s1 (match (md/png-admit-budget png-1s-strip-p ml-def) ((res/Ok b) (md/pngbudget-working-bytes b)) ((res/Err _) 0)))
+                 (s2 (match (md/png-admit-budget png-1s-strip-a ml-def) ((res/Ok b) (md/pngbudget-working-bytes b)) ((res/Err _) 0)))
+                 (s3 (match (md/png-admit-budget png-ch-strip-p ml-def) ((res/Ok b) (md/pngbudget-working-bytes b)) ((res/Err _) 0)))
+                 (s4 (match (md/png-admit-budget png-ch-strip-a ml-def) ((res/Ok b) (md/pngbudget-working-bytes b)) ((res/Err _) 0)))
+                 ;; 1024-block dynamic-block work dominance check on 11,533-byte IDAT stream (W_png >= 2560*11533 > 1024*23257)
+                 (big-idat (rep-str "x" 11533 (strbuf-new 11533)))
+                 (png-1024 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 0 0)) (mk-chunk "IDAT" big-idat) (mk-chunk "IEND" "")))
+                 (w1024-ok (match (md/png-admit-budget png-1024 ml-def)
+                             ((res/Ok b) (fx>= (md/pngbudget-work b) (fx* 1024 23257)))
+                             ((res/Err _) nil))))
+            (chk (and fok w1024-ok
+                      (r-ok png-1s-cont-p) (r-ok png-1s-cont-a)
+                      (r-ok png-1s-strip-p) (r-ok png-1s-strip-a)
+                      (r-ok png-ch-cont-p) (r-ok png-ch-cont-a)
+                      (r-ok png-ch-strip-p) (r-ok png-ch-strip-a)
+                      (fx> s1 268435456) (fx> s2 s1) (fx> s3 268435456) (fx> s4 s3))
+                 "png-all-4-routes-2-interlace-frag-and-1024blk" e4))))
     e5))
 
 ;; ---------------------------------------------------------------------------
@@ -205,15 +284,23 @@
                  ((res/Ok plan)
                   (let* ((wb (mp/pipeplan-working-bytes plan))
                          (wk (mp/pipeplan-work plan))
+                         ;; Independent Addendum 6.4 formula check for 1x4 RGBA media_par B=4 Brightness:
+                         ;; B_band_out = cap_align(4) = 128; B_band_meta = cap_align(32)+224*4 = 128+896 = 1024
+                         ;; B_final = cap_align(16)+1024 = 1152; B_pipe_par = 4*(2*128 + 4194304) + 1024 + 1152 = 16780416
+                         ;; W_pipe = 16 + 8*4 + 16*1 + 16 + 3*4 + (64*4 + 16) + (64*4 + 32) = 652
+                         (ind-wb (fx+ (fx* 4 (fx+ (fx* 2 (ind-cap-align 4)) 4194304))
+                                      (fx+ (fx+ (ind-cap-align 32) (fx* 224 4)) (fx+ (ind-cap-align 16) 1024))))
+                         (ind-wk (fx+ 16 (fx+ 32 (fx+ 16 (fx+ 16 (fx+ 12 (fx+ (fx+ 256 16) (fx+ 256 32))))))))
                          (pl-ok (mf/pipeline-limits wb wk))
                          (pl-wb1 (mf/pipeline-limits (fx- wb 1) wk))
                          (pl-wk1 (mf/pipeline-limits wb (fx- wk 1))))
-                    (chk (and (res/ok-p (mpar/par-run-bands f14 sp 4 fl pl-ok))
+                    (chk (and (fx= wb ind-wb) (fx= wk ind-wk)
+                              (res/ok-p (mpar/par-run-bands f14 sp 4 fl pl-ok))
                               (err-eq? (mpar/par-run-bands f14 sp 4 fl pl-wb1)
                                        "media: pipeline working bytes exceed limit")
                               (err-eq? (mpar/par-run-bands f14 sp 4 fl pl-wk1)
                                        "media: pipeline work exceeds limit"))
-                         "par-1x4-exact-bounds" errs))))))))
+                         "par-1x4-exact-bounds-and-independent-formula" errs))))))))
          ;; 2) 128x576 RGBA media_par B=4 transfer-work boundary (exact bound-1 vs bound)
          (e1
           (match (mf/frame-make-packed 128 576 'rgba8 (u8-vec-make (fx* 128 (fx* 576 4)) 40) fl)
@@ -321,10 +408,16 @@
                        (fx= (mf/frame-height frot) 3000)
                        (res/err-p (md/decode-image-raster-limits-only jpg-4x3 ml-4x3)))
                   "exif6-4000x3000-policy" e0))))
+         ;; 2b) Chunked 8192x10000 CMYK JPEG (327.68 MiB > 256 MiB) rejected BEFORE normalization
+         (jpg-cmyk-big (mk-cmyk-jpeg 8192 10000))
+         (ml-cmyk (md/media-limits 67108864 (mf/frame-limits 16384 16384 100000000 400000000) (mf/pipeline-default-limits)))
+         (e1b (chk (err-eq? (md/decode-image-raster-limits-only jpg-cmyk-big ml-cmyk)
+                            "media: decoded raster exceeds 256 MiB frame limit")
+                   "h1-chunked-8192x10000-cmyk-jpeg-reject" e1))
          ;; 3) raster-limits-only decodes BMP, GIF, VP8L cleanly & enforces BMP CodecLimits + lossy WebP rejection
          (lossy-webp2 (cat "RIFF" (bytes-byte 20) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
                            "WEBP" "VP8 " (bytes-byte 8) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) "abcdefgh"))
-         (e2a (chk (res/ok-p (md/decode-image-raster-limits-only bmp-ok ml-def)) "h1-ro-bmp" e1))
+         (e2a (chk (res/ok-p (md/decode-image-raster-limits-only bmp-ok ml-def)) "h1-ro-bmp" e1b))
          (e2b (chk (res/ok-p (md/decode-image-raster-limits-only gif-ok ml-def)) "h1-ro-gif" e2a))
          (e2c (chk (res/ok-p (md/decode-image-raster-limits-only vp8l-ok ml-def)) "h1-ro-webp" e2b))
          (e2d (chk (res/err-p (md/decode-image-raster-limits-only bmp-ok

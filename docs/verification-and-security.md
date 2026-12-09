@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **107** Lean 4 proof files prove **7,866 public / 9,363 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **107** Lean 4 proof files prove **7,870 public / 9,367 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -558,8 +558,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Mobile Media Geometry & Predictor:**
   - **Directory / Files:** [`bench/verify/media/`](../bench/verify/media/) (`MediaExtracted.lean`, `MediaProofs.lean`)
   - **Files:** 2
-  - **Public Theorems:** 36
-  - **Total Theorems:** 90
+  - **Public Theorems:** 40
+  - **Total Theorems:** 94
   - **Make Target / Notes:** `make verify-media` (via `verify-domains`; P1 scanline bytes, P2 Adam7 partition & scatter bounds, P3 branchless Paeth equivalence, P4 packed/planar frame dimension guards, P5 bilinear & exact-overlap area taps/weights/accumulators, P6 plane byte-span bounds & interval disjointness, P7 Q14 ITU-R BT.601/BT.709 YUV to RGB accuracy within 1, and P8 3D tetrahedral LUT positions/weights/identity/affine/premultiply directly over `alien-lean`-extracted `lib/png_geom.aln` and `lib/media_geom.aln`, imports `AlienPrelude.lean` + frozen `MediaContract.txt` + `check-media-extraction.aln` structural caller drift gate; regenerate with `./bench/verify/run_verify.aln --media-extract`)
 - **AlienDW Optimizer & GPU Layout:**
   - **Directory / Files:** [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean)

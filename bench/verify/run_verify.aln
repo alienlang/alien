@@ -8865,13 +8865,13 @@
           "p2_adam7_pixel_unique_pass" "p2_adam7_coords_in_bounds" "p2_adam7_scatter_bounds"
           "p2_adam7_row_step_eq" "p2_adam7_scatter_injective"
           "p3_paeth_eq_spec" "p3_paeth_in_u8" "p3_paeth_row0_sub" "p3_paeth_col0_up"
-          "p4_check_dims_code_ok_iff" "p4_check_dims_bytes_spec" "p4_check_frame_dims_ok_iff"
+          "p4_check_dims_code_ok_iff" "p4_check_dims_code_exact" "p4_check_dims_bytes_spec" "p4_check_frame_dims_ok_iff"
           "p5_bilinear_taps_and_weights" "p5_bilinear_accum_bounds"
-          "p5_area_taps_and_overlap_bounds" "p5_area_overlap_sum" "p5_area_accum_bounds"
+          "p5_area_taps_and_overlap_bounds" "p5_area_overlap_sum" "p5_area_accum_bounds" "p5_area_tap_count_bound"
           "p6_plane_row_in_bounds" "p6_plane_row_span_eq" "p6_spans_disjoint_sound"
           "p7_yuv_ref_in_u8" "p7_yuv_ref_r_within_one" "p7_yuv_ref_g_within_one" "p7_yuv_ref_b_within_one"
-          "p8_lut_pos_idx_frac_bounds" "p8_lut_tet_weights_sum" "p8_lut_identity_exact"
-          "p8_lut_affine_within_one" "p8_premul_u8_exact")))
+          "p8_lut_pos_idx_frac_bounds" "p8_lut_tet_weights_sum" "p8_lut_tet_axis_weights"
+          "p8_lut_identity_exact" "p8_lut_identity_3d_exact" "p8_lut_affine_within_one" "p8_premul_u8_exact")))
 
 ;; The mandatory public theorem names of the proof module named label (nil when it has none).
 (def rv-required-theorems (label)

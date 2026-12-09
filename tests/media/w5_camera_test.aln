@@ -105,11 +105,24 @@
                                                (mf/frame-limits 16 16 64 23))))
                   "distinct-slots-charge" e2))
          ;; Adjacent yuv420-888 ps=2 views on one slot: union charged once (16 + 8 = 24 bytes, not 16+7+7=30)
+         ;; Also test frame-equal? logical equality between ps=1 planar and ps=2 interleaved yuv420-888!
          (shared (u8-vec-make 24 90))
          (pu-adj (mf/plane-make 0 16 4 2 2 2 1))
          (pv-adj (mf/plane-make 0 17 4 2 2 2 1))
          (pv-bad (mf/plane-make 0 18 4 2 2 2 1))
-         (e4 (chk (and (res/ok-p (mf/frame-make 4 4 'yuv420-888 (u8v1 shared)
+         (p-y-pl (mf/plane-make 0 0 4 1 4 4 1))
+         (p-u-pl (mf/plane-make 1 0 2 1 2 2 1))
+         (p-v-pl (mf/plane-make 2 0 2 1 2 2 1))
+         (feq-yuv
+          (match (mf/frame-make 4 4 'yuv420-888 (u8v1 shared) (vec py-s pu-adj pv-adj) fl)
+            ((res/Err _) nil)
+            ((res/Ok f-ps2)
+             (match (mf/frame-make 4 4 'yuv420-888 (u8v3 (u8-vec-make 16 90) (u8-vec-make 4 90) (u8-vec-make 4 90))
+                                   (vec p-y-pl p-u-pl p-v-pl) fl)
+               ((res/Err _) nil)
+               ((res/Ok f-ps1) (mf/frame-equal? f-ps2 f-ps1))))))
+         (e4 (chk (and feq-yuv
+                       (res/ok-p (mf/frame-make 4 4 'yuv420-888 (u8v1 shared)
                                                 (vec py-s pu-adj pv-adj)
                                                 (mf/frame-limits 16 16 64 24)))
                        (is-err? (mf/frame-make 4 4 'yuv420-888 (u8v1 shared)
@@ -117,7 +130,7 @@
                                                (mf/frame-limits 16 16 64 23)))
                        (is-err? (mf/frame-make 4 4 'yuv420-888 (u8v1 shared)
                                                (vec py-s pu-adj pv-bad) fl)))
-                  "yuv420-888-adj-union" e3))
+                  "yuv420-888-adj-union-and-logical-eq" e3))
          ;; Overlap between Y and chroma rejected
          (puv-ov (mf/plane-make 0 12 4 2 2 2 2))
          (e5 (chk (is-err? (mf/frame-make 4 4 'nv21 (u8v1 shared) (vec py-s puv-ov) fl))
@@ -209,7 +222,17 @@
          (b (mg/clamp-u8 (fxshr (fx+ (fx+ (fx* cy dy) (fx* cbu du)) 8192) 14))))
     (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24))))))
 
-;; Verifies an RGBA u8-vec matches the Q14 oracle for a 4x4 frame with constant Y/U/V samples.
+;; Checks every pixel of an RGBA u8-vec (w x h) against constant expected packed pixel want.
+(def- all-px-eq? ((b u8-vec) (i i64) (npx i64) (wr i64) (wg i64) (wb i64)) -> bool
+  (if (fx>= i npx)
+    t
+    (let ((o (fxshl i 2)))
+      (if (and (fx= (u8-vec-ref b o) wr) (fx= (u8-vec-ref b (fx+ o 1)) wg)
+               (fx= (u8-vec-ref b (fx+ o 2)) wb) (fx= (u8-vec-ref b (fx+ o 3)) 255))
+        (all-px-eq? b (fx+ i 1) npx wr wg wb)
+        nil))))
+
+;; Verifies all 3 public YUV APIs match Q14 oracle across every pixel of an odd 5x5 frame.
 (def- check-q14-mode ((mode myuv/YuvRefMode) (mc i64) (f mf/Frame) (y i64) (u i64) (v i64)) -> bool
   (let* ((want (q14-oracle-px y u v mc))
          (wr (fxand want 255))
@@ -218,18 +241,22 @@
          (fl (mf/frame-default-limits))
          (pl (mf/pipeline-default-limits))
          (ym (myuv/YuvRef mode))
+         (w (mf/frame-width f))
+         (h (mf/frame-height f))
+         (npx (fx* w h))
+         (nb (fxshl npx 2))
          (ok1 (match (myuv/yuv-to-rgba f ym fl pl)
                 ((res/Err _) nil)
-                ((res/Ok out)
-                 (let ((b (mf/frame-buffer out 0)))
-                   (and (fx= (u8-vec-ref b 0) wr) (fx= (u8-vec-ref b 1) wg)
-                        (fx= (u8-vec-ref b 2) wb) (fx= (u8-vec-ref b 3) 255))))))
-         (ok2 (match (myuv/yuv-to-rgba-into f ym (u8-vec-make 64 0) 0 16 pl)
+                ((res/Ok out) (all-px-eq? (mf/frame-buffer out 0) 0 npx wr wg wb))))
+         (ok2 (match (myuv/yuv-to-rgba-into f ym (u8-vec-make nb 0) 0 (fxshl w 2) pl)
                 ((res/Err _) nil)
-                ((res/Ok b)
-                 (and (fx= (u8-vec-ref b 0) wr) (fx= (u8-vec-ref b 1) wg)
-                      (fx= (u8-vec-ref b 2) wb) (fx= (u8-vec-ref b 3) 255))))))
-    (and ok1 ok2)))
+                ((res/Ok b) (all-px-eq? b 0 npx wr wg wb))))
+         (ok3 (match (myuv/yuv-to-rgba-plan f ym nb 0 (fxshl w 2) pl)
+                ((res/Err _) nil)
+                ((res/Ok plan)
+                 (let ((b (myuv/yuv-to-rgba-into-planned plan (u8-vec-make nb 0))))
+                   (all-px-eq? b 0 npx wr wg wb))))))
+    (and ok1 ok2 ok3)))
 
 ;; Tests YUV golden SHA-256, all 4 Q14 reference modes, 16384x8192 rejection, and ring-buffer reuse.
 (def- test-yuv ((errs (list str))) -> (list str) (!fs-ro)
@@ -254,39 +281,44 @@
                 (let ((sha (sha256-u8 (mf/frame-buffer out 0))))
                   (chk (equal sha "cff3a3c55cd8da2fb21ecb8917f0a52f7a9864a064fa4ec68b99183de0912ada")
                        (cat "nv21-golden-sha256:" sha) e0)))))))
-         ;; 3) All 4 Q14 reference modes distinguishing BT.601 vs BT.709 and limited vs full on (Y=180, U=60, V=210)
-         (by (u8-vec-make 16 180))
-         (bu (u8-vec-make 4 60))
-         (bv (u8-vec-make 4 210))
+         ;; 3) All 4 Q14 reference modes across odd 5x5 strided frames in all 4 YUV formats (i420, nv12, nv21, yuv420-888)
+         (by5 (u8-vec-make 40 180))
+         (bu5 (u8-vec-make 12 60))
+         (bv5 (u8-vec-make 12 210))
+         (buv5 (fill-pair-u8 (u8-vec-make 24 0) 0 12 60 210))
+         (bvu5 (fill-pair-u8 (u8-vec-make 24 0) 0 12 210 60))
          (e2
-          (match (mf/frame-make 4 4 'i420 (u8v3 by bu bv)
-                                (vec (mf/plane-make 0 0 4 1 4 4 1)
-                                     (mf/plane-make 1 0 2 1 2 2 1)
-                                     (mf/plane-make 2 0 2 1 2 2 1)) fl)
-            ((res/Err _) (chk nil "q14-i420-make" e1))
-            ((res/Ok fi)
-             (let* ((m0 (check-q14-mode (myuv/RefBt601Limited) 0 fi 180 60 210))
-                    (m1 (check-q14-mode (myuv/RefBt601Full) 1 fi 180 60 210))
-                    (m2 (check-q14-mode (myuv/RefBt709Limited) 2 fi 180 60 210))
-                    (m3 (check-q14-mode (myuv/RefBt709Full) 3 fi 180 60 210))
-                    ;; Verify all 4 modes actually produce distinct RGB triples on (180, 60, 210)
-                    (p0 (q14-oracle-px 180 60 210 0))
-                    (p1 (q14-oracle-px 180 60 210 1))
-                    (p2 (q14-oracle-px 180 60 210 2))
-                    (p3 (q14-oracle-px 180 60 210 3))
-                    (dist (and (not (fx= p0 p1)) (not (fx= p0 p2)) (not (fx= p0 p3))
-                               (not (fx= p1 p2)) (not (fx= p1 p3)) (not (fx= p2 p3)))))
-               (chk (and m0 m1 m2 m3 dist) "q14-4modes-distinct-and-exact" e1)))))
-         ;; 4) Ring-buffer reuse probe: 1-byte-short rejection keeping !u8-vec untouched, then 2 in-place writes
-         ;;    at nonzero offset=8, padded stride=24 with max-working-bytes=128, plus short-dst totality guard,
-         ;;    plus pre-arena destination inside with-arena under GC64K!
+          (let* ((fi (mf/frame-make 5 5 'i420 (u8v3 by5 bu5 bv5)
+                       (vec (mf/plane-make 0 0 8 1 5 5 1) (mf/plane-make 1 0 4 1 3 3 1) (mf/plane-make 2 0 4 1 3 3 1)) fl))
+                 (fn12 (mf/frame-make 5 5 'nv12 (u8v2 by5 buv5)
+                         (vec (mf/plane-make 0 0 8 1 5 5 1) (mf/plane-make 1 0 8 2 3 3 2)) fl))
+                 (fn21 (mf/frame-make 5 5 'nv21 (u8v2 by5 bvu5)
+                         (vec (mf/plane-make 0 0 8 1 5 5 1) (mf/plane-make 1 0 8 2 3 3 2)) fl))
+                 (fy8 (mf/frame-make 5 5 'yuv420-888 (u8v2 by5 buv5)
+                        (vec (mf/plane-make 0 0 8 1 5 5 1) (mf/plane-make 1 0 8 2 3 3 1) (mf/plane-make 1 1 8 2 3 3 1)) fl))
+                 (ok-f (lambda ((rf (res/Result mf/Frame str)))
+                         (match rf
+                           ((res/Err _) nil)
+                           ((res/Ok f)
+                            (and (check-q14-mode (myuv/RefBt601Limited) 0 f 180 60 210)
+                                 (check-q14-mode (myuv/RefBt601Full) 1 f 180 60 210)
+                                 (check-q14-mode (myuv/RefBt709Limited) 2 f 180 60 210)
+                                 (check-q14-mode (myuv/RefBt709Full) 3 f 180 60 210))))))
+                 (p0 (q14-oracle-px 180 60 210 0)) (p1 (q14-oracle-px 180 60 210 1))
+                 (p2 (q14-oracle-px 180 60 210 2)) (p3 (q14-oracle-px 180 60 210 3))
+                 (dist (and (not (fx= p0 p1)) (not (fx= p0 p2)) (not (fx= p0 p3))
+                            (not (fx= p1 p2)) (not (fx= p1 p3)) (not (fx= p2 p3)))))
+            (chk (and (ok-f fi) (ok-f fn12) (ok-f fn21) (ok-f fy8) dist)
+                 "q14-4modes-4formats-odd-strided" e1)))
+         ;; 4) Ring-buffer reuse probe: 1-byte-short rejection keeping !u8-vec untouched, 2 in-place writes
+         ;;    at nonzero offset=8, padded stride=24 with max-working-bytes=128, short-dst totality guard,
+         ;;    and pre-arena destination ring2 passed into with-arena!
          (e3
           (match (mf/frame-make 4 4 'nv12 (u8v2 (u8-vec-make 16 120) (u8-vec-make 8 140))
                                 (vec (mf/plane-make 0 0 4 1 4 4 1) (mf/plane-make 1 0 4 2 2 2 2)) fl)
             ((res/Err _) (chk nil "ring-src" e2))
             ((res/Ok f4)
              (let* ((pl128 (mf/pipeline-limits 128 100000))
-                    ;; Needed len = 8 + 3*24 + 16 = 96; 95 must fail without touching ring!
                     (bad-plan (myuv/yuv-to-rgba-plan f4 (myuv/YuvLibyuvBt601) 95 8 24 pl128))
                     ((ring0 !u8-vec) (u8-vec-make 96 42))
                     (ok-plan (myuv/yuv-to-rgba-plan f4 (myuv/YuvLibyuvBt601) (u8-vec-len ring0) 8 24 pl128)))
@@ -294,32 +326,52 @@
                  ((res/Err _) (chk nil "ring-plan-ok" e2))
                  ((res/Ok plan)
                   (let* ((minl (myuv/yuv-into-plan-min-len plan))
-                         ;; Totality guard: short buffer (len 10 < 96) stays untouched (all 99)
                          ((short-out !u8-vec) (myuv/yuv-to-rgba-into-planned plan (u8-vec-make 10 99)))
                          (short-ok (and (fx= (u8-vec-ref short-out 0) 99) (fx= (u8-vec-ref short-out 9) 99)))
-                         ;; Two consecutive in-place writes on ring0 + one inside with-arena
                          ((ring1 !u8-vec) (myuv/yuv-to-rgba-into-planned plan ring0))
                          ((ring2 !u8-vec) (myuv/yuv-to-rgba-into-planned plan ring1))
-                         ((ring3 !u8-vec) (with-arena (myuv/yuv-to-rgba-into-planned plan (u8-vec-make 96 42))))
+                         ((pre-ar !u8-vec) (u8-vec-make 96 42))
+                         ((ring3 !u8-vec) (with-arena (myuv/yuv-to-rgba-into-planned plan pre-ar)))
                          (ok-ring (and (is-err? bad-plan) (fx= minl 96) short-ok
                                        (fx= (u8-vec-ref ring2 0) 42)
                                        (fx= (u8-vec-ref ring2 7) 42)
                                        (fx= (u8-vec-ref ring2 11) 255)
                                        (fx= (u8-vec-ref ring2 8) (u8-vec-ref ring3 8))
                                        (fx= (u8-vec-ref ring2 95) 255))))
-                    (chk ok-ring "yuv-ring-reuse-and-arena" e2))))))))
-         ;; 5) 16384x8192 NV12 Frame accepted by frame-make (using tiny non-overlapping test via 16384x8192
-         ;;    would allocate 192 MiB; test 512 MiB rejection via yuv-to-rgba-plan dst-len=536870912 on 4x4 too,
-         ;;    plus 16384x8192 check via large stride-0? No, test yuv-to-rgba-plan dst-len > 256 MiB directly!)
+                    (chk ok-ring "yuv-ring-reuse-and-pre-arena" e2))))))))
+         ;; 5) Actual valid 16384x8192 NV12 source (192 MiB planes) accepted by frame-make,
+         ;;    rejected by yuv-to-rgba (both flim < 512 MiB and permissive flim 256 MiB guard),
+         ;;    rejected by yuv-to-rgba-plan (dst-len = 536870912), and rejected by no-resize media_pipeline!
          (e4
-          (match (mf/frame-make 4 4 'nv12 (u8v2 (u8-vec-make 16 120) (u8-vec-make 8 140))
-                                (vec (mf/plane-make 0 0 4 1 4 4 1) (mf/plane-make 1 0 4 2 2 2 2)) fl)
-            ((res/Err _) (chk nil "yuv-plan-big-src" e3))
-            ((res/Ok f4)
-             (chk (err-eq? (myuv/yuv-to-rgba-plan f4 (myuv/YuvLibyuvBt601) 536870912 0 16 pl)
-                           "media: destination length exceeds 256 MiB single-vector limit")
-                  "yuv-plan-reject-512m" e3)))))
+          (let* ((fl-192 (mf/frame-limits 16384 8192 134217728 201326592))
+                 (fl-512 (mf/frame-limits 16384 8192 134217728 600000000))
+                 (y192 (u8-vec-make 134217728 128))
+                 (uv192 (u8-vec-make 67108864 128)))
+            (match (mf/frame-make 16384 8192 'nv12 (u8v2 y192 uv192)
+                                  (vec (mf/plane-make 0 0 16384 1 16384 8192 1)
+                                       (mf/plane-make 1 0 16384 2 8192 4096 2)) fl-192)
+              ((res/Err msg) (chk nil (cat "nv12-16k-make:" msg) e3))
+              ((res/Ok f16k)
+               (let ((sp-nr (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601) (res/None) nil (mp/NoResize))))
+                 (chk (and (err-eq? (myuv/yuv-to-rgba f16k (myuv/YuvLibyuvBt601) fl-192 pl)
+                                    "media: yuv-to-rgba output exceeds frame limits")
+                           (err-eq? (myuv/yuv-to-rgba f16k (myuv/YuvLibyuvBt601) fl-512 pl)
+                                    "media: yuv-to-rgba output exceeds 256 MiB single-vector limit")
+                           (err-eq? (myuv/yuv-to-rgba-plan f16k (myuv/YuvLibyuvBt601) 536870912 0 65536 pl)
+                                    "media: destination length exceeds 256 MiB single-vector limit")
+                           (err-eq? (mp/pipeline-run f16k sp-nr fl-512 pl)
+                                    "media: pipeline output exceeds 256 MiB single-vector limit"))
+                      "nv12-16384x8192-split-and-512m-reject" e3)))))))
     e4))
+
+;; Fills n interleaved byte pairs (a, b) into v.
+(def- fill-pair-u8 ((v !u8-vec) (i i64) (n i64) (a i64) (b i64)) -> u8-vec
+  (if (fx>= i n)
+    v
+    (let* ((o (fxshl i 1))
+           ((v0 !u8-vec) (u8-vec-set v o a))
+           ((v1 !u8-vec) (u8-vec-set v0 (fx+ o 1) b)))
+      (fill-pair-u8 v1 (fx+ i 1) n a b))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Filter stages, quadrant-symmetric vignette, mul32 grain, and 5 presets
@@ -375,6 +427,53 @@
                     (e0d (chk m-ok "mul32-exact-large" e0c))
                     (e0e (chk (res/ok-p (mfilt/filter-frame f (list (mfilt/FilterGrain 64 2147483647)) fl pl))
                               "grain-max-seed" e0d))
+                    ;; Non-identity independent integer pixel oracle for all 6 filter stages on pixel (200, 100, 50, 177) at (0,0) in 2x2
+                    (px1 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 16 0) 0 200) 1 100) 2 50) 3 177))
+                    (e0f
+                     (match (mf/frame-make-packed 2 2 'rgba8 px1 fl)
+                       ((res/Err _) (chk nil "flt-oracle-src" e0e))
+                       ((res/Ok fp1)
+                        (let* ((ob (match (mfilt/filter-frame fp1 (list (mfilt/FilterBrightness 20)) fl pl)
+                                     ((res/Ok o) (let ((b (mf/frame-buffer o 0)))
+                                                   (and (fx= (u8-vec-ref b 0) 220) (fx= (u8-vec-ref b 1) 120)
+                                                        (fx= (u8-vec-ref b 2) 70) (fx= (u8-vec-ref b 3) 177))))
+                                     ((res/Err _) nil)))
+                               (oc (match (mfilt/filter-frame fp1 (list (mfilt/FilterContrast 384)) fl pl)
+                                     ((res/Ok o) (let ((b (mf/frame-buffer o 0)))
+                                                   ;; 128 + ((c-128)*384 + 128)>>8: 200->236, 100->86, 50->11
+                                                   (and (fx= (u8-vec-ref b 0) 236) (fx= (u8-vec-ref b 1) 86)
+                                                        (fx= (u8-vec-ref b 2) 11) (fx= (u8-vec-ref b 3) 177))))
+                                     ((res/Err _) nil)))
+                               (os (match (mfilt/filter-frame fp1 (list (mfilt/FilterSaturation 0)) fl pl)
+                                     ((res/Ok o) (let ((b (mf/frame-buffer o 0)))
+                                                   ;; y = (77*200 + 150*100 + 29*50 + 128)>>8 = 31978>>8 = 124
+                                                   (and (fx= (u8-vec-ref b 0) 124) (fx= (u8-vec-ref b 1) 124)
+                                                        (fx= (u8-vec-ref b 2) 124) (fx= (u8-vec-ref b 3) 177))))
+                                     ((res/Err _) nil)))
+                               (om (match (mfilt/filter-frame fp1 (list (mfilt/color-matrix-stage 128 128 0 256 0 256 0 0 0 0 512 -256)) fl pl)
+                                     ((res/Ok o) (let ((b (mf/frame-buffer o 0)))
+                                                   ;; R=(128*200+128*100+256+128)>>8=151, G=100, B=(512*50-256+128)>>8=99
+                                                   (and (fx= (u8-vec-ref b 0) 151) (fx= (u8-vec-ref b 1) 100)
+                                                        (fx= (u8-vec-ref b 2) 99) (fx= (u8-vec-ref b 3) 177))))
+                                     ((res/Err _) nil)))
+                               (ov (match (mfilt/filter-frame fp1 (list (mfilt/FilterVignette 128 0 256)) fl pl)
+                                     ((res/Ok o) (let ((b (mf/frame-buffer o 0)))
+                                                   ;; corner (0,0) in 2x2 has r2_q8=256 -> t=256 -> s=256 -> G=128 -> R=100,G=50,B=25
+                                                   (and (fx= (u8-vec-ref b 0) 100) (fx= (u8-vec-ref b 1) 50)
+                                                        (fx= (u8-vec-ref b 2) 25) (fx= (u8-vec-ref b 3) 177))))
+                                     ((res/Err _) nil)))
+                               (og (match (mfilt/filter-frame fp1 (list (mfilt/FilterGrain 32 12345)) fl pl)
+                                     ((res/Ok o) (let* ((b (mf/frame-buffer o 0))
+                                                        (h0 (mfilt/mul32 12345 2654435761))
+                                                        (h1 (mfilt/mul32 (fxxor h0 (fxshr h0 13)) 1274126177))
+                                                        (h2 (fxand (fxxor h1 (fxshr h1 16)) 4294967295))
+                                                        (ns (fxshr (fx+ (fx* (fx- (fxand h2 255) (fxand (fxshr h2 8) 255)) 32) 128) 8)))
+                                                   (and (fx= (u8-vec-ref b 0) (mg/clamp-u8 (fx+ 200 ns)))
+                                                        (fx= (u8-vec-ref b 1) (mg/clamp-u8 (fx+ 100 ns)))
+                                                        (fx= (u8-vec-ref b 2) (mg/clamp-u8 (fx+ 50 ns)))
+                                                        (fx= (u8-vec-ref b 3) 177))))
+                                     ((res/Err _) nil))))
+                          (chk (and ob oc os om ov og) "flt-6stages-nonidentity-oracle" e0e)))))
                     ;; All 5 presets + version + unknown rejection
                     (p-ok (and (fx= (mp/media-preset-version) 1)
                                (res/ok-p (mp/preset-stages "none" 0))
@@ -384,7 +483,7 @@
                                (res/ok-p (mp/preset-stages "vignette" 0))
                                (is-err? (mp/preset-stages "unknown" 0))
                                (is-err? (mp/preset-stages "warm-film" -1)))))
-               (chk p-ok "presets-v1" e0e))))))
+               (chk p-ok "presets-v1" e0f))))))
     e0))
 
 ;; ---------------------------------------------------------------------------
@@ -419,20 +518,49 @@
     ((check-lut-id-n lo) (check-lut-id-range (fx+ lo 1) hi))
     (t nil)))
 
-;; Tests LUT N=2..65 identity and exact .cube 44-slot rounding cases.
+;; Tests LUT N=2..65 identity (ALL 64 sizes), 6-tetrahedra non-identity oracle, and exact .cube validation.
 (def- test-lut-and-cube ((errs (list str))) -> (list str)
   (let* ((pl (mf/pipeline-default-limits))
-         ;; Identity exactness for N = 2..17 and N = 33, 65 (fast; all 64 sizes in full)
-         (e0 (chk (and (check-lut-id-range 2 17) (check-lut-id-n 33) (check-lut-id-n 65))
-                  "lut-identity-exact" errs))
-         ;; Exact .cube 44-slot tests:
-         ;;   0.00000765931372549019607843 (< 0.5/65280) -> 0
-         ;;   0.00000765931372549019607844 (> 0.5/65280) -> 1
-         ;;   0.001953125 * 65280 = 127.5 (odd tie -> half-even 128)
-         ;;   0.005859375 * 65280 = 382.5 (even tie -> half-even 382)
-         ;;   1e-999 -> 0, 0.1e-999 -> 0, 1e+999 -> 65280, 10e+999 -> 65280
+         ;; Full N = 2..65 identity sweep (all 64 sizes!)
+         (e0 (chk (check-lut-id-range 2 65) "lut-identity-all-2-to-65" errs))
+         ;; Non-identity 6-tetrahedra oracle on a 2x2x2 cube with distinct corner values (0, 10000, 20000, 30000, 40000, 50000, 60000, 65280)
+         (tet-cube (cat "LUT_3D_SIZE 2\n"
+                        "0.0 0.0 0.0\n"
+                        "0.25 0.0 0.0\n"
+                        "0.0 0.5 0.0\n"
+                        "0.25 0.5 0.0\n"
+                        "0.0 0.0 1.0\n"
+                        "0.25 0.0 1.0\n"
+                        "0.0 0.5 1.0\n"
+                        "0.25 0.5 1.0\n"))
+         ;; This table is exact affine F(r,g,b) = (r/4, g/2, b) across all 6 tetrahedra orderings!
+         (e0b
+          (match (mlut/lut-parse-cube tet-cube pl)
+            ((res/Err msg) (chk nil (cat "lut-6tet-parse:" msg) e0))
+            ((res/Ok tlut)
+             (let* ((pts (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+                           (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+                           (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+                           (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+                           (u8-vec-set (u8-vec-set (u8-vec-make 24 255)
+                             0 200) 1 120) 2 40)       ;; fr > fg > fb
+                             4 200) 5 40) 6 120)       ;; fr > fb > fg
+                             8 120) 9 40) 10 200)      ;; fb > fr > fg
+                             12 120) 13 200) 14 40)    ;; fg > fr > fb
+                             16 40) 17 200) 18 120)    ;; fg > fb > fr
+                             20 40) 21 120) 22 200))   ;; fb > fg > fr
+                    (out (mlut/lut-apply-buf! tlut (u8-vec-copy-str (u8-vec-make 24 0) 0 (bytes-from-tvec pts 0 24)) 0 24 6 1 4))
+                    ;; Expected: (50, 60, 40), (50, 20, 120), (30, 20, 200), (30, 100, 40), (10, 100, 120), (10, 60, 200)
+                    (ok6 (and (fx= (u8-vec-ref out 0) 50) (fx= (u8-vec-ref out 1) 60) (fx= (u8-vec-ref out 2) 40)
+                              (fx= (u8-vec-ref out 4) 50) (fx= (u8-vec-ref out 5) 20) (fx= (u8-vec-ref out 6) 120)
+                              (fx= (u8-vec-ref out 8) 30) (fx= (u8-vec-ref out 9) 20) (fx= (u8-vec-ref out 10) 200)
+                              (fx= (u8-vec-ref out 12) 30) (fx= (u8-vec-ref out 13) 100) (fx= (u8-vec-ref out 14) 40)
+                              (fx= (u8-vec-ref out 16) 10) (fx= (u8-vec-ref out 17) 100) (fx= (u8-vec-ref out 18) 120)
+                              (fx= (u8-vec-ref out 20) 10) (fx= (u8-vec-ref out 21) 60) (fx= (u8-vec-ref out 22) 200))))
+               (chk ok6 "lut-6tetrahedra-oracle" e0)))))
+         ;; Exact .cube 44-slot tests + domain & grammar rejections
          (cube-txt
-           (cat "# exact 44-slot test\nTITLE \"test\"\nLUT_3D_SIZE 2\n"
+           (cat "# exact 44-slot test\nTITLE \"test\"\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\nLUT_3D_SIZE 2\n"
                 "0.00000765931372549019607843 0.00000765931372549019607844 0.001953125\n"
                 "0.005859375 1e-999 0.1e-999\n"
                 "1e+999 10e+999 -0.5\n"
@@ -443,7 +571,7 @@
                 "1 1 1\n"))
          (e1
           (match (mlut/lut-parse-cube cube-txt pl)
-            ((res/Err msg) (chk nil (cat "cube-parse-ok:" msg) e0))
+            ((res/Err msg) (chk nil (cat "cube-parse-ok:" msg) e0b))
             ((res/Ok lut)
              (let ((es (mlut/lut-entries lut)))
                (chk (and (fx= (mlut/lut-size lut) 2)
@@ -458,11 +586,21 @@
                          (fx= (i32-vec-ref es 8) 0)
                          (fx= (i32-vec-ref es 10) 32640)
                          (fx= (i32-vec-ref es 11) 65280))
-                    "cube-exact-44slot-rounding" e0)))))
-         ;; Late LUT_3D_SIZE rejected before scanning when max-work < 64 + 4*len(text)
-         (e2 (chk (err-eq? (mlut/lut-parse-cube cube-txt (mf/pipeline-limits 1048576 100))
-                           "media: work limit exceeded during admission")
-                  "cube-work-preflight-reject" e1)))
+                    "cube-exact-44slot-rounding" e0b)))))
+         ;; Reject non-[0,1] DOMAIN_MIN/DOMAIN_MAX (must NOT clamp!) and strict grammar (.5, 1.)
+         (bad-dmin1 (cat "DOMAIN_MIN -1 0 0\nLUT_3D_SIZE 2\n" "0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n"))
+         (bad-dmin2 (cat "DOMAIN_MIN 1e-8 0 0\nLUT_3D_SIZE 2\n" "0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n"))
+         (bad-dmax (cat "DOMAIN_MAX 2 1 1\nLUT_3D_SIZE 2\n" "0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n"))
+         (bad-dot1 (cat "LUT_3D_SIZE 2\n.5 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n"))
+         (bad-dot2 (cat "LUT_3D_SIZE 2\n1. 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n"))
+         (e2 (chk (and (err-eq? (mlut/lut-parse-cube bad-dmin1 pl) "media: .cube only supports [0, 1] domain")
+                       (err-eq? (mlut/lut-parse-cube bad-dmin2 pl) "media: .cube only supports [0, 1] domain")
+                       (err-eq? (mlut/lut-parse-cube bad-dmax pl) "media: .cube only supports [0, 1] domain")
+                       (is-err? (mlut/lut-parse-cube bad-dot1 pl))
+                       (is-err? (mlut/lut-parse-cube bad-dot2 pl))
+                       (err-eq? (mlut/lut-parse-cube cube-txt (mf/pipeline-limits 1048576 100))
+                                "media: work limit exceeded during admission"))
+                  "cube-domain-grammar-and-work-reject" e1)))
     e2))
 
 ;; ---------------------------------------------------------------------------
@@ -518,8 +656,10 @@
                     (r7 (mp/pipeline-run-bands fnv sp-gtr 7 fl pl))
                     (r16 (mp/pipeline-run-bands fnv sp-gtr 16 fl pl))
                     (rp (mpar/par-run-bands fnv sp-gtr 16 fl pl))
+                    (rp0 (mpar/par-run-bands fnv sp-gtr 0 fl pl))
                     (rp126 (mpar/par-run-bands fnv sp-gtr 126 fl pl))
                     (rp127 (mpar/par-run-bands fnv sp-gtr 127 fl pl))
+                    (rp-over (mpar/par-run-bands fnv (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601) (res/None) nil (mp/DoResize 4 5 (mres/ResizeArea))) 6 fl pl))
                     (rtg1 (mp/pipeline-run-bands fnv sp-rtg 1 fl pl))
                     (rtgp (mpar/par-run-bands fnv sp-rtg 7 fl pl)))
                (match r1
@@ -531,12 +671,14 @@
                               (match r16 ((res/Ok f16) (mf/frame-equal? f1 f16)) ((res/Err _) nil))
                               (match rp ((res/Ok fp) (mf/frame-equal? f1 fp)) ((res/Err _) nil))
                               (match rp126 ((res/Ok f126) (mf/frame-equal? f1 f126)) ((res/Err _) nil))
+                              (err-eq? rp0 "media: invalid parallel band count")
                               (err-eq? rp127 "media: invalid parallel band count")
+                              (err-eq? rp-over "media: invalid parallel band count")
                               (match rtg1
                                 ((res/Ok g1)
                                  (match rtgp ((res/Ok gp) (mf/frame-equal? g1 gp)) ((res/Err _) nil)))
                                 ((res/Err _) nil)))))
-                    (chk ok-all "band-invariance-and-par-126-127" e1))))))))
+                    (chk ok-all "band-invariance-and-par-bounds" e1))))))))
          ;; 4) rgb8 3-channel preservation across both PipeOrders (padded stride input)
          (rgb-pad (synth-u8 (fx* 10 32) 333))
          (e3
