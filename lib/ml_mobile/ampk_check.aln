@@ -2,43 +2,44 @@
 ;;;
 ;;; Pure (--caps none). Mirrors ext/ml_mobile/ampk_validate.c rule for rule and in the same order (Section 4.1 to
 ;;; 4.3, Section 7.3 steps 2 and 6, Appendix A), so that for a package with one defect both report the same
-;;; AMPK_CHK_* id; tests compare the two on fixtures and on random mutations. Verdicts are
-;;; lib/ml_mobile/ampk_defs.aln's (status 0 accepted or 2 AMPK_ERR_FORMAT, rule id and byte offset or index).
+;;; AMPK_CHK_* id; tests compare the two on fixtures and on random mutations. Verdicts are (status check where) (status 0 accepted or 2 AMPK_ERR_FORMAT, rule id and byte offset or index).
 
 (module ml_mobile.ampk_check
   (import ml_mobile.ampk_defs :as ad)
-  (export Verdict make-verdict verdict-status verdict-check verdict-where u64-at
+  (export Verdict make-verdict verdict-status verdict-check verdict-where
+          v-ok v-bad v-ok-p first-failure u64-at
           check-prefix check-tensors check-parts check-package)
 
-  ;; Structural check verdict (alias of ml_mobile.ampk_defs/Verdict kept here for caller compatibility).
-  (type Verdict ad/Verdict)
+  ;; The result of a structural check: status (0 accepted, 1 AMPK_ERR_ARG, 2 AMPK_ERR_FORMAT), rule id and location.
+  (struct Verdict (status i64) (check i64) (where i64))
 
-  ;; Construct a Verdict (status, rule id, location).
-  (def make-verdict ((status i64) (check i64) (where i64)) -> Verdict (ad/make-verdict status check where))
+  ;; Accepted.
+  (def v-ok () -> Verdict (make-verdict 0 0 0))
 
-  ;; Status code of a Verdict (0 accepted, 1 AMPK_ERR_ARG, 2 AMPK_ERR_FORMAT).
-  (def verdict-status ((v Verdict)) -> i64 (ad/verdict-status v))
+  ;; Rejected by rule check at where.
+  (def v-bad ((check i64) (where i64)) -> Verdict (make-verdict 2 check where))
 
-  ;; Rule id of a Verdict.
-  (def verdict-check ((v Verdict)) -> i64 (ad/verdict-check v))
+  ;; Whether a verdict accepts.
+  (def v-ok-p ((v Verdict)) -> bool (fx= (verdict-status v) 0))
 
-  ;; Diagnostic offset or index of a Verdict.
-  (def verdict-where ((v Verdict)) -> i64 (ad/verdict-where v))
+  ;; The first rejecting verdict of the thunks, in order, or acceptance.
+  (def first-failure ((thunks (list (fn () Verdict)))) -> Verdict
+    (if (null thunks) (v-ok) (let ((v ((car thunks)))) (if (v-ok-p v) (first-failure (cdr thunks)) v))))
 
   ;; Little-endian u64 at byte i, mapped above 2^59 as in ml_mobile.ampk_defs/u64-at.
   (def u64-at ((b str) (i i64)) -> i64 (ad/u64-at b i))
 
   ;; Header (A.1); file-size checks against observed.
-  (def- check-header ((p str) (observed int) (wasm32 bool)) -> ad/Verdict
+  (def- check-header ((p str) (observed int) (wasm32 bool)) -> Verdict
     (let ((count (ad/u32 p 12)) (fsize (ad/u64-at p 16)))
       (cond
-        ((not (fx= (ad/u32 p 0) 1263553857)) (ad/v-bad 1 0))
-        ((not (fx= (ad/u16 p 4) 1)) (ad/v-bad 2 4))
-        ((not (fx= (ad/u32 p 8) 128)) (ad/v-bad 3 8))
-        ((or (fx< count 5) (fx> count 16)) (ad/v-bad 4 12))
-        ((or (not (ad/u64-eq p 16 observed)) (fx< fsize 1152)) (ad/v-bad 5 16))
-        ((fx>= fsize (if wasm32 4294967296 1099511627776)) (ad/v-bad 6 16))
-        ((not (fx= (ad/u32 p 24) 0)) (ad/v-bad 7 24))
+        ((not (fx= (ad/u32 p 0) 1263553857)) (v-bad 1 0))
+        ((not (fx= (ad/u16 p 4) 1)) (v-bad 2 4))
+        ((not (fx= (ad/u32 p 8) 128)) (v-bad 3 8))
+        ((or (fx< count 5) (fx> count 16)) (v-bad 4 12))
+        ((or (not (ad/u64-eq p 16 observed)) (fx< fsize 1152)) (v-bad 5 16))
+        ((fx>= fsize (if wasm32 4294967296 1099511627776)) (v-bad 6 16))
+        ((not (fx= (ad/u32 p 24) 0)) (v-bad 7 24))
         (t (check-header-tail p (packer-end p 0))))))
 
   ;; The index of the first zero byte of the packer id (24 when none), or -1 - i for a non-ASCII byte at i.
@@ -50,13 +51,13 @@
       (t (packer-end p (fx+ i 1)))))
 
   ;; The packer id's padding and the reserved fields.
-  (def- check-header-tail ((p str) (e i64)) -> ad/Verdict
+  (def- check-header-tail ((p str) (e i64)) -> Verdict
     (cond
-      ((fx< e 0) (ad/v-bad 8 (fx+ 32 (fx- -1 e))))
-      ((not (ad/zeros-p p (fx+ 32 e) (fx- 24 e))) (ad/v-bad 8 (fx+ 32 e)))
-      ((not (fx= (ad/u32 p 28) 0)) (ad/v-bad 9 28))
-      ((not (ad/zeros-p p 64 64)) (ad/v-bad 9 64))
-      (t (ad/v-ok))))
+      ((fx< e 0) (v-bad 8 (fx+ 32 (fx- -1 e))))
+      ((not (ad/zeros-p p (fx+ 32 e) (fx- 24 e))) (v-bad 8 (fx+ 32 e)))
+      ((not (fx= (ad/u32 p 28) 0)) (v-bad 9 28))
+      ((not (ad/zeros-p p 64 64)) (v-bad 9 64))
+      (t (v-ok))))
 
   ;; The descriptor of slot i: (kind flags offset size align reserved).
   (def- slot ((p str) (i i64)) -> (list i64)
@@ -64,12 +65,12 @@
       (list (ad/u32 p s) (ad/u32 p (fx+ s 4)) (ad/u64-at p (fx+ s 8)) (ad/u64-at p (fx+ s 16)) (ad/u32 p (fx+ s 24)) (ad/u32 p (fx+ s 28)))))
 
   ;; Unused slots are zero (A.2).
-  (def- check-unused ((p str) (i i64)) -> ad/Verdict
-    (cond ((fx>= i 16) (ad/v-ok)) ((ad/zeros-p p (ad/slot-off i 0) 32) (check-unused p (fx+ i 1))) (t (ad/v-bad 20 i))))
+  (def- check-unused ((p str) (i i64)) -> Verdict
+    (cond ((fx>= i 16) (v-ok)) ((ad/zeros-p p (ad/slot-off i 0) 32) (check-unused p (fx+ i 1))) (t (v-bad 20 i))))
 
   ;; Used slots: reserved, flags (TOKENIZER may carry the optional flag; the required kinds may not), alignment,
   ;; and kinds, each at most once whether known or not. seen is the list of kinds so far.
-  (def- check-used ((p str) (i i64) (count i64) (seen (list i64))) -> ad/Verdict
+  (def- check-used ((p str) (i i64) (count i64) (seen (list i64))) -> Verdict
     (if (fx>= i count)
       (check-missing seen 1)
       (let* ((s (slot p i))
@@ -77,32 +78,32 @@
              (known (and (fx>= kind 1) (fx<= kind 6)))
              (required (and (fx>= kind 1) (fx<= kind 5))))
         (cond
-          ((not (fx= (at s 5) 0)) (ad/v-bad 21 i))
-          ((or (not (fx= (fxand flags -2) 0)) (and required (not (fx= flags 0)))) (ad/v-bad 22 i))
-          ((or (fx< align 6) (fx> align 16) (and (fx= kind 1) (fx> align 7)) (and (fx= kind 3) (not (fx= align 16)))) (ad/v-bad 23 i))
-          ((or (fx= kind 0) (and (not known) (fx= (fxand flags 1) 0))) (ad/v-bad 24 i))
-          ((ad/member-p kind seen) (ad/v-bad 25 i))
+          ((not (fx= (at s 5) 0)) (v-bad 21 i))
+          ((or (not (fx= (fxand flags -2) 0)) (and required (not (fx= flags 0)))) (v-bad 22 i))
+          ((or (fx< align 6) (fx> align 16) (and (fx= kind 1) (fx> align 7)) (and (fx= kind 3) (not (fx= align 16)))) (v-bad 23 i))
+          ((or (fx= kind 0) (and (not known) (fx= (fxand flags 1) 0))) (v-bad 24 i))
+          ((ad/member-p kind seen) (v-bad 25 i))
           (t (check-used p (fx+ i 1) count (cons kind seen)))))))
 
   ;; Kinds 1 to 5 are present.
-  (def- check-missing ((seen (list i64)) (k i64)) -> ad/Verdict
-    (cond ((fx> k 5) (ad/v-ok)) ((ad/member-p k seen) (check-missing seen (fx+ k 1))) (t (ad/v-bad 26 k))))
+  (def- check-missing ((seen (list i64)) (k i64)) -> Verdict
+    (cond ((fx> k 5) (v-ok)) ((ad/member-p k seen) (check-missing seen (fx+ k 1))) (t (v-bad 26 k))))
 
   ;; Placement (Section 4.1): META first at 640, spans inside the file, each section at align_up(previous end),
   ;; WEIGHTS after every known section, the end at the file size, unknown optional sections within 16 MiB.
-  (def- check-placement ((p str) (count i64) (fsize i64)) -> ad/Verdict
+  (def- check-placement ((p str) (count i64) (fsize i64)) -> Verdict
     (cond
-      ((or (not (fx= (ad/kind-index p 1 0 count) 0)) (not (fx= (at (slot p 0) 2) 640))) (ad/v-bad 27 0))
+      ((or (not (fx= (ad/kind-index p 1 0 count) 0)) (not (fx= (at (slot p 0) 2) 640))) (v-bad 27 0))
       (t
        (let ((r (placement-loop p 0 count fsize 0)))
          (cond
-           ((not (ad/v-ok-p r)) r)
+           ((not (v-ok-p r)) r)
            (t
             (let* ((w (ad/kind-index p 3 0 count))
                    (late (known-after p (fx+ w 1) count)))
               (cond
-                ((fx>= late 0) (ad/v-bad 29 late))
-                ((not (fx= (section-end p (fx- count 1)) fsize)) (ad/v-bad 31 (fx- count 1)))
+                ((fx>= late 0) (v-bad 29 late))
+                ((not (fx= (section-end p (fx- count 1)) fsize)) (v-bad 31 (fx- count 1)))
                 (t (unknown-cap p 0 count 0))))))))))
 
   ;; The end of section i.
@@ -110,13 +111,13 @@
     (let ((s (slot p i))) (fx+ (at s 2) (at s 3))))
 
   ;; Spans and alignment, section by section.
-  (def- placement-loop ((p str) (i i64) (count i64) (fsize i64) (prev-end i64)) -> ad/Verdict
+  (def- placement-loop ((p str) (i i64) (count i64) (fsize i64) (prev-end i64)) -> Verdict
     (if (fx>= i count)
-      (ad/v-ok)
+      (v-ok)
       (let* ((s (slot p i)) (off (at s 2)) (size (at s 3)) (a (fxshl 1 (at s 4))))
         (cond
-          ((or (fx> size fsize) (fx> off (fx- fsize size))) (ad/v-bad 30 i))
-          ((and (fx> i 0) (not (fx= off (ad/align-up prev-end a)))) (ad/v-bad 28 i))
+          ((or (fx> size fsize) (fx> off (fx- fsize size))) (v-bad 30 i))
+          ((and (fx> i 0) (not (fx= off (ad/align-up prev-end a)))) (v-bad 28 i))
           (t (placement-loop p (fx+ i 1) count fsize (fx+ off size)))))))
 
   ;; The first slot from i that holds a known kind, or -1.
@@ -127,25 +128,25 @@
       (t (known-after p (fx+ i 1) count))))
 
   ;; Unknown optional sections total at most 16 MiB.
-  (def- unknown-cap ((p str) (i i64) (count i64) (total i64)) -> ad/Verdict
+  (def- unknown-cap ((p str) (i i64) (count i64) (total i64)) -> Verdict
     (if (fx>= i count)
-      (ad/v-ok)
+      (v-ok)
       (let* ((s (slot p i))
              (k (at s 0)))
         (cond
           ((and (fx>= k 1) (fx<= k 6)) (unknown-cap p (fx+ i 1) count total))
-          ((fx> (at s 3) (fx- 16777216 total)) (ad/v-bad 32 i))
+          ((fx> (at s 3) (fx- 16777216 total)) (v-bad 32 i))
           (t (unknown-cap p (fx+ i 1) count (fx+ total (at s 3))))))))
 
   ;; Byte caps and the WEIGHTS size rule.
-  (def- check-caps ((p str) (count i64)) -> ad/Verdict
+  (def- check-caps ((p str) (count i64)) -> Verdict
     (let ((meta (ad/kind-size p 1 count)) (ten (ad/kind-size p 2 count)) (tok (ad/kind-index p 6 0 count)) (w (ad/kind-size p 3 count)))
       (cond
-        ((or (fx< meta 512) (fx> meta 65536)) (ad/v-bad 33 1))
-        ((or (fx< ten 96) (fx> ten 1064976)) (ad/v-bad 33 2))
-        ((and (fx>= tok 0) (let ((ts (at (slot p tok) 3))) (or (fx< ts 32) (fx> ts 50331648)))) (ad/v-bad 33 6))
-        ((or (fx= w 0) (not (fx= (fxand w 65535) 0))) (ad/v-bad 36 3))
-        (t (ad/v-ok)))))
+        ((or (fx< meta 512) (fx> meta 65536)) (v-bad 33 1))
+        ((or (fx< ten 96) (fx> ten 1064976)) (v-bad 33 2))
+        ((and (fx>= tok 0) (let ((ts (at (slot p tok) 3))) (or (fx< ts 32) (fx> ts 50331648)))) (v-bad 33 6))
+        ((or (fx= w 0) (not (fx= (fxand w 65535) 0))) (v-bad 36 3))
+        (t (v-ok)))))
 
   ;; Whether kind and architecture agree (A.7).
   (def- arch-ok ((kind i64) (arch i64)) -> bool
@@ -153,19 +154,19 @@
         (and (fx= kind 4) (or (fx= arch 7) (fx= arch 8)))))
 
   ;; META kind, architecture, counts and the PLAN and MEMPLAN length equations.
-  (def- check-meta-counts ((p str) (count i64)) -> ad/Verdict
+  (def- check-meta-counts ((p str) (count i64)) -> Verdict
     (let* ((kind (ad/meta32 p 0)) (region (ad/u64-at p 648))
            (buffers (ad/meta32 p 16)) (roles (ad/meta32 p 20)) (programs (ad/meta32 p 24))
            (ops (ad/meta32 p 28)) (views (ad/meta32 p 32)))
       (cond
-        ((or (fx< kind 1) (fx> kind 4)) (ad/v-bad 40 0))
-        ((not (arch-ok kind (ad/meta32 p 4))) (ad/v-bad 41 4))
+        ((or (fx< kind 1) (fx> kind 4)) (v-bad 40 0))
+        ((not (arch-ok kind (ad/meta32 p 4))) (v-bad 41 4))
         ((or (fx> region 4294967296) (fx> buffers 1024) (fx> roles 32) (fx< programs 1) (fx> programs 8) (fx< ops 1)
              (fx> ops 65536) (fx< views 1) (fx> views 65536))
-         (ad/v-bad 42 8))
-        ((not (fx= (ad/kind-size p 4 count) (fx+ 16 (fx+ (fx* 16 programs) (fx+ (fx* 32 views) (fx* 64 ops)))))) (ad/v-bad 34 4))
-        ((not (fx= (ad/kind-size p 5 count) (fx+ 16 (fx+ (fx* 32 buffers) (fx* 8 roles))))) (ad/v-bad 35 5))
-        (t (ad/v-ok)))))
+         (v-bad 42 8))
+        ((not (fx= (ad/kind-size p 4 count) (fx+ 16 (fx+ (fx* 16 programs) (fx+ (fx* 32 views) (fx* 64 ops)))))) (v-bad 34 4))
+        ((not (fx= (ad/kind-size p 5 count) (fx+ 16 (fx+ (fx* 32 buffers) (fx* 8 roles))))) (v-bad 35 5))
+        (t (v-ok)))))
 
   ;; The META field table (A.7), in offset order: (offset kinds-mask rule lo hi). Rules: 0 range, 1 KV heads,
   ;; 2 head size, 3 KV format, 4 positive f32, 5 audio window, 6 merges, 7 special bytes, 8 norm epsilon.
@@ -195,31 +196,31 @@
         (t (and (fx>= v 729808896) (fx<= v 1065353216))))))
 
   ;; Each field: zero when its kind does not use it, else its rule.
-  (def- fields-loop ((p str) (rules (list (list i64))) (kind i64) (has-tok bool)) -> ad/Verdict
+  (def- fields-loop ((p str) (rules (list (list i64))) (kind i64) (has-tok bool)) -> Verdict
     (if (null rules)
-      (ad/v-ok)
+      (v-ok)
       (let* ((r (car rules)) (off (at r 0)) (v (ad/meta32 p off)))
         (cond
-          ((fx= (fxand (at r 1) (fxshl 1 (fx- kind 1))) 0) (if (fx= v 0) (fields-loop p (cdr rules) kind has-tok) (ad/v-bad 44 off)))
+          ((fx= (fxand (at r 1) (fxshl 1 (fx- kind 1))) 0) (if (fx= v 0) (fields-loop p (cdr rules) kind has-tok) (v-bad 44 off)))
           ((rule-ok r v kind p has-tok) (fields-loop p (cdr rules) kind has-tok))
-          (t (ad/v-bad 43 off))))))
+          (t (v-bad 43 off))))))
 
   ;; The META field table, the tokenizer-kind rule and the reserved tail.
-  (def- check-meta-fields ((p str) (count i64)) -> ad/Verdict
+  (def- check-meta-fields ((p str) (count i64)) -> Verdict
     (let* ((kind (ad/meta32 p 0)) (has-tok (ad/has-kind p 6 count)))
       (if (and has-tok (not (fx= kind 1)) (not (fx= kind 2)))
-        (ad/v-bad 43 164)
+        (v-bad 43 164)
         (let ((r (fields-loop p (meta-rules) kind has-tok)))
-          (cond ((not (ad/v-ok-p r)) r) ((not (ad/zeros-p p (fx+ 640 180) 332)) (ad/v-bad 45 180)) (t (ad/v-ok)))))))
+          (cond ((not (v-ok-p r)) r) ((not (ad/zeros-p p (fx+ 640 180) 332)) (v-bad 45 180)) (t (v-ok)))))))
 
   ;; Step 2 on the first 1,152 bytes of a package of observed size (any 64-bit size); a shorter prefix is read
   ;; zero padded, as the C harness passes it.
-  (def check-prefix ((p0 str) (observed int) (wasm32 bool)) -> ad/Verdict
+  (def check-prefix ((p0 str) (observed int) (wasm32 bool)) -> Verdict
     (let* ((p (if (fx< (len p0) 1152) (cat p0 (ad/zeros (fx- 1152 (len p0)))) p0)) (h (check-header p observed wasm32)))
-      (if (not (ad/v-ok-p h))
+      (if (not (v-ok-p h))
         h
         (let ((count (ad/u32 p 12)) (fsize (ad/u64-at p 16)))
-          (ad/first-failure (list (lambda () (check-unused p count))
+          (first-failure (list (lambda () (check-unused p count))
                                   (lambda () (check-used p 0 count nil))
                                   (lambda () (check-placement p count fsize))
                                   (lambda () (check-caps p count))
@@ -241,13 +242,13 @@
 
   ;; The span table divides WEIGHTS of wsize bytes: 16 KiB multiples of 1..1 GiB, the first at 0 and each next at
   ;; the previous end, and a tail after the last span shorter than 64 KiB.
-  (def- check-spans ((sec str) (nt i64) (ns i64) (wsize i64) (i i64) (prev-end i64)) -> ad/Verdict
+  (def- check-spans ((sec str) (nt i64) (ns i64) (wsize i64) (i i64) (prev-end i64)) -> Verdict
     (if (fx>= i ns)
-      (if (fx>= (fx- wsize prev-end) 65536) (ad/v-bad 67 ns) (ad/v-ok))
+      (if (fx>= (fx- wsize prev-end) 65536) (v-bad 67 ns) (v-ok))
       (let* ((e (fx+ 16 (fx+ (fx* 64 nt) (fx* 16 i)))) (off (ad/u64-at sec e)) (size (ad/u64-at sec (fx+ e 8))))
         (if (or (not (fx= (fxmod size 16384) 0)) (fx= size 0) (fx> size 1073741824)
                 (fx> size wsize) (fx> off (fx- wsize size)) (not (fx= off prev-end)))
-          (ad/v-bad 67 i)
+          (v-bad 67 i)
           (check-spans sec nt ns wsize (fx+ i 1) (fx+ off size))))))
 
   ;; Whether [off, off + size) lies inside [s-off, s-off + s-size).
@@ -273,58 +274,58 @@
                (t (ad/mul48 rows dim)))))))))
 
   ;; One tensor entry (A.3), its record at byte e of sec.
-  (def- check-tensor ((sec str) (i i64) (nt i64) (ns i64)) -> ad/Verdict
+  (def- check-tensor ((sec str) (i i64) (nt i64) (ns i64)) -> Verdict
     (let* ((e (fx+ 16 (fx* 64 i)))
            (dt (ad/u16 sec (fx+ e 4))) (layout (ad/u16 sec (fx+ e 6))) (ndims (ad/u32 sec (fx+ e 8))) (span (ad/u32 sec (fx+ e 12)))
            (qoff (ad/u64-at sec (fx+ e 32))) (qsize (ad/u64-at sec (fx+ e 40))) (soff (ad/u64-at sec (fx+ e 48)))
            (ssize (ad/u64-at sec (fx+ e 56))) (g (ad/block-geometry dt)))
       (cond
-        ((not (fx= (ad/u32 sec e) i)) (ad/v-bad 61 i))
-        ((or (null g) (not (ad/layout-ok dt layout))) (ad/v-bad 62 i))
-        ((or (fx< ndims 1) (fx> ndims 4)) (ad/v-bad 63 i))
+        ((not (fx= (ad/u32 sec e) i)) (v-bad 61 i))
+        ((or (null g) (not (ad/layout-ok dt layout))) (v-bad 62 i))
+        ((or (fx< ndims 1) (fx> ndims 4)) (v-bad 63 i))
         (t (check-tensor-sizes sec i ns nt e dt layout ndims span qoff qsize soff ssize (car g))))))
 
   ;; Dimensions, sizes, alignment and span containment of one tensor.
   (def- check-tensor-sizes ((sec str) (i i64) (ns i64) (nt i64) (e i64) (dt i64) (layout i64) (ndims i64) (span i64)
-                            (qoff i64) (qsize i64) (soff i64) (ssize i64) (elems i64)) -> ad/Verdict
+                            (qoff i64) (qsize i64) (soff i64) (ssize i64) (elems i64)) -> Verdict
     (let* ((rows (dims-rows (sub sec e (fx+ e 64)) 0 ndims elems 1))
            (d0 (ad/u32 sec (fx+ e 16))))
       (cond
-        ((fx= rows -2) (ad/v-bad 63 i))
-        ((fx< (ad/mul48 rows d0) 0) (ad/v-bad 63 i))
+        ((fx= rows -2) (v-bad 63 i))
+        ((fx< (ad/mul48 rows d0) 0) (v-bad 63 i))
         (t (let* ((want (expected-sizes dt layout d0 rows)))
              (cond
                ((or (fx< (car want) 0) (fx< (cdr want) 0) (not (fx= qsize (car want))) (not (fx= ssize (cdr want)))
                     (and (fx= (cdr want) 0) (not (fx= soff 0))))
-                (ad/v-bad 64 i))
-               ((or (not (fx= (fxmod qoff 64) 0)) (not (fx= (fxmod soff 64) 0))) (ad/v-bad 65 i))
-               ((fx>= span ns) (ad/v-bad 66 i))
+                (v-bad 64 i))
+               ((or (not (fx= (fxmod qoff 64) 0)) (not (fx= (fxmod soff 64) 0))) (v-bad 65 i))
+               ((fx>= span ns) (v-bad 66 i))
                (t (let* ((s (fx+ 16 (fx+ (fx* 64 nt) (fx* 16 span)))) (s-off (ad/u64-at sec s)) (s-size (ad/u64-at sec (fx+ s 8))))
                     (cond
-                      ((or (not (inside qoff qsize s-off s-size)) (and (not (fx= ssize 0)) (not (inside soff ssize s-off s-size)))) (ad/v-bad 66 i))
-                      ((and (not (fx= ssize 0)) (fx< qoff (fx+ soff ssize)) (fx< soff (fx+ qoff qsize))) (ad/v-bad 69 i))
-                      (t (ad/v-ok)))))))))))
+                      ((or (not (inside qoff qsize s-off s-size)) (and (not (fx= ssize 0)) (not (inside soff ssize s-off s-size)))) (v-bad 66 i))
+                      ((and (not (fx= ssize 0)) (fx< qoff (fx+ soff ssize)) (fx< soff (fx+ qoff qsize))) (v-bad 69 i))
+                      (t (v-ok)))))))))))
 
   ;; Every tensor in order.
-  (def- tensors-loop ((sec str) (i i64) (nt i64) (ns i64)) -> ad/Verdict
-    (if (fx>= i nt) (ad/v-ok) (let ((v (check-tensor sec i nt ns))) (if (ad/v-ok-p v) (tensors-loop sec (fx+ i 1) nt ns) v))))
+  (def- tensors-loop ((sec str) (i i64) (nt i64) (ns i64)) -> Verdict
+    (if (fx>= i nt) (v-ok) (let ((v (check-tensor sec i nt ns))) (if (v-ok-p v) (tensors-loop sec (fx+ i 1) nt ns) v))))
 
   ;; Step 6 on the TENSORS section bytes, given the size its descriptor declares and the WEIGHTS size.
-  (def check-tensors ((sec str) (size i64) (wsize i64)) -> ad/Verdict
+  (def check-tensors ((sec str) (size i64) (wsize i64)) -> Verdict
     (let ((len0 (len sec)))
       (if (or (not (fx= len0 size)) (fx< len0 16))
-        (ad/v-bad 60 0)
+        (v-bad 60 0)
         (let ((nt (ad/u32 sec 0)) (ns (ad/u32 sec 4)))
           (cond
-            ((or (fx< nt 1) (fx> nt 16384) (fx< ns 1) (fx> ns 1024) (not (fx= len0 (fx+ 16 (fx+ (fx* 64 nt) (fx* 16 ns)))))) (ad/v-bad 60 0))
-            ((not (ad/zeros-p sec 8 8)) (ad/v-bad 68 0))
-            (t (let ((sp (check-spans sec nt ns wsize 0 0))) (if (ad/v-ok-p sp) (tensors-loop sec 0 nt ns) sp))))))))
+            ((or (fx< nt 1) (fx> nt 16384) (fx< ns 1) (fx> ns 1024) (not (fx= len0 (fx+ 16 (fx+ (fx* 64 nt) (fx* 16 ns)))))) (v-bad 60 0))
+            ((not (ad/zeros-p sec 8 8)) (v-bad 68 0))
+            (t (let ((sp (check-spans sec nt ns wsize 0 0))) (if (v-ok-p sp) (tensors-loop sec 0 nt ns) sp))))))))
 
   ;; Steps 2 and 6 on the parts the validator reads: the 1,152-byte prefix of a file of observed size and the bytes
   ;; given as its TENSORS section (checked against the size the TENSORS descriptor declares).
-  (def check-parts ((prefix str) (observed int) (tensors str) (wasm32 bool)) -> ad/Verdict
+  (def check-parts ((prefix str) (observed int) (tensors str) (wasm32 bool)) -> Verdict
     (let ((v (check-prefix prefix observed wasm32)))
-      (if (not (ad/v-ok-p v))
+      (if (not (v-ok-p v))
         v
         (let* ((count (ad/u32 prefix 12)) (ti (ad/kind-index prefix 2 0 count)) (wi (ad/kind-index prefix 3 0 count)))
           (check-tensors tensors (at (slot prefix ti) 3) (at (slot prefix wi) 3))))))
@@ -335,9 +336,9 @@
     (if (fx< (len pkg) 1152) (cat pkg (ad/zeros (fx- 1152 (len pkg)))) (sub pkg 0 1152)))
 
   ;; The whole structural check of a package: the prefix, then the TENSORS bytes its descriptor locates.
-  (def check-package ((pkg str) (wasm32 bool)) -> ad/Verdict
+  (def check-package ((pkg str) (wasm32 bool)) -> Verdict
     (let* ((p (prefix-of pkg)) (v (check-prefix p (len pkg) wasm32)))
-      (if (not (ad/v-ok-p v))
+      (if (not (v-ok-p v))
         v
         (let* ((count (ad/u32 p 12)) (s (slot p (ad/kind-index p 2 0 count))))
           (check-parts p (len pkg) (sub pkg (at s 2) (fx+ (at s 2) (at s 3))) wasm32))))))
