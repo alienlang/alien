@@ -3,6 +3,7 @@
  * and Two-Cut SMP Quiescence Reaper. */
 #include "kcapstone.h"
 #include "ktpm.h"
+#include "kkeystore.h"
 #include "capstone_policy_tables.h"
 
 #define CAP_SLOT_A_SECTOR 16ull
@@ -2434,6 +2435,12 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
     case SYS_FLOOR_OP: sys_floor_op(d, f); break;
     case SYS_DOMAIN_SPAWN_CERT: f[F_RAX] = (u64)sys_spawn_cert(d, f[F_RDI], f[F_RSI]); break;
     case SYS_SVC_READY: f[F_RAX] = (u64)sys_svc_ready(d, f[F_RDI], f[F_RSI]); break;
+    case SYS_KEYSTORE_OP: {
+        u64 rdx_out = BOOT_ERR_CLEAN;
+        f[F_RAX] = (u64)kkeystore_syscall(f[F_RDI], f[F_RSI], f[F_RDX], f[F_R10], f[F_R8], f[F_R9], &rdx_out);
+        f[F_RDX] = rdx_out;
+        break;
+    }
     default: f[F_RAX] = (u64)AOS_ENOSYS; break;
     }
 
@@ -2587,11 +2594,19 @@ _Noreturn void capstone_boot_stage1(void) {
     if (!is_zero32(d_tpkg) || !is_zero32(d_nrec)) boot_err("ERR_CORRUPT", "non_rotation");
 
     if (bi->flags & G_BOOT_INFO_FLAG_TPM) {
+#ifdef CAPSTONE_W1_TESTS
+        if (bi->test_mode == 2106ull) boot_err("ERR_PQ_SIG", "inject_pq_reject");
+#endif
         const char *tpm_err = "ERR_TPM_FAULT", *tpm_reason = "tpm_init";
         if (ktpm_stage1_init(aosu1_hash, rel_svn, (bi->flags & G_BOOT_INFO_FLAG_PQ_STAGE1) ? 1u : 0u,
                              &tpm_err, &tpm_reason) != 0)
             boot_err(tpm_err, tpm_reason);
         g_floor_svn = g_tpm_effective_svn;
+        kkeystore_init_root(rel_svn);
+#ifdef CAPSTONE_W1_TESTS
+        if (bi->test_mode >= 2100ull && bi->test_mode <= 2105ull)
+            kkeystore_run_v21_test(bi->test_mode - 2000ull, rel_svn);
+#endif
     }
     if (rel_svn < g_floor_svn) boot_err("ERR_ROLLBACK", "svn_below_floor");
     u64 ba_args[18] = {
