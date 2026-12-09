@@ -175,7 +175,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 300,
+      "theorems_verified": 325,
       "sorry_count": 0,
       "init_only": true
     },
@@ -225,7 +225,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 300,
+      "theorems_verified": 325,
       "sorry_count": 0,
       "init_only": true
     }
@@ -606,6 +606,71 @@
     "wave19e_lean300_and_docs_sync": {
       "lean4_public_theorems_verified": 300,
       "lean4_total_theorems_verified": 308
+    }
+  },
+  "wave20_sub70kib_shell_3provider_host_audit_studio_v7_and_lean325": {
+    "wave20a_native_host_prop_dedup": {
+      "ios_uikit": "AMUIKitHost.m skips redundant transform/alpha mutations only when layer.animationKeys.count == 0 and exact live model equality holds (live iOS 26.2 Simulator reload 6.26 ms)",
+      "android_views": "AndroidViewBackend.java skips unchanged BG/FG/radius/border/opacity/Z/compositor transforms while preserving chrome:root bar sync, Z dirty tracking & in-flight animation interruption"
+    },
+    "wave20b_sub70kib_cold_shell_and_arm64_fast_paths": {
+      "web_bundle_opts": "lib/touch/web_bundle.aln binding-safe compile-time protocol constant folding, root-preserving reachability tree-shaking, unused AM pruning, and ASI/regex/template/url-safe JS/CSS minification",
+      "wasm32_aot_opts": "Zero-spill operand-stack VNode2..7, Vec5..6, Struct1..4 (_Static_assert argstack headroom) + -mllvm -inline-threshold=-100 on AOT core",
+      "release_vm_wasm_raw_bytes": 92462,
+      "release_vm_wasm_gz9_bytes": 43007,
+      "aot_core_wasm_raw_bytes": 69890,
+      "aot_core_wasm_gz9_bytes": 32392,
+      "alienpic_app_aot_wasm_raw_bytes": 51137,
+      "alienpic_app_aot_wasm_gz9_bytes": 14017,
+      "core_js_gz9_bytes": 18658,
+      "shell_glue_gz9_bytes": 5901,
+      "cold_ui_shell_gz9_bytes": 70968,
+      "core_plus_app_aot_gz9_bytes": 46409,
+      "arm64_alienpic_ios_obj_bytes": 84701,
+      "arm64_alienpic_android_obj_bytes": 98032,
+      "core_c_and_arm64_opts": "am_vm.c native-only vn_get_vec_fast & vn_get_str_fast (nursery + spaces[1] code arena) + ARM64 LDRH halfword kind/arena & AmCodeSlot fusion + SUBS avail fusion",
+      "gh_pages_wasm_ip_hits": 0
+    },
+    "wave20c_3provider_host_and_arm64_audit": {
+      "independent_reviewers": 3,
+      "files_audited": 11,
+      "confirmed_fixes_landed": 15,
+      "android_fixes": [
+        "AmProtocol.utf8Exceeds/utf8EditExceeds zero-alloc 63-bit UTF-8 guards preventing >64 KiB paste/event crashes",
+        "AlienTouchHost.java turnInProgress-guarded direct-AMBP/AMBS/commit failure cleanup with strict Error precedence & deferred close",
+        "AndroidViewBackend.java VIEW_NATIVE teardown in clearAll() & defensive duplicate-id cleanup",
+        "AlienTouchHost.java sendScroll originViewEpoch + scrollGen ack guard"
+      ],
+      "ios_fixes": [
+        "AMUIKitHost.m/AMUIKitHostPresent.h NSNull placeholders for native iOS 16+ sheets + UIView type guards eliminating NSRangeException",
+        "am_ios_reconciler_events.h/am_ios_reconciler.c Pass-1 staged candidate scale with lifetime-safe finish_turn commit/rollback",
+        "am_ios_reconciler.c deferred_destroy UAF guard before reset_all & Pass-1 AM_VIEW_NATIVE invariant validation",
+        "AMUIKitHost.m ui_reset stops _animDisplayLink and resets _animEngine (verified live on iOS 26.2 Simulator)"
+      ],
+      "primitives_and_arm64_fixes": [
+        "am_primitives.c am_prim_grid_window zero-initialized & invalid grid guard",
+        "aot_arm64_emit.aln checked signed 14/19/26-bit branch/BL displacement bounds returning AM_ERR_VERIFY",
+        "aot_arm64.aln direct-MIR entry arity enforcement (init/0, update/2, view/1, render-row/3, migrate/2)",
+        "aot_arm64_mir.aln inline 1-work charge & leaf-metered STUB-VAL-EQ (verified bit-exact work=0..20 parity on Apple Silicon M4 Pro)"
+      ],
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p50_us": 9.75,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_min_us": 8.62,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p99_us": 13.29,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p50_us": 10.79,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p99_us": 14.42,
+      "speedup_vs_clang_o2_pinch_p50": 1.11,
+      "apple_silicon_m4_pro_w3_lazy10k_direct_arm64_p50_us": 1.96,
+      "apple_silicon_m4_pro_w3_lazy10k_direct_arm64_min_us": 1.71,
+      "apple_silicon_m4_pro_w3_lazy10k_clang_o2_p50_us": 2.08
+    },
+    "wave20d_studio_v7_multiarch_bpe_and_delay_fb": {
+      "ml_mobile_wave2_bpe_and_qwen3": "1-layer Llama 3.2 (llama-bpe + 9 merges + Region-1 specials) & Qwen3 (qwen2 BPE + Q/K HEAD_RMSNORM + NeoX RoPE) live ampk_ffi_tokenize_utf8 + 2-step deterministic decode + ABA isolation",
+      "audio_rt_delay_fb_cycle": "adsp_studio_delay_fb certified graph-level delayed feedback cycle (NDelayInt delay=4, fb=0.25, exact echo train 1.0/0.50/0.375/0.28125 + exact L=8 binary32 interpolated gains 0.40625/0.34375/0.3125/0.25)",
+      "core_bloat_bytes": 0
+    },
+    "wave20e_lean325_and_docs_sync": {
+      "lean4_public_theorems_verified": 325,
+      "lean4_total_theorems_verified": 335
     }
   }
 }
