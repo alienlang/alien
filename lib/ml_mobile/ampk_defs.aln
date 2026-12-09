@@ -6,31 +6,13 @@
 ;;; lib/ml_mobile/ampk_plan_check.aln.
 
 (module ml_mobile.ampk_defs
-  (export Verdict make-verdict verdict-status verdict-check verdict-where
-          v-ok v-bad v-ok-p first-failure
-          u16 u32 u64-at u64-eq le16 le32 le64 zeros zeros-p align-up
+  (export u16 u32 u64-at u64-eq le16 le32 le64 zeros zeros-p align-up
           value-limit mul48 member-p
           sec-meta sec-tensors sec-weights sec-plan sec-memplan sec-tokenizer
           meta-offset prefix-bytes header-bytes
           dt-f32 dt-f16 dt-q4-0 dt-q8-0 dt-q4-k dt-q6-k
           block-geometry block-elems block-bytes layout-ok
           meta32 slot-off kind-index kind-size has-kind)
-
-  ;; The result of a structural check: status (0 accepted, 1 AMPK_ERR_ARG, 2 AMPK_ERR_FORMAT), rule id and location.
-  (struct Verdict (status i64) (check i64) (where i64))
-
-  ;; Accepted.
-  (def v-ok () -> Verdict (make-verdict 0 0 0))
-
-  ;; Rejected by rule check at where.
-  (def v-bad ((check i64) (where i64)) -> Verdict (make-verdict 2 check where))
-
-  ;; Whether a verdict accepts.
-  (def v-ok-p ((v Verdict)) -> bool (fx= (verdict-status v) 0))
-
-  ;; The first rejecting verdict of the thunks, in order, or acceptance.
-  (def first-failure ((thunks (list (fn () Verdict)))) -> Verdict
-    (if (null thunks) (v-ok) (let ((v ((car thunks)))) (if (v-ok-p v) (first-failure (cdr thunks)) v))))
 
   ;; A little-endian u16 at i.
   (def u16 ((b str) (i i64)) -> i64 (bytes-u16-at b i))

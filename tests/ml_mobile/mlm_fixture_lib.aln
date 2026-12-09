@@ -302,17 +302,17 @@
                         (fixture-tensors f) (fixture-plan f) (fixture-memplan f))))
 
   ;; The Alien checker verdict of a fixture.
-  (def alien-verdict ((f Fixture)) -> ad/Verdict
+  (def alien-verdict ((f Fixture)) -> ac/Verdict
     (let ((p (if (fx< (len (fixture-prefix f)) 1152) (cat (fixture-prefix f) (af/zeros (fx- 1152 (len (fixture-prefix f))))) (fixture-prefix f))))
       (cond
         ((fx= (fixture-mode f) 1) (ac/check-prefix p (fixture-observed f) (fixture-wasm f)))
         ((fx= (fixture-mode f) 0) (ac/check-parts p (fixture-observed f) (fixture-tensors f) (fixture-wasm f)))
         (t (let ((v (ac/check-parts p (fixture-observed f) (fixture-tensors f) (fixture-wasm f))))
-             (if (ad/v-ok-p v) (pc/check-plan p (fixture-tensors f) (fixture-plan f) (fixture-memplan f)) v))))))
+             (if (ac/v-ok-p v) (pc/check-plan p (fixture-tensors f) (fixture-plan f) (fixture-memplan f)) v))))))
 
   ;; A verdict formatted as "status check where".
-  (def vline ((v ad/Verdict)) -> str
-    (cat (str (ad/verdict-status v)) (cat " " (cat (str (ad/verdict-check v)) (cat " " (str (ad/verdict-where v)))))))
+  (def vline ((v ac/Verdict)) -> str
+    (cat (str (ac/verdict-status v)) (cat " " (cat (str (ac/verdict-check v)) (cat " " (str (ac/verdict-where v)))))))
 
   ;; A case from a container package.
   (def pc ((pkg str) (want str) (label str)) -> Case (make-case (fx-pkg pkg nil) (rule want) label -1))
@@ -369,9 +369,9 @@
   (def check-cases ((suite str) (cs (list Case))) -> i64 !io
     (if (null cs)
       0
-      (let* ((c (car cs)) (v (alien-verdict (case-fx c))) (got (ad/verdict-check v))
-             (ok (if (fx= (case-want c) 0) (ad/v-ok-p v)
-                   (and (fx= (ad/verdict-status v) 2) (fx= got (case-want c)) (or (fx< (case-where c) 0) (fx= (ad/verdict-where v) (case-where c)))))))
+      (let* ((c (car cs)) (v (alien-verdict (case-fx c))) (got (ac/verdict-check v))
+             (ok (if (fx= (case-want c) 0) (ac/v-ok-p v)
+                   (and (fx= (ac/verdict-status v) 2) (fx= got (case-want c)) (or (fx< (case-where c) 0) (fx= (ac/verdict-where v) (case-where c)))))))
         (fx+ (if ok 0 (progn (print-err (cat "[FAIL] " (cat suite (cat " fixture '" (cat (case-label c) (cat "': " (cat (vline v) (cat ", want rule " (cat (str (case-want c))
                                                                                                                          (if (fx< (case-where c) 0) "" (cat " at " (str (case-where c))))))))))))) 1))
              (check-cases suite (cdr cs))))))
@@ -381,7 +381,7 @@
     (if (null ps)
       0
       (let ((v (alien-verdict (fx-full (car ps) nil))))
-        (fx+ (if (ad/v-ok-p v) 0 (progn (print-err (cat "[FAIL] " (cat suite (cat ": valid package " (cat (str i) (cat " rejected: " (vline v))))))) 1))
+        (fx+ (if (ac/v-ok-p v) 0 (progn (print-err (cat "[FAIL] " (cat suite (cat ": valid package " (cat (str i) (cat " rejected: " (vline v))))))) 1))
              (check-valid suite (cdr ps) (fx+ i 1))))))
 
   ;; Write the fixture binary file and expected verdict text file; returns the expected verdict lines.
