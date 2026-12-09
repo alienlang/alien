@@ -978,7 +978,8 @@
   (def rng-state-release ((st RngState) (dom-id i64) (n-bytes i64) (now-ms i64) (quota-bps i64)) -> RngState
     (let* (((v !vec) (rngstate-val st))
            (cell (at v 0)) (b (funcall cell 0)) (l0 (funcall cell 1)) (ops (rngbroker-drbg-ops b)))
-      (cond ((not (and (idp dom-id) (inr n-bytes 1 (RNG-MAX-REQ-BYTES)) (fx>= now-ms 0) (fx>= quota-bps 1)))
+      (cond ((not (and (idp dom-id) (inr n-bytes 1 (RNG-MAX-REQ-BYTES))
+                       (inr now-ms 0 (acc/os-dev-max)) (idp quota-bps)))
              (state-store (make-rngstate v) b l0 (hc/hal-err 1 "ERR_ARG" 0)))
             ((not (rngdrbgops-qualified ops))
              (state-store (make-rngstate v) b l0 (hc/hal-err 1 "ERR_NOSYS" 0)))
@@ -987,7 +988,7 @@
             (t (let* ((sec (fx/ now-ms 1000))
                       (qr (get-or (rngbroker-quotas b) dom-id (make-rngquotarec -1 0)))
                       (used (if (fx= (rngquotarec-win-sec qr) sec) (rngquotarec-bytes-used qr) 0)))
-                 (cond ((fx> (fx+ used n-bytes) quota-bps)
+                 (cond ((fx> n-bytes (fx- quota-bps used))
                         (state-store (make-rngstate v) b l0 (hc/hal-err 1 "ERR_LIMIT" 0)))
                        ((not (release-gate-ok-p b l0))
                         (state-store (make-rngstate v) b l0 (hc/hal-err 1 "ERR_STATE" 0)))
