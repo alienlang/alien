@@ -196,7 +196,7 @@
     ("os_hal_iommu" "ahal-5" 1900 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
     ("os_hal_gic" "ahal-5" 900 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_psci" "ahal-5" 500 ("result" "os_hal_core" "os_hal_types"))
-    ("os_hal_nvme" "ahal-6" 1700 ("result" "os_dev_access" "os_hal_core"))
+    ("os_hal_nvme" "ahal-6" 1700 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
     ("os_hal_xhci" "ahal-6" 1900 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
     ("os_hal_hid" "ahal-6" 700 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
     ("os_hal_sensor" "ahal-6" 500 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
@@ -207,14 +207,14 @@
     ("os_hal_sim_flash" "ahal-2b" 1600 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_sim_bus" "ahal-3" 1400 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_sim_plat" "ahal-5" 1800 ("result" "os_hal_core" "os_hal_types"))
-    ("os_hal_sim_dev" "ahal-6" 1900 ("result" "os_hal_core"))))
+    ("os_hal_sim_dev" "ahal-6" 1900 ("result" "os_hal_core" "os_hal_types"))))
 
 
 ;; Implementation status, separate from profile and board selection: every module row or artifact that is not on
 ;; disk yet, with its owning track. A missing file that is not listed here fails, and so does a listed one that
 ;; exists: the owning track removes its line in the commit that lands the file.
 (def- hal-pending () -> (list any)
-  '(("os_hal_nvme" "ahal-6") ("os_hal_sim_dev" "ahal-6")))
+  '())
 
 ;; True iff module or artifact x is listed as pending.
 (def- pending-p ((x str)) -> bool
@@ -680,7 +680,7 @@
                                             (s/contains out "symbol rules: 12 violations: 0")))
           (ck "build_hal bridge artifact" (or (s/contains out "[SKIP] T3-Wasm artifact examples/alien_os/web_hal_bridge.mjs pending")
                                              (s/contains out "[ARTIFACT] T3-Wasm artifact examples/alien_os/web_hal_bridge.mjs present")))
-          (ck "build_hal BOOT-STAGE1 complete & T3-HW pending" (and (s/contains out "PROFILE BOOT-STAGE1") (s/contains out "on-disk=4 pending=0") (s/contains out "[SKIP] T3-HW")))
+          (ck "build_hal BOOT-STAGE1 & T3-HW complete" (and (s/contains out "PROFILE BOOT-STAGE1") (s/contains out "on-disk=4 pending=0") (s/contains out "PROFILE T3-HW") (s/contains out "on-disk=20 pending=0") (s/contains out "[SIZE] T3-HW native probe")))
           (ck "build_hal no violation" (not (s/contains out "[FAIL]"))))))
 
 ;; Write file path with text, creating its directory.
