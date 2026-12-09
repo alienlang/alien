@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 201 fns, 0 structs | 37 effectful]
+// [Alien pure view (go) | 205 fns, 0 structs | 37 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1325,7 +1325,18 @@ func xaXaoPass1bWave(uinfos any, pubRmap0 any, hmap any, tmap any, pubRaw any, p
 			pmacs := xaXaoCollectUnitPrivMacs(um0, uid, modExps, rmap, nil)
 			mmap := xaXaoIndexMacMap(pmacs, nil)
 			todo := xaXaoSeedMacSyms(pmacs, hmap, tmap, nil)
-			h0 := xaXaoReachAll(todo, hmap, tmap, mmap, alCons(nil, nil), alCons(nil, nil), nil, nil)
+			h0 := alHead(xaXaoReachAllExt(
+				todo,
+				hmap,
+				tmap,
+				mmap,
+				alCons(nil, nil),
+				alCons(nil, nil),
+				nil,
+				nil,
+				nil,
+				rmap,
+			))
 			blocked := alAnd((force == nil), func() any { return xaXaoHasPendingSibP(h0, uid, pending) })
 			if alTruthy(blocked) {
 				return xaXaoPass1bWave(
@@ -1423,8 +1434,9 @@ func xaXaoPass1Units(units any, uid any, pubRmap any, uinfoAcc any, outerTypes a
 	return alCons(alHead(fin), xaAppendFast(reverse(uinfoAcc), alTail(fin)))
 }
 
-// Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s.
-func xaXaoCollectPrivExtHelpers(uinfos any, rmaps any, hmap any, tmap any, seen any, acc any) any {
+// Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s, expanding sibling
+// exported macros (`emmap`) a private macro's helpers call while being defined.
+func xaXaoCollectPrivExtHelpers(uinfos any, rmaps any, hmap any, tmap any, emmap any, seen any, acc any) any {
 	if (uinfos == nil) {
 		return acc
 	} else {
@@ -1436,11 +1448,22 @@ func xaXaoCollectPrivExtHelpers(uinfos any, rmaps any, hmap any, tmap any, seen 
 		rmap := func() any { if (rhit == nil) { return nil }; return alTail(rhit) }()
 		pmacs := xaXaoCollectUnitPrivMacs(um, uid, modExps, rmap, nil)
 		if (pmacs == nil) {
-			return xaXaoCollectPrivExtHelpers(alTail(uinfos), rmaps, hmap, tmap, seen, acc)
+			return xaXaoCollectPrivExtHelpers(alTail(uinfos), rmaps, hmap, tmap, emmap, seen, acc)
 		} else {
-			mmap := xaXaoIndexMacMap(pmacs, nil)
+			mmap := xaXaoMergeAvl(xaXaoIndexMacMap(pmacs, nil), emmap)
 			todo := xaXaoSeedMacSyms(pmacs, hmap, tmap, nil)
-			h0 := xaXaoReachAll(todo, hmap, tmap, mmap, alCons(nil, nil), alCons(nil, nil), nil, nil)
+			h0 := alHead(xaXaoReachAllExt(
+				todo,
+				hmap,
+				tmap,
+				mmap,
+				alCons(nil, nil),
+				alCons(nil, nil),
+				nil,
+				nil,
+				nil,
+				rmap,
+			))
 			sibH := xaXaoFilterOtherUid(h0, uid, nil)
 			dd := xaXaoDedupTaggedHelpers(sibH, seen, nil)
 			return xaXaoCollectPrivExtHelpers(
@@ -1448,6 +1471,7 @@ func xaXaoCollectPrivExtHelpers(uinfos any, rmaps any, hmap any, tmap any, seen 
 				rmaps,
 				hmap,
 				tmap,
+				emmap,
 				alHead(dd),
 				xaAppendFast(acc, alTail(dd)),
 			)
@@ -1455,8 +1479,8 @@ func xaXaoCollectPrivExtHelpers(uinfos any, rmaps any, hmap any, tmap any, seen 
 	}
 }
 
-// Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
-// plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+// Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers and reached
+// local macros) in one unit, plus whether full-prelude extraction is required; returns `(cons ext-refs need-full)`.
 func xaXaoPrivMacExtRefs(u0 any, typesAvl any) any {
 	um0 := xaExpandModulesWithModsOpt(u0, typesAvl, nil, true)
 	modExps := xaXaoUnitModExports(u0, nil)
@@ -1469,15 +1493,16 @@ func xaXaoPrivMacExtRefs(u0 any, typesAvl any) any {
 	} else {
 		mmap := xaXaoIndexMacMap(pmacs, nil)
 		todo := xaXaoSeedMacSyms(pmacs, hmap, tmap, nil)
-		helpers := xaXaoReachAll(todo, hmap, tmap, mmap, alCons(nil, nil), alCons(nil, nil), nil, nil)
-		ext0 := xaXaoCollectMacTypeExtRefs(
-			pmacs,
-			hmap,
-			tmap,
-			xaXaoCollectTodoExtRefs(todo, hmap, tmap, mmap, nil),
-		)
+		rr := xaXaoReachAllExt(todo, hmap, tmap, mmap, alCons(nil, nil), alCons(nil, nil), nil, nil, nil, nil)
+		helpers := alHead(rr)
+		ext0 := xaXaoCollectMacTypeExtRefs(pmacs, hmap, tmap, alTail(rr))
 		extRefs := xaXaoCollectHelpersExtRefs(helpers, hmap, tmap, mmap, ext0)
-		needFull := alAnd((!(extRefs == nil)), func() any { return xaXaoUnitHasUnqualImportStk([]any{u0}) })
+		needFull := alOr(
+			(!(xaXaoMacgenSet(pmacs, nil) == nil)),
+			func() any {
+				return alAnd((!(extRefs == nil)), func() any { return xaXaoUnitHasUnqualImportStk([]any{u0}) })
+			},
+		)
 		return alCons(extRefs, needFull)
 	}
 }
@@ -1631,10 +1656,74 @@ func xaXaoTaggedExtraSyms(hf any, hmap any) any {
 	}
 }
 
-// Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
-func xaXaoReachAll(todo any, hmap any, tmap any, mmap any, vseen any, tseen any, mseen any, facc any) any {
+// Record an unresolved type reference into `ext` unless it is a builtin type name.
+// local
+func xaXaoExtPutType(nm any, ext any) any {
+	if alTruthy(xaStrIn(
+		nm,
+		"i64",
+		"f64",
+		"bool",
+		"str",
+		"sym",
+		"any",
+		"vec",
+		"list",
+		"map",
+		"pair",
+		"pvec",
+		"slice",
+		"fn",
+	)) {
+		return ext
+	} else {
+		return xaAvlPut(nm, true, ext)
+	}
+}
+
+// Record an unresolved value reference into `ext` unless it is a non-overridable special form.
+// local
+func xaXaoExtPutVal(nm any, ext any) any {
+	if alTruthy(xaXaoSpecialFormP(nm)) {
+		return ext
+	} else {
+		return xaAvlPut(nm, true, ext)
+	}
+}
+
+// Tag macro body symbols as value requirements, resolving unmangled quoted names through `rmap` into `hmap` keys.
+// local
+func xaXaoTagMacSyms(syms any, mmap any, rmap any, acc any) any {
+	if (syms == nil) {
+		return acc
+	} else {
+		nm := alHead(syms)
+		rhit := func() any { if (rmap == nil) { return nil }; return xaAvlGet(nm, rmap) }()
+		if (rhit == nil) {
+			return xaXaoTagMacSyms(alTail(syms), mmap, rmap, alCons(alCons(nil, nm), acc))
+		} else if (xaAvlGet(nm, mmap) == nil) {
+			return xaXaoTagMacSyms(
+				alTail(syms),
+				mmap,
+				rmap,
+				alCons(alCons(nil, stringDowncase(alStr(alTail(rhit)))), acc),
+			)
+		} else {
+			return xaXaoTagMacSyms(
+				alTail(syms),
+				mmap,
+				rmap,
+				alCons(alCons(nil, stringDowncase(alStr(alTail(rhit)))), alCons(alCons(nil, nm), acc)),
+			)
+		}
+	}
+}
+
+// Transitive reachability closure collecting reached helpers/types and all unresolved external refs (including symbols
+// surfaced when expanding macros in `mmap`, resolved through `rmap`), returning `(cons helpers ext-avl)`.
+func xaXaoReachAllExt(todo any, hmap any, tmap any, mmap any, vseen any, tseen any, mseen any, facc any, ext any, rmap any) any {
 	if (todo == nil) {
-		return reverse(facc)
+		return alCons(reverse(facc), ext)
 	} else {
 		it := alHead(todo)
 		isTreq := alHead(it)
@@ -1644,11 +1733,11 @@ func xaXaoReachAll(todo any, hmap any, tmap any, mmap any, vseen any, tseen any,
 			tvis := alHead(tseen)
 			temit := alTail(tseen)
 			if (!(xaAvlGet(nm, tvis) == nil)) {
-				return xaXaoReachAll(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc)
+				return xaXaoReachAllExt(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap)
 			} else {
 				hit := xaAvlGet(nm, tmap)
 				if (hit == nil) {
-					return xaXaoReachAll(
+					return xaXaoReachAllExt(
 						rem,
 						hmap,
 						tmap,
@@ -1657,6 +1746,8 @@ func xaXaoReachAll(todo any, hmap any, tmap any, mmap any, vseen any, tseen any,
 						alCons(xaAvlPut(nm, true, tvis), temit),
 						mseen,
 						facc,
+						xaXaoExtPutType(nm, ext),
+						rmap,
 					)
 				} else {
 					tagf := alTail(hit)
@@ -1668,19 +1759,30 @@ func xaXaoReachAll(todo any, hmap any, tmap any, mmap any, vseen any, tseen any,
 					tseen1 := alCons(xaAvlPut(nm, true, tvis), xaAvlPut(tkey, true, temit))
 					facc1 := func() any { if alTruthy(already) { return facc }; return alCons(tagf, facc) }()
 					hsyms := func() any { if alTruthy(already) { return nil }; return xaXaoTaggedExtraSyms(hf, hmap) }()
-					return xaXaoReachAll(xaRevPrepend(hsyms, rem), hmap, tmap, mmap, vseen, tseen1, mseen, facc1)
+					return xaXaoReachAllExt(
+						xaRevPrepend(hsyms, rem),
+						hmap,
+						tmap,
+						mmap,
+						vseen,
+						tseen1,
+						mseen,
+						facc1,
+						ext,
+						rmap,
+					)
 				}
 			}
 		} else {
 			vvis := alHead(vseen)
 			vemit := alTail(vseen)
 			if (!(xaAvlGet(nm, vvis) == nil)) {
-				return xaXaoReachAll(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc)
+				return xaXaoReachAllExt(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap)
 			} else {
 				mhit := xaAvlGet(nm, mmap)
 				if ((!(mhit == nil)) && (xaAvlGet(nm, mseen) == nil)) {
 					mf := alTail(mhit)
-					msyms := xaUmacTagValSyms(xaUmacAllSymsLoop([]any{alTail(alTail(alTail(mf)))}, nil), nil)
+					msyms := xaXaoTagMacSyms(xaUmacAllSymsLoop([]any{alTail(alTail(alTail(mf)))}, nil), mmap, rmap, nil)
 					dhit := xaAvlGet(nm, hmap)
 					isData := ((!(dhit == nil)) &&
 						pairp(alTail(dhit)) &&
@@ -1688,7 +1790,7 @@ func xaXaoReachAll(todo any, hmap any, tmap any, mmap any, vseen any, tseen any,
 						symbolp(alHead(alTail(alTail(dhit)))) &&
 						alEqual(stringDowncase(alStr(alHead(alTail(alTail(dhit))))), "data"))
 					todo1 := xaRevPrepend(msyms, rem)
-					return xaXaoReachAll(
+					return xaXaoReachAllExt(
 						func() any { if alTruthy(isData) { return alCons(it, todo1) }; return todo1 }(),
 						hmap,
 						tmap,
@@ -1697,11 +1799,13 @@ func xaXaoReachAll(todo any, hmap any, tmap any, mmap any, vseen any, tseen any,
 						tseen,
 						xaAvlPut(nm, true, mseen),
 						facc,
+						ext,
+						rmap,
 					)
 				} else {
 					hit := xaAvlGet(nm, hmap)
 					if (hit == nil) {
-						return xaXaoReachAll(
+						return xaXaoReachAllExt(
 							rem,
 							hmap,
 							tmap,
@@ -1710,6 +1814,8 @@ func xaXaoReachAll(todo any, hmap any, tmap any, mmap any, vseen any, tseen any,
 							tseen,
 							mseen,
 							facc,
+							xaXaoExtPutVal(nm, ext),
+							rmap,
 						)
 					} else {
 						tagf := alTail(hit)
@@ -1730,7 +1836,18 @@ func xaXaoReachAll(todo any, hmap any, tmap any, mmap any, vseen any, tseen any,
 							tseen1 := alCons(tvis, xaAvlPut(fkey, true, temit))
 							facc1 := func() any { if alTruthy(already) { return facc }; return alCons(tagf, facc) }()
 							hsyms := func() any { if alTruthy(already) { return nil }; return xaXaoTaggedExtraSyms(hf, hmap) }()
-							return xaXaoReachAll(xaRevPrepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen1, mseen, facc1)
+							return xaXaoReachAllExt(
+								xaRevPrepend(hsyms, rem),
+								hmap,
+								tmap,
+								mmap,
+								vseen1,
+								tseen1,
+								mseen,
+								facc1,
+								ext,
+								rmap,
+							)
 						} else {
 							already := (!(xaAvlGet(fkey, vemit) == nil))
 							vseen1 := alCons(xaAvlPut(nm, true, vvis), xaAvlPut(fkey, true, vemit))
@@ -1743,13 +1860,29 @@ func xaXaoReachAll(todo any, hmap any, tmap any, mmap any, vseen any, tseen any,
 							hlex := func() any { if (alTruthy(isDef) && (already == nil)) { return xaUmacBindPsAvl(nth(2, hf), nil) }; return nil }()
 							hsyms0 := func() any { if alTruthy(already) { return nil }; return xaUmacTagValSyms(xaUmacScanEvalSyms(xaUmacPushLexList(hbody, hlex, nil), nil), nil) }()
 							hsyms := func() any { if alTruthy(already) { return nil }; return xaRevPrepend(xaXaoTaggedExtraSyms(hf, hmap), hsyms0) }()
-							return xaXaoReachAll(xaRevPrepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen, mseen, facc1)
+							return xaXaoReachAllExt(
+								xaRevPrepend(hsyms, rem),
+								hmap,
+								tmap,
+								mmap,
+								vseen1,
+								tseen,
+								mseen,
+								facc1,
+								ext,
+								rmap,
+							)
 						}
 					}
 				}
 			}
 		}
 	}
+}
+
+// Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
+func xaXaoReachAll(todo any, hmap any, tmap any, mmap any, vseen any, tseen any, mseen any, facc any) any {
+	return alHead(xaXaoReachAllExt(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc, nil, nil))
 }
 
 // Identify macro-generating macros (macros whose bodies mention `defmacro`) requiring pre-harvesting across units.
@@ -2168,13 +2301,24 @@ func xaXaoMacroPreludeWithTypes(units any, outerTypes any, outerMods any) any {
 	privRaw := alHead(rawPair)
 	pubRaw := alTail(rawPair)
 	rmaps := nth(4, p2)
-	privExtH := xaXaoCollectPrivExtHelpers(uinfos, rmaps, hmap, tmap, nil, nil)
+	mmap0 := xaXaoIndexMacMap(tmacs0, nil)
+	privExtH := xaXaoCollectPrivExtHelpers(uinfos, rmaps, hmap, tmap, mmap0, nil, nil)
 	if ((tmacs0 == nil) && (privExtH == nil)) {
 		return nil
 	} else {
-		mmap0 := xaXaoIndexMacMap(tmacs0, nil)
 		todo0 := xaXaoSeedMacSyms(tmacs0, hmap, tmap, nil)
-		helpers0a := xaXaoReachAll(todo0, hmap, tmap, mmap0, alCons(nil, nil), alCons(nil, nil), nil, nil)
+		helpers0a := alHead(xaXaoReachAllExt(
+			todo0,
+			hmap,
+			tmap,
+			mmap0,
+			alCons(nil, nil),
+			alCons(nil, nil),
+			nil,
+			nil,
+			nil,
+			pubRmap,
+		))
 		helpers0 := func() any { if (privExtH == nil) { return helpers0a }; return alTail(xaXaoDedupTaggedHelpers(xaAppendFast(helpers0a, privExtH), nil, nil)) }()
 		mgset := xaXaoMacgenSet(tmacs0, nil)
 		if (mgset == nil) {
@@ -2191,7 +2335,18 @@ func xaXaoMacroPreludeWithTypes(units any, outerTypes any, outerMods any) any {
 			tmacs1 := func() any { if (extraTmacs == nil) { return tmacs0 }; return xaAppendFast(tmacs0, reverse(extraTmacs)) }()
 			mmap1 := xaXaoIndexMacMap(tmacs1, nil)
 			todo1 := xaRevPrepend(alTodo, xaXaoSeedMacSyms(tmacs1, hmap, tmap, nil))
-			helpers1a := xaXaoReachAll(todo1, hmap, tmap, mmap1, alCons(nil, nil), alCons(nil, nil), nil, nil)
+			helpers1a := alHead(xaXaoReachAllExt(
+				todo1,
+				hmap,
+				tmap,
+				mmap1,
+				alCons(nil, nil),
+				alCons(nil, nil),
+				nil,
+				nil,
+				nil,
+				pubRmap,
+			))
 			helpers1 := func() any { if (privExtH == nil) { return helpers1a }; return alTail(xaXaoDedupTaggedHelpers(xaAppendFast(helpers1a, privExtH), nil, nil)) }()
 			mgSeen := xaXaoAliasNamesSet(mgAliases, nil)
 			pal := xaXaoCollectPubAliases(helpers1, pubRaw, mgSeen, nil)
