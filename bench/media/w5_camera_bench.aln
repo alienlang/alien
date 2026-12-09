@@ -5,7 +5,7 @@
 
 (import sh :as sh)
 (import str :as s)
-(import json :as j)
+(import sjson :as j)
 
 ;; Extracts value after key= from a space-separated output line, or "".
 (def- field ((line str) (key str)) -> str
