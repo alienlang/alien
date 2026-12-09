@@ -155,17 +155,36 @@
   ;; Formats one indented PTX instruction line with trailing semicolon.
   (def- ins ((s str)) -> str (cat "  " s ";"))
 
+  ;; Tail-recursive helper applying `ins` to each PTX line in `xs`.
+  (def- map-ins-rec ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (map-ins-rec (cdr xs) (cons (cat "  " (car xs) ";") acc))))
+
   ;; Applies `ins` to each PTX instruction string in `xs`.
   (def- map-ins ((xs (list str))) -> (list str)
-    (if (null xs) nil (cons (ins (car xs)) (map-ins (cdr xs)))))
+    (map-ins-rec xs nil))
 
-  ;; Tail-recursive helper concatenating `f(i)` for `i` in `[i, n)`.
-  (def- lfor-rec ((i i64) (n i64) (f (fn (i64) (list str)))) -> (list str)
-    (if (fx>= i n) nil (append (funcall f i) (lfor-rec (fx+ i 1) n f))))
+  ;; Prepends elements of `xs` in reverse onto `acc`.
+  (def- rev-append ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-append (cdr xs) (cons (car xs) acc))))
+
+  ;; Tail-recursive helper concatenating `f(0) .. f(n-1)` in reverse into `acc`.
+  (def- lfor-rec ((i i64) (n i64) (f (fn (i64) (list str))) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (lfor-rec (fx+ i 1) n f (rev-append (funcall f i) acc))))
 
   ;; Concatenates `f(0) .. f(n-1)` into a flat list of PTX lines.
   (def- lfor ((n i64) (f (fn (i64) (list str)))) -> (list str)
-    (lfor-rec 0 n f))
+    (lfor-rec 0 n f nil))
+
+  ;; Tail-recursive helper emitting `mov.f32 %<pfx><i>, 0f00000000;` for `i` in `[0, n)`.
+  (def- zero-f32-rec ((pfx str) (i i64) (n i64) (out (list str))) -> (list str)
+    (if (fx>= i n) (reverse out)
+      (zero-f32-rec pfx (fx+ i 1) n (cons (cat "  mov.f32 %" pfx (str i) ", 0f00000000;") out))))
+
+  ;; Emits `n` zero-initialization instructions for f32 registers `%<pfx>0 .. %<pfx><n-1>`.
+  (def- zero-f32-regs ((pfx str) (n i64)) -> (list str)
+    (zero-f32-rec pfx 0 n nil))
 
   ;; Formats PTX virtual register name `%<pfx><i>`.
   (def- rg ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
@@ -355,8 +374,7 @@
         (map-ins (list
           (cat "mul.wide.u32 %rd43, " row-reg ", %r18") (cat "add.u64 %rd43, " base-reg ", %rd43")
           "add.u64 %rd43, %rd43, %rd35"))
-        (lfor (fx/ d 4) (lambda ((i i64)) -> (list str)
-                          (list (ins (cat "mov.f32 " (rg dst i) ", 0f00000000")))))
+        (zero-f32-regs dst (fx/ d 4))
         (list (ins (cat "@!" align-pred " bra L_ldsc_" tag)))
         (lfor nv4 (lambda ((vi i64)) -> (list str)
                     (let ((b (fx* vi 4)) (bo (str (fx* vi 64))))
@@ -373,6 +391,20 @@
                         (cat "@" pred " ld.global.nc.f32 " (rg dst (fx+ b 2)) ", [%rd43+" (str (fx+ b0 8)) "]")
                         (cat "@" pred " ld.global.nc.f32 " (rg dst (fx+ b 3)) ", [%rd43+" (str (fx+ b0 12)) "]"))))))
         (list (cat "L_lddn_" tag ":")))))
+
+  ;; Tail-recursive helper emitting `f32-mask-qrow` selp lines for `i` in `[0, no)`.
+  (def- f32-mask-qrow-rec ((reg str) (i i64) (no i64) (pred str) (keep-p bool) (out (list str))) -> (list str)
+    (if (fx>= i no) (reverse out)
+      (let* ((is (str i))
+             (ln (if keep-p
+                   (cat "  selp.f32 %" reg is ", %" reg is ", 0f00000000, " pred ";")
+                   (cat "  selp.f32 %" reg is ", 0f00000000, %" reg is ", " pred ";"))))
+        (f32-mask-qrow-rec reg (fx+ i 1) no pred keep-p (cons ln out)))))
+
+  ;; Masks quad-owned row `%reg[0..no-1]` to exact 0.0 (`keep-p = t` keeps when pred is true; `keep-p = nil`
+  ;; zeroes when pred is true), preventing 0*Inf/NaN leakage from dead or masked rows.
+  (def- f32-mask-qrow ((reg str) (no i64) (pred str) (keep-p bool)) -> (list str)
+    (f32-mask-qrow-rec reg 0 no pred keep-p nil))
 
   ;; Stores 1 quad-owned row from %src[0..D/4-1] to `base-reg` (optional multiply by `scale-reg`).
   (def- f32-store-qrow ((tag str) (d i64) (base-reg str) (src str) (row-reg str)
@@ -520,7 +552,7 @@
                   "shr.u32 %r25, %r0, 5" "shl.b32 %r25, %r25, 3" "add.u32 %r25, %r7, %r25"
                   "setp.lt.u32 %p5, %r25, %r12")))
           (f32-load-qrow "fq" d "%rd20" "q" "%r24" "%p4" "%p20")
-          (lfor no (lambda ((i i64)) -> (list str) (list (ins (cat "mov.f32 " (rg "o" i) ", 0f00000000")))))
+          (zero-f32-regs "o" no)
           (list (ins "mov.f32 %f2, 0fFF800000") (ins "mov.f32 %f3, 0f00000000")
                 (ins "mov.u32 %r33, 0") "L_f32_kb:"
                 (ins "setp.ge.u32 %p0, %r33, %r13") (ins "@%p0 bra L_f32_kb_done"))
@@ -543,6 +575,7 @@
             "selp.f32 %f17, 0fFF800000, %f17, %p14"
             "mul.wide.u32 %rd42, %r24, 4" "add.u64 %rd42, %rd25, %rd42"
             "@%p15 st.global.f32 [%rd42], %f17"))
+          (f32-mask-qrow "o" no "%p14" nil)
           (f32-store-qrow "fo" d "%rd24" "o" "%r24" "%p4" "%p24" "%f16")
           (list (ins "ret") "}")))))
 
@@ -604,11 +637,13 @@
           (shfl-sum4 "%f3")
           (map-ins (list
             "setp.eq.u32 %p15, %r2, 0" "and.pred %p15, %p15, %p4"
-            "mul.wide.u32 %rd42, %r24, 4" "add.u64 %rd44, %rd27, %rd42" "@%p15 st.global.f32 [%rd44], %f3"
+            "mul.wide.u32 %rd42, %r24, 4"
             "add.u64 %rd44, %rd25, %rd42" "mov.f32 %f2, 0fFF800000" "@%p4 ld.global.nc.f32 %f2, [%rd44]"
-            "setp.neu.f32 %p10, %f2, 0fFF800000" "neg.f32 %f2, %f2"))
+            "setp.neu.f32 %p10, %f2, 0fFF800000" "neg.f32 %f2, %f2"
+            "selp.f32 %f3, %f3, 0f00000000, %p10"
+            "add.u64 %rd44, %rd27, %rd42" "@%p15 st.global.f32 [%rd44], %f3"))
           (f32-load-qrow "bq" d "%rd20" "q" "%r24" "%p4" "%p20")
-          (lfor no (lambda ((i i64)) -> (list str) (list (ins (cat "mov.f32 " (rg "dq" i) ", 0f00000000")))))
+          (zero-f32-regs "dq" no)
           (list (ins "mov.u32 %r33, 0") "L_dq_kb:"
                 (ins "setp.ge.u32 %p0, %r33, %r13") (ins "@%p0 bra L_dq_kb_done"))
           (f32-stage-tile-async "bk" d "%rd21" "%r33" "%r13" mm 0 val-off "%p21")
@@ -638,6 +673,7 @@
                           (cat "fma.rn.f32 " (rg "dq" (fx+ b 3)) ", %f12, %kv3, " (rg "dq" (fx+ b 3))))))))
           (list "L_dq_k_next:" (ins "add.u32 %r34, %r34, 1") (ins "bra L_dq_k") "L_dq_k_done:"
                 (ins "bar.sync 0") (ins "add.u32 %r33, %r33, 16") (ins "bra L_dq_kb") "L_dq_kb_done:")
+          (f32-mask-qrow "dq" no "%p10" t)
           (f32-store-qrow "bdq" d "%rd26" "dq" "%r24" "%p4" "%p24" "%f0")
           (list (ins "ret") "}")))))
 
@@ -692,9 +728,8 @@
           (f32-check-valid mm "%r24" "%r13" "%p10")
           (f32-load-qrow "kk" d "%rd21" "k" "%r24" "%p10" "%p21")
           (f32-load-qrow "kv" d "%rd22" "v" "%r24" "%p10" "%p22")
-          (lfor no (lambda ((i i64)) -> (list str)
-                     (list (ins (cat "mov.f32 " (rg "dk" i) ", 0f00000000"))
-                           (ins (cat "mov.f32 " (rg "dv" i) ", 0f00000000")))))
+          (zero-f32-regs "dk" no)
+          (zero-f32-regs "dv" no)
           (list (ins "mov.u32 %r33, 0") "L_dkv_qb:"
                 (ins "setp.ge.u32 %p0, %r33, %r12") (ins "@%p0 bra L_dkv_qb_done"))
           (f32-stage-tile-async "kq"  d "%rd20" "%r33" "%r12" 'none 0 -1 "%p20")
@@ -716,7 +751,8 @@
                 (ins "shl.b32 %r43, %r34, 2") (ins "add.u32 %r43, %r8, %r43")
                 (ins (cat "ld.shared.f32 %f12, [%r43+" (str lse-off) "]"))
                 (ins (cat "ld.shared.f32 %f13, [%r43+" (str drow-off) "]"))
-                (ins "setp.neu.f32 %p14, %f12, 0fFF800000") (ins "and.pred %p15, %p10, %p14")
+                (ins "setp.neu.f32 %p14, %f12, 0fFF800000") (ins "@!%p14 bra L_dkv_q_next")
+                (ins "and.pred %p15, %p10, %p14")
                 (ins "neg.f32 %f14, %f12")
                 (ins (cat "mul.lo.u32 %r44, %r34, " (str (fx* d 4))))
                 (ins "add.u32 %r44, %r44, %r9") (ins "add.u32 %r44, %r44, %r8")
@@ -741,13 +777,15 @@
                           (cat "fma.rn.f32 " (rg "dv" (fx+ b 1)) ", %f15, %kv1, " (rg "dv" (fx+ b 1)))
                           (cat "fma.rn.f32 " (rg "dv" (fx+ b 2)) ", %f15, %kv2, " (rg "dv" (fx+ b 2)))
                           (cat "fma.rn.f32 " (rg "dv" (fx+ b 3)) ", %f15, %kv3, " (rg "dv" (fx+ b 3))))))))
-          (list (ins "add.u32 %r34, %r34, 1") (ins "bra L_dkv_q") "L_dkv_q_done:"
+          (list "L_dkv_q_next:" (ins "add.u32 %r34, %r34, 1") (ins "bra L_dkv_q") "L_dkv_q_done:"
                 (ins "bar.sync 0") (ins "add.u32 %r33, %r33, 16") (ins "bra L_dkv_qb") "L_dkv_qb_done:")
           (map-ins (list
             "ld.param.u64 %rd26, [p_dk]" "cvta.to.global.u64 %rd26, %rd26" "add.u64 %rd26, %rd26, %rd32"
             "and.b64 %rd42, %rd26, 15" "setp.eq.u64 %p25, %rd42, 0"
             "ld.param.u64 %rd27, [p_dv]" "cvta.to.global.u64 %rd27, %rd27" "add.u64 %rd27, %rd27, %rd32"
             "and.b64 %rd42, %rd27, 15" "setp.eq.u64 %p26, %rd42, 0"))
+          (f32-mask-qrow "dk" no "%p10" t)
+          (f32-mask-qrow "dv" no "%p10" t)
           (f32-store-qrow "bdk" d "%rd26" "dk" "%r24" "%p4" "%p25" "%f0")
           (f32-store-qrow "bdv" d "%rd27" "dv" "%r24" "%p4" "%p26" "")
           (list (ins "ret") "}")))))
@@ -755,6 +793,18 @@
   ;; ---------------------------------------------------------------------------
   ;; Unified F32 / BF16 / F16 Kernel Naming, Launch Geometry & Catalog Dispatch
   ;; ---------------------------------------------------------------------------
+
+  ;; Validates storage dtype, failing closed on unsupported values.
+  (def- check-dt! ((who str) (dt sym)) -> bool
+    (if (lw-attn-dt-ok-p dt) t (error (cat who ": unsupported dtype " (str dt)))))
+
+  ;; Validates launch grid dimensions (B, H, L <= max-l), failing closed on out-of-range inputs.
+  (def- check-grid-dims! ((who str) (b i64) (h i64) (l i64) (max-l i64)) -> bool
+    (if (and (fx>= b 1) (fx<= b 1073741823)
+             (fx>= h 1) (fx<= h 65535)
+             (fx>= l 1) (fx<= l max-l))
+      t
+      (error (cat who ": invalid grid dimensions"))))
 
   ;; Canonical PTX entry symbol name for forward attention.
   (def lw-attn-fwd-name ((dt sym) (mm sym) (d i64)) -> str
@@ -765,11 +815,14 @@
 
   ;; Block thread count for forward attention (128 for f32, 64 for bf16/f16 TC).
   (def lw-attn-fwd-threads ((dt sym)) -> i64
-    (if (eq dt 'f32) 128 (tc/lw-tc-threads)))
+    (let ((_ (check-dt! "lw-attn-fwd-threads" dt)))
+      (if (eq dt 'f32) 128 (tc/lw-tc-threads))))
 
   ;; Launch grid (B, H, ceil(Lq/32)) for forward attention.
   (def lw-attn-fwd-grid ((dt sym) (b i64) (h i64) (lq i64)) -> (list i64)
-    (if (eq dt 'f32) (list b h (ceil-div lq 32)) (tc/lw-tc-fwd-grid b h lq)))
+    (let* ((_d (check-dt! "lw-attn-fwd-grid" dt))
+           (_g (check-grid-dims! "lw-attn-fwd-grid" b h lq 64)))
+      (if (eq dt 'f32) (list b h (ceil-div lq 32)) (tc/lw-tc-fwd-grid b h lq))))
 
   ;; Emits complete forward attention PTX module for target `arch` ("sm_80" or "sm_90").
   (def lw-attn-fwd-ptx-for ((arch str) (dt sym) (mm sym) (d i64)) -> str
@@ -788,11 +841,14 @@
 
   ;; Block thread count for backward dQ (128 for f32, 64 for bf16/f16 TC).
   (def lw-attn-bwd-dq-threads ((dt sym)) -> i64
-    (if (eq dt 'f32) 128 (tc/lw-tc-threads)))
+    (let ((_ (check-dt! "lw-attn-bwd-dq-threads" dt)))
+      (if (eq dt 'f32) 128 (tc/lw-tc-threads))))
 
   ;; Launch grid (B, H, ceil(Lq/32)) for backward dQ.
   (def lw-attn-bwd-dq-grid ((dt sym) (b i64) (h i64) (lq i64)) -> (list i64)
-    (if (eq dt 'f32) (list b h (ceil-div lq 32)) (tc/lw-tc-bwd-dq-grid b h lq)))
+    (let* ((_d (check-dt! "lw-attn-bwd-dq-grid" dt))
+           (_g (check-grid-dims! "lw-attn-bwd-dq-grid" b h lq 64)))
+      (if (eq dt 'f32) (list b h (ceil-div lq 32)) (tc/lw-tc-bwd-dq-grid b h lq))))
 
   ;; Emits complete backward dQ PTX module for target `arch` ("sm_80" or "sm_90").
   (def lw-attn-bwd-dq-ptx-for ((arch str) (dt sym) (mm sym) (d i64)) -> str
@@ -811,11 +867,14 @@
 
   ;; Block thread count for backward dK/dV (128 for f32, 64 for bf16/f16 TC).
   (def lw-attn-bwd-dkv-threads ((dt sym)) -> i64
-    (if (eq dt 'f32) 128 (tc/lw-tc-threads)))
+    (let ((_ (check-dt! "lw-attn-bwd-dkv-threads" dt)))
+      (if (eq dt 'f32) 128 (tc/lw-tc-threads))))
 
   ;; Launch grid (B, H, ceil(Lk/32)) for backward dK/dV.
   (def lw-attn-bwd-dkv-grid ((dt sym) (b i64) (h i64) (lk i64)) -> (list i64)
-    (if (eq dt 'f32) (list b h (ceil-div lk 32)) (tc/lw-tc-bwd-dkv-grid b h lk)))
+    (let* ((_d (check-dt! "lw-attn-bwd-dkv-grid" dt))
+           (_g (check-grid-dims! "lw-attn-bwd-dkv-grid" b h lk 256)))
+      (if (eq dt 'f32) (list b h (ceil-div lk 32)) (tc/lw-tc-bwd-dkv-grid b h lk))))
 
   ;; Emits complete backward dK/dV PTX module for target `arch` ("sm_80" or "sm_90").
   (def lw-attn-bwd-dkv-ptx-for ((arch str) (dt sym) (mm sym) (d i64)) -> str
@@ -1005,7 +1064,7 @@
                          (list (cat "w:" dts ":" (rref o-i)) (cat "w:f32:" (rref lse-i)))
                          (scalar-tail c)))
            (p3 (klaunch p2 kids (lw-attn-fwd-name dt mm d)
-                        (lw-attn-fwd-grid dt b h lq) (lw-attn-fwd-threads dt) args)))
+                        (list b h (ceil-div lq 32)) (if (eq dt 'f32) 128 64) args)))
       (list p3 o-i lse-i)))
 
   ;; Emits zero-atomic backward (bwd_dq + bwd_dkv) onto `p0`, returning `(list p-end dq-reg dk-reg dv-reg)`.
@@ -1016,6 +1075,7 @@
            (b (listwiseattncfg-b-sz c)) (h (listwiseattncfg-num-heads c))
            (lq (listwiseattncfg-q-len c)) (lk (listwiseattncfg-k-len c))
            (d (listwiseattncfg-head-dim c))
+           (bx (if (eq dt 'f32) 128 64))
            (n-q (fx* (fx* b h) (fx* lq d))) (n-k (fx* (fx* b h) (fx* lk d)))
            (n-lse (fx* (fx* b h) lq))
            (p1 (alloc p0 dt n-q)) (dq-i (last-reg p1))
@@ -1026,7 +1086,7 @@
                             (list (cat "w:" dts ":" (rref dq-i)) (cat "w:f32:" (rref dr-i)))
                             (scalar-tail c)))
            (p3 (klaunch p2 kids (lw-attn-bwd-dq-name dt mm d)
-                        (lw-attn-bwd-dq-grid dt b h lq) (lw-attn-bwd-dq-threads dt) dq-args))
+                        (list b h (ceil-div lq 32)) bx dq-args))
            (p4 (alloc p3 dt n-k)) (dk-i (last-reg p4))
            (p5 (alloc p4 dt n-k)) (dv-i (last-reg p5))
            (dkv-args (append (list (cat "r:" dts ":" rq) (cat "r:" dts ":" rk) (cat "r:" dts ":" rv)
@@ -1035,7 +1095,7 @@
                              (list (cat "w:" dts ":" (rref dk-i)) (cat "w:" dts ":" (rref dv-i)))
                              (scalar-tail c)))
            (p6 (klaunch p5 kids (lw-attn-bwd-dkv-name dt mm d)
-                        (lw-attn-bwd-dkv-grid dt b h lk) (lw-attn-bwd-dkv-threads dt) dkv-args)))
+                        (list b h (ceil-div lk 32)) bx dkv-args)))
       (list p6 dq-i dk-i dv-i)))
 
   ;; Pure PLAN_CREATE builder for forward attention (`q, k, v, [mask] -> o, lse`).
