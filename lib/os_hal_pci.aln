@@ -201,21 +201,17 @@
 
   ;; True iff [base, base + size) fits wholly inside some permitted range in rs.
   (def- in-any-range-p ((base i64) (size i64) (rs (list PciRange))) -> bool
-    (if (null rs)
-      nil
+    (if (null rs) nil
       (let* ((r (car rs)) (rb (pcirange-base r)) (rsz (pcirange-size r)))
         (if (and (fx>= rsz 0) (fx>= base rb) (fx<= size rsz) (fx<= (fx- base rb) (fx- rsz size)))
-          t
-          (in-any-range-p base size (cdr rs))))))
+          t (in-any-range-p base size (cdr rs))))))
 
   ;; True iff [base, base + size) is disjoint from every range in rs.
   (def- disjoint-all-p ((base i64) (size i64) (rs (list PciRange))) -> bool
-    (if (null rs)
-      t
+    (if (null rs) t
       (let ((r (car rs)))
         (if (ranges-overlap-p base size (pcirange-base r) (pcirange-size r))
-          nil
-          (disjoint-all-p base size (cdr rs))))))
+          nil (disjoint-all-p base size (cdr rs))))))
 
   ;; Pack (seg, bus, dev, fn) into Appendix A match_b form: 2^32 | seg<<16 | bus<<8 | dev<<3 | fn.
   (def pci-bdf-pack ((seg i64) (bus i64) (dev i64) (fn i64)) -> i64
@@ -1195,8 +1191,16 @@
                                    (ht/MmioRd ew (fx+ fo (PCI-REG-CMD)) 2 28))))))
         (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 0))))))
 
+  ;; Fill SBR state vector words[9..] with (bdf, gid, gen) triples for every downstream function in dom.
+  (def- sbr-fill-triples ((reg hc/HalReg) (groups PciIsoGroups) (dom (list i64)) (v (vec i64)) (idx i64)) -> (vec i64)
+    (if (null dom) v
+      (let* ((bdf (car dom)) (gid (get (pciisogroups-func-to-group groups) bdf))
+             (g (hc/halgroup-gen (hc/hal-group reg gid))))
+        (sbr-fill-triples reg groups (cdr dom)
+                          (put (put (put v idx bdf) (fx+ idx 1) gid) (fx+ idx 2) g) (fx+ idx 3)))))
+
   ;; Begin state for a pure Secondary Bus Reset transducer: enforces pci-reset-domain + pci-reset-allowed-p +
-  ;; HalReg binding, derives ecam-win/bridge-off from PciEcamWindow, and stamps downstream bus range & fence-gen.
+  ;; HalReg binding, derives ecam-win/bridge-off from PciEcamWindow, and stamps per-target (bdf, gid, gen) triples.
   (def pci-sbr-begin ((reg hc/HalReg) (groups PciIsoGroups) (funcs (vec PciFunc)) (bridge-bdf i64)
                       (win PciEcamWindow) (saved-bctl i64)) -> (res/Result ht/DrvState str)
     (match (pci-reset-domain funcs bridge-bdf (PCI-RESET-SBR))
@@ -1212,19 +1216,18 @@
              (match (derive-fn-off win bf)
                ((res/Err e) (res/Err e))
                ((res/Ok boff)
-                (let ((fgen (if (null dom) -1
-                              (hc/halgroup-gen (hc/hal-group reg (get (pciisogroups-func-to-group groups) (car dom)))))))
-                  (res/Ok (ht/make-drvstate 0
-                            (vec (pciecamwindow-win-idx win) boff (fxand saved-bctl 65535) bridge-bdf
-                                 (pcifunc-seg bf) (pcifunc-sec-bus bf) (pcifunc-sub-bus bf) fgen) ""))))))))))))
+                (let* ((cnt (length dom))
+                       (v0 (put (put (put (put (put (put (put (put (put (vec-make (fx+ 9 (fx* cnt 3)) 0)
+                               0 (pciecamwindow-win-idx win)) 1 boff) 2 (fxand saved-bctl 65535)) 3 bridge-bdf)
+                               4 (pcifunc-seg bf)) 5 (pcifunc-sec-bus bf)) 6 (pcifunc-sub-bus bf))
+                               7 (PCI-RESET-SBR)) 8 cnt)))
+                  (res/Ok (ht/make-drvstate 0 (sbr-fill-triples reg groups dom v0 9) ""))))))))))))
 
   ;; Pure Secondary Bus Reset transducer with typed readback & delay verification: assert SBR -> verify tag 30
   ;; has SBR=1 -> delay 10 ms -> verify EvComplete -> deassert SBR -> verify tag 31 has SBR=0 -> delay 100 ms ->
   ;; verify EvComplete -> finish.
   (def pci-sbr-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
-    (let* ((ph (ht/drvstate-phase st))
-           (w (ht/drvstate-words st))
-           (ew (at w 0)) (bo (at w 1)) (bctl (at w 2)))
+    (let* ((ph (ht/drvstate-phase st)) (w (ht/drvstate-words st)) (ew (at w 0)) (bo (at w 1)) (bctl (at w 2)))
       (cond
         ((match ev ((ht/EvFault _) t) (_ nil)) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 0)))
         ((match ev ((ht/EvTimeout _) t) (_ nil)) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" 0)))
@@ -1259,8 +1262,7 @@
         ((fx= ph 4)
          (match ev
            ((ht/EvComplete _ st0)
-            (if (fx= st0 0)
-              (ht/drv-finish st (hc/hal-ok (ht/DvNone) 0))
+            (if (fx= st0 0) (ht/drv-finish st (hc/hal-ok (ht/DvNone) 0))
               (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 0))))
            (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 0)))))
         (t (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 0))))))
@@ -1276,13 +1278,21 @@
                     (equal (pcibar-is-64 x) (pcibar-is-64 y)) (equal (pcibar-prefetch x) (pcibar-prefetch y)))
              (bars-unchanged-p a b (fx+ i 1)) nil)))))
 
+  ;; True iff SBR words[9..] contain an exact (bdf, gid, gen) triple for the target function.
+  (def- sbr-has-triple-p ((w (vec i64)) (idx i64) (end i64) (bdf i64) (gid i64) (lgen i64)) -> bool
+    (cond
+      ((fx>= idx end) nil)
+      ((and (fx= (at w idx) bdf) (fx= (at w (fx+ idx 1)) gid) (fx= (at w (fx+ idx 2)) lgen)) t)
+      (t (sbr-has-triple-p w (fx+ idx 3) end bdf gid lgen))))
+
   ;; True iff terminal reset-step reset target-func at live group-id and fence generation live-gen.
   (def- reset-step-matches-p ((rs ht/DrvStep) (f PciFunc) (gid i64) (lgen i64)) -> bool
     (let ((w (ht/drvstate-words (ht/drvstep-state rs))))
       (cond
         ((fx= (len w) 17) (and (fx= (at w 14) (func-bdf f)) (fx= (at w 15) gid) (fx= (at w 16) lgen)))
-        ((fx= (len w) 8) (and (fx= (at w 4) (pcifunc-seg f)) (inr (pcifunc-bus f) (at w 5) (at w 6))
-                              (fx= (at w 7) lgen)))
+        ((and (fx>= (len w) 9) (fx= (at w 7) (PCI-RESET-SBR)) (fx= (len w) (fx+ 9 (fx* 3 (at w 8))))
+              (fx= (at w 4) (pcifunc-seg f)) (inr (pcifunc-bus f) (at w 5) (at w 6)))
+         (sbr-has-triple-p w 9 (len w) (func-bdf f) gid lgen))
         (t nil))))
 
   ;; Target- and generation-bound post-reset BAR revalidation receipt required by pci-post-reset-enable-decode-ops.
@@ -1342,18 +1352,12 @@
   (def pci-mmio-map-check ((reg hc/HalReg) (slot-id i64) (slot-epoch i64) (caller-dom i64) (caller-gen i64)
                            (req-perm i64) (map-off i64) (map-len i64)
                            (f PciFunc) (target-bir i64)) -> (res/Result hc/HalRes str)
-    (let* ((slot (hc/hal-slot reg slot-id))
-           (bdf (func-bdf f))
-           (dev (hc/hal-dev reg bdf))
-           (bars (pcifunc-bars f))
-           (msix (pcicaps-msix (pcifunc-caps f)))
-           (bar (find-bar bars target-bir 0)))
+    (let* ((slot (hc/hal-slot reg slot-id)) (bdf (func-bdf f)) (dev (hc/hal-dev reg bdf))
+           (bars (pcifunc-bars f)) (msix (pcicaps-msix (pcifunc-caps f))) (bar (find-bar bars target-bir 0)))
       (cond
         ((fx<= (hc/devcaprecord-slot-id slot) 0) (res/Err "ERR_ARG"))
-        ((or (fx<= (pcifunc-iommu-unit f) 0)
-             (not (fx= (hc/devcaprecord-dev-id slot) bdf))
-             (not (fx= (hc/haldev-dev-id dev) bdf))
-             (fx<= (hc/haldev-group dev) 0))
+        ((or (fx<= (pcifunc-iommu-unit f) 0) (not (fx= (hc/devcaprecord-dev-id slot) bdf))
+             (not (fx= (hc/haldev-dev-id dev) bdf)) (fx<= (hc/haldev-group dev) 0))
          (res/Err "ERR_RIGHTS"))
         ((or (not (inr target-bir 0 5)) (pcibar-is-io bar) (fx<= (pcibar-size bar) 0)) (res/Err "ERR_ARG"))
         ((not (fx= (hc/devcaprecord-win-index slot) target-bir)) (res/Err "ERR_RIGHTS"))
@@ -1363,35 +1367,26 @@
          (match (pci-msix-validate-and-hull msix bars target-bir)
            ((res/Err e) (res/Err e))
            ((res/Ok hull)
-            (let ((q (hc/make-installreq 0 slot-id slot-epoch caller-dom caller-gen caller-dom caller-gen
-                                         map-off map-len req-perm 0 (car hull) (cdr hull) 0 0 0 0 0 0 0)))
-              (res/Ok (hc/hal-install reg q)))))))))
+            (res/Ok (hc/hal-install reg (hc/make-installreq 0 slot-id slot-epoch caller-dom caller-gen
+                                          caller-dom caller-gen map-off map-len req-perm 0
+                                          (car hull) (cdr hull) 0 0 0 0 0 0 0)))))))))
 
   ;; Validate and bind a vector by binding PciFunc f to the slot's live HalDev identity, verifying IOMMU
   ;; coverage and MSI/MSI-X capability & table bounds against pcifunc-caps, and calling hal-install (Root 4).
   (def pci-irq-check ((reg hc/HalReg) (slot-id i64) (slot-epoch i64) (caller-dom i64) (caller-gen i64)
                       (vec-idx i64) (is-msi bool) (f PciFunc)) -> hc/HalRes
-    (let* ((slot (hc/hal-slot reg slot-id))
-           (bdf (func-bdf f))
-           (dev (hc/hal-dev reg bdf))
-           (caps (pcifunc-caps f))
-           (msix (pcicaps-msix caps))
+    (let* ((slot (hc/hal-slot reg slot-id)) (bdf (func-bdf f)) (dev (hc/hal-dev reg bdf))
+           (caps (pcifunc-caps f)) (msix (pcicaps-msix caps))
            (has-msi (or (fx> (pcicaps-msi-off caps) 0) (pcimsixinfo-present msix)))
            (vec-ok (if is-msi
                      (and has-msi (fx>= vec-idx 0)
-                          (if (pcimsixinfo-present msix)
-                            (fx< vec-idx (pcimsixinfo-table-size msix))
-                            (fx= vec-idx 0)))
+                          (if (pcimsixinfo-present msix) (fx< vec-idx (pcimsixinfo-table-size msix)) (fx= vec-idx 0)))
                      (fx= vec-idx 0))))
       (cond
         ((fx<= (hc/devcaprecord-slot-id slot) 0) (hc/make-halres reg nil "ERR_ARG" nil))
-        ((or (fx<= (pcifunc-iommu-unit f) 0)
-             (not (fx= (hc/devcaprecord-dev-id slot) bdf))
-             (not (fx= (hc/haldev-dev-id dev) bdf))
-             (fx<= (hc/haldev-group dev) 0))
+        ((or (fx<= (pcifunc-iommu-unit f) 0) (not (fx= (hc/devcaprecord-dev-id slot) bdf))
+             (not (fx= (hc/haldev-dev-id dev) bdf)) (fx<= (hc/haldev-group dev) 0))
          (hc/make-halres reg nil "ERR_RIGHTS" nil))
         ((not vec-ok) (hc/make-halres reg nil "ERR_RIGHTS" nil))
-        (t
-         (let ((q (hc/make-installreq 1 slot-id slot-epoch caller-dom caller-gen caller-dom caller-gen
-                                      vec-idx 1 0 (if is-msi 1 0) 0 0 0 0 0 0 0 0 0)))
-           (hc/hal-install reg q)))))))
+        (t (hc/hal-install reg (hc/make-installreq 1 slot-id slot-epoch caller-dom caller-gen caller-dom caller-gen
+                                 vec-idx 1 0 (if is-msi 1 0) 0 0 0 0 0 0 0 0 0)))))))
